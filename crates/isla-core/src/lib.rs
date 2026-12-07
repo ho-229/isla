@@ -5,6 +5,10 @@
 //! scalar online utility/effort, and explicit missingness or disconnect markers.
 
 pub mod events;
+pub mod graph;
+/// Explicit namespace marking `events` as a pluggable 2D spatial/visual prior frontend,
+/// kept strictly separate from the domain-agnostic [`graph`] core.
+pub use events as sensory_2d;
 
 use events::{EventLayer, EventView};
 use serde::{Deserialize, Serialize};

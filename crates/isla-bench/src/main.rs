@@ -1,6 +1,7 @@
-//! Single unified CLI for `isla-bench`: `info | verify | bench [--ticks N]`.
+//! Single unified CLI for `isla-bench`: `info | verify | bench [--ticks N] | stage1 [--out PATH] [--threads N]`.
 
 mod env;
+mod stage1;
 
 use env::arcade::{ArcadeWorld, CourtKind};
 use env::grid::{ActionMap, GridLayout, GridProbe};
@@ -114,7 +115,37 @@ fn run_verify() -> Result<(), String> {
             verify_loop(layout.label(), g, 2340, 256)?;
         }
     }
-    println!("VERIFY_OK envs=14 (4 arcade courts x 2 polarities + 2 grid layouts x 3 action maps)");
+    // Also verify domain-agnostic SparseGraph mid-block save/load & read-only query invariance.
+    for mode in [isla_core::graph::Mode::SpikingBinary, isla_core::graph::Mode::SparseScalar] {
+        let cfg = isla_core::graph::GraphConfig::new(8, 2, 2340, mode);
+        let mut g = isla_core::graph::SparseGraph::new(cfg).map_err(|e| e.to_string())?;
+        g.reconnect(&[1, 0, 0, 0, 1, 1, 1, 1]).map_err(|e| e.to_string())?;
+        for t in 0..45usize {
+            let mut obs = [0u8; 8];
+            obs[(t + 1) % 4] = 1;
+            obs[4..8].copy_from_slice(&[1, 1, 0, 1]);
+            g.step(Some(&obs), Some((t % 2) as u16), 0.0, 0.0, true)
+                .map_err(|e| e.to_string())?;
+        }
+        let snap = g.save_bytes().map_err(|e| e.to_string())?;
+        g.query_depth(0, 3).map_err(|e| e.to_string())?;
+        g.query_depth(1, 3).map_err(|e| e.to_string())?;
+        if g.save_bytes().map_err(|e| e.to_string())? != snap {
+            return Err(format!("graph query_depth mutated state in {mode:?}"));
+        }
+        let mut g2 = isla_core::graph::SparseGraph::load_bytes(&snap).map_err(|e| e.to_string())?;
+        for t in 45..100usize {
+            let mut obs = [0u8; 8];
+            obs[(t + 1) % 4] = 1;
+            obs[4..8].copy_from_slice(&[1, 0, 0, 1]);
+            let o1 = g.step(Some(&obs), Some((t % 2) as u16), 0.0, 0.0, t % 3 != 0).map_err(|e| e.to_string())?;
+            let o2 = g2.step(Some(&obs), Some((t % 2) as u16), 0.0, 0.0, t % 3 != 0).map_err(|e| e.to_string())?;
+            if o1 != o2 {
+                return Err(format!("graph restore diverged at tick {t} in {mode:?}"));
+            }
+        }
+    }
+    println!("VERIFY_OK envs=14 graph_modes=2 (4 arcade courts x 2 polarities + 2 grid layouts x 3 action maps + SparseGraph)");
     Ok(())
 }
 
@@ -189,7 +220,7 @@ fn main() -> Result<(), String> {
     match args.first().map(String::as_str) {
         Some("info") | None => {
             println!("isla v0.2 (2-crate workspace: isla-core + isla-bench)");
-            println!("commands: info | verify | bench [--ticks N]");
+            println!("commands: info | verify | bench [--ticks N] | stage1 [--out PATH] [--threads N]");
             println!("arcade courts: wall-side, wall-bottom, bricks-side, bricks-bottom (3 actions, native polarity)");
             println!("grid probe:    grid-pillars-a, grid-bar-b (4 actions, identity/rotate90/reverse180)");
             Ok(())
@@ -206,6 +237,28 @@ fn main() -> Result<(), String> {
             }
             run_bench(ticks)
         }
-        Some(other) => Err(format!("unknown subcommand `{other}` (expected info | verify | bench)")),
+        Some("stage1") => {
+            let mut out: Option<String> = None;
+            let mut threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+            let mut i = 1usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--out" if i + 1 < args.len() => {
+                        out = Some(args[i + 1].clone());
+                        i += 2;
+                    }
+                    "--threads" if i + 1 < args.len() => {
+                        threads = args[i + 1]
+                            .parse::<usize>()
+                            .map_err(|_| format!("invalid --threads value: {}", args[i + 1]))?
+                            .max(1);
+                        i += 2;
+                    }
+                    other => return Err(format!("unexpected stage1 arg `{other}`")),
+                }
+            }
+            stage1::run_stage1(out.as_deref(), threads)
+        }
+        Some(other) => Err(format!("unknown subcommand `{other}` (expected info | verify | bench | stage1)")),
     }
 }
