@@ -230,7 +230,12 @@ pub struct Agent {
     held_action: u16,
     hold_left: u8,
     explore_left: u8,
+    explore_random_each: bool,
     stall_ticks: u16,
+    since_self_move: u16,
+    warmup_ticks: u16,
+    rr_cursor: u16,
+    action_obs: Vec<u16>,
     last_exec_action: Option<u16>,
     key_streak: u16,
     missing_ticks: u64,
@@ -262,7 +267,12 @@ impl Agent {
             held_action: 0,
             hold_left: 0,
             explore_left: 0,
+            explore_random_each: false,
             stall_ticks: 0,
+            since_self_move: 0,
+            warmup_ticks: 0,
+            rr_cursor: 0,
+            action_obs: vec![0; usize::from(config.num_actions)],
             last_exec_action: None,
             key_streak: 0,
             missing_ticks: 0,
@@ -328,6 +338,11 @@ impl Agent {
         self.graph_events
     }
 
+    fn clear_transient(&mut self) {
+        self.hold_left = 0; self.explore_left = 0; self.explore_random_each = false;
+        self.stall_ticks = 0; self.since_self_move = 0; self.last_exec_action = None; self.key_streak = 0;
+    }
+
     /// Real camera / apparatus disconnect. Breaks single-tick transition continuity and transient
     /// motor hold, while preserving slow consolidated statistics and context windows across reconnects.
     pub fn reconnect(&mut self, opening: SensoryInput<'_>) -> Result<(), CoreError> {
@@ -336,11 +351,7 @@ impl Agent {
         self.graph.reconnect(&[0u8; VISUAL_FEAT_DIM])?;
         self.graph_ready = true;
         self.context = self.graph.context();
-        self.hold_left = 0;
-        self.explore_left = 0;
-        self.stall_ticks = 0;
-        self.last_exec_action = None;
-        self.key_streak = 0;
+        self.clear_transient();
         self.reconnect_count += 1;
         Ok(())
     }
@@ -352,11 +363,7 @@ impl Agent {
         self.vision.clear_continuity();
         self.graph.missing();
         self.graph_ready = false;
-        self.hold_left = 0;
-        self.explore_left = 0;
-        self.stall_ticks = 0;
-        self.last_exec_action = None;
-        self.key_streak = 0;
+        self.clear_transient();
         self.missing_ticks += 1;
     }
 
@@ -386,16 +393,7 @@ impl Agent {
         let (transition_valid, action_transition_valid, onset_spikes, offset_spikes, active_cells, edge_shift, self_found) =
             match input.frame {
                 None => {
-                    self.events.clear_continuity();
-                    self.vision.clear_continuity();
-                    self.graph.missing();
-                    self.graph_ready = false;
-                    self.hold_left = 0;
-                    self.explore_left = 0;
-                    self.stall_ticks = 0;
-                    self.last_exec_action = None;
-                    self.key_streak = 0;
-                    self.missing_ticks += 1;
+                    self.missing();
                     (false, false, 0, 0, 0, [0, 0], false)
                 }
                 Some(frame) => {
@@ -421,25 +419,42 @@ impl Agent {
                     let clean_pa = if eff_clean { input.prev_action } else { None };
                     let mut sf = false;
                     if use_graph {
-                        let vs = self.vision.observe(frame, clean_pa, input.utility, learn);
+                        let uncertain = self.context == ContextState::Unknown || self.graph.is_paused();
+                        let vs = self.vision.observe(frame, clean_pa, input.utility, learn, uncertain);
                         sf = vs.self_found;
                         if vs.self_moved {
                             self.stall_ticks = 0;
-                        } else if sf && self.vision.trying_to_move() {
-                            self.stall_ticks = self.stall_ticks.saturating_add(1);
+                            self.since_self_move = 0;
                         } else {
-                            self.stall_ticks = 0;
+                            self.since_self_move = self.since_self_move.saturating_add(1);
+                            if sf && (self.vision.trying_to_move() || (self.vision.has_focus() && !self.vision.aligned_with_focus())) {
+                                self.stall_ticks = self.stall_ticks.saturating_add(1);
+                            } else {
+                                self.stall_ticks = 0;
+                            }
                         }
+                        let stay_sample = self.config.base_hold > 1
+                            && vs.unobstructed_stay
+                            && self.since_self_move >= 24
+                            && self.key_streak >= 24
+                            && self.key_streak % 24 == 0;
+                        let feed_action = (vs.clean_self_move || stay_sample) && eff_clean && clean_pa.is_some();
                         if !self.graph_ready {
                             self.graph.reconnect(&vs.bits)?;
                             self.graph_ready = true;
-                        } else if (vs.clean_self_move && eff_clean) || input.utility != 0.0 {
-                            let pa = if vs.clean_self_move && eff_clean { clean_pa } else { None };
+                        } else if feed_action || input.utility != 0.0 {
+                            let (prev_ctx, prev_paused) = (self.context, self.graph.is_paused());
+                            let pa = if feed_action { clean_pa } else { None };
                             let gout = self.graph.step(Some(&vs.bits), pa, input.utility, input.effort, learn)?;
                             graph_visits = gout.edge_visits;
                             self.context = gout.context;
-                            if pa.is_some() {
+                            if self.context != prev_ctx || (!prev_paused && gout.paused) {
+                                self.vision.clear_blocked();
+                            }
+                            if let Some(a) = pa {
                                 self.graph_events += 1;
+                                let c = &mut self.action_obs[usize::from(a)];
+                                *c = c.saturating_add(1);
                             }
                         }
                     }
@@ -447,11 +462,22 @@ impl Agent {
                 }
             };
 
-        let local_action = self.next_exploration_action();
+        let warm_cap = self.config.num_actions.saturating_mul(u16::from(self.config.base_hold)).saturating_mul(6);
+        let needs_warmup = input.frame.is_some()
+            && use_graph
+            && self_found
+            && self.action_obs.iter().any(|&c| c < 3)
+            && self.warmup_ticks < warm_cap;
+        let local_action = if needs_warmup {
+            self.warmup_ticks = self.warmup_ticks.saturating_add(1);
+            self.next_round_robin_action()
+        } else {
+            self.next_exploration_action()
+        };
         let (chosen_action, authority, upper_authority) = if input.frame.is_none() {
             self.vision.set_last_pred_dir(None);
             (local_action, AuthoritySource::UnknownFallback, 0.0)
-        } else if !use_graph || !self_found || self.graph_events < u64::from(self.config.num_actions) * 2 {
+        } else if !use_graph || !self_found || needs_warmup {
             self.vision.set_last_pred_dir(None);
             (local_action, AuthoritySource::Exploration, 0.0)
         } else {
@@ -488,15 +514,15 @@ impl Agent {
             if mag > max_mag { max_mag = mag; }
             motions.push((dx, dy));
         }
-        if max_mag < 0.25 {
+        if max_mag < 0.25 || !self.vision.has_focus() {
             self.vision.set_last_pred_dir(None);
             return (fallback, AuthoritySource::Exploration, 0.0);
         }
-        // Active verification under Unknown/paused context, stall recovery, or low steady exploration;
-        // hold exploratory action for `base_hold` ticks so inertial actuators register clear motion.
+        let stall_lim = if self.config.base_hold > 1 { u16::from(self.config.base_hold).saturating_mul(4) } else { 4 };
+        let stalled = self.stall_ticks >= stall_lim;
         let eps_num: u32 = if self.context == ContextState::Unknown || self.graph.is_paused() {
             220
-        } else if self.stall_ticks >= u16::from(self.config.base_hold).saturating_mul(6).max(12) {
+        } else if stalled {
             self.stall_ticks = 0;
             1000
         } else if self.config.base_hold > 1 {
@@ -505,13 +531,31 @@ impl Agent {
             40
         };
         if self.explore_left == 0 && self.next_u32() % 1000 < eps_num {
-            self.explore_left = self.config.base_hold.max(1);
-            self.held_action = (self.next_u32() % u32::from(na)) as u16;
+            let pick = if stalled && na > 1 && let Some(prev) = self.last_exec_action {
+                (prev + 1 + (self.next_u32() % u32::from(na - 1)) as u16) % na
+            } else {
+                (self.next_u32() % u32::from(na)) as u16
+            };
+            self.held_action = pick;
+            if stalled && self.config.base_hold > 1 {
+                self.explore_left = self.config.base_hold.saturating_mul(2);
+                self.explore_random_each = false;
+            } else if stalled {
+                self.explore_left = 3;
+                self.explore_random_each = true;
+            } else {
+                self.explore_left = self.config.base_hold.max(1);
+                self.explore_random_each = false;
+            }
             self.hold_left = self.explore_left;
         }
         if self.explore_left > 0 {
+            let act = if self.explore_random_each && self.explore_left < 3 {
+                (self.next_u32() % u32::from(na)) as u16
+            } else {
+                self.held_action
+            };
             self.explore_left -= 1;
-            let act = self.held_action;
             let (dx, dy) = motions[usize::from(act)];
             let qd = quantize_step(dx, dy);
             self.vision.set_last_pred_dir(if qd == (0, 0) { None } else { Some(qd) });
@@ -578,6 +622,24 @@ impl Agent {
             .wrapping_mul(6_364_136_223_846_793_005)
             .wrapping_add(1_442_695_040_888_963_407);
         (self.rng >> 32) as u32
+    }
+
+    #[inline]
+    fn next_round_robin_action(&mut self) -> u16 {
+        let na = self.config.num_actions;
+        if self.hold_left == 0 {
+            for _ in 0..na {
+                let cand = self.rr_cursor % na;
+                self.rr_cursor = (self.rr_cursor + 1) % na;
+                if self.action_obs[usize::from(cand)] < 3 {
+                    self.held_action = cand;
+                    break;
+                }
+            }
+            self.hold_left = self.config.base_hold;
+        }
+        self.hold_left -= 1;
+        self.held_action
     }
 
     #[inline]
