@@ -1,6 +1,6 @@
-//! Stage 1 v3 frozen bare-graph crucibles (G1–G4 + G4_xor_switch), paired ablations, and throughput.
+//! Stage 1 v4 frozen bare-graph crucibles (G1–G4 + G4_xor_switch), paired ablations, and throughput.
 //!
-//! Seeds are strictly the 12 pre-registered unseen seeds `2540..=2551`.
+//! Seeds are strictly the 12 pre-registered unseen seeds `2640..=2651`.
 //! `Mode::SpikingBinary` (primary line) and `Mode::SparseScalar` (reference) are reported separately.
 
 use isla_core::ContextState;
@@ -9,7 +9,7 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-const SEEDS: [u64; 12] = [2540, 2541, 2542, 2543, 2544, 2545, 2546, 2547, 2548, 2549, 2550, 2551];
+const SEEDS: [u64; 12] = [2640, 2641, 2642, 2643, 2644, 2645, 2646, 2647, 2648, 2649, 2650, 2651];
 
 #[derive(Clone, Copy)]
 struct Rng(u64);
@@ -575,8 +575,8 @@ fn bench_single_core(mode: Mode, label: &'static str) -> Vec<ThroughputRow> {
     let mut rows = Vec::new();
     for (task, ticks, is_g4) in [("g1_d9_online", 32_768usize, false), ("g4_d8_context", 24_576usize, true)] {
         let d = if is_g4 { 8 } else { 9 };
-        let mut g = SparseGraph::new(GraphConfig::new(d, 2, 2540, mode)).unwrap();
-        let mut rng = Rng::new(2540, if is_g4 { 0xbbbb } else { 0xaaaa });
+        let mut g = SparseGraph::new(GraphConfig::new(d, 2, 2640, mode)).unwrap();
+        let mut rng = Rng::new(2640, if is_g4 { 0xbbbb } else { 0xaaaa });
         let (mut pos, mut bricks, mut obs) = (0usize, [1u8; 4], vec![0u8; d]);
         if is_g4 { obs[0] = 1; obs[4..8].copy_from_slice(&bricks); } else { for b in &mut obs[..8] { *b = rng.bit(); } }
         g.reconnect(&obs).unwrap();
@@ -629,6 +629,7 @@ fn run_mode(mode: Mode, label: &'static str, threads: usize) -> ModeReport {
         ("full", GraphAblations::default()),
         ("fixed_beta", GraphAblations { fixed_beta: true, ..Default::default() }),
         ("no_rare_gain", GraphAblations { no_rare_gain: true, ..Default::default() }),
+        ("no_persist_null", GraphAblations { no_persist_null: true, ..Default::default() }),
         ("no_skill_gate", GraphAblations { no_skill_gate: true, ..Default::default() }),
         ("uncentered_peak", GraphAblations { uncentered_peak: true, ..Default::default() }),
         ("positive_only", GraphAblations { positive_only: true, ..Default::default() }),
@@ -665,6 +666,7 @@ fn run_mode(mode: Mode, label: &'static str, threads: usize) -> ModeReport {
             ("wipe_on_reconnect", GraphAblations { wipe_on_reconnect: true, ..Default::default() }),
             ("single_slot", GraphAblations { single_slot: true, ..Default::default() }),
             ("no_rec_decay", GraphAblations { no_rec_decay: true, ..Default::default() }),
+            ("no_persist_null", GraphAblations { no_persist_null: true, ..Default::default() }),
             ("plastic_shared_win", GraphAblations { plastic_shared_win: true, ..Default::default() }),
         ] {
             g4.insert(format!("{name}_{}", v.label()), pmap(&SEEDS, threads, |&s| run_g4_seed(s, mode, abl, v)));
@@ -759,7 +761,7 @@ pub fn run_stage1(out_path: Option<&str>, threads: usize) -> Result<(), String> 
     let mut throughput = bench_single_core(Mode::SpikingBinary, "SpikingBinary");
     throughput.extend(bench_single_core(Mode::SparseScalar, "SparseScalar"));
     let report = Stage1Report {
-        prereg_version: "stage1-v3-frozen-837bf86",
+        prereg_version: "stage1-v4-frozen-ba5d1c1",
         seeds: SEEDS.to_vec(),
         elapsed_sec: t0.elapsed().as_secs_f64(),
         gates_spiking_binary: eval_gates(&spiking_binary),
@@ -768,7 +770,7 @@ pub fn run_stage1(out_path: Option<&str>, threads: usize) -> Result<(), String> 
         sparse_scalar_ref,
         throughput_single_core: throughput,
     };
-    println!("=== Stage 1 v3 Report (elapsed={:.2}s, threads={threads}) ===", report.elapsed_sec);
+    println!("=== Stage 1 v4 Report (elapsed={:.2}s, threads={threads}) ===", report.elapsed_sec);
     println!("[PRIMARY] Mode::SpikingBinary:");
     for g in &report.gates_spiking_binary { println!("  {:<18} {:<4} {}", g.id, if g.pass { "PASS" } else { "FAIL" }, g.detail); }
     println!("[REFERENCE ONLY] Mode::SparseScalar:");

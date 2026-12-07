@@ -1,4 +1,4 @@
-//! Domain-agnostic minimal sparse two-phase causal graph (`Stage 1 v3` frozen prereg).
+//! Domain-agnostic minimal sparse two-phase causal graph (`Stage 1 v4` frozen prereg).
 //! Zero knowledge of `(width, height)`, 2D geometry, object labels, or referee flags.
 
 use crate::{ContextState, CoreError};
@@ -14,9 +14,10 @@ const RAW_EPS: f32 = 1e-3;
 const PROB_EPS: f64 = 1e-4;
 const BASE_EPS: f32 = 1e-3;
 const ALPHA_SKILL: f64 = 1.0 / 256.0;
+const ALPHA_PERSIST: f32 = 1.0 / 64.0;
 const SKILL_WARMUP: u64 = 64;
-const SKILL_DEADZONE: f64 = 0.01;
-const SKILL_RAMP: f64 = 0.04;
+const SKILL_DEADZONE: f64 = 0.005;
+const SKILL_RAMP: f64 = 0.045;
 const BLOCK_LEN: usize = 24;
 const WIN_LEN: usize = 6;
 const REC_WARM: u32 = 2;
@@ -25,16 +26,18 @@ const DELTA_SW: f64 = 0.08;
 const DELTA_REC: f64 = 0.15;
 const W_MAX: f32 = 6.0;
 const THETA_MAX: f32 = 2.0;
-const BETA_REL: f32 = 1.25;
+const BETA_REL: f32 = 2.5;
+const BETA_FLOOR: f32 = 1.0;
 const BETA_FIXED: f32 = 0.75;
 const SU_FLOOR: f32 = 0.25;
-const ETA_H: f32 = 0.25;
+const ETA_H: f32 = 0.20;
 const ETA_O: f32 = 0.20;
 const ETA_REC: f32 = 0.35;
 const REC_DECAY: f32 = 0.75;
 const ETA_THETA: f32 = 0.01;
 const ETA_V: f32 = 0.2;
-const VAL_LIN_W: f32 = 0.25;
+const DG_DIM: usize = 256;
+const DG_K: usize = 4;
 const LAMBDA_IN: f32 = 3e-3;
 const LAMBDA_O: f32 = 5e-4;
 const GAMMA: f32 = 0.95;
@@ -49,7 +52,7 @@ pub struct GraphAblations {
     pub positive_only: bool, pub fixed_hidden: bool, pub fa_random_fb: bool,
     pub single_fast_trace: bool, pub soft_marginal_rollout: bool, pub single_slot: bool,
     pub wipe_on_reconnect: bool, pub plastic_shared_win: bool, pub no_skill_gate: bool,
-    pub uncentered_peak: bool, pub no_rare_gain: bool, pub fixed_beta: bool, pub no_rec_decay: bool,
+    pub uncentered_peak: bool, pub no_rare_gain: bool, pub fixed_beta: bool, pub no_rec_decay: bool, pub no_persist_null: bool,
 }
 
 /// Configuration for [`SparseGraph`].
@@ -208,30 +211,60 @@ impl Encoder {
     }
 }
 
+/// Sparse stateless DG coincidence separator (`H_dg=256, k_dg=4`, Rademacher `±1 + U[-0.05,0.05]`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-struct ValueHead { v0: f32, w_v: Vec<f32>, u_v: Vec<f32> }
+struct ValueHead { seed: u64, v0: f32, u_v: Vec<f32> }
 
 impl ValueHead {
-    fn new(d: usize, h: usize) -> Self { Self { v0: 0.0, w_v: vec![0.0; d], u_v: vec![0.0; h] } }
-    fn predict(&self, obs: &[f32], ah: &[(usize, f32)]) -> f32 {
-        let mut acc = self.v0;
-        for (d, &v) in obs.iter().enumerate() { if v > RAW_EPS { acc += VAL_LIN_W * self.w_v[d] * v; } }
-        for &(j, hv) in ah { acc += self.u_v[j] * hv; }
-        acc
+    fn new(seed: u64) -> Self { Self { seed: seed.wrapping_add(0x517c_c1b7_2722_0a95), v0: 0.0, u_v: vec![0.0; DG_DIM] } }
+    fn dg_top_k(&self, active: &[(usize, f32)]) -> ([usize; DG_K], usize, u32) {
+        if active.is_empty() { return ([0; DG_K], 0, 0); }
+        let (mut best, mut len) = ([(0usize, f32::NEG_INFINITY); DG_K], 0usize);
+        for j in 0..DG_DIM {
+            let mut acc = 0.0f32;
+            for &(d, v) in active { acc += dg_weight(self.seed, d, j) * v; }
+            let c = (j, acc);
+            if len < DG_K { best[len] = c; len += 1; } else if better(c, best[len - 1]) { best[len - 1] = c; } else { continue; }
+            let mut p = len - 1;
+            while p > 0 && better(best[p], best[p - 1]) { best.swap(p, p - 1); p -= 1; }
+        }
+        let mut idx = [0usize; DG_K];
+        for i in 0..len { idx[i] = best[i].0; }
+        (idx, len, (active.len() * DG_DIM) as u32)
     }
-    fn update(&mut self, obs: &[u8], ah: &[(usize, f32)], target: f32) -> f32 {
-        let (mut pred, mut sn2, mut hn2) = (self.v0, 0.0f32, 0.0f32);
-        for (d, &b) in obs.iter().enumerate() { if b == 1 { pred += VAL_LIN_W * self.w_v[d]; sn2 += VAL_LIN_W * VAL_LIN_W; } }
-        for &(j, hv) in ah { pred += self.u_v[j] * hv; hn2 += hv * hv; }
+    fn predict_f32(&self, obs: &[f32]) -> (f32, u32) {
+        let act: Vec<(usize, f32)> = obs.iter().enumerate().filter(|&(_, &v)| v > RAW_EPS).map(|(i, &v)| (i, v)).collect();
+        let (idx, len, v) = self.dg_top_k(&act);
+        let acc = self.v0 + idx[..len].iter().map(|&j| self.u_v[j]).sum::<f32>();
+        (acc, v + len as u32)
+    }
+    fn predict_u8(&self, obs: &[u8]) -> (f32, u32) {
+        let act: Vec<(usize, f32)> = obs.iter().enumerate().filter(|&(_, &b)| b == 1).map(|(i, _)| (i, 1.0)).collect();
+        let (idx, len, v) = self.dg_top_k(&act);
+        (self.v0 + idx[..len].iter().map(|&j| self.u_v[j]).sum::<f32>(), v + len as u32)
+    }
+    fn update_u8(&mut self, obs: &[u8], target: f32) -> (f32, u32) {
+        let act: Vec<(usize, f32)> = obs.iter().enumerate().filter(|&(_, &b)| b == 1).map(|(i, _)| (i, 1.0)).collect();
+        let (idx, len, v) = self.dg_top_k(&act);
+        let pred = self.v0 + idx[..len].iter().map(|&j| self.u_v[j]).sum::<f32>();
         let err = target - pred;
         if err != 0.0 {
-            let st = ETA_V * err / (1.0 + sn2 + hn2);
+            let st = ETA_V * err / (1.0 + len as f32);
             self.v0 = (self.v0 + st).clamp(-16.0, 16.0);
-            for (d, &b) in obs.iter().enumerate() { if b == 1 { self.w_v[d] = (self.w_v[d] + st * VAL_LIN_W).clamp(-16.0, 16.0); } }
-            for &(j, hv) in ah { self.u_v[j] = (self.u_v[j] + st * hv).clamp(-16.0, 16.0); }
+            for &j in &idx[..len] { self.u_v[j] = (self.u_v[j] + st).clamp(-16.0, 16.0); }
         }
-        pred
+        (pred, v + len as u32)
     }
+}
+
+#[inline]
+fn dg_weight(seed: u64, d: usize, j: usize) -> f32 {
+    let mut z = seed.wrapping_add((d as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)).wrapping_add((j as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9));
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^= z >> 31;
+    let sign = if (z & 1) == 0 { 1.0f32 } else { -1.0f32 };
+    sign + (((z >> 40) as f32) * (1.0 / 16_777_216.0) - 0.5) * 0.1
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -241,14 +274,14 @@ struct LearnSample { action: u16, active_x: Vec<(usize, f32)>, norm_x: f32, targ
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct LastTx { before: Vec<u8>, action: u16, after: Vec<u8> }
 
-/// Domain-agnostic pure-CPU sparse two-phase causal graph (`Stage 1 v3`).
+/// Domain-agnostic pure-CPU sparse two-phase causal graph (`Stage 1 v4`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SparseGraph {
     config: GraphConfig, tick: u64, missing_ticks: u64, reconnect_count: u64, has_prev: bool,
     prev_obs: Vec<u8>, traces: Vec<f32>, trace_mean: Vec<f32>, obs_mean: Vec<f32>, last_tx: Option<LastTx>,
     encoder: Encoder, fb_random: Vec<f32>, models: Vec<ReadoutSlot>, recent: ReadoutSlot, recent_blocks: u32,
-    l_base: Vec<f64>, l_model: Vec<f64>, skill_steps: u64, value: ValueHead,
-    context: ContextState, paused: bool,
+    p01: Vec<f32>, p11: Vec<f32>, l_base: Vec<f64>, l_persist: Vec<f64>, l_model: Vec<f64>, skill_steps: u64,
+    value: ValueHead, context: ContextState, paused: bool,
     pair_wins: Vec<Vec<VecDeque<f64>>>, rec_wins: Vec<VecDeque<f64>>, pure_new_blocks: VecDeque<Vec<LearnSample>>,
     block_snap: BlockSnap, block_count: usize, block_weight_sum: f64,
     block_loss_sum: Vec<f64>, block_rec_loss_sum: f64, learn_buf: Vec<LearnSample>,
@@ -268,7 +301,8 @@ impl SparseGraph {
         Ok(Self {
             config, tick: 0, missing_ticks: 0, reconnect_count: 0, has_prev: false, prev_obs: vec![0; d],
             traces: vec![0.0; f], trace_mean, obs_mean, last_tx: None, encoder, fb_random, models, recent, recent_blocks: 0,
-            l_base: vec![ln2; d], l_model: vec![ln2; d], skill_steps: 0, value: ValueHead::new(d, h),
+            l_base: vec![ln2; d], l_persist: vec![ln2; d], l_model: vec![ln2; d], p01: vec![0.5; d], p11: vec![0.5; d],
+            skill_steps: 0, value: ValueHead::new(config.seed),
             context: ContextState::ProvisionalInitial, paused: false,
             pair_wins: vec![vec![VecDeque::with_capacity(WIN_LEN)]], rec_wins: vec![VecDeque::with_capacity(WIN_LEN)],
             pure_new_blocks: VecDeque::with_capacity(2), block_snap, block_count: 0, block_weight_sum: 0.0,
@@ -288,14 +322,12 @@ impl SparseGraph {
     pub fn skill_gates(&self) -> Vec<f32> { (0..self.config.input_dim).map(|d| self.skill_gate(d)).collect() }
     pub fn predict_value_obs(&self, obs: &[u8]) -> Result<f32, CoreError> {
         self.validate_obs(obs)?;
-        let (ho, _) = self.encode_instant(obs);
-        let of: Vec<f32> = obs.iter().map(|&b| f32::from(b)).collect();
-        Ok(self.value.predict(&of, &ho))
+        Ok(self.value.predict_u8(obs).0)
     }
     pub fn sensory_context_bytes(&self) -> Result<Vec<u8>, CoreError> {
         serde_json::to_vec(&(
             (&self.traces, &self.trace_mean, &self.obs_mean, &self.encoder, &self.models, &self.recent, self.recent_blocks),
-            (&self.l_base, &self.l_model, self.skill_steps, self.context, self.paused),
+            (&self.p01, &self.p11, &self.l_base, &self.l_persist, &self.l_model, self.skill_steps, self.context, self.paused),
             (&self.pair_wins, &self.rec_wins, &self.pure_new_blocks),
             (self.block_count, self.block_weight_sum, &self.block_loss_sum, self.block_rec_loss_sum, &self.learn_buf),
         )).map_err(|e| CoreError::Serialization(e.to_string()))
@@ -363,8 +395,12 @@ impl SparseGraph {
             if learn {
                 for i in 0..d {
                     let pb = self.obs_mean[i].clamp(BASE_EPS, 1.0 - BASE_EPS);
+                    let pp = (if self.prev_obs[i] == 1 { self.p11[i] } else { self.p01[i] }).clamp(BASE_EPS, 1.0 - BASE_EPS);
                     self.l_base[i] += ALPHA_SKILL * (bce(s_curr[i], pb) - self.l_base[i]);
+                    self.l_persist[i] += ALPHA_SKILL * (bce(s_curr[i], pp) - self.l_persist[i]);
                     self.l_model[i] += ALPHA_SKILL * (bce(s_curr[i], pred_probs[i]) - self.l_model[i]);
+                    if self.prev_obs[i] == 1 { self.p11[i] += ALPHA_PERSIST * (f32::from(s_curr[i]) - self.p11[i]); }
+                    else { self.p01[i] += ALPHA_PERSIST * (f32::from(s_curr[i]) - self.p01[i]); }
                 }
                 self.skill_steps += 1;
 
@@ -377,7 +413,7 @@ impl SparseGraph {
                     }
                     let enc_plastic = self.models.len() == 1 || self.config.ablations.plastic_shared_win;
                     if any_fb && enc_plastic && !self.config.ablations.fixed_hidden {
-                        let beta = if self.config.ablations.fixed_beta { BETA_FIXED } else { BETA_REL * self.encoder.spread(&u_minus) };
+                        let beta = if self.config.ablations.fixed_beta { BETA_FIXED } else { (BETA_REL * self.encoder.spread(&u_minus)).max(BETA_FLOOR) };
                         let mut u_plus = u_minus.clone();
                         for (di, &dd) in delta.iter().enumerate() {
                             let gd = self.skill_gate(di);
@@ -430,14 +466,8 @@ impl SparseGraph {
         self.prev_obs.copy_from_slice(s_curr);
         self.has_prev = true;
 
-        let (h_obs, vv) = self.encode_instant(s_curr);
-        visits += vv + (h_obs.len() + d) as u32;
-        let predicted_utility = if learn {
-            self.value.update(s_curr, &h_obs, utility)
-        } else {
-            let of: Vec<f32> = s_curr.iter().map(|&b| f32::from(b)).collect();
-            self.value.predict(&of, &h_obs)
-        };
+        let (predicted_utility, vv) = if learn { self.value.update_u8(s_curr, utility) } else { self.value.predict_u8(s_curr) };
+        visits += vv;
 
         Ok(GraphStepOut {
             tick: self.tick, transition_valid: tv, action_transition_valid: atv, block_settled: settled,
@@ -496,7 +526,8 @@ impl SparseGraph {
     fn skill_gate(&self, d: usize) -> f32 {
         if self.config.ablations.no_skill_gate { return 1.0; }
         if self.skill_steps < SKILL_WARMUP { return 0.0; }
-        let rel = (self.l_base[d] - self.l_model[d]) / self.l_base[d].max(0.01);
+        let lref = if self.config.ablations.no_persist_null { self.l_base[d] } else { self.l_base[d].min(self.l_persist[d]) };
+        let rel = (lref - self.l_model[d]) / lref.max(0.01);
         ((rel - SKILL_DEADZONE) / SKILL_RAMP).clamp(0.0, 1.0) as f32
     }
     fn validate_obs(&self, obs: &[u8]) -> Result<(), CoreError> {
@@ -519,22 +550,10 @@ impl SparseGraph {
             ContextState::Unknown => self.best_slots().map(|(b, _)| b).unwrap_or(0),
         }
     }
-    fn encode_instant_f32(&self, obs: &[f32]) -> (Vec<(usize, f32)>, u32) {
-        let ox: Vec<(usize, f32)> = obs.iter().enumerate().filter(|&(_, &v)| v > RAW_EPS).map(|(i, &v)| (i, v)).collect();
-        let (mut u, mut ho) = (vec![0.0; self.config.hidden_dim], Vec::with_capacity(self.config.top_k));
-        let v = self.encoder.preact(self.config.hidden_dim, self.config.feature_dim(), &ox, &mut u);
-        self.encoder.select_k(&u, self.config.top_k, self.config.mode, &mut ho);
-        (ho, v)
-    }
-    fn encode_instant(&self, obs: &[u8]) -> (Vec<(usize, f32)>, u32) {
-        let of: Vec<f32> = obs.iter().map(|&b| f32::from(b)).collect();
-        self.encode_instant_f32(&of)
-    }
     fn rollout(&self, traces: &[f32], act: u16, depth: usize, slot: usize) -> (Vec<f32>, f32) {
         let (d, f, pr) = (self.config.input_dim, self.config.feature_dim(), self.eval_trace(traces, slot, act));
         let next: Vec<f32> = if self.config.ablations.soft_marginal_rollout { pr.clone() } else { pr.iter().map(|&p| if p >= 0.5 { 1.0 } else { 0.0 }).collect() };
-        let (ho, _) = self.encode_instant_f32(&next);
-        let imm = self.value.predict(&next, &ho);
+        let (imm, _) = self.value.predict_f32(&next);
         if depth <= 1 { return (pr, imm); }
         let mut ntr = vec![0.0f32; f];
         for (lv, &al) in self.config.alphas().iter().enumerate() {
@@ -859,5 +878,7 @@ mod tests {
         }
         assert!((g.obs_mean[0] - 0.5).abs() < 0.03, "obs_mean={}", g.obs_mean[0]);
         assert!((g.trace_mean[0] - 0.75).abs() < 0.03, "trace_mean={}", g.trace_mean[0]);
+        // Alternating bit is 100% self-Markov predictable (p01=1, p11=0) => persistence null silences its feedback gate.
+        assert_eq!(g.skill_gates()[0], 0.0);
     }
 }
