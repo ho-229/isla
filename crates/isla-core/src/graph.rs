@@ -25,7 +25,7 @@ const ACT_DEADZONE: f32 = 0.15;
 const DELTA_SW: f64 = 0.08;
 const DELTA_REC: f64 = 0.15;
 const ALPHA_SLOT_LOSS: f64 = 0.15;
-const SURPRISE_PAD: f64 = 0.40;
+const SURPRISE_PAD: f64 = 0.65;
 const MATURE_WRITES: u64 = (4 * BLOCK_LEN) as u64;
 const W_MAX: f32 = 6.0;
 const THETA_MAX: f32 = 2.0;
@@ -533,7 +533,7 @@ impl SparseGraph {
         for (index, &value) in obs.iter().enumerate() { if value > 1 { return Err(CoreError::NonBinaryCell { index, value }); } }
         Ok(())
     }
-    fn is_mature(&self, m: usize) -> bool { self.config.effective_max_slots() > 1 && self.models[m].writes >= MATURE_WRITES }
+    fn is_mature(&self, m: usize) -> bool { self.config.effective_max_slots() > 1 && self.slot_loss_ema[m] >= 0.0 && self.models[m].writes >= MATURE_WRITES }
     fn writable_slot(&self) -> Option<usize> {
         if self.paused { return None; }
         match self.context {
@@ -605,18 +605,18 @@ impl SparseGraph {
     fn settle_block(&mut self) -> u32 {
         self.settled_blocks += 1;
         let (m_cnt, mut recruited, mut visits) = (self.models.len(), false, 0u32);
-        let (mut mean_m, mut mean_rec, has_w) = (Vec::new(), 0.0f64, self.block_weight_sum > 0.0);
+        let (mut mean_m, has_w, has_stat) = (Vec::new(), self.block_weight_sum > 0.0, self.block_weight_sum >= 8.0);
         if has_w {
             let inv = 1.0 / self.block_weight_sum;
             mean_m = self.block_loss_sum.iter().map(|&s| s * inv).collect();
-            mean_rec = self.block_rec_loss_sum * inv;
+            let mean_rec = self.block_rec_loss_sum * inv;
             for p in 0..m_cnt { for q in 0..m_cnt { if p != q { push_cap(&mut self.pair_wins[p][q], mean_m[q] - mean_m[p], WIN_LEN); } } }
             if self.recent_blocks >= REC_WARM {
                 let mut all_pos = true;
                 for m in 0..m_cnt { let b = mean_m[m] - mean_rec; push_cap(&mut self.rec_wins[m], b, WIN_LEN); all_pos &= b > 0.0; }
                 if all_pos && !self.learn_buf.is_empty() { push_cap(&mut self.pure_new_blocks, self.learn_buf.clone(), 2); }
             }
-            let spike0 = m_cnt == 1 && self.slot_loss_ema[0] >= 0.0 && mean_m[0] > 2.0 * self.slot_loss_ema[0] + SURPRISE_PAD;
+            let spike0 = has_stat && m_cnt == 1 && self.slot_loss_ema[0] >= 0.0 && mean_m[0] > 2.0 * self.slot_loss_ema[0] + SURPRISE_PAD;
             if !self.learn_buf.is_empty() && m_cnt < self.config.effective_max_slots() && self.recent_blocks >= REC_WARM
                 && (0..m_cnt).all(|m| passes_recruit(&self.rec_wins[m], DELTA_REC)) && !self.pure_new_blocks.is_empty()
             {
@@ -629,13 +629,11 @@ impl SparseGraph {
         if !recruited && !self.learn_buf.is_empty() {
             let samples = std::mem::take(&mut self.learn_buf);
             if let Some(m) = self.writable_slot() {
-                let (ema, spike, rec_ahead) = if has_w && m < mean_m.len() {
-                    let e = self.slot_loss_ema[m];
-                    (e, e >= 0.0 && mean_m[m] > 2.0 * e + SURPRISE_PAD, self.recent_blocks >= REC_WARM && mean_m[m] - mean_rec >= DELTA_REC)
-                } else { (-1.0, false, false) };
-                if !spike && !rec_ahead {
+                let ema = self.slot_loss_ema[m];
+                let spike = has_stat && m < mean_m.len() && ema >= 0.0 && mean_m[m] > 2.0 * ema + SURPRISE_PAD;
+                if !spike {
                     if self.is_mature(m) { visits += fit_samples(&self.encoder, &self.config, &mut self.models[m], &samples, ETA_O); }
-                    if has_w && m < mean_m.len() {
+                    if has_stat && m < mean_m.len() {
                         self.slot_loss_ema[m] = if ema < 0.0 { mean_m[m] } else { ema + ALPHA_SLOT_LOSS * (mean_m[m] - ema) };
                     }
                 }

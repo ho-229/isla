@@ -240,7 +240,7 @@ impl VisualFrontend {
                     tr.act_cnt[ai] += 1.0;
                 } else if !moved {
                     for k in 0..tr.act_cnt.len() {
-                        tr.act_dx[k] *= 0.992; tr.act_dy[k] *= 0.992; tr.act_cnt[k] *= 0.992;
+                        tr.act_dx[k] *= 0.999; tr.act_dy[k] *= 0.999; tr.act_cnt[k] *= 0.999;
                     }
                 }
             }
@@ -292,10 +292,11 @@ impl VisualFrontend {
                     let oid = self.prev_owner[bi];
                     if frame.cells[bi] == 1 && oid != 0 && oid != self_tr.id
                         && let Some(tr) = self.tracks.iter_mut().find(|t| t.id == oid)
-                        && tr.motion_ema < 0.05 && tr.valence <= 0.0
+                        && tr.motion_ema < 0.05
                     {
                         self.blocked_cells[bi] = self.blocked_cells[bi].saturating_add(1).min(10);
                         tr.blocked_hits = tr.blocked_hits.saturating_add(1).min(10);
+                        tr.valence = tr.valence.min(0.0);
                     }
                 }
             }
@@ -312,7 +313,7 @@ impl VisualFrontend {
                 } else if !absorbed {
                     let radius = if utility > 0.0 { 4 } else { 0 };
                     if let Some((ni, _)) = self.tracks.iter().enumerate()
-                        .filter(|(_, t)| t.id != self_tr.id && t.box_l1_cells(&self_tr) <= radius)
+                        .filter(|(_, t)| t.id != self_tr.id && t.blocked_hits == 0 && t.box_l1_cells(&self_tr) <= radius)
                         .min_by_key(|(_, t)| t.box_l1_cells(&self_tr))
                     {
                         self.tracks[ni].valence = (self.tracks[ni].valence * 0.5 + 0.5 * sign).clamp(-1.0, 1.0);
@@ -405,7 +406,7 @@ impl VisualFrontend {
         let Some(st) = self.self_track() else { return (None, None); };
         let mut best: Option<(u32, (i16, i16), f32)> = None;
         for tr in &self.tracks {
-            if tr.id == st.id || tr.valence < -0.15 || (tr.blocked_hits >= 1 && tr.valence <= 0.0) { continue; }
+            if tr.id == st.id || tr.valence < -0.15 || tr.blocked_hits >= 1 { continue; }
             let dist = ((i32::from(tr.cx2) - i32::from(st.cx2)).abs() + (i32::from(tr.cy2) - i32::from(st.cy2)).abs()) as f32;
             let sc = 4.0 * tr.valence + if tr.total_moves >= 1 { 3.0 } else { 0.0 } + 2.5 * tr.motion_ema - 0.04 * dist;
             if best.is_none_or(|(_, _, bs)| sc > bs) { best = Some((tr.id, (tr.cx2, tr.cy2), sc)); }
