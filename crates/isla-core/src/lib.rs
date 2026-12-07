@@ -377,7 +377,7 @@ impl Agent {
                     match input.prev_action {
                         Some(a) if self.last_exec_action == Some(a) => self.key_streak = self.key_streak.saturating_add(1),
                         Some(a) => {
-                            self.prev_key_dir = if self.since_self_move <= 12 { self.last_move_dir } else { (0, 0) };
+                            self.prev_key_dir = if self.since_self_move <= 6 { self.last_move_dir } else { (0, 0) };
                             self.last_exec_action = Some(a);
                             self.key_streak = 1;
                             self.key_moves = 0;
@@ -410,7 +410,7 @@ impl Agent {
                             else { self.stall_ticks = 0; }
                         }
                         let coast_ambig = self.config.base_hold > 1
-                            && self.key_streak < 12
+                            && self.key_streak < 8
                             && self.key_moves == 1
                             && self.prev_key_dir != (0, 0)
                             && move_dir == self.prev_key_dir;
@@ -502,12 +502,12 @@ impl Agent {
         let stall_lim = if self.config.base_hold > 1 { u16::from(self.config.base_hold).saturating_mul(5) } else { 4 };
         let stalled = self.stall_ticks >= stall_lim;
         let eps_num: u32 = if self.context == ContextState::Unknown || self.graph.is_paused() {
-            220
+            500
         } else if stalled {
             self.stall_ticks = 0;
             1000
         } else if self.config.base_hold > 1 {
-            4
+            8
         } else {
             40
         };

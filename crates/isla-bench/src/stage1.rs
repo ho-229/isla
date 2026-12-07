@@ -9,7 +9,7 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-const SEEDS: [u64; 12] = [3240, 3241, 3242, 3243, 3244, 3245, 3246, 3247, 3248, 3249, 3250, 3251];
+const SEEDS: [u64; 12] = [3340, 3341, 3342, 3343, 3344, 3345, 3346, 3347, 3348, 3349, 3350, 3351];
 
 #[derive(Clone, Copy)]
 struct Rng(u64);
@@ -761,7 +761,7 @@ pub fn run_stage1(out_path: Option<&str>, threads: usize) -> Result<(), String> 
     let mut throughput = bench_single_core(Mode::SpikingBinary, "SpikingBinary");
     throughput.extend(bench_single_core(Mode::SparseScalar, "SparseScalar"));
     let report = Stage1Report {
-        prereg_version: "stage2-v5-joint-frozen-bd90891",
+        prereg_version: "stage2-v6-joint-frozen-75da00e",
         seeds: SEEDS.to_vec(),
         elapsed_sec: t0.elapsed().as_secs_f64(),
         gates_spiking_binary: eval_gates(&spiking_binary),
@@ -770,7 +770,7 @@ pub fn run_stage1(out_path: Option<&str>, threads: usize) -> Result<(), String> 
         sparse_scalar_ref,
         throughput_single_core: throughput,
     };
-    println!("=== Stage 1 (v5-joint regression) Report (elapsed={:.2}s, threads={threads}) ===", report.elapsed_sec);
+    println!("=== Stage 1 (v6-joint regression) Report (elapsed={:.2}s, threads={threads}) ===", report.elapsed_sec);
     println!("[PRIMARY] Mode::SpikingBinary:");
     for g in &report.gates_spiking_binary { println!("  {:<18} {:<4} {}", g.id, if g.pass { "PASS" } else { "FAIL" }, g.detail); }
     println!("[REFERENCE ONLY] Mode::SparseScalar:");

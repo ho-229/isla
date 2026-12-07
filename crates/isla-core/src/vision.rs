@@ -215,7 +215,7 @@ impl VisualFrontend {
             let moved = dx2 != 0 || dy2 != 0;
             if self.self_id == Some(tr.id) {
                 self_dx2 = dx2; self_dy2 = dy2; self_da = da;
-                if da < 2 { self.ever_moved_x |= dx2 != 0; self.ever_moved_y |= dy2 != 0; }
+                if da == 0 { self.ever_moved_x |= dx2 != 0; self.ever_moved_y |= dy2 != 0; }
             }
             tr.cx2 = bl.cx2; tr.cy2 = bl.cy2; tr.area = bl.area;
             tr.min_x = bl.min_x; tr.max_x = bl.max_x; tr.min_y = bl.min_y; tr.max_y = bl.max_y;
@@ -323,7 +323,7 @@ impl VisualFrontend {
         }
 
         (self.focus_id, self.focus_cell) = self.pick_focus(frame.cells);
-        let clean_self_move = self.self_id.is_some() && self_moved && self_da < 2
+        let clean_self_move = self.self_id.is_some() && self_moved && self_da == 0
             && (i32::from(self_dx2).abs() + i32::from(self_dy2).abs()) <= 4;
         let unobstructed_stay = self.self_track().is_some_and(|st| {
             !self_moved && self_da == 0 && (self.ever_moved_x || self.ever_moved_y)
@@ -362,7 +362,10 @@ impl VisualFrontend {
         let (step_x, step_y) = quantize_step(dx_hat, dy_hat);
         if step_x != 0 || step_y != 0 {
             let (nx, ny) = self.neighbor_cell(st, step_x, step_y);
-            if self.is_oob_or_solid(nx, ny) { score -= 3.0; }
+            let axis_known = (!self.ever_moved_x && !self.ever_moved_y)
+                || (step_x != 0 && self.ever_moved_x)
+                || (step_y != 0 && self.ever_moved_y);
+            if axis_known && self.is_oob_or_solid(nx, ny) { score -= 3.0; }
             if self.is_hazard(st.id, nx, ny) { score -= 10.0; }
         }
         score

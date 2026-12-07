@@ -25,7 +25,8 @@ const ACT_DEADZONE: f32 = 0.15;
 const DELTA_SW: f64 = 0.08;
 const DELTA_REC: f64 = 0.15;
 const ALPHA_SLOT_LOSS: f64 = 0.15;
-const SURPRISE_PAD: f64 = 0.65;
+const SURPRISE_PAD: f64 = 0.40;
+const MATURE_LOSS_MAX: f64 = 0.35;
 const MATURE_WRITES: u64 = (4 * BLOCK_LEN) as u64;
 const W_MAX: f32 = 6.0;
 const THETA_MAX: f32 = 2.0;
@@ -533,7 +534,7 @@ impl SparseGraph {
         for (index, &value) in obs.iter().enumerate() { if value > 1 { return Err(CoreError::NonBinaryCell { index, value }); } }
         Ok(())
     }
-    fn is_mature(&self, m: usize) -> bool { self.config.effective_max_slots() > 1 && self.slot_loss_ema[m] >= 0.0 && self.models[m].writes >= MATURE_WRITES }
+    fn is_mature(&self, m: usize) -> bool { self.config.effective_max_slots() > 1 && (0.0..=MATURE_LOSS_MAX).contains(&self.slot_loss_ema[m]) && self.models[m].writes >= MATURE_WRITES }
     fn writable_slot(&self) -> Option<usize> {
         if self.paused { return None; }
         match self.context {
