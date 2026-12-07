@@ -1,0 +1,23 @@
+[workspace]
+members = [
+    "crates/isla-core",
+    "crates/isla-bench",
+]
+resolver = "3"
+
+[workspace.package]
+version = "0.2.0"
+edition = "2024"
+license = "AGPL-3.0"
+authors = ["ho229v3666@gmail.com"]
+
+[workspace.dependencies]
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = { version = "=1.0.137", features = ["float_roundtrip"] }
+
+[profile.dev]
+opt-level = 1
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

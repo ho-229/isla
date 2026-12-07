@@ -1,0 +1,211 @@
+//! Single unified CLI for `isla-bench`: `info | verify | bench [--ticks N]`.
+
+mod env;
+
+use env::arcade::{ArcadeWorld, CourtKind};
+use env::grid::{ActionMap, GridLayout, GridProbe};
+use env::{Environment, RETINA_LEN};
+use isla_core::{Agent, CoreConfig, StepInput};
+use std::time::Instant;
+
+fn verify_loop<E: Environment + Clone>(label: &str, mut world: E, seed: u64, ticks: usize) -> Result<(), String> {
+    let cfg = CoreConfig::new(world.width(), world.height(), world.num_actions(), seed);
+    let mut agent = Agent::new(cfg).map_err(|e| e.to_string())?;
+    let mut buf = Vec::with_capacity(RETINA_LEN);
+    agent
+        .reconnect(world.sensory_view(&mut buf))
+        .map_err(|e| e.to_string())?;
+
+    let split = ticks / 2;
+    let mut prev_action: Option<u16> = None;
+    let mut utility = 0.0f32;
+    let mut effort = 0.0f32;
+    let mut shadow: Option<(Agent, E, Option<u16>, f32, f32)> = None;
+
+    for t in 0..ticks {
+        if t == split {
+            let bytes = agent.save_bytes().map_err(|e| e.to_string())?;
+            let restored = Agent::load_bytes(&bytes).map_err(|e| e.to_string())?;
+            shadow = Some((restored, world.clone(), prev_action, utility, effort));
+        }
+        let is_missing = t == split + 17;
+        // Read-only query invariance check periodically.
+        if t % 64 == 0 {
+            let before = agent.save_bytes().map_err(|e| e.to_string())?;
+            for c in 0..world.num_actions() {
+                agent.query(c).map_err(|e| e.to_string())?;
+            }
+            if agent.save_bytes().map_err(|e| e.to_string())? != before {
+                return Err(format!("{label}: query mutated agent state at tick {t}"));
+            }
+        }
+        let frame = if is_missing {
+            None
+        } else {
+            Some(world.sensory_view(&mut buf))
+        };
+        let (act, stats) = agent
+            .step(
+                StepInput {
+                    frame,
+                    prev_action,
+                    utility,
+                    effort,
+                },
+                true,
+            )
+            .map_err(|e| e.to_string())?;
+        let receipt = world.step(act)?;
+        if receipt.accepted_key != act {
+            return Err(format!("{label}: efference mismatch at tick {t}"));
+        }
+        prev_action = if is_missing { None } else { Some(receipt.accepted_key) };
+        utility = receipt.utility;
+        effort = receipt.effort;
+
+        if let Some((ref mut s_agent, ref mut s_world, ref mut s_prev, ref mut s_u, ref mut s_e)) = shadow {
+            let mut s_buf = Vec::with_capacity(RETINA_LEN);
+            let s_frame = if is_missing {
+                None
+            } else {
+                Some(s_world.sensory_view(&mut s_buf))
+            };
+            let (s_act, s_stats) = s_agent
+                .step(
+                    StepInput {
+                        frame: s_frame,
+                        prev_action: *s_prev,
+                        utility: *s_u,
+                        effort: *s_e,
+                    },
+                    true,
+                )
+                .map_err(|e| e.to_string())?;
+            if s_act != act || s_stats != stats {
+                return Err(format!("{label}: restored continuation diverged at tick {t}"));
+            }
+            let s_rec = s_world.step(s_act)?;
+            *s_prev = if is_missing { None } else { Some(s_rec.accepted_key) };
+            *s_u = s_rec.utility;
+            *s_e = s_rec.effort;
+        }
+    }
+
+    if let Some((s_agent, _, _, _, _)) = shadow
+        && s_agent.save_bytes().map_err(|e| e.to_string())? != agent.save_bytes().map_err(|e| e.to_string())?
+    {
+        return Err(format!("{label}: final checkpoint bytes differ after mid-run restore"));
+    }
+    Ok(())
+}
+
+fn run_verify() -> Result<(), String> {
+    for kind in CourtKind::ALL {
+        verify_loop(kind.label(), ArcadeWorld::new(kind, false, 2340), 2340, 256)?;
+        let mut rev = ArcadeWorld::new(kind, true, 2341);
+        rev.set_reversed(true);
+        verify_loop(kind.label(), rev, 2341, 256)?;
+    }
+    for layout in [GridLayout::PillarsA, GridLayout::BarB] {
+        for map in [ActionMap::Identity, ActionMap::Rotate90, ActionMap::Reverse180] {
+            let mut g = GridProbe::new(GridLayout::PillarsA, 2340);
+            g.set_layout(layout);
+            g.set_action_map(map);
+            verify_loop(layout.label(), g, 2340, 256)?;
+        }
+    }
+    println!("VERIFY_OK envs=14 (4 arcade courts x 2 polarities + 2 grid layouts x 3 action maps)");
+    Ok(())
+}
+
+fn bench_env<E: Environment>(mut world: E, ticks: usize, seed: u64) -> Result<(), String> {
+    let cfg = CoreConfig::new(world.width(), world.height(), world.num_actions(), seed);
+    let mut agent = Agent::new(cfg).map_err(|e| e.to_string())?;
+    let mut buf = vec![0u8; usize::from(world.width()) * usize::from(world.height())];
+    agent
+        .reconnect(world.sensory_view(&mut buf))
+        .map_err(|e| e.to_string())?;
+
+    let mut prev_action = None;
+    let mut utility = 0.0f32;
+    let mut effort = 0.0f32;
+    let mut total_spikes = 0u64;
+    let mut pos_events = 0u64;
+    let mut neg_events = 0u64;
+
+    let t0 = Instant::now();
+    for _ in 0..ticks {
+        world.render_into(&mut buf);
+        let frame = isla_core::SensoryInput::new(world.width(), world.height(), &buf);
+        let (act, stats) = agent
+            .step(
+                StepInput {
+                    frame: Some(frame),
+                    prev_action,
+                    utility,
+                    effort,
+                },
+                true,
+            )
+            .map_err(|e| e.to_string())?;
+        total_spikes += u64::from(stats.onset_spikes + stats.offset_spikes);
+        let rec = world.step(act)?;
+        prev_action = Some(rec.accepted_key);
+        utility = rec.utility;
+        effort = rec.effort;
+        pos_events += u64::from(rec.meta.positive_event);
+        neg_events += u64::from(rec.meta.negative_event);
+    }
+    let dt = t0.elapsed().as_secs_f64();
+    let tps = (ticks as f64) / dt.max(1e-9);
+    let mean_spikes = (total_spikes as f64) / (ticks as f64);
+    println!(
+        "{:<16} ticks={:<7} actions={} elapsed={:.4}s throughput={:>10.0} ticks/s ({:.2} us/tick) mean_spikes={:.2} pos={} neg={} trunc={}",
+        world.name(),
+        ticks,
+        world.num_actions(),
+        dt,
+        tps,
+        1e6 / tps.max(1e-9),
+        mean_spikes,
+        pos_events,
+        neg_events,
+        agent.event_layer().truncated_shifts,
+    );
+    Ok(())
+}
+
+fn run_bench(ticks: usize) -> Result<(), String> {
+    bench_env(ArcadeWorld::new(CourtKind::WallSide, false, 2340), ticks, 2340)?;
+    bench_env(ArcadeWorld::new(CourtKind::BricksSide, false, 2340), ticks, 2340)?;
+    bench_env(ArcadeWorld::new(CourtKind::BricksBottom, false, 2340), ticks, 2340)?;
+    bench_env(GridProbe::new(GridLayout::PillarsA, 2340), ticks, 2340)?;
+    bench_env(GridProbe::new(GridLayout::BarB, 2340), ticks, 2340)?;
+    Ok(())
+}
+
+fn main() -> Result<(), String> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("info") | None => {
+            println!("isla v0.2 (2-crate workspace: isla-core + isla-bench)");
+            println!("commands: info | verify | bench [--ticks N]");
+            println!("arcade courts: wall-side, wall-bottom, bricks-side, bricks-bottom (3 actions, native polarity)");
+            println!("grid probe:    grid-pillars-a, grid-bar-b (4 actions, identity/rotate90/reverse180)");
+            Ok(())
+        }
+        Some("verify") => run_verify(),
+        Some("bench") => {
+            let mut ticks = 65_536usize;
+            if args.len() == 3 && args[1] == "--ticks" {
+                ticks = args[2]
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --ticks value: {}", args[2]))?;
+            } else if args.len() != 1 {
+                return Err("usage: isla-bench bench [--ticks N]".into());
+            }
+            run_bench(ticks)
+        }
+        Some(other) => Err(format!("unknown subcommand `{other}` (expected info | verify | bench)")),
+    }
+}

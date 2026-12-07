@@ -1,0 +1,5 @@
+/target
+/runs
+*.profraw
+*.tar.zst
+.DS_Store
