@@ -37,7 +37,7 @@ pub struct Track {
 impl Track {
     fn controllability(&self) -> f32 {
         let total: f32 = self.act_cnt.iter().sum();
-        if total < 2.0 { return 0.0; }
+        if total < 4.0 { return 0.0; }
         let means: Vec<(f32, f32)> = (0..self.act_cnt.len())
             .filter(|&a| self.act_cnt[a] >= 1.0)
             .map(|a| (self.act_dx[a] / self.act_cnt[a], self.act_dy[a] / self.act_cnt[a]))
@@ -229,14 +229,20 @@ impl VisualFrontend {
             }
             tr.motion_ema = tr.motion_ema * 0.90 + if moved { 0.10 } else { 0.0 };
             tr.age = tr.age.saturating_add(1);
-            if learn && moved && da < 2 && let Some(a) = prev_action {
-                for k in 0..tr.act_cnt.len() {
-                    tr.act_dx[k] *= CTRL_DECAY; tr.act_dy[k] *= CTRL_DECAY; tr.act_cnt[k] *= CTRL_DECAY;
+            if learn && let Some(a) = prev_action {
+                if moved && da < 2 {
+                    for k in 0..tr.act_cnt.len() {
+                        tr.act_dx[k] *= CTRL_DECAY; tr.act_dy[k] *= CTRL_DECAY; tr.act_cnt[k] *= CTRL_DECAY;
+                    }
+                    let ai = usize::from(a);
+                    tr.act_dx[ai] += f32::from(dx2).signum();
+                    tr.act_dy[ai] += f32::from(dy2).signum();
+                    tr.act_cnt[ai] += 1.0;
+                } else if !moved {
+                    for k in 0..tr.act_cnt.len() {
+                        tr.act_dx[k] *= 0.992; tr.act_dy[k] *= 0.992; tr.act_cnt[k] *= 0.992;
+                    }
                 }
-                let ai = usize::from(a);
-                tr.act_dx[ai] += f32::from(dx2).signum();
-                tr.act_dy[ai] += f32::from(dy2).signum();
-                tr.act_cnt[ai] += 1.0;
             }
             for &idx in &bl.cells { next_owner[usize::from(idx)] = tr.id; }
             next_tracks.push(tr);
@@ -343,12 +349,12 @@ impl VisualFrontend {
     pub fn score_motion(&self, dx_hat: f32, dy_hat: f32) -> f32 {
         let (Some(st), Some((fx, fy))) = (self.self_track(), self.focus_target_f32()) else { return 0.0; };
         let (tx, ty) = (fx - f32::from(st.cx2), fy - f32::from(st.cy2));
-        let (dir_x, dir_y) = (if tx.abs() >= 2.0 { tx.signum() as i32 } else { 0 }, if ty.abs() >= 2.0 { ty.signum() as i32 } else { 0 });
-        let blocked_direct = (dir_x != 0 && self.is_blocked_or_hazard(st, dir_x, 0))
-            || (dir_y != 0 && self.is_blocked_or_hazard(st, 0, dir_y));
-        let (sx_u, sy_u) = if blocked_direct
-            && let Some((wx, wy)) = self.wavefront_dir(st, (fx.round() as i32) / 2, (fy.round() as i32) / 2)
-        { (wx as f32, wy as f32) } else {
+        let (fx_c, fy_c) = ((fx.round() as i32) / 2, (fy.round() as i32) / 2);
+        let (sx_u, sy_u) = if let Some((wx, wy)) = self.wavefront_dir(st, fx_c, fy_c) {
+            let ex = if wx != 0 { wx as f32 } else if fx_c == i32::from(st.cx2) / 2 && tx.abs() >= 1.0 { tx.signum() } else { 0.0 };
+            let ey = if wy != 0 { wy as f32 } else if fy_c == i32::from(st.cy2) / 2 && ty.abs() >= 1.0 { ty.signum() } else { 0.0 };
+            (ex, ey)
+        } else {
             (if tx.abs() >= 1.0 { tx.signum() } else { 0.0 }, if ty.abs() >= 1.0 { ty.signum() } else { 0.0 })
         };
         let mut score = sx_u * dx_hat + sy_u * dy_hat - 0.03 * (dx_hat.abs() + dy_hat.abs());
@@ -383,15 +389,14 @@ impl VisualFrontend {
         }
         let d_cur = dist[si];
         if d_cur == u16::MAX { return None; }
-        [(-1, 0), (1, 0), (0, -1), (0, 1)].into_iter()
-            .filter_map(|(dx, dy)| {
-                let (nx, ny) = (sx + dx, sy + dy);
-                (nx >= 0 && ny >= 0 && nx < w as i32 && ny < h as i32).then(|| {
-                    let nd = dist[ny as usize * w + nx as usize];
-                    (nd < d_cur).then_some(((dx, dy), nd))
-                }).flatten()
-            })
-            .min_by_key(|&(_, nd)| nd).map(|(dir, _)| dir)
+        let (mut wx, mut wy, mut first) = (0i32, 0i32, None::<(i32, i32)>);
+        for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+            let (nx, ny) = (sx + dx, sy + dy);
+            if nx >= 0 && ny >= 0 && nx < w as i32 && ny < h as i32 && dist[ny as usize * w + nx as usize] < d_cur {
+                wx += dx; wy += dy; if first.is_none() { first = Some((dx, dy)); }
+            }
+        }
+        if wx == 0 && wy == 0 { first } else { Some((wx.signum(), wy.signum())) }
     }
 
     fn self_track(&self) -> Option<&Track> { self.self_id.and_then(|id| self.tracks.iter().find(|t| t.id == id)) }
@@ -438,10 +443,6 @@ impl VisualFrontend {
 
     fn is_blocked_dir(&self, st: &Track, dx: i32, dy: i32) -> bool {
         let (nx, ny) = self.neighbor_cell(st, dx, dy); self.is_oob_or_solid(nx, ny)
-    }
-
-    fn is_blocked_or_hazard(&self, st: &Track, dx: i32, dy: i32) -> bool {
-        let (nx, ny) = self.neighbor_cell(st, dx, dy); self.is_oob_or_solid(nx, ny) || self.is_hazard(st.id, nx, ny)
     }
 
     fn encode_bits(&self, dx2: i16, dy2: i16) -> [u8; VISUAL_FEAT_DIM] {
@@ -523,6 +524,6 @@ impl VisualFrontend {
 
 pub fn quantize_step(dx_hat: f32, dy_hat: f32) -> (i32, i32) {
     if dx_hat.abs() >= dy_hat.abs() {
-        if dx_hat.abs() >= 0.15 { (dx_hat.signum() as i32, 0) } else { (0, 0) }
-    } else if dy_hat.abs() >= 0.15 { (0, dy_hat.signum() as i32) } else { (0, 0) }
+        if dx_hat.abs() >= 0.25 { (dx_hat.signum() as i32, 0) } else { (0, 0) }
+    } else if dy_hat.abs() >= 0.25 { (0, dy_hat.signum() as i32) } else { (0, 0) }
 }

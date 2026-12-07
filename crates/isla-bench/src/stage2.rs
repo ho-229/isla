@@ -11,7 +11,7 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-const SEEDS: [u64; 12] = [3040, 3041, 3042, 3043, 3044, 3045, 3046, 3047, 3048, 3049, 3050, 3051];
+const SEEDS: [u64; 12] = [3140, 3141, 3142, 3143, 3144, 3145, 3146, 3147, 3148, 3149, 3150, 3151];
 const ARCADE_HOLD: u8 = 6;
 const GRID_HOLD: u8 = 1;
 
@@ -297,7 +297,7 @@ fn run_switch<E: Environment>(
 }
 
 fn bench_one<E: Environment>(mut world: E, hold: u8, ticks: usize) -> EnvThroughput {
-    let mut cfg = CoreConfig::new(world.width(), world.height(), world.num_actions(), 3040);
+    let mut cfg = CoreConfig::new(world.width(), world.height(), world.num_actions(), 3140);
     cfg.base_hold = hold;
     let mut agent = Agent::new(cfg).unwrap();
     let mut buf = vec![0u8; RETINA_LEN];
@@ -379,9 +379,9 @@ pub fn run_stage2(out_path: Option<&str>, threads: usize) -> Result<(), String> 
     }
 
     let throughput = vec![
-        bench_one(ArcadeWorld::new(CourtKind::WallSide, true, 3040), ARCADE_HOLD, 32_768),
-        bench_one(ArcadeWorld::new(CourtKind::BricksSide, true, 3040), ARCADE_HOLD, 32_768),
-        bench_one(GridProbe::new(GridLayout::PillarsA, 3040), GRID_HOLD, 16_384),
+        bench_one(ArcadeWorld::new(CourtKind::WallSide, true, 3140), ARCADE_HOLD, 32_768),
+        bench_one(ArcadeWorld::new(CourtKind::BricksSide, true, 3140), ARCADE_HOLD, 32_768),
+        bench_one(GridProbe::new(GridLayout::PillarsA, 3140), GRID_HOLD, 16_384),
     ];
 
     let mut gates = Vec::new();
@@ -450,14 +450,14 @@ pub fn run_stage2(out_path: Option<&str>, threads: usize) -> Result<(), String> 
     }
 
     let report = Stage2Report {
-        prereg_version: "stage2-v3-frozen-a06d7d9",
+        prereg_version: "stage2-v4-joint-frozen-eddfa8b",
         seeds: SEEDS.to_vec(),
         elapsed_sec: t0.elapsed().as_secs_f64(),
         s2a_arcade_cold: s2a, s2b_arcade_polarity: s2b, s2c_grid_cold: s2c, s2d_grid_rotate: s2d,
         throughput_single_core: throughput, gates,
     };
 
-    println!("=== Stage 2 v3 Report (elapsed={:.2}s, threads={threads}) ===", report.elapsed_sec);
+    println!("=== Stage 2 v4 Report (elapsed={:.2}s, threads={threads}) ===", report.elapsed_sec);
     for g in &report.gates { println!("  {:<26} {:<4} {}", g.id, if g.pass { "PASS" } else { "FAIL" }, g.detail); }
     println!("[SINGLE-CORE THROUGHPUT]");
     for r in &report.throughput_single_core {

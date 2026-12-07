@@ -238,6 +238,9 @@ pub struct Agent {
     action_obs: Vec<u16>,
     last_exec_action: Option<u16>,
     key_streak: u16,
+    key_moves: u16,
+    prev_key_dir: (i8, i8),
+    last_move_dir: (i8, i8),
     missing_ticks: u64,
     reconnect_count: u64,
     action_transitions: u64,
@@ -275,6 +278,9 @@ impl Agent {
             action_obs: vec![0; usize::from(config.num_actions)],
             last_exec_action: None,
             key_streak: 0,
+            key_moves: 0,
+            prev_key_dir: (0, 0),
+            last_move_dir: (0, 0),
             missing_ticks: 0,
             reconnect_count: 0,
             action_transitions: 0,
@@ -283,64 +289,22 @@ impl Agent {
         })
     }
 
-    #[inline]
-    pub fn config(&self) -> CoreConfig {
-        self.config
-    }
-
-    #[inline]
-    pub fn tick(&self) -> u64 {
-        self.tick
-    }
-
-    #[inline]
-    pub fn context(&self) -> ContextState {
-        self.context
-    }
-
-    #[inline]
-    pub fn event_layer(&self) -> &EventLayer {
-        &self.events
-    }
-
-    #[inline]
-    pub fn event_view(&self) -> EventView<'_> {
-        self.events.view()
-    }
-
-    #[inline]
-    pub fn action_transitions(&self) -> u64 {
-        self.action_transitions
-    }
-
-    #[inline]
-    pub fn missing_ticks(&self) -> u64 {
-        self.missing_ticks
-    }
-
-    #[inline]
-    pub fn reconnect_count(&self) -> u64 {
-        self.reconnect_count
-    }
-
-    #[inline]
-    pub fn graph(&self) -> &SparseGraph {
-        &self.graph
-    }
-
-    #[inline]
-    pub fn self_found(&self) -> bool {
-        self.vision.self_found()
-    }
-
-    #[inline]
-    pub fn graph_events(&self) -> u64 {
-        self.graph_events
-    }
+    #[inline] pub fn config(&self) -> CoreConfig { self.config }
+    #[inline] pub fn tick(&self) -> u64 { self.tick }
+    #[inline] pub fn context(&self) -> ContextState { self.context }
+    #[inline] pub fn event_layer(&self) -> &EventLayer { &self.events }
+    #[inline] pub fn event_view(&self) -> EventView<'_> { self.events.view() }
+    #[inline] pub fn action_transitions(&self) -> u64 { self.action_transitions }
+    #[inline] pub fn missing_ticks(&self) -> u64 { self.missing_ticks }
+    #[inline] pub fn reconnect_count(&self) -> u64 { self.reconnect_count }
+    #[inline] pub fn graph(&self) -> &SparseGraph { &self.graph }
+    #[inline] pub fn self_found(&self) -> bool { self.vision.self_found() }
+    #[inline] pub fn graph_events(&self) -> u64 { self.graph_events }
 
     fn clear_transient(&mut self) {
         self.hold_left = 0; self.explore_left = 0; self.explore_random_each = false;
-        self.stall_ticks = 0; self.since_self_move = 0; self.last_exec_action = None; self.key_streak = 0;
+        self.stall_ticks = 0; self.since_self_move = 0; self.last_exec_action = None;
+        self.key_streak = 0; self.key_moves = 0; self.prev_key_dir = (0, 0); self.last_move_dir = (0, 0);
     }
 
     /// Real camera / apparatus disconnect. Breaks single-tick transition continuity and transient
@@ -412,8 +376,13 @@ impl Agent {
 
                     match input.prev_action {
                         Some(a) if self.last_exec_action == Some(a) => self.key_streak = self.key_streak.saturating_add(1),
-                        Some(a) => { self.last_exec_action = Some(a); self.key_streak = 1; }
-                        None => { self.last_exec_action = None; self.key_streak = 0; }
+                        Some(a) => {
+                            self.prev_key_dir = if self.since_self_move <= 12 { self.last_move_dir } else { (0, 0) };
+                            self.last_exec_action = Some(a);
+                            self.key_streak = 1;
+                            self.key_moves = 0;
+                        }
+                        None => { self.last_exec_action = None; self.key_streak = 0; self.key_moves = 0; self.prev_key_dir = (0, 0); }
                     }
                     let eff_clean = self.config.base_hold <= 1 || self.key_streak >= 3;
                     let clean_pa = if eff_clean { input.prev_action } else { None };
@@ -422,23 +391,35 @@ impl Agent {
                         let uncertain = self.context == ContextState::Unknown || self.graph.is_paused();
                         let vs = self.vision.observe(frame, clean_pa, input.utility, learn, uncertain);
                         sf = vs.self_found;
+                        let move_dir = (vs.bits[1] as i8 - vs.bits[0] as i8, vs.bits[3] as i8 - vs.bits[2] as i8);
                         if vs.self_moved {
                             self.stall_ticks = 0;
                             self.since_self_move = 0;
+                            if vs.clean_self_move {
+                                self.key_moves = self.key_moves.saturating_add(1);
+                                self.last_move_dir = move_dir;
+                            }
                         } else {
                             self.since_self_move = self.since_self_move.saturating_add(1);
-                            if sf && (self.vision.trying_to_move() || (self.vision.has_focus() && !self.vision.aligned_with_focus())) {
-                                self.stall_ticks = self.stall_ticks.saturating_add(1);
+                            let want_move = if self.config.base_hold > 1 {
+                                self.vision.trying_to_move() && !self.vision.aligned_with_focus()
                             } else {
-                                self.stall_ticks = 0;
-                            }
+                                self.vision.trying_to_move() || (self.vision.has_focus() && !self.vision.aligned_with_focus())
+                            };
+                            if sf && want_move { self.stall_ticks = self.stall_ticks.saturating_add(1); }
+                            else { self.stall_ticks = 0; }
                         }
+                        let coast_ambig = self.config.base_hold > 1
+                            && self.key_streak < 12
+                            && self.key_moves == 1
+                            && self.prev_key_dir != (0, 0)
+                            && move_dir == self.prev_key_dir;
                         let stay_sample = self.config.base_hold > 1
                             && vs.unobstructed_stay
-                            && self.since_self_move >= 24
-                            && self.key_streak >= 24
-                            && self.key_streak % 24 == 0;
-                        let feed_action = (vs.clean_self_move || stay_sample) && eff_clean && clean_pa.is_some();
+                            && self.since_self_move >= 22
+                            && self.key_streak >= 22
+                            && self.key_streak % 22 == 0;
+                        let feed_action = ((vs.clean_self_move && !coast_ambig) || stay_sample) && eff_clean && clean_pa.is_some();
                         if !self.graph_ready {
                             self.graph.reconnect(&vs.bits)?;
                             self.graph_ready = true;
@@ -518,7 +499,7 @@ impl Agent {
             self.vision.set_last_pred_dir(None);
             return (fallback, AuthoritySource::Exploration, 0.0);
         }
-        let stall_lim = if self.config.base_hold > 1 { u16::from(self.config.base_hold).saturating_mul(4) } else { 4 };
+        let stall_lim = if self.config.base_hold > 1 { u16::from(self.config.base_hold).saturating_mul(5) } else { 4 };
         let stalled = self.stall_ticks >= stall_lim;
         let eps_num: u32 = if self.context == ContextState::Unknown || self.graph.is_paused() {
             220
@@ -526,7 +507,7 @@ impl Agent {
             self.stall_ticks = 0;
             1000
         } else if self.config.base_hold > 1 {
-            15
+            4
         } else {
             40
         };
