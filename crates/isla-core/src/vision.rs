@@ -12,13 +12,13 @@
 
 use crate::SensoryInput;
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 
 pub const VISUAL_FEAT_DIM: usize = 20;
 const SUSTAINED_AGE: u16 = 24;
 const MAX_TRACKS: usize = 24;
 const MATCH_MAX_L1_2X: i32 = 6; // 3 full retina cells
 const CTRL_DECAY: f32 = 0.94;
-const HEAT_DECAY: f32 = 0.90;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Track {
@@ -35,6 +35,7 @@ pub struct Track {
     pub vx2: i16,
     pub vy2: i16,
     pub motion_ema: f32,
+    pub total_moves: u32,
     pub age: u32,
     pub act_dx: Vec<f32>,
     pub act_dy: Vec<f32>,
@@ -102,7 +103,6 @@ pub struct VisualFrontend {
     has_prev: bool,
     next_id: u32,
     on_streak: Vec<u16>,
-    cell_heat: Vec<f32>,
     tracks: Vec<Track>,
     self_id: Option<u32>,
     self_ctrl: f32,
@@ -115,19 +115,19 @@ impl VisualFrontend {
         let n = usize::from(width) * usize::from(height);
         Self {
             width, height, num_actions, valence_respawn,
-            has_prev: false, next_id: 1, on_streak: vec![0; n], cell_heat: vec![0.0; n],
+            has_prev: false, next_id: 1, on_streak: vec![0; n],
             tracks: Vec::new(), self_id: None, self_ctrl: 0.0, focus_id: None, last_pred_dir: None,
         }
     }
 
     pub fn self_found(&self) -> bool { self.self_id.is_some() }
     pub fn controllability(&self) -> f32 { self.self_ctrl }
+    pub fn trying_to_move(&self) -> bool { self.last_pred_dir.is_some() }
     pub fn set_last_pred_dir(&mut self, dir: Option<(i32, i32)>) { self.last_pred_dir = dir; }
 
     pub fn clear_continuity(&mut self) {
         self.has_prev = false;
         self.on_streak.fill(0);
-        self.cell_heat.fill(0.0);
         self.tracks.clear();
         self.self_id = None;
         self.self_ctrl = 0.0;
@@ -158,7 +158,6 @@ impl VisualFrontend {
         let (w, h) = (usize::from(self.width), usize::from(self.height));
         for i in 0..(w * h) {
             self.on_streak[i] = if frame.cells[i] == 1 { self.on_streak[i].saturating_add(1) } else { 0 };
-            self.cell_heat[i] *= HEAT_DECAY;
         }
         let blobs = self.extract_blobs(frame.cells);
         if !self.has_prev {
@@ -217,6 +216,7 @@ impl VisualFrontend {
             tr.area = bl.area; tr.sustained = bl.sustained;
             tr.vx2 = dx2; tr.vy2 = dy2;
             tr.motion_ema = tr.motion_ema * 0.90 + if moved { 0.10 } else { 0.0 };
+            if moved && da < 2 { tr.total_moves = tr.total_moves.saturating_add(1); }
             tr.age = tr.age.saturating_add(1);
             if learn && moved && da < 2 && let Some(a) = prev_action {
                 let ai = usize::from(a);
@@ -260,10 +260,9 @@ impl VisualFrontend {
             }
         }
 
-        // Update cell visit heat, learned solid obstacle bumps, and utility valence attribution.
+        // Learned solid obstacle bumps (no sustained delay) and utility valence attribution.
         if let Some(self_tr) = self.self_track().cloned() {
             let (sx, sy) = (usize::from(self_tr.cx2.max(0) as u16 / 2).min(w - 1), usize::from(self_tr.cy2.max(0) as u16 / 2).min(h - 1));
-            self.cell_heat[sy * w + sx] = (self.cell_heat[sy * w + sx] + 1.0).min(8.0);
 
             if learn && self_dx2 == 0 && self_dy2 == 0 && utility == 0.0 && let Some((pdx, pdy)) = self.last_pred_dir {
                 let (bx, by) = (
@@ -271,7 +270,7 @@ impl VisualFrontend {
                     if pdy > 0 { i32::from(self_tr.max_y) + 1 } else if pdy < 0 { i32::from(self_tr.min_y) - 1 } else { sy as i32 },
                 );
                 for tr in &mut self.tracks {
-                    if tr.id != self_tr.id && tr.sustained && tr.valence <= 0.0 && tr.contains_cell(bx, by) {
+                    if tr.id != self_tr.id && tr.motion_ema < 0.05 && tr.valence <= 0.0 && tr.contains_cell(bx, by) {
                         tr.blocked_hits = tr.blocked_hits.saturating_add(1).min(10);
                     }
                 }
@@ -312,15 +311,23 @@ impl VisualFrontend {
     }
 
     /// Score a candidate action's predicted 2D motion `(dx_hat, dy_hat)` against the active focus,
-    /// avoiding learned solid walls and negative-valence hazards, plus local detour heat.
+    /// using an isotropic 2D wavefront ONLY over agent-learned passable cells when the direct step is blocked.
     pub fn score_motion(&self, dx_hat: f32, dy_hat: f32) -> f32 {
         let Some(st) = self.self_track() else { return 0.0; };
         let Some(ft) = self.focus_id.and_then(|id| self.tracks.iter().find(|t| t.id == id)) else {
             return 0.0;
         };
         let (tx, ty) = (f32::from(ft.cx2 - st.cx2), f32::from(ft.cy2 - st.cy2));
-        let sx_u = if tx.abs() >= 1.0 { tx.signum() } else { 0.0 };
-        let sy_u = if ty.abs() >= 1.0 { ty.signum() } else { 0.0 };
+        let dir_x = if tx.abs() >= 2.0 { tx.signum() as i32 } else { 0 };
+        let dir_y = if ty.abs() >= 2.0 { ty.signum() as i32 } else { 0 };
+        let blocked_direct = (dir_x != 0 && self.is_blocked_or_hazard(st, dir_x, 0))
+            || (dir_y != 0 && self.is_blocked_or_hazard(st, 0, dir_y));
+
+        let (sx_u, sy_u) = if blocked_direct && let Some((wx, wy)) = self.wavefront_dir(st, ft) {
+            (wx as f32, wy as f32)
+        } else {
+            (if tx.abs() >= 1.0 { tx.signum() } else { 0.0 }, if ty.abs() >= 1.0 { ty.signum() } else { 0.0 })
+        };
         let mut score = sx_u * dx_hat + sy_u * dy_hat - 0.03 * (dx_hat.abs() + dy_hat.abs());
 
         let (step_x, step_y) = quantize_step(dx_hat, dy_hat);
@@ -328,16 +335,46 @@ impl VisualFrontend {
             let (nx, ny) = self.neighbor_cell(st, step_x, step_y);
             if self.is_oob_or_solid(st.id, nx, ny) { score -= 3.0; }
             if self.is_hazard(st.id, nx, ny) { score -= 10.0; }
-            // Apply recency heat only when detouring around a blocked direct axis.
-            let dir_x = if tx.abs() >= 2.0 { tx.signum() as i32 } else { 0 };
-            let dir_y = if ty.abs() >= 2.0 { ty.signum() as i32 } else { 0 };
-            let blocked_direct = (dir_x != 0 && self.is_blocked_or_hazard(st, dir_x, 0))
-                || (dir_y != 0 && self.is_blocked_or_hazard(st, 0, dir_y));
-            if blocked_direct && nx >= 0 && ny >= 0 && nx < i32::from(self.width) && ny < i32::from(self.height) {
-                score -= 0.40 * self.cell_heat[ny as usize * usize::from(self.width) + nx as usize];
-            }
         }
         score
+    }
+
+    fn wavefront_dir(&self, st: &Track, ft: &Track) -> Option<(i32, i32)> {
+        let (w, h) = (usize::from(self.width), usize::from(self.height));
+        let (sx, sy) = ((i32::from(st.cx2) / 2).clamp(0, w as i32 - 1), (i32::from(st.cy2) / 2).clamp(0, h as i32 - 1));
+        let (fx, fy) = ((i32::from(ft.cx2) / 2).clamp(0, w as i32 - 1), (i32::from(ft.cy2) / 2).clamp(0, h as i32 - 1));
+        if (sx, sy) == (fx, fy) { return None; }
+        let mut dist = vec![u16::MAX; w * h];
+        let mut q = VecDeque::with_capacity(w * h);
+        let fi = fy as usize * w + fx as usize;
+        dist[fi] = 0;
+        q.push_back((fx, fy));
+        let si = sy as usize * w + sx as usize;
+        while let Some((x, y)) = q.pop_front() {
+            let d0 = dist[y as usize * w + x as usize];
+            if d0 >= dist[si] { break; }
+            for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+                let (nx, ny) = (x + dx, y + dy);
+                if nx < 0 || ny < 0 || nx >= w as i32 || ny >= h as i32 { continue; }
+                let ni = ny as usize * w + nx as usize;
+                if dist[ni] != u16::MAX { continue; }
+                if (nx, ny) != (sx, sy) && (self.is_oob_or_solid(st.id, nx, ny) || self.is_hazard(st.id, nx, ny)) {
+                    continue;
+                }
+                dist[ni] = d0 + 1;
+                q.push_back((nx, ny));
+            }
+        }
+        let d_cur = dist[si];
+        if d_cur == u16::MAX { return None; }
+        let mut best: Option<((i32, i32), u16)> = None;
+        for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+            let (nx, ny) = (sx + dx, sy + dy);
+            if nx < 0 || ny < 0 || nx >= w as i32 || ny >= h as i32 { continue; }
+            let nd = dist[ny as usize * w + nx as usize];
+            if nd < d_cur && best.is_none_or(|(_, bd)| nd < bd) { best = Some(((dx, dy), nd)); }
+        }
+        best.map(|(dir, _)| dir)
     }
 
     fn self_track(&self) -> Option<&Track> {
@@ -352,7 +389,8 @@ impl VisualFrontend {
             if tr.blocked_hits >= 1 && tr.valence <= 0.0 { continue; }
             if tr.valence < -0.15 { continue; }
             let dist = ((i32::from(tr.cx2) - i32::from(st.cx2)).abs() + (i32::from(tr.cy2) - i32::from(st.cy2)).abs()) as f32;
-            let sc = 4.0 * tr.valence + 2.5 * tr.motion_ema - 0.04 * dist;
+            let ever_moved = if tr.total_moves >= 1 { 3.0 } else { 0.0 };
+            let sc = 4.0 * tr.valence + ever_moved + 2.5 * tr.motion_ema - 0.04 * dist;
             if best.is_none_or(|(_, bs)| sc > bs) { best = Some((tr.id, sc)); }
         }
         best.map(|(id, _)| id)
@@ -399,14 +437,16 @@ impl VisualFrontend {
                 b[11] = u8::from(ft.vx2 > 0);
                 b[12] = u8::from(ft.vy2 < 0);
                 b[13] = u8::from(ft.vy2 > 0);
-                b[18] = u8::from(st.box_l1_cells(ft) <= 2);
             }
             for (k, (dx, dy)) in [(-1, 0), (1, 0), (0, -1), (0, 1)].into_iter().enumerate() {
                 let (nx, ny) = self.neighbor_cell(st, dx, dy);
                 b[14 + k] = u8::from(self.is_oob_or_solid(st.id, nx, ny));
             }
+            // 2-bit isotropic grid parity (toggles on every ±1 half-cell and ±2 full-cell shift)
+            // so straight-line movement is never falsely collapsed by adjacent duplicate merging.
+            b[18] = ((st.cx2 + st.cy2) & 1) as u8;
+            b[19] = (((st.cx2 >> 1) + (st.cy2 >> 1)) & 1) as u8;
         }
-        b[19] = u8::from(dx2 != 0 || dy2 != 0);
         b
     }
 
@@ -416,7 +456,7 @@ impl VisualFrontend {
         let a = usize::from(self.num_actions);
         Track {
             id, cx2: b.cx2, cy2: b.cy2, min_x: b.min_x, max_x: b.max_x, min_y: b.min_y, max_y: b.max_y,
-            area: b.area, sustained: b.sustained, vx2: 0, vy2: 0, motion_ema: 0.0, age: 1,
+            area: b.area, sustained: b.sustained, vx2: 0, vy2: 0, motion_ema: 0.0, total_moves: 0, age: 1,
             act_dx: vec![0.0; a], act_dy: vec![0.0; a], act_cnt: vec![0.0; a], valence: 0.0, blocked_hits: 0,
         }
     }

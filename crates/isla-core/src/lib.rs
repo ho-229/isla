@@ -231,6 +231,8 @@ pub struct Agent {
     hold_left: u8,
     explore_left: u8,
     stall_ticks: u16,
+    last_exec_action: Option<u16>,
+    key_streak: u16,
     missing_ticks: u64,
     reconnect_count: u64,
     action_transitions: u64,
@@ -261,6 +263,8 @@ impl Agent {
             hold_left: 0,
             explore_left: 0,
             stall_ticks: 0,
+            last_exec_action: None,
+            key_streak: 0,
             missing_ticks: 0,
             reconnect_count: 0,
             action_transitions: 0,
@@ -335,6 +339,8 @@ impl Agent {
         self.hold_left = 0;
         self.explore_left = 0;
         self.stall_ticks = 0;
+        self.last_exec_action = None;
+        self.key_streak = 0;
         self.reconnect_count += 1;
         Ok(())
     }
@@ -349,6 +355,8 @@ impl Agent {
         self.hold_left = 0;
         self.explore_left = 0;
         self.stall_ticks = 0;
+        self.last_exec_action = None;
+        self.key_streak = 0;
         self.missing_ticks += 1;
     }
 
@@ -383,6 +391,10 @@ impl Agent {
                     self.graph.missing();
                     self.graph_ready = false;
                     self.hold_left = 0;
+                    self.explore_left = 0;
+                    self.stall_ticks = 0;
+                    self.last_exec_action = None;
+                    self.key_streak = 0;
                     self.missing_ticks += 1;
                     (false, false, 0, 0, 0, [0, 0], false)
                 }
@@ -400,20 +412,33 @@ impl Agent {
                     self.cumulative_utility += f64::from(input.utility);
                     self.cumulative_effort += f64::from(input.effort);
 
+                    match input.prev_action {
+                        Some(a) if self.last_exec_action == Some(a) => self.key_streak = self.key_streak.saturating_add(1),
+                        Some(a) => { self.last_exec_action = Some(a); self.key_streak = 1; }
+                        None => { self.last_exec_action = None; self.key_streak = 0; }
+                    }
+                    let eff_clean = self.config.base_hold <= 1 || self.key_streak >= 3;
+                    let clean_pa = if eff_clean { input.prev_action } else { None };
                     let mut sf = false;
                     if use_graph {
-                        let vs = self.vision.observe(frame, input.prev_action, input.utility, learn);
+                        let vs = self.vision.observe(frame, clean_pa, input.utility, learn);
                         sf = vs.self_found;
-                        if vs.self_moved { self.stall_ticks = 0; } else if sf { self.stall_ticks = self.stall_ticks.saturating_add(1); }
+                        if vs.self_moved {
+                            self.stall_ticks = 0;
+                        } else if sf && self.vision.trying_to_move() {
+                            self.stall_ticks = self.stall_ticks.saturating_add(1);
+                        } else {
+                            self.stall_ticks = 0;
+                        }
                         if !self.graph_ready {
                             self.graph.reconnect(&vs.bits)?;
                             self.graph_ready = true;
-                        } else if vs.clean_self_move || input.utility != 0.0 {
-                            let pa = if vs.clean_self_move { input.prev_action } else { None };
+                        } else if (vs.clean_self_move && eff_clean) || input.utility != 0.0 {
+                            let pa = if vs.clean_self_move && eff_clean { clean_pa } else { None };
                             let gout = self.graph.step(Some(&vs.bits), pa, input.utility, input.effort, learn)?;
                             graph_visits = gout.edge_visits;
                             self.context = gout.context;
-                            if vs.clean_self_move && pa.is_some() {
+                            if pa.is_some() {
                                 self.graph_events += 1;
                             }
                         }

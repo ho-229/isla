@@ -11,7 +11,7 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-const SEEDS: [u64; 12] = [2840, 2841, 2842, 2843, 2844, 2845, 2846, 2847, 2848, 2849, 2850, 2851];
+const SEEDS: [u64; 12] = [2940, 2941, 2942, 2943, 2944, 2945, 2946, 2947, 2948, 2949, 2950, 2951];
 const ARCADE_HOLD: u8 = 6;
 const GRID_HOLD: u8 = 1;
 
@@ -379,9 +379,9 @@ pub fn run_stage2(out_path: Option<&str>, threads: usize) -> Result<(), String> 
     }
 
     let throughput = vec![
-        bench_one(ArcadeWorld::new(CourtKind::WallSide, true, 2840), ARCADE_HOLD, 32_768),
-        bench_one(ArcadeWorld::new(CourtKind::BricksSide, true, 2840), ARCADE_HOLD, 32_768),
-        bench_one(GridProbe::new(GridLayout::PillarsA, 2840), GRID_HOLD, 16_384),
+        bench_one(ArcadeWorld::new(CourtKind::WallSide, true, 2940), ARCADE_HOLD, 32_768),
+        bench_one(ArcadeWorld::new(CourtKind::BricksSide, true, 2940), ARCADE_HOLD, 32_768),
+        bench_one(GridProbe::new(GridLayout::PillarsA, 2940), GRID_HOLD, 16_384),
     ];
 
     let mut gates = Vec::new();
@@ -449,14 +449,14 @@ pub fn run_stage2(out_path: Option<&str>, threads: usize) -> Result<(), String> 
     }
 
     let report = Stage2Report {
-        prereg_version: "stage2-v1-frozen-5c64a7c",
+        prereg_version: "stage2-v2-frozen-9fa62f3",
         seeds: SEEDS.to_vec(),
         elapsed_sec: t0.elapsed().as_secs_f64(),
         s2a_arcade_cold: s2a, s2b_arcade_polarity: s2b, s2c_grid_cold: s2c, s2d_grid_rotate: s2d,
         throughput_single_core: throughput, gates,
     };
 
-    println!("=== Stage 2 Report (elapsed={:.2}s, threads={threads}) ===", report.elapsed_sec);
+    println!("=== Stage 2 v2 Report (elapsed={:.2}s, threads={threads}) ===", report.elapsed_sec);
     for g in &report.gates { println!("  {:<26} {:<4} {}", g.id, if g.pass { "PASS" } else { "FAIL" }, g.detail); }
     println!("[SINGLE-CORE THROUGHPUT]");
     for r in &report.throughput_single_core {
