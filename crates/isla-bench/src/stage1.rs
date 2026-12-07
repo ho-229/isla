@@ -1,6 +1,6 @@
-//! Stage 1 frozen bare-graph crucibles (G1–G4), paired ablations, and single-core throughput.
+//! Stage 1 v2 frozen bare-graph crucibles (G1–G4), paired ablations, and single-core throughput.
 //!
-//! Seeds are strictly the 12 pre-registered unseen seeds `2340..=2351`.
+//! Seeds are strictly the 12 pre-registered unseen seeds `2440..=2451`.
 //! `Mode::SpikingBinary` (primary line) and `Mode::SparseScalar` (reference) are reported separately.
 
 use isla_core::ContextState;
@@ -9,7 +9,7 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-const SEEDS: [u64; 12] = [2340, 2341, 2342, 2343, 2344, 2345, 2346, 2347, 2348, 2349, 2350, 2351];
+const SEEDS: [u64; 12] = [2440, 2441, 2442, 2443, 2444, 2445, 2446, 2447, 2448, 2449, 2450, 2451];
 
 #[derive(Clone, Copy)]
 struct Rng(u64);
@@ -71,6 +71,9 @@ pub struct G1Seed {
     pub brier: f64,
     pub num_slots: usize,
     pub mean_spikes: f64,
+    pub mean_train_flips: f64,
+    pub skill_gate_y: f32,
+    pub max_skill_gate_noise: f32,
 }
 
 #[derive(Clone, Serialize)]
@@ -80,6 +83,8 @@ pub struct G2Seed {
     pub acc: f64,
     pub brier: f64,
     pub num_slots: usize,
+    pub mean_probe_flips: f64,
+    pub skill_gate_y: f32,
 }
 
 #[derive(Clone, Serialize)]
@@ -106,6 +111,7 @@ pub struct G4Seed {
     pub seg_b_counts: [usize; 3], // [C, E, U]
     pub seg_a2_ct_all: f64,
     pub seg_a2_ct_second_half: f64,
+    pub seg_a2_second_half_acc_confirmed: f64,
     pub seg_a2_counts: [usize; 3],
     pub seg_a2_second_half_counts: [usize; 3],
     pub sustained_recovery_latency: Option<usize>,
@@ -153,6 +159,7 @@ fn run_g1_seed(seed: u64, mode: Mode, abl: GraphAblations) -> G1Seed {
     let mut correct = 0usize;
     let mut brier_sum = 0.0f64;
     let mut spike_sum = 0u64;
+    let mut train_flip_sum = 0u64;
 
     for t in 0..(TRAIN + EVAL) {
         let learn = t < TRAIN;
@@ -162,7 +169,9 @@ fn run_g1_seed(seed: u64, mode: Mode, abl: GraphAblations) -> G1Seed {
         }
         obs[8] = y;
         let out = g.step(Some(&obs), Some(prev_a), 0.0, 0.0, learn).expect("step");
-        if !learn {
+        if learn {
+            train_flip_sum += u64::from(out.flipped_units);
+        } else {
             let p = f64::from(out.predicted_probs[8]);
             let pred = u8::from(p >= 0.5);
             if pred == y {
@@ -177,6 +186,8 @@ fn run_g1_seed(seed: u64, mode: Mode, abl: GraphAblations) -> G1Seed {
         prev_g = obs[2];
         prev_a = u16::from(rng.bit());
     }
+    let sg = g.skill_gates();
+    let max_noise = sg[..8].iter().copied().fold(0.0f32, f32::max);
 
     G1Seed {
         seed,
@@ -184,6 +195,9 @@ fn run_g1_seed(seed: u64, mode: Mode, abl: GraphAblations) -> G1Seed {
         brier: brier_sum / EVAL as f64,
         num_slots: g.num_slots(),
         mean_spikes: spike_sum as f64 / EVAL as f64,
+        mean_train_flips: train_flip_sum as f64 / TRAIN as f64,
+        skill_gate_y: sg[8],
+        max_skill_gate_noise: max_noise,
     }
 }
 
@@ -205,6 +219,7 @@ fn run_g2_seed(seed: u64, mode: Mode, abl: GraphAblations, delay: usize) -> G2Se
 
     let mut correct = 0usize;
     let mut brier_sum = 0.0f64;
+    let mut probe_flip_sum = 0u64;
 
     for trial in 0..(TRAIN_TRIALS + EVAL_TRIALS) {
         let learn = trial < TRAIN_TRIALS;
@@ -247,7 +262,9 @@ fn run_g2_seed(seed: u64, mode: Mode, abl: GraphAblations, delay: usize) -> G2Se
         }
         obs[7] = y;
         let out = g.step(Some(&obs), Some(probe_a), 0.0, 0.0, learn).expect("outcome");
-        if !learn {
+        if learn {
+            probe_flip_sum += u64::from(out.flipped_units);
+        } else {
             let p = f64::from(out.predicted_probs[7]);
             if u8::from(p >= 0.5) == y {
                 correct += 1;
@@ -268,12 +285,15 @@ fn run_g2_seed(seed: u64, mode: Mode, abl: GraphAblations, delay: usize) -> G2Se
         }
     }
 
+    let sg = g.skill_gates();
     G2Seed {
         seed,
         delay,
         acc: correct as f64 / EVAL_TRIALS as f64,
         brier: brier_sum / EVAL_TRIALS as f64,
         num_slots: g.num_slots(),
+        mean_probe_flips: probe_flip_sum as f64 / TRAIN_TRIALS as f64,
+        skill_gate_y: sg[7],
     }
 }
 
@@ -712,6 +732,8 @@ fn run_g4_seed(seed: u64, mode: Mode, abl: GraphAblations, variant: G4Variant) -
     }
     let a2_tot = seg3_hist.len().max(1) as f64;
     let a2_half_tot = (a2_half[0] + a2_half[1] + a2_half[2]).max(1) as f64;
+    let a2_half_ce = a2_half[0] + a2_half[1];
+    let a2_half_acc_conf = if a2_half_ce > 0 { a2_half[0] as f64 / a2_half_ce as f64 } else { 0.0 };
 
     G4Seed {
         seed,
@@ -725,6 +747,7 @@ fn run_g4_seed(seed: u64, mode: Mode, abl: GraphAblations, variant: G4Variant) -
         seg_b_counts: b_counts,
         seg_a2_ct_all: a2_counts[0] as f64 / a2_tot,
         seg_a2_ct_second_half: a2_half[0] as f64 / a2_half_tot,
+        seg_a2_second_half_acc_confirmed: a2_half_acc_conf,
         seg_a2_counts: a2_counts,
         seg_a2_second_half_counts: a2_half,
         sustained_recovery_latency: sustained_latency,
@@ -846,8 +869,10 @@ fn parallel_map<T: Sync, R: Send, F: Fn(&T) -> R + Sync>(items: &[T], threads: u
 
 fn run_mode(mode: Mode, label: &'static str, threads: usize) -> ModeReport {
     let mut g1 = BTreeMap::new();
-    let g1_arms: [(&str, GraphAblations); 4] = [
+    let g1_arms: [(&str, GraphAblations); 6] = [
         ("full", GraphAblations::default()),
+        ("no_skill_gate", GraphAblations { no_skill_gate: true, ..Default::default() }),
+        ("uncentered_peak", GraphAblations { uncentered_peak: true, ..Default::default() }),
         ("positive_only", GraphAblations { positive_only: true, ..Default::default() }),
         ("fixed_hidden", GraphAblations { fixed_hidden: true, ..Default::default() }),
         ("fa_random_fb", GraphAblations { fa_random_fb: true, ..Default::default() }),
@@ -858,9 +883,11 @@ fn run_mode(mode: Mode, label: &'static str, threads: usize) -> ModeReport {
     }
 
     let mut g2 = BTreeMap::new();
-    let g2_arms: [(&str, GraphAblations); 2] = [
+    let g2_arms: [(&str, GraphAblations); 4] = [
         ("full", GraphAblations::default()),
         ("single_fast_trace", GraphAblations { single_fast_trace: true, ..Default::default() }),
+        ("no_skill_gate", GraphAblations { no_skill_gate: true, ..Default::default() }),
+        ("uncentered_peak", GraphAblations { uncentered_peak: true, ..Default::default() }),
     ];
     for delay in [4usize, 16, 32] {
         for (name, abl) in g2_arms {
@@ -907,14 +934,17 @@ fn eval_gates(r: &ModeReport) -> Vec<GateRow> {
     let mut gates = Vec::new();
     let g1_full = &r.g1["full"];
     let g1_ok = g1_full.iter().filter(|x| x.acc >= 0.90 && x.brier < 0.10).count();
+    let m_g1_full = mean(g1_full.iter().map(|x| x.acc));
+    let m_g1_fh = mean(r.g1["fixed_hidden"].iter().map(|x| x.acc));
     gates.push(GateRow {
         id: "G1_full".into(),
-        pass: g1_ok >= 10,
+        pass: g1_ok >= 10 && m_g1_full > m_g1_fh,
         detail: format!(
-            "{g1_ok}/12 (need >=10/12 acc>=0.90 & brier<0.10); mean_acc={:.4} mean_brier={:.4} slots_max={}",
-            mean(g1_full.iter().map(|x| x.acc)),
+            "{g1_ok}/12 (need >=10/12 acc>=0.90 & brier<0.10 & >fixed_hidden); full={m_g1_full:.4} fh={m_g1_fh:.4} brier={:.4} flips={:.2} sg_y={:.2} sg_noise_max={:.2}",
             mean(g1_full.iter().map(|x| x.brier)),
-            g1_full.iter().map(|x| x.num_slots).max().unwrap_or(0),
+            mean(g1_full.iter().map(|x| x.mean_train_flips)),
+            mean(g1_full.iter().map(|x| f64::from(x.skill_gate_y))),
+            mean(g1_full.iter().map(|x| f64::from(x.max_skill_gate_noise))),
         ),
     });
 
@@ -978,14 +1008,15 @@ fn eval_gates(r: &ModeReport) -> Vec<GateRow> {
         ),
     });
 
-    for v in ["continuous", "reconnect_128"] {
+    for (v, min_ct, min_conf) in [("continuous", 0.80, 0.0), ("reconnect_128", 0.55, 0.98)] {
         let rows = &r.g4[&format!("full_{v}")];
         let ok = rows
             .iter()
             .filter(|x| {
                 x.differentiated
                     && x.sustained_recovery_latency.is_some()
-                    && x.seg_a2_ct_second_half >= 0.80
+                    && x.seg_a2_ct_second_half >= min_ct
+                    && x.seg_a2_second_half_acc_confirmed >= min_conf
                     && x.old_slot_a_writes_while_away == 0
                     && !x.old_slot_a_bytes_changed_while_away
                     && x.wrong_slot_jumps <= 1
@@ -997,13 +1028,15 @@ fn eval_gates(r: &ModeReport) -> Vec<GateRow> {
             .iter()
             .filter(|x| x.old_slot_a_writes_while_away == 0 && !x.old_slot_a_bytes_changed_while_away)
             .count();
+        let wipe_diff = r.g4[&format!("wipe_on_reconnect_{v}")].iter().filter(|x| x.differentiated).count();
         gates.push(GateRow {
             id: format!("G4_{v}"),
             pass: ok >= 10,
             detail: format!(
-                "{ok}/12 (diff={diff_cnt}/12, sustained_rec={rec_cnt}/12, zero_write={zero_w}/12, mean_b_ct={:.4}, mean_a2_2nd_ct={:.4}, max_jumps={}, mean_ret_slotA={:.4})",
+                "{ok}/12 (diff={diff_cnt}/12 wipe_diff={wipe_diff}/12, rec={rec_cnt}/12, zw={zero_w}/12, b_ct={:.4}, a2_2h={:.4}, conf_acc={:.4}, max_jumps={}, retA={:.4})",
                 mean(rows.iter().map(|x| x.seg_b_ct_scored)),
                 mean(rows.iter().map(|x| x.seg_a2_ct_second_half)),
+                mean(rows.iter().map(|x| x.seg_a2_second_half_acc_confirmed)),
                 rows.iter().map(|x| x.wrong_slot_jumps).max().unwrap_or(0),
                 mean(rows.iter().map(|x| x.pre_recovery_a_slot_acc)),
             ),
@@ -1029,7 +1062,7 @@ pub fn run_stage1(out_path: Option<&str>, threads: usize) -> Result<(), String> 
     let gates_sparse_scalar_ref = eval_gates(&sparse_scalar_ref);
 
     let report = Stage1Report {
-        prereg_version: "stage1-v1-frozen-dace6d5",
+        prereg_version: "stage1-v2-frozen-f2e445a",
         seeds: SEEDS.to_vec(),
         elapsed_sec: t0.elapsed().as_secs_f64(),
         spiking_binary,
