@@ -1,4 +1,4 @@
-//! Domain-agnostic minimal sparse two-phase causal graph (`Stage 1 v4` frozen prereg).
+//! Domain-agnostic minimal sparse two-phase causal graph (`Stage 1 v5` frozen prereg).
 //! Zero knowledge of `(width, height)`, 2D geometry, object labels, or referee flags.
 
 use crate::{ContextState, CoreError};
@@ -26,10 +26,8 @@ const DELTA_SW: f64 = 0.08;
 const DELTA_REC: f64 = 0.15;
 const W_MAX: f32 = 6.0;
 const THETA_MAX: f32 = 2.0;
-const BETA_REL: f32 = 2.5;
-const BETA_FLOOR: f32 = 1.0;
 const BETA_FIXED: f32 = 0.75;
-const SU_FLOOR: f32 = 0.25;
+const FB_CAP: f32 = 0.5;
 const ETA_H: f32 = 0.20;
 const ETA_O: f32 = 0.20;
 const ETA_REC: f32 = 0.35;
@@ -186,12 +184,6 @@ impl Encoder {
             if sc.len() > k { sc[k - 1].1 - sc[k].1 } else { 0.0 }
         };
         margin
-    }
-    fn spread(&self, u: &[f32]) -> f32 {
-        let n = u.len() as f32;
-        let mean: f32 = u.iter().zip(&self.theta).map(|(&uj, &tj)| uj - tj).sum::<f32>() / n;
-        let var: f32 = u.iter().zip(&self.theta).map(|(&uj, &tj)| (uj - tj - mean).powi(2)).sum::<f32>() / n;
-        var.sqrt().max(SU_FLOOR)
     }
     fn apply_contrastive(&mut self, f: usize, nx: f32, ax: &[(usize, f32)], hm: &[(usize, f32)], hp: &[(usize, f32)], pos_only: bool) -> (u32, u32) {
         let mut diffs: Vec<(usize, f32)> = hp.to_vec();
@@ -413,19 +405,22 @@ impl SparseGraph {
                     }
                     let enc_plastic = self.models.len() == 1 || self.config.ablations.plastic_shared_win;
                     if any_fb && enc_plastic && !self.config.ablations.fixed_hidden {
-                        let beta = if self.config.ablations.fixed_beta { BETA_FIXED } else { (BETA_REL * self.encoder.spread(&u_minus)).max(BETA_FLOOR) };
-                        let mut u_plus = u_minus.clone();
+                        let mut du = vec![0.0f32; h];
                         for (di, &dd) in delta.iter().enumerate() {
                             let gd = self.skill_gate(di);
                             if dd == 0.0 || gd == 0.0 { continue; }
-                            let sc = beta * gd * dd;
+                            let sc = BETA_FIXED * gd * dd;
                             visits += h as u32;
                             if self.config.ablations.fa_random_fb {
-                                for (j, up) in u_plus.iter_mut().enumerate() { *up += sc * self.fb_random[j * d + di]; }
+                                for (j, dv) in du.iter_mut().enumerate() { *dv += sc * self.fb_random[j * d + di]; }
                             } else {
                                 let row = &self.models[m].heads[usize::from(a)].w_out[di * h..(di + 1) * h];
-                                for (up, &w) in u_plus.iter_mut().zip(row) { *up += sc * w; }
+                                for (dv, &w) in du.iter_mut().zip(row) { *dv += sc * w; }
                             }
+                        }
+                        let mut u_plus = u_minus.clone();
+                        for (up, &dv) in u_plus.iter_mut().zip(&du) {
+                            *up += if self.config.ablations.fixed_beta { dv } else { dv.clamp(-FB_CAP, FB_CAP) };
                         }
                         let mut h_plus = Vec::with_capacity(self.config.top_k);
                         self.encoder.select_k(&u_plus, self.config.top_k, self.config.mode, &mut h_plus);
