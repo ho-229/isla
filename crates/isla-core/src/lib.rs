@@ -6,13 +6,19 @@
 
 pub mod events;
 pub mod graph;
-/// Explicit namespace marking `events` as a pluggable 2D spatial/visual prior frontend,
+pub mod vision;
+/// Explicit namespace grouping pluggable 2D spatial/visual prior frontends (`events` + `vision`),
 /// kept strictly separate from the domain-agnostic [`graph`] core.
-pub use events as sensory_2d;
+pub mod sensory_2d {
+    pub use crate::events::*;
+    pub use crate::vision::*;
+}
 
 use events::{EventLayer, EventView};
+use graph::{GraphAblations, GraphConfig, Mode, SparseGraph};
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use vision::{VISUAL_FEAT_DIM, VisualFrontend, quantize_step};
 
 /// Errors returned on boundary-contract or serialization violations.
 /// Validation errors never partially mutate learner state.
@@ -154,6 +160,8 @@ pub struct StepStats {
     pub chosen_action: u16,
 }
 
+fn default_true() -> bool { true }
+
 /// Configuration for a pure-CPU sparse learner instance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CoreConfig {
@@ -163,6 +171,12 @@ pub struct CoreConfig {
     pub seed: u64,
     pub base_hold: u8,
     pub ablation: Ablation,
+    #[serde(default = "default_true")]
+    pub valence_respawn: bool,
+    #[serde(default)]
+    pub single_slot: bool,
+    #[serde(default)]
+    pub graph_mode: Mode,
 }
 
 impl CoreConfig {
@@ -174,6 +188,9 @@ impl CoreConfig {
             seed,
             base_hold: 4,
             ablation: Ablation::Full,
+            valence_respawn: true,
+            single_slot: false,
+            graph_mode: Mode::SpikingBinary,
         }
     }
 
@@ -197,19 +214,23 @@ impl CoreConfig {
     }
 }
 
-/// Stage-0 clean 2-crate baseline agent holding L0 sparse event state and deterministic motor state.
-///
-/// L1 (world model / context), L2 (sparse memory / TD utility), and L3 (revocable authority gate)
-/// will plug into this exact public contract once their compact preregs are frozen.
+/// Stage-2 pure-CPU closed-loop agent combining explicit isotropic `sensory_2d` visual frontend
+/// with the unmodified domain-agnostic [`SparseGraph`] (`Mode::SpikingBinary` primary line).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Agent {
     config: CoreConfig,
     tick: u64,
     rng: u64,
     events: EventLayer,
+    vision: VisualFrontend,
+    graph: SparseGraph,
+    graph_ready: bool,
+    graph_events: u64,
     context: ContextState,
     held_action: u16,
     hold_left: u8,
+    explore_left: u8,
+    stall_ticks: u16,
     missing_ticks: u64,
     reconnect_count: u64,
     action_transitions: u64,
@@ -221,16 +242,25 @@ impl Agent {
     pub fn new(config: CoreConfig) -> Result<Self, CoreError> {
         config.validate()?;
         let events = EventLayer::new(config.width, config.height)?;
-        // Avoid zero state in LCG / SplitMix-style deterministic generator.
+        let vision = VisualFrontend::new(config.width, config.height, config.num_actions, config.valence_respawn);
+        let gcfg = GraphConfig::new(VISUAL_FEAT_DIM, config.num_actions, config.seed, config.graph_mode)
+            .with_ablations(GraphAblations { single_slot: config.single_slot, ..Default::default() });
+        let graph = SparseGraph::new(gcfg)?;
         let rng = config.seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
         Ok(Self {
             config,
             tick: 0,
             rng,
             events,
+            vision,
+            graph,
+            graph_ready: false,
+            graph_events: 0,
             context: ContextState::ProvisionalInitial,
             held_action: 0,
             hold_left: 0,
+            explore_left: 0,
+            stall_ticks: 0,
             missing_ticks: 0,
             reconnect_count: 0,
             action_transitions: 0,
@@ -279,11 +309,32 @@ impl Agent {
         self.reconnect_count
     }
 
+    #[inline]
+    pub fn graph(&self) -> &SparseGraph {
+        &self.graph
+    }
+
+    #[inline]
+    pub fn self_found(&self) -> bool {
+        self.vision.self_found()
+    }
+
+    #[inline]
+    pub fn graph_events(&self) -> u64 {
+        self.graph_events
+    }
+
     /// Real camera / apparatus disconnect. Breaks single-tick transition continuity and transient
-    /// motor hold, while preserving slow consolidated statistics across reconnects.
+    /// motor hold, while preserving slow consolidated statistics and context windows across reconnects.
     pub fn reconnect(&mut self, opening: SensoryInput<'_>) -> Result<(), CoreError> {
         self.events.reconnect(opening)?;
+        self.vision.reconnect(opening);
+        self.graph.reconnect(&[0u8; VISUAL_FEAT_DIM])?;
+        self.graph_ready = true;
+        self.context = self.graph.context();
         self.hold_left = 0;
+        self.explore_left = 0;
+        self.stall_ticks = 0;
         self.reconnect_count += 1;
         Ok(())
     }
@@ -292,14 +343,16 @@ impl Agent {
     /// transient continuity cleared.
     pub fn missing(&mut self) {
         self.events.clear_continuity();
+        self.vision.clear_continuity();
+        self.graph.missing();
+        self.graph_ready = false;
         self.hold_left = 0;
+        self.explore_left = 0;
+        self.stall_ticks = 0;
         self.missing_ticks += 1;
     }
 
-    /// Advance the learner by one legal tick and emit the next executed action proposal.
-    ///
-    /// Note: in Stage-0 scaffold, `learn` only controls whether action-conditioned transition
-    /// bookkeeping is open; L1–L3 plasticity hooks are introduced in Stage-1/Stage-2 preregs.
+    /// Advance the learner by one legal physical tick and emit the next executed action proposal.
     pub fn step(&mut self, input: StepInput<'_>, learn: bool) -> Result<(u16, StepStats), CoreError> {
         if let Some(a) = input.prev_action
             && a >= self.config.num_actions
@@ -320,13 +373,18 @@ impl Agent {
         }
 
         self.tick += 1;
-        let (transition_valid, action_transition_valid, onset_spikes, offset_spikes, active_cells, edge_shift) =
+        let use_graph = self.config.ablation != Ablation::LocalOnly;
+        let mut graph_visits = 0u32;
+        let (transition_valid, action_transition_valid, onset_spikes, offset_spikes, active_cells, edge_shift, self_found) =
             match input.frame {
                 None => {
                     self.events.clear_continuity();
+                    self.vision.clear_continuity();
+                    self.graph.missing();
+                    self.graph_ready = false;
                     self.hold_left = 0;
                     self.missing_ticks += 1;
-                    (false, false, 0, 0, 0, [0, 0])
+                    (false, false, 0, 0, 0, [0, 0], false)
                 }
                 Some(frame) => {
                     let ev = self.events.observe(frame)?;
@@ -341,17 +399,40 @@ impl Agent {
                     }
                     self.cumulative_utility += f64::from(input.utility);
                     self.cumulative_effort += f64::from(input.effort);
-                    (tv, atv, os, fs, ac, sh)
+
+                    let mut sf = false;
+                    if use_graph {
+                        let vs = self.vision.observe(frame, input.prev_action, input.utility, learn);
+                        sf = vs.self_found;
+                        if vs.self_moved { self.stall_ticks = 0; } else if sf { self.stall_ticks = self.stall_ticks.saturating_add(1); }
+                        if !self.graph_ready {
+                            self.graph.reconnect(&vs.bits)?;
+                            self.graph_ready = true;
+                        } else if vs.clean_self_move || input.utility != 0.0 {
+                            let pa = if vs.clean_self_move { input.prev_action } else { None };
+                            let gout = self.graph.step(Some(&vs.bits), pa, input.utility, input.effort, learn)?;
+                            graph_visits = gout.edge_visits;
+                            self.context = gout.context;
+                            if vs.clean_self_move && pa.is_some() {
+                                self.graph_events += 1;
+                            }
+                        }
+                    }
+                    (tv, atv, os, fs, ac, sh, sf)
                 }
             };
 
         let local_action = self.next_exploration_action();
-        let chosen_action = local_action;
-        let authority = if input.frame.is_none() {
-            AuthoritySource::UnknownFallback
+        let (chosen_action, authority, upper_authority) = if input.frame.is_none() {
+            self.vision.set_last_pred_dir(None);
+            (local_action, AuthoritySource::UnknownFallback, 0.0)
+        } else if !use_graph || !self_found || self.graph_events < u64::from(self.config.num_actions) * 2 {
+            self.vision.set_last_pred_dir(None);
+            (local_action, AuthoritySource::Exploration, 0.0)
         } else {
-            AuthoritySource::Exploration
+            self.select_graph_action(local_action)
         };
+
         let stats = StepStats {
             tick: self.tick,
             transition_valid,
@@ -360,14 +441,67 @@ impl Agent {
             offset_spikes,
             active_cells,
             edge_shift,
-            edge_visits: onset_spikes + offset_spikes,
+            edge_visits: onset_spikes + offset_spikes + graph_visits,
             context: self.context,
-            upper_authority: 0.0,
+            upper_authority,
             authority,
             local_action,
             chosen_action,
         };
         Ok((chosen_action, stats))
+    }
+
+    fn select_graph_action(&mut self, fallback: u16) -> (u16, AuthoritySource, f32) {
+        let na = self.config.num_actions;
+        let mut motions = Vec::with_capacity(usize::from(na));
+        let mut max_mag = 0.0f32;
+        for a in 0..na {
+            let q = self.graph.query_depth(a, 1).expect("valid action");
+            let dx = q.step1_probs[1] - q.step1_probs[0];
+            let dy = q.step1_probs[3] - q.step1_probs[2];
+            let mag = dx.abs() + dy.abs();
+            if mag > max_mag { max_mag = mag; }
+            motions.push((dx, dy));
+        }
+        if max_mag < 0.25 {
+            self.vision.set_last_pred_dir(None);
+            return (fallback, AuthoritySource::Exploration, 0.0);
+        }
+        // Active verification under Unknown/paused context, stall recovery, or low steady exploration;
+        // hold exploratory action for `base_hold` ticks so inertial actuators register clear motion.
+        let eps_num: u32 = if self.context == ContextState::Unknown || self.graph.is_paused() {
+            220
+        } else if self.stall_ticks >= u16::from(self.config.base_hold).saturating_mul(6).max(12) {
+            self.stall_ticks = 0;
+            1000
+        } else if self.config.base_hold > 1 {
+            15
+        } else {
+            40
+        };
+        if self.explore_left == 0 && self.next_u32() % 1000 < eps_num {
+            self.explore_left = self.config.base_hold.max(1);
+            self.held_action = (self.next_u32() % u32::from(na)) as u16;
+            self.hold_left = self.explore_left;
+        }
+        if self.explore_left > 0 {
+            self.explore_left -= 1;
+            let act = self.held_action;
+            let (dx, dy) = motions[usize::from(act)];
+            let qd = quantize_step(dx, dy);
+            self.vision.set_last_pred_dir(if qd == (0, 0) { None } else { Some(qd) });
+            return (act, AuthoritySource::Exploration, 0.0);
+        }
+        let mut best_a = 0u16;
+        let mut best_s = f32::NEG_INFINITY;
+        for (i, &(dx, dy)) in motions.iter().enumerate() {
+            let s = self.vision.score_motion(dx, dy);
+            if s > best_s { best_s = s; best_a = i as u16; }
+        }
+        let (dx, dy) = motions[usize::from(best_a)];
+        let qd = quantize_step(dx, dy);
+        self.vision.set_last_pred_dir(if qd == (0, 0) { None } else { Some(qd) });
+        (best_a, AuthoritySource::UpperProposal, max_mag.min(1.0))
     }
 
     /// Strictly read-only prospective query for a candidate action.
@@ -378,12 +512,16 @@ impl Agent {
                 num_actions: self.config.num_actions,
             });
         }
+        let q = self.graph.query_depth(candidate, 1)?;
+        let dx = q.step1_probs[1] - q.step1_probs[0];
+        let dy = q.step1_probs[3] - q.step1_probs[2];
+        let pred_spikes = q.step1_probs.iter().filter(|&&p| p >= 0.5).count() as u32;
         Ok(QueryOut {
             candidate,
-            predicted_spikes: 0,
-            predicted_utility: 0.0,
-            confidence: 0.0,
-            controllability: 0.0,
+            predicted_spikes: pred_spikes,
+            predicted_utility: q.predicted_utility,
+            confidence: (dx.abs() + dy.abs()).min(1.0),
+            controllability: self.vision.controllability(),
             context: self.context,
         })
     }
