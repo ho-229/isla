@@ -7,6 +7,7 @@
 pub mod events;
 pub mod graph;
 pub mod vision;
+pub mod zone;
 /// Explicit namespace grouping pluggable 2D spatial/visual prior frontends (`events` + `vision`),
 /// kept strictly separate from the domain-agnostic [`graph`] core.
 pub mod sensory_2d {

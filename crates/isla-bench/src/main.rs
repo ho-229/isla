@@ -3,6 +3,7 @@
 mod env;
 mod stage1;
 mod stage2;
+mod stage3;
 
 use env::arcade::{ArcadeWorld, CourtKind};
 use env::grid::{ActionMap, GridLayout, GridProbe};
@@ -221,7 +222,7 @@ fn main() -> Result<(), String> {
     match args.first().map(String::as_str) {
         Some("info") | None => {
             println!("isla v0.2 (2-crate workspace: isla-core + isla-bench)");
-            println!("commands: info | verify | bench [--ticks N] | stage1 [--out PATH] [--threads N] | stage2 [--out PATH] [--threads N]");
+            println!("commands: info | verify | bench [--ticks N] | stage1 | stage2 | stage3 [--out PATH] [--threads N]");
             println!("arcade courts: wall-side, wall-bottom, bricks-side, bricks-bottom (3 actions, native polarity)");
             println!("grid probe:    grid-pillars-a, grid-bar-b (4 actions, identity/rotate90/reverse180)");
             Ok(())
@@ -238,7 +239,7 @@ fn main() -> Result<(), String> {
             }
             run_bench(ticks)
         }
-        Some(cmd @ ("stage1" | "stage2")) => {
+        Some(cmd @ ("stage1" | "stage2" | "stage3")) => {
             let mut out: Option<String> = None;
             let mut threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
             let mut i = 1usize;
@@ -258,8 +259,12 @@ fn main() -> Result<(), String> {
                     other => return Err(format!("unexpected {cmd} arg `{other}`")),
                 }
             }
-            if cmd == "stage1" { stage1::run_stage1(out.as_deref(), threads) } else { stage2::run_stage2(out.as_deref(), threads) }
+            match cmd {
+                "stage1" => stage1::run_stage1(out.as_deref(), threads),
+                "stage2" => stage2::run_stage2(out.as_deref(), threads),
+                _ => stage3::run_stage3(out.as_deref(), threads),
+            }
         }
-        Some(other) => Err(format!("unknown subcommand `{other}` (expected info | verify | bench | stage1 | stage2)")),
+        Some(other) => Err(format!("unknown subcommand `{other}` (expected info | verify | bench | stage1 | stage2 | stage3)")),
     }
 }
