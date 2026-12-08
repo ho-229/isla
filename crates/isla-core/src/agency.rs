@@ -196,7 +196,7 @@ impl ReafferenceField {
             Some(a) => { self.last_act = Some(a); self.key_streak = 1; }
             None => { self.last_act = None; self.key_streak = 0; }
         }
-        let clean_a = if self.cfg.base_hold <= 1 || self.key_streak >= 3 { prev_action } else { None };
+        let clean_a = if self.cfg.base_hold <= 1 || self.key_streak >= 4 { prev_action } else { None };
         let mut pred_ego = (0i8, 0i8);
 
         // 1. Global shift dual pathway (first-person off-screen ego-motion vs jitter / auto-scroll).
@@ -292,7 +292,7 @@ impl ReafferenceField {
                         any_pos_vis = true;
                     } else if delta < -0.25 { self.agency_map[ni] = 0.0; self.belief[bi] *= 0.05; }
                     let gsc = prior_p + self.pre_belief_at(nx, ny);
-                    if prior_p > 0.10 && (n_on == 1 || self.pre_belief_at(nx, ny) > 0.15) && gate_sample.is_none_or(|(bp,_,_,_)| gsc > bp) {
+                    if n_on == 1 && !(k_dir == (0, 0) && ew < 0.5) && prior_p > 0.10 && gate_sample.is_none_or(|(bp,_,_,_)| gsc > bp) {
                         gate_sample = Some((gsc, es, ew, ps_conf));
                     }
                 }
@@ -330,7 +330,7 @@ impl ReafferenceField {
                                 if ew > 0.5 { self.agency_map[i] = (self.agency_map[i] * 0.4 + 0.6).min(1.0); if seed_cand.is_none_or(|(_, _, bs)| ps[d] > bs) { seed_cand = Some((x, y, ps[d])); } }
                                 if near.is_some() { self.belief[(y as usize + BELIEF_MARGIN) * self.pw + (x as usize + BELIEF_MARGIN)] += 0.60; any_pos_vis = true; }
                             }
-                            if let Some((_, _, pv)) = near && gate_sample.is_none_or(|(bp,_,_,_)| pv > bp) { gate_sample = Some((pv, es, ew, ps_conf)); }
+                            if !(k_dir == (0, 0) && ew < 0.5) && let Some((_, _, pv)) = near && gate_sample.is_none_or(|(bp,_,_,_)| pv > bp) { gate_sample = Some((pv, es, ew, ps_conf)); }
                             if learn && ew > 0.5 { self.self_local.update(aoh, d, 0.25); self.action_updates += 1; }
                         }
                         let (nvx, nvy) = (if ox != 0 { ox as i8 } else { self.vel_x[b_idx] }, if oy != 0 { oy as i8 } else { self.vel_y[b_idx] });
