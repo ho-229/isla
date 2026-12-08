@@ -112,6 +112,8 @@ pub struct CoreConfig {
     #[serde(default = "default_true")] pub use_cost_gate: bool,
     /// Enable minimal C1 slow working-memory context zone (`ContextMemoryZone`, default `true`).
     #[serde(default = "default_true")] pub use_wm_zone: bool,
+    /// Enable bidirectional `ContactToolTracker <-> ReafferenceField` decoupling zone (default `true`).
+    #[serde(default = "default_true")] pub use_tool_zone: bool,
 }
 
 impl CoreConfig {
@@ -122,7 +124,7 @@ impl CoreConfig {
             use_motion_comp: true, use_appearance: true, use_value_wave: true,
             td_trace_only: false, use_ext_rollout: true, use_l3_gate: true, first_order_gate: false,
             verify_mode: VerifyMode::Disagreement, random_action_hash: false,
-            use_episodic: true, episodic_no_dg: false, use_cost_gate: true, use_wm_zone: true,
+            use_episodic: true, episodic_no_dg: false, use_cost_gate: true, use_wm_zone: true, use_tool_zone: true,
         }
     }
     pub fn validate(&self) -> Result<(), CoreError> {
@@ -138,7 +140,7 @@ impl CoreConfig {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Agent {
     config: CoreConfig, tick: u64, rng: u64,
-    events: EventLayer, agency: ReafferenceField, vision: VisualFrontend, graph: SparseGraph, ext_graph: SparseGraph,
+    events: EventLayer, agency: ReafferenceField, tool: stream::ContactToolTracker, vision: VisualFrontend, graph: SparseGraph, ext_graph: SparseGraph,
     monitor: SelfMonitor,
     graph_ready: bool, graph_events: u64, context: ContextState,
     ext_track_id: Option<u32>, ext_sx: i8, ext_sy: i8, ext_ready: bool,
@@ -161,6 +163,7 @@ impl Agent {
         let mut acfg = AgencyConfig::new(config.width, config.height, config.num_actions, config.seed, config.graph_mode);
         acfg.base_hold = config.base_hold; acfg.use_motion_comp = config.use_motion_comp; acfg.first_order_gate = config.first_order_gate; acfg.random_action_hash = config.random_action_hash;
         let agency = ReafferenceField::new(acfg)?;
+        let tool = stream::ContactToolTracker::new(config.width, config.height, config.num_actions, config.seed, config.graph_mode)?;
         let use_epi = config.use_episodic && matches!(config.ablation, Ablation::WithMemory | Ablation::Full);
         let vision = VisualFrontend::new(
             config.width, config.height, config.seed, config.graph_mode,
@@ -173,7 +176,7 @@ impl Agent {
             .with_ablations(GraphAblations { single_slot: true, single_fast_trace: true, ..Default::default() }))?;
         Ok(Self {
             config, tick: 0, rng: config.seed.wrapping_add(0x9e37_79b9_7f4a_7c15),
-            events, agency, vision, graph, ext_graph, monitor: SelfMonitor::with_first_order(config.first_order_gate),
+            events, agency, tool, vision, graph, ext_graph, monitor: SelfMonitor::with_first_order(config.first_order_gate),
             graph_ready: false, graph_events: 0, context: ContextState::ProvisionalInitial,
             ext_track_id: None, ext_sx: 1, ext_sy: 1, ext_ready: false,
             held_action: 0, hold_left: 0, explore_left: 0, explore_random_each: false,
@@ -197,6 +200,7 @@ impl Agent {
     #[inline] pub fn missing_ticks(&self) -> u64 { self.missing_ticks }
     #[inline] pub fn reconnect_count(&self) -> u64 { self.reconnect_count }
     #[inline] pub fn agency(&self) -> &ReafferenceField { &self.agency }
+    #[inline] pub fn tool(&self) -> &stream::ContactToolTracker { &self.tool }
     #[inline] pub fn agency_mode(&self) -> AgencyMode { self.agency.mode() }
     #[inline] pub fn graph(&self) -> &SparseGraph { &self.graph }
     #[inline] pub fn ext_graph(&self) -> &SparseGraph { &self.ext_graph }
@@ -226,13 +230,13 @@ impl Agent {
     }
 
     pub fn reconnect(&mut self, opening: SensoryInput<'_>) -> Result<(), CoreError> {
-        self.events.reconnect(opening)?; self.agency.reconnect(opening)?; self.vision.reconnect(opening)?;
+        self.events.reconnect(opening)?; self.agency.reconnect(opening)?; self.tool.reconnect(opening, None)?; self.vision.reconnect(opening)?;
         self.graph.reconnect(&[0u8; VISUAL_FEAT_DIM])?; self.ext_graph.missing();
         self.graph_ready = true; self.context = self.graph.context(); self.clear_transient(); self.reconnect_count += 1; Ok(())
     }
 
     pub fn missing(&mut self) {
-        self.events.clear_continuity(); self.agency.missing(); self.vision.clear_continuity();
+        self.events.clear_continuity(); self.agency.missing(); self.tool.clear_continuity(); self.vision.clear_continuity();
         self.graph.missing(); self.ext_graph.missing();
         self.graph_ready = false; self.clear_transient(); self.missing_ticks += 1;
     }
@@ -270,8 +274,14 @@ impl Agent {
                 let clean_pa = if eff_clean { input.prev_action } else { None };
                 let mut sf = false;
                 if use_graph {
-                    let ast = self.agency.step(Some(frame), input.prev_action, learn)?;
+                    let ext_m = self.config.use_tool_zone.then_some(self.tool.detached_mask());
+                    let ast = self.agency.step_with_external(Some(frame), input.prev_action, learn, ext_m)?;
                     shift = ast.global_shift;
+                    if self.config.use_tool_zone {
+                        let sp = (ast.local_auth >= 0.50 && !ast.occluded).then_some(ast.peak_pos).flatten();
+                        let sd = clean_pa.and_then(|a| self.agency.cardinal_dir(a));
+                        self.tool.step_shifted(Some(frame), shift, clean_pa, sp, sd, learn)?;
+                    }
                     let self_hint = if ast.local_auth >= 0.30 && !ast.occluded { ast.peak_pos } else { None };
                     let uncertain = self.context == ContextState::Unknown || self.graph.is_paused();
                     let mem_dis = self.monitor.memory.losses >= 3 && self.monitor.memory.authority() < 0.10 && self.monitor.memory.expected_err() > 0.40;

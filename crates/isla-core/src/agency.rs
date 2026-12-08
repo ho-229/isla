@@ -198,7 +198,15 @@ impl ReafferenceField {
         (dx != 0 && dx as i8 == self.vel_x[idx]) || (dy != 0 && dy as i8 == self.vel_y[idx])
     }
 
+    pub fn cardinal_dir(&self, action: u16) -> Option<(i32, i32)> {
+        let (p, _, _) = self.query_local(action).ok()?;
+        let d = argmax(&p);
+        (d != STAY && p[d] >= 0.40 && DIRS[d].0.abs() + DIRS[d].1.abs() == 1).then_some(DIRS[d])
+    }
     pub fn step(&mut self, frame: Option<SensoryInput<'_>>, prev_action: Option<u16>, learn: bool) -> Result<AgencyStep, CoreError> {
+        self.step_with_external(frame, prev_action, learn, None)
+    }
+    pub fn step_with_external(&mut self, frame: Option<SensoryInput<'_>>, prev_action: Option<u16>, learn: bool, ext_detached: Option<&[u8]>) -> Result<AgencyStep, CoreError> {
         if let Some(a) = prev_action && a >= self.cfg.num_actions { return Err(CoreError::InvalidAction { action: a, num_actions: self.cfg.num_actions }); }
         self.tick += 1;
         let Some(frame) = frame else { self.missing(); return Ok(self.receipt((0, 0), (0, 0), 0.0)); };
@@ -347,7 +355,7 @@ impl ReafferenceField {
                 let (bx, by) = (x - ox, y - oy);
                 if bx >= 0 && by >= 0 && bx < w as i32 && by < h as i32 {
                     let b_idx = by as usize * w + bx as usize;
-                    if self.prev1[b_idx] == 1 && curr[b_idx] == 1 && self.has_aligned_edge(curr, x, y, -ox, -oy, false) {
+                    if self.prev1[b_idx] == 1 && curr[b_idx] == 1 && ext_detached.is_none_or(|m| m.get(b_idx).copied().unwrap_or(0) == 0) && self.has_aligned_edge(curr, x, y, -ox, -oy, false) {
                         let d = dir_idx(ox, oy);
                         let slow_m = self.slow_inert_match(b_idx, d);
                         let ew = if slow_m { 0.0f32 } else { 1.0 };
@@ -374,7 +382,7 @@ impl ReafferenceField {
         // 4. Suppress visibly empty interior cells ONLY (preserve off-screen margin & opaque occluders!).
         for y in 0..h { let r = (y + BELIEF_MARGIN) * self.pw + BELIEF_MARGIN; for x in 0..w { if curr[y * w + x] == 0 { self.belief[r + x] = 0.0; } } }
         let open_ahead = k_dir != (0, 0) && self.belief_peak().is_some_and(|(px, py, _)| { let (nx, ny) = (px + k_dir.0, py + k_dir.1); nx >= 0 && ny >= 0 && nx < w as i32 && ny < h as i32 && curr[ny as usize * w + nx as usize] == 0 });
-        let ray_open = k_dir != (0, 0) && self.belief_peak().is_some_and(|(mut cx, mut cy, _)| { let (po, qo) = (-k_dir.1, k_dir.0); for s in 1..=4 { cx += k_dir.0; cy += k_dir.1; if cx < 0 || cy < 0 || cx >= w as i32 || cy >= h as i32 { return false; } if curr[cy as usize * w + cx as usize] == 0 { return true; } if s == 1 && [(po, qo), (-po, -qo)].iter().any(|&(ox, oy)| { let (qx, qy) = (cx + ox, cy + oy); qx >= 0 && qy >= 0 && qx < w as i32 && qy < h as i32 && curr[qy as usize * w + qx as usize] == 1 && self.prev1[qy as usize * w + qx as usize] == 1 }) { return false; } } false });
+        let ray_open = k_dir != (0, 0) && self.belief_peak().is_some_and(|(mut cx, mut cy, _)| { let (po, qo) = (-k_dir.1, k_dir.0); for s in 1..=4 { cx += k_dir.0; cy += k_dir.1; if cx < 0 || cy < 0 || cx >= w as i32 || cy >= h as i32 { return false; } let ci = cy as usize * w + cx as usize; if curr[ci] == 0 { return true; } if s == 1 && ext_detached.is_some_and(|m| m.get(ci).copied().unwrap_or(0) != 0) { return false; } if s == 1 && [(po, qo), (-po, -qo)].iter().any(|&(ox, oy)| { let (qx, qy) = (cx + ox, cy + oy); qx >= 0 && qy >= 0 && qx < w as i32 && qy < h as i32 && curr[qy as usize * w + qx as usize] == 1 && self.prev1[qy as usize * w + qx as usize] == 1 }) { return false; } } false });
         if any_pos_vis { self.stale_peak = 0; } else if !self.occluded && ray_open { self.stale_peak = self.stale_peak.saturating_add(1); }
         let bmax = self.belief.iter().copied().fold(0.0f32, f32::max);
         let stale_lim = 16u16 * u16::from(self.cfg.base_hold.min(4));

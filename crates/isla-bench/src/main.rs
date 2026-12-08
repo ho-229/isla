@@ -15,6 +15,7 @@ mod stage39;
 mod stage40;
 mod stage41;
 mod stage50;
+mod stage51;
 
 use env::arcade::{ArcadeWorld, CourtKind};
 use env::grid::{ActionMap, GridLayout, GridProbe};
@@ -251,7 +252,7 @@ fn main() -> Result<(), String> {
             }
             run_bench(ticks)
         }
-        Some(cmd @ ("stage1" | "stage2" | "stage3" | "stage32" | "stage33" | "stage34" | "stage35" | "stage36" | "stage37" | "stage38" | "stage39" | "stage40" | "stage41" | "stage50")) => {
+        Some(cmd @ ("stage1" | "stage2" | "stage3" | "stage32" | "stage33" | "stage34" | "stage35" | "stage36" | "stage37" | "stage38" | "stage39" | "stage40" | "stage41" | "stage50" | "stage51")) => {
             let mut out: Option<String> = None;
             let mut threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
             let mut i = 1usize;
@@ -285,9 +286,10 @@ fn main() -> Result<(), String> {
                 "stage39" => stage39::run_stage39(out.as_deref(), threads),
                 "stage40" => stage40::run_stage40(out.as_deref(), threads),
                 "stage41" => stage41::run_stage41(out.as_deref(), threads),
-                _ => stage50::run_stage50(out.as_deref(), threads),
+                "stage50" => stage50::run_stage50(out.as_deref(), threads),
+                _ => stage51::run_stage51(out.as_deref(), threads),
             }
         }
-        Some(other) => Err(format!("unknown subcommand `{other}` (expected info | verify | bench | stage1 | stage2 | stage3 | stage32 | stage33 | stage34 | stage35 | stage36 | stage37 | stage38 | stage39 | stage40 | stage41 | stage50)")),
+        Some(other) => Err(format!("unknown subcommand `{other}` (expected info | verify | bench | stage1 | stage2 | stage3 | stage32 | stage33 | stage34 | stage35 | stage36 | stage37 | stage38 | stage39 | stage40 | stage41 | stage50 | stage51)")),
     }
 }
