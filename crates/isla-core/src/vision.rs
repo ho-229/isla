@@ -91,13 +91,13 @@ impl VisualFrontend {
     #[allow(clippy::too_many_arguments)]
     pub fn new(width: u16, height: u16, seed: u64, mode: Mode,
                valence_respawn: bool, use_appearance: bool, use_value_wave: bool, td_trace_only: bool,
-               use_episodic: bool, use_dg_sep: bool, use_cost_gate: bool, use_wm_zone: bool) -> Result<Self, CoreError> {
+               use_episodic: bool, use_dg_sep: bool, use_cost_gate: bool, use_wm_zone: bool, wm_event_gated: bool) -> Result<Self, CoreError> {
         let n = usize::from(width) * usize::from(height);
         if n == 0 || n > usize::from(u16::MAX) { return Err(CoreError::InvalidDimensions { width, height }); }
         Ok(Self {
             width, height, valence_respawn, use_appearance, use_value_wave, td_trace_only, use_episodic, use_cost_gate, use_wm_zone,
             val_net: AppearanceValenceNet::new(seed, mode), epi_mem: EpisodicMemory::new(EPI_KEY_DIM, 2, seed ^ 0x41e0_a5a5, mode, use_dg_sep),
-            wm_zone: ContextMemoryZone::new(32, 0.975, 0.25, mode),
+            wm_zone: ContextMemoryZone::new(32, 0.975, 0.25, mode).with_event_gate(wm_event_gated),
             mem_auth: 0.0, mem_distrust: false, has_prev: false, next_id: 1,
             on_streak: vec![0; n], prev_owner: vec![0; n], blocked_cells: vec![0; n],
             val_field: vec![0.0; n], cell_effort: vec![0.0; n], haz_mask: vec![false; n], visit_adapt: vec![0.0; n], td_val: vec![0.0; n], td_elig: vec![0.0; n],

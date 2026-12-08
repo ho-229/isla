@@ -111,14 +111,16 @@ pub struct CoreConfig {
     #[serde(default)] pub episodic_no_dg: bool,
     /// Enable realized-effort Bellman value wave & verification cost budget (default `true`).
     #[serde(default = "default_true")] pub use_cost_gate: bool,
-    /// Enable minimal C1 slow working-memory context zone (`ContextMemoryZone`, default `true`).
+    /// Enable minimal C1 slow working-memory context zone (`ContextMemoryZone`, default `true`) & event-gated hold (default `true`).
     #[serde(default = "default_true")] pub use_wm_zone: bool,
+    #[serde(default = "default_true")] pub wm_event_gated: bool,
     /// Enable bidirectional `ContactToolTracker <-> ReafferenceField` decoupling zone (default `true`).
     #[serde(default = "default_true")] pub use_tool_zone: bool,
-    /// Optional non-2D anonymous binary stream (`0` = disabled), max lag (`1..=16`), & pairwise conjunctive zone.
+    /// Optional non-2D anonymous binary stream (`0` = disabled), max lag (`1..=16`), action-pair & opt-in cross-channel zones.
     #[serde(default)] pub stream_channels: u16,
     #[serde(default = "default_stream_lag")] pub stream_max_lag: u8,
     #[serde(default = "default_true")] pub use_stream_conj: bool,
+    #[serde(default)] pub use_stream_cross: bool,
 }
 
 impl CoreConfig {
@@ -129,8 +131,8 @@ impl CoreConfig {
             use_motion_comp: true, use_appearance: true, use_value_wave: true,
             td_trace_only: false, use_ext_rollout: true, use_l3_gate: true, first_order_gate: false,
             verify_mode: VerifyMode::Disagreement, random_action_hash: false,
-            use_episodic: true, episodic_no_dg: false, use_cost_gate: true, use_wm_zone: true, use_tool_zone: true,
-            stream_channels: 0, stream_max_lag: 6, use_stream_conj: true,
+            use_episodic: true, episodic_no_dg: false, use_cost_gate: true, use_wm_zone: true, wm_event_gated: true, use_tool_zone: true,
+            stream_channels: 0, stream_max_lag: 6, use_stream_conj: true, use_stream_cross: false,
         }
     }
     pub fn validate(&self) -> Result<(), CoreError> {
@@ -147,7 +149,7 @@ impl CoreConfig {
 pub struct Agent {
     config: CoreConfig, tick: u64, rng: u64,
     events: EventLayer, agency: ReafferenceField, tool: stream::ContactToolTracker, vision: VisualFrontend, graph: SparseGraph, ext_graph: SparseGraph,
-    #[serde(default)] stream: Option<stream::ChannelAgency>, #[serde(default)] stream_conj: Option<zone::ConjunctiveDelayZone>,
+    #[serde(default)] stream: Option<stream::ChannelAgency>, #[serde(default)] stream_conj: Option<zone::ConjunctiveDelayZone>, #[serde(default)] stream_cross: Option<zone::CrossChannelConjZone>,
     monitor: SelfMonitor,
     graph_ready: bool, graph_events: u64, context: ContextState,
     ext_track_id: Option<u32>, ext_sx: i8, ext_sy: i8, ext_ready: bool,
@@ -175,7 +177,7 @@ impl Agent {
         let vision = VisualFrontend::new(
             config.width, config.height, config.seed, config.graph_mode,
             config.valence_respawn, config.use_appearance, config.use_value_wave, config.td_trace_only,
-            use_epi, !config.episodic_no_dg, config.use_cost_gate, config.use_wm_zone,
+            use_epi, !config.episodic_no_dg, config.use_cost_gate, config.use_wm_zone, config.wm_event_gated,
         )?;
         let graph = SparseGraph::new(GraphConfig::new(VISUAL_FEAT_DIM, config.num_actions, config.seed, config.graph_mode)
             .with_ablations(GraphAblations { single_slot: config.single_slot, ..Default::default() }))?;
@@ -183,9 +185,10 @@ impl Agent {
             .with_ablations(GraphAblations { single_slot: true, single_fast_trace: true, ..Default::default() }))?;
         let stream = if config.stream_channels > 0 { Some(stream::ChannelAgency::new(stream::StreamConfig::new(config.stream_channels, config.num_actions, config.stream_max_lag, config.seed ^ 0x57ea_0001, config.graph_mode))?) } else { None };
         let stream_conj = if config.stream_channels > 0 && config.use_stream_conj && config.stream_max_lag >= 2 { Some(zone::ConjunctiveDelayZone::new(config.stream_channels, config.num_actions, config.stream_max_lag, config.seed ^ 0x57ea_0002, config.graph_mode)?) } else { None };
+        let stream_cross = if config.stream_channels >= 2 && config.use_stream_cross { Some(zone::CrossChannelConjZone::new(config.stream_channels, config.num_actions, 2, config.stream_max_lag.min(4), config.seed ^ 0x57ea_0003, config.graph_mode)?) } else { None };
         Ok(Self {
             config, tick: 0, rng: config.seed.wrapping_add(0x9e37_79b9_7f4a_7c15),
-            events, agency, tool, vision, graph, ext_graph, stream, stream_conj, monitor: SelfMonitor::with_first_order(config.first_order_gate),
+            events, agency, tool, vision, graph, ext_graph, stream, stream_conj, stream_cross, monitor: SelfMonitor::with_first_order(config.first_order_gate),
             graph_ready: false, graph_events: 0, context: ContextState::ProvisionalInitial,
             ext_track_id: None, ext_sx: 1, ext_sy: 1, ext_ready: false,
             held_action: 0, hold_left: 0, explore_left: 0, explore_random_each: false,
@@ -212,8 +215,9 @@ impl Agent {
     #[inline] pub fn tool(&self) -> &stream::ContactToolTracker { &self.tool }
     #[inline] pub fn stream(&self) -> Option<&stream::ChannelAgency> { self.stream.as_ref() }
     #[inline] pub fn stream_conj(&self) -> Option<&zone::ConjunctiveDelayZone> { self.stream_conj.as_ref() }
+    #[inline] pub fn stream_cross(&self) -> Option<&zone::CrossChannelConjZone> { self.stream_cross.as_ref() }
     pub fn query_stream_disagreement(&self, c: u16) -> Result<f32, CoreError> { if c >= self.config.num_actions { Err(CoreError::InvalidAction { action: c, num_actions: self.config.num_actions }) } else { self.stream.as_ref().map_or(Ok(0.0), |s| s.query_disagreement(c)) } }
-    pub fn stream_max_auth(&self) -> f32 { let ch = usize::from(self.config.stream_channels); self.stream.as_ref().map_or(0.0f32, |s| (0..ch).map(|c| s.max_authority(c)).fold(0.0, f32::max)).max(self.stream_conj.as_ref().map_or(0.0f32, |z| (0..ch).map(|c| z.max_authority(c)).fold(0.0, f32::max))) }
+    pub fn stream_max_auth(&self) -> f32 { let ch = usize::from(self.config.stream_channels); self.stream.as_ref().map_or(0.0f32, |s| (0..ch).map(|c| s.max_authority(c)).fold(0.0, f32::max)).max(self.stream_conj.as_ref().map_or(0.0f32, |z| (0..ch).map(|c| z.max_authority(c)).fold(0.0, f32::max))).max(self.stream_cross.as_ref().map_or(0.0f32, |x| (0..ch).map(|c| x.max_authority(c)).fold(0.0, f32::max))) }
     #[inline] pub fn agency_mode(&self) -> AgencyMode { self.agency.mode() }
     #[inline] pub fn graph(&self) -> &SparseGraph { &self.graph }
     #[inline] pub fn ext_graph(&self) -> &SparseGraph { &self.ext_graph }
@@ -244,13 +248,13 @@ impl Agent {
 
     fn validate_stream(&self, s: &[u8]) -> Result<(), CoreError> { let e = usize::from(self.config.stream_channels); if s.len() != e { Err(CoreError::LengthMismatch { expected: e, got: s.len() }) } else { s.iter().enumerate().find(|&(_, &v)| v > 1).map_or(Ok(()), |(index, &value)| Err(CoreError::NonBinaryCell { index, value })) } }
     fn clear_2d_continuity(&mut self) { self.events.clear_continuity(); self.agency.missing(); self.tool.clear_continuity(); self.vision.clear_continuity(); self.graph.missing(); self.ext_graph.missing(); self.graph_ready = false; }
-    pub fn missing_stream(&mut self) { if let Some(s) = self.stream.as_mut() { s.clear_continuity(); } if let Some(z) = self.stream_conj.as_mut() { z.clear_continuity(); } }
+    pub fn missing_stream(&mut self) { if let Some(s) = self.stream.as_mut() { s.clear_continuity(); } if let Some(z) = self.stream_conj.as_mut() { z.clear_continuity(); } if let Some(x) = self.stream_cross.as_mut() { x.clear_continuity(); } }
     pub fn reconnect(&mut self, opening: SensoryInput<'_>) -> Result<(), CoreError> { self.reconnect_multimodal(Some(opening), None) }
     pub fn reconnect_multimodal(&mut self, opening: Option<SensoryInput<'_>>, stream_opening: Option<&[u8]>) -> Result<(), CoreError> {
         if let Some(op) = opening { self.events.validate(op)?; }
         if let Some(so) = stream_opening { self.validate_stream(so)?; }
         if let Some(op) = opening { self.events.reconnect(op)?; self.agency.reconnect(op)?; self.tool.reconnect(op, None)?; self.vision.reconnect(op)?; self.graph.reconnect(&[0u8; VISUAL_FEAT_DIM])?; self.ext_graph.missing(); self.graph_ready = true; self.context = self.graph.context(); } else { self.clear_2d_continuity(); }
-        if let Some(so) = stream_opening { if let Some(s) = self.stream.as_mut() { s.reconnect(so)?; } if let Some(z) = self.stream_conj.as_mut() { z.reconnect(so)?; } } else { self.missing_stream(); }
+        if let Some(so) = stream_opening { if let Some(s) = self.stream.as_mut() { s.reconnect(so)?; } if let Some(z) = self.stream_conj.as_mut() { z.reconnect(so)?; } if let Some(x) = self.stream_cross.as_mut() { x.reconnect(so)?; } } else { self.missing_stream(); }
         self.clear_transient(); self.reconnect_count += 1; Ok(())
     }
     pub fn missing(&mut self) { self.clear_2d_continuity(); self.missing_stream(); self.clear_transient(); self.missing_ticks += 1; }
@@ -359,6 +363,7 @@ impl Agent {
             let prev_au = self.stream.as_ref().map_or(0, stream::ChannelAgency::action_updates);
             if let Some(st) = self.stream.as_mut() { st.step(stream_obs, input.prev_action, learn)?; }
             if let Some(cz) = self.stream_conj.as_mut() { cz.step(stream_obs, input.prev_action, learn)?; }
+            if let Some(xc) = self.stream_cross.as_mut() { xc.step(stream_obs, input.prev_action, learn)?; }
             if input.frame.is_none() && stream_obs.is_some() {
                 tv = true; atv = input.prev_action.is_some();
                 if learn && self.stream.as_ref().is_some_and(|s| s.action_updates() > prev_au) { self.action_transitions += 1; }
