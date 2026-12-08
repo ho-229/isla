@@ -1,4 +1,4 @@
-//! Stage 5.2 frozen confirmatory benchmarks on fresh unseen seeds `6140..=6151` (prereg `a390891`):
+//! Stage 5.2 v2 frozen confirmatory benchmarks on fresh unseen seeds `6240..=6251` (prereg `7b8bffa`):
 //! - Part 1 causal fixes: Pong wall-touching paddle `detached` guard (`curr[q+d]==0`), `weld_shift` `self_dir`
 //!   rigid-follow fallback, and `agency.rs:324` 1-tick pullback posterior tie-break;
 //! - Part 2 unified multimodal integration: `ChannelAgency` + `ConjunctiveDelayZone` inside the single `Agent`
@@ -15,7 +15,7 @@ use serde::Serialize;
 use std::collections::VecDeque;
 use std::time::Instant;
 
-const SEEDS: [u64; 12] = [6140, 6141, 6142, 6143, 6144, 6145, 6146, 6147, 6148, 6149, 6150, 6151];
+const SEEDS: [u64; 12] = [6240, 6241, 6242, 6243, 6244, 6245, 6246, 6247, 6248, 6249, 6250, 6251];
 const CARD4: [(i32, i32); 4] = [(0, -1), (1, 0), (0, 1), (-1, 0)];
 
 #[inline] fn next_u32(s: &mut u64) -> u32 { *s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407); (*s >> 32) as u32 }
@@ -313,7 +313,7 @@ fn run_tool_one(seed: u64, mode: Mode, has_box: bool, bidir: bool) -> (bool, f32
         if let Some(t) = ext.as_mut() { t.step(Some(fr), pa, sp, pa.and_then(|a| ag.agency().cardinal_dir(a)), true).unwrap(); }
         sp
     };
-    let (mut lsp, mut blk, mut fep) = (None::<(i32, i32)>, 0u32, 0usize);
+    let (mut lsp, mut blk, mut fep, mut p1_npt) = (None::<(i32, i32)>, 0u32, 0usize, 0u32);
     for t in 0..1_520usize {
         render(&mut buf, ax, ay, has_box.then_some((bx, by)), (ball.0, ball.1), None);
         let fr = SensoryInput::new(16, 10, &buf);
@@ -324,10 +324,17 @@ fn run_tool_one(seed: u64, mode: Mode, has_box: bool, bidir: bool) -> (bool, f32
         bpk = bpk.max(tr.tool_auth_at(ball.0, ball.1)); max_any = max_any.max(tr.max_tool_auth());
         if sp.is_some() && sp == lsp { blk += 1; if blk >= 3 { fep += 1; blk = 0; } } else { blk = 0; } lsp = sp;
         let act = if t < 320 || sp.is_none() { (next_u32(&mut rng) % 4) as u16 } else { action_for_dir(&ag, None, cur_dir(W, H, sp.unwrap(), &buf, &mut rng, true, t / 32 + fep), &mut rng) };
-        let (dx, dy) = map_dir(act, rot90); let (nx, ny) = (ax + dx, ay + dy);
+        let (ob, (dx, dy)) = ((bx, by), map_dir(act, rot90)); let (nx, ny) = (ax + dx, ay + dy);
         if nx >= 0 && ny >= 0 && nx < W && ny < H && (nx, ny) != W1 && (nx, ny) != W2 && (nx, ny) != (ball.0, ball.1) {
             if has_box && (nx, ny) == (bx, by) { let (nbx, nby) = (bx + dx, by + dy); if nbx >= 0 && nby >= 0 && nbx < W && nby < H && (nbx, nby) != W1 && (nbx, nby) != W2 && (nbx, nby) != (ball.0, ball.1) { bx = nbx; by = nby; ax = nx; ay = ny; jp = true; } }
             else { ax = nx; ay = ny; }
+        }
+        if has_box {
+            if (bx, by) != ob { p1_npt = 0; } else { p1_npt += 1; }
+            if p1_npt >= 120 && (bx == 0 || bx == W - 1 || by == 0 || by == H - 1) {
+                for _ in 0..64 { let (rx, ry) = (6 + (next_u32(&mut rng) % 4) as i32, 3 + (next_u32(&mut rng) % 4) as i32); if (rx, ry) != (ax, ay) && (rx, ry) != (ball.0, ball.1) && (rx, ry) != W1 && (rx, ry) != W2 { bx = rx; by = ry; break; } }
+                p1_npt = 0; jp = false;
+            }
         }
         step_ball(&mut ball, W, H, |x, y| (x, y) == W1 || (x, y) == W2 || (x, y) == (ax, ay) || (has_box && (x, y) == (bx, by)));
         pa = Some(act);
@@ -594,7 +601,7 @@ fn run_arcade_notool(seed: u64, mode: Mode) -> f64 {
 
 fn bench_mm_tp(mode: Mode, label: &str) -> TpRow {
     const TICKS: usize = 16_384;
-    let mut ag = mk_agent_mm(16, 10, 6140, mode, true, 8, true);
+    let mut ag = mk_agent_mm(16, 10, 6240, mode, true, 8, true);
     let (mut b, mut o) = (vec![0u8; 160], [0u8; 8]); b[82] = 1;
     ag.reconnect_multimodal(Some(SensoryInput::new(16, 10, &b)), Some(&o)).unwrap();
     let (mut ax, mut pa, t0) = (2usize, None, Instant::now());
@@ -701,14 +708,14 @@ pub fn run_stage52(out_path: Option<&str>, threads: usize) -> Result<(), String>
     let (sb, ss) = (run_mode(Mode::SpikingBinary, "SpikingBinary", threads), run_mode(Mode::SparseScalar, "SparseScalar", threads));
     let tp = vec![bench_mm_tp(Mode::SpikingBinary, "SpikingBinary"), bench_mm_tp(Mode::SparseScalar, "SparseScalar")];
     let report = Stage52Report {
-        prereg_version: "stage5-2-frozen-a390891", prereg_commit: "a390891",
+        prereg_version: "stage5-2-v2-frozen-7b8bffa", prereg_commit: "7b8bffa",
         seeds: SEEDS.to_vec(), elapsed_sec: t0.elapsed().as_secs_f64(),
         gates_spiking_binary: eval_gates(&sb), gates_sparse_scalar_ref: eval_gates(&ss),
         probes_spiking: fmt_probes(&sb), probes_scalar: fmt_probes(&ss),
         spiking_binary: sb, sparse_scalar_ref: ss, throughput_single_core: tp,
     };
     let (psb, pss) = (report.gates_spiking_binary.iter().filter(|x| x.pass).count(), report.gates_sparse_scalar_ref.iter().filter(|x| x.pass).count());
-    println!("=== Stage 5.2 Report (elapsed={:.2}s, threads={threads}) ===", report.elapsed_sec);
+    println!("=== Stage 5.2 v2 Report (elapsed={:.2}s, threads={threads}) ===", report.elapsed_sec);
     println!("[PRIMARY] Mode::SpikingBinary ({psb}/{} PASS):", report.gates_spiking_binary.len());
     for g in &report.gates_spiking_binary { println!("  {:<26} {:<4} {}", g.id, if g.pass { "PASS" } else { "FAIL" }, g.detail); }
     for p in &report.probes_spiking { println!("  WALL {p}"); }

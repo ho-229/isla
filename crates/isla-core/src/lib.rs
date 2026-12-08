@@ -290,7 +290,7 @@ impl Agent {
                 let clean_pa = if eff_clean { input.prev_action } else { None };
                 let mut sf = false;
                 if use_graph {
-                    let ext_m = self.config.use_tool_zone.then_some(self.tool.detached_mask());
+                    let ext_m = (self.config.use_tool_zone && self.tool.gate.wins >= 2).then_some(self.tool.detached_mask());
                     let ast = self.agency.step_with_external(Some(frame), input.prev_action, learn, ext_m)?;
                     shift = ast.global_shift;
                     if self.config.use_tool_zone {
