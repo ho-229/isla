@@ -6,6 +6,7 @@
 
 pub mod events;
 pub mod graph;
+pub mod memory;
 pub mod percept;
 pub mod vision;
 pub mod zone;
