@@ -230,12 +230,13 @@ impl ReafferenceField {
         if !self.has_prev2 { self.prev2.copy_from_slice(&self.prev1); self.prev1.copy_from_slice(curr); self.has_prev2 = true; return Ok(self.receipt((gx, gy), pred_ego, 0.0)); }
 
         // 2. Read-only action kernel K(a) & pre-observation belief transport (off-screen / occluded).
+        let inertial = self.cfg.base_hold > 1;
+        let min_conf = if inertial { 0.35 } else { 0.0 };
         let hold_scale = 1.0 / f32::from(self.cfg.base_hold).sqrt();
-        let attn_damp = 1.0 - 0.80 * self.local_gate.authority() * self.vis_conf;
         let (ps_vec, k_dir, ps_conf) = if let Some(a) = clean_a {
             let mut aoh = vec![0u8; usize::from(self.cfg.num_actions)]; aoh[usize::from(a)] = 1;
             let p = self.self_local.predict(&aoh); let (d, pc) = (argmax(&p), top2_conf(&p));
-            (Some((aoh, p)), if p[d] >= 0.40 && pc >= 0.55 * p[d] && d != STAY { DIRS[d] } else { (0, 0) }, pc)
+            (Some((aoh, p)), if p[d] >= 0.40 && pc >= min_conf && d != STAY { DIRS[d] } else { (0, 0) }, pc)
         } else { (None, (0, 0), 0.0) };
         let prior_peak = self.belief_peak();
         let has_recent_on = (0..w * h).any(|i| self.on_age[i] <= EDGE_WIN);
@@ -244,6 +245,17 @@ impl ReafferenceField {
                 || curr[py as usize * w + px as usize] == 0 || self.edge_shifted_near(curr, px, py, k_dir)
         });
         if self.cfg.use_transport && k_dir != (0, 0) && peak_left { self.transport_belief(curr, k_dir.0, k_dir.1); }
+        else if self.cfg.use_transport && !self.occluded && let Some((px, py, _)) = prior_peak
+            && px >= 0 && py >= 0 && px < w as i32 && py < h as i32 && curr[py as usize * w + px as usize] == 0 {
+            let (pi, mut cd, mut cn) = (py as usize * w + px as usize, (0i32, 0i32), 0u8);
+            for &(ox, oy) in &CARD4 { let (nx, ny) = (px + ox, py + oy); if nx >= 0 && ny >= 0 && nx < w as i32 && ny < h as i32 { let ni = ny as usize * w + nx as usize; if self.prev1[ni] == 1 && curr[ni] == 1 { cd = (ox, oy); cn += 1; } } }
+            let shift_c = if cn == 1 { cd } else if self.vel_age[pi] <= 48 && (self.vel_x[pi] != 0 || self.vel_y[pi] != 0) {
+                let (vx, vy) = (i32::from(self.vel_x[pi]), i32::from(self.vel_y[pi]));
+                let (nx, ny) = (px + vx, py + vy);
+                if nx >= 0 && ny >= 0 && nx < w as i32 && ny < h as i32 && curr[ny as usize * w + nx as usize] == 1 { (vx, vy) } else { (0, 0) }
+            } else { (0, 0) };
+            if shift_c != (0, 0) { self.transport_belief(curr, shift_c.0, shift_c.1); }
+        }
         self.pre_belief.copy_from_slice(&self.belief);
         self.shift_agency_map(curr, k_dir);
 
@@ -284,7 +296,7 @@ impl ReafferenceField {
                 let is_inert = inert == Some(d) || self.slow_inert_match(pi, d);
                 let ew = (if argmax(&pw) == d && pw[d] >= 0.35 { 0.0f32 } else { 1.0 }).min(if is_inert { 0.0 } else { 1.0 });
                 if let Some((_, ref ps)) = ps_vec {
-                    let es = if argmax(ps) == d && ps[d] >= 0.40 && ps_conf >= 0.55 * ps[d] { 0.0 } else { 1.0 };
+                    let es = if argmax(ps) == d && ps[d] >= 0.40 && ps_conf >= min_conf { 0.0 } else { 1.0 };
                     let (delta, ni, bi) = (ew - es, ny as usize * w + nx as usize, (ny as usize + BELIEF_MARGIN) * self.pw + (nx as usize + BELIEF_MARGIN));
                     self.delta_map[ni] = self.delta_map[ni].max(delta);
                     if delta > 0.25 {
@@ -311,7 +323,7 @@ impl ReafferenceField {
                     let is_inert = inert == Some(d) || self.slow_inert_match(pi, d);
                     let ew_surp = (1.0 - pw[d]).min(if is_inert { 0.0 } else { 1.0 });
                     let blr = 0.35 * hold_scale;
-                    let dw = if !self.occluded && !prior_peak.is_some_and(|(px, py, _)| (px - x).abs() + (py - y).abs() <= 2) { attn_damp } else { 1.0 };
+                    let dw = if inertial && self.vis_conf >= 0.50 && !self.occluded && !prior_peak.is_some_and(|(px, py, _)| (px - x).abs() + (py - y).abs() <= 2) { 0.20 } else { 1.0 };
                     if let Some((ref aoh, _)) = ps_vec && ew_surp > 0.45 { self.self_local.update(aoh, d, blr * dw * ew_surp); self.action_updates += 1; }
                     self.world_local.update(&wf, d, 0.55);
                 }
@@ -330,14 +342,14 @@ impl ReafferenceField {
                         let slow_m = self.slow_inert_match(b_idx, d);
                         let ew = if slow_m { 0.0f32 } else { 1.0 };
                         if let Some((ref aoh, ref ps)) = ps_vec {
-                            let es = if argmax(ps) == d && ps[d] >= 0.40 && ps_conf >= 0.55 * ps[d] { 0.0 } else { 1.0 };
+                            let es = if argmax(ps) == d && ps[d] >= 0.40 && ps_conf >= min_conf { 0.0 } else { 1.0 };
                             let near = prior_peak.filter(|&(px, py, _)| (px - bx).abs() + (py - by).abs() <= 2);
                             if es < 0.5 {
                                 if ew > 0.5 { self.agency_map[i] = (self.agency_map[i] * 0.4 + 0.6).min(1.0); if seed_cand.is_none_or(|(_, _, bs)| ps[d] > bs) { seed_cand = Some((x, y, ps[d])); } }
                                 if near.is_some() { self.belief[(y as usize + BELIEF_MARGIN) * self.pw + (x as usize + BELIEF_MARGIN)] += 0.60; any_pos_vis = true; }
                             }
                             if !(k_dir == (0, 0) && ew < 0.5) && let Some((_, _, pv)) = near && gate_sample.is_none_or(|(bp,_,_,_)| pv > bp) { gate_sample = Some((pv, es, ew, ps_conf)); }
-                            let llr = (0.25 * hold_scale) * if !self.occluded && near.is_none() { attn_damp } else { 1.0 };
+                            let llr = (0.25 * hold_scale) * if inertial && self.vis_conf >= 0.50 && !self.occluded && near.is_none() { 0.20 } else { 1.0 };
                             if learn && ew > 0.5 { self.self_local.update(aoh, d, llr); self.action_updates += 1; }
                         }
                         let (nvx, nvy) = (if ox != 0 { ox as i8 } else { self.vel_x[b_idx] }, if oy != 0 { oy as i8 } else { self.vel_y[b_idx] });
@@ -351,7 +363,7 @@ impl ReafferenceField {
 
         // 4. Suppress visibly empty interior cells ONLY (preserve off-screen margin & opaque occluders!).
         for y in 0..h { let r = (y + BELIEF_MARGIN) * self.pw + BELIEF_MARGIN; for x in 0..w { if curr[y * w + x] == 0 { self.belief[r + x] = 0.0; } } }
-        let at_border = self.belief_peak().is_some_and(|(mut cx, mut cy, _)| { for _ in 0..4 { cx += k_dir.0; cy += k_dir.1; if cx < 0 || cy < 0 || cx >= w as i32 || cy >= h as i32 { return true; } if curr[cy as usize * w + cx as usize] == 0 { return false; } } false });
+        let at_border = inertial && self.belief_peak().is_some_and(|(mut cx, mut cy, _)| { for _ in 0..4 { cx += k_dir.0; cy += k_dir.1; if cx < 0 || cy < 0 || cx >= w as i32 || cy >= h as i32 { return true; } if curr[cy as usize * w + cx as usize] == 0 { return false; } } false });
         if any_pos_vis { self.stale_peak = 0; } else if !self.occluded && k_dir != (0, 0) && !at_border { self.stale_peak = self.stale_peak.saturating_add(1); }
         let bmax = self.belief.iter().copied().fold(0.0f32, f32::max);
         let stale_lim = 16u16 * u16::from(self.cfg.base_hold.min(4));
@@ -373,7 +385,7 @@ impl ReafferenceField {
         }
         if learn {
             if let Some((_, es, ew, conf)) = gate_sample { self.local_gate.observe(self.tick, es, ew, conf, es > 0.5, Some(brier_of(conf, es))); }
-            else if !self.occluded && self.belief_peak().is_none() { self.local_gate.decay_absent(0.92); }
+            else if !self.occluded && self.belief_peak().is_none() { self.local_gate.decay_absent(0.92f32.powf(1.0 / f32::from(self.cfg.base_hold))); }
         }
         self.prev2.copy_from_slice(&self.prev1); self.prev1.copy_from_slice(curr);
         Ok(self.receipt((gx, gy), pred_ego, pre_at_onset))

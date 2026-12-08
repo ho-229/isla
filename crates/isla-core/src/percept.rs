@@ -225,7 +225,7 @@ impl AuthorityGate {
             if prev >= 0.50 && self.authority < 0.30 { self.retractions += 1; self.was_mature = true; }
             return;
         }
-        for v in [&mut self.win_m, &mut self.loss_m, &mut self.err_m, &mut self.var_m, &mut self.cnt_m, &mut self.cusum] { *v *= factor; }
+        for v in [&mut self.win_m, &mut self.loss_m, &mut self.cusum] { *v *= factor; }
         self.authority = self.compute_auth(); self.update_latch(prev);
     }
 
@@ -400,6 +400,11 @@ mod tests {
         // Consecutive second loss: unexpected regime shift triggers immediate retraction.
         g2.observe(405, 1.0, 0.0, 0.85, true, Some(0.85));
         assert!(g2.authority() < 0.30 && g2.retractions == 1);
+        // Sustained absence retracts via epistemic forgetting without erasing learned expected_err.
+        let mut ga = AuthorityGate::new(4);
+        for i in 0..40u64 { ga.observe(1 + i * 5, 0.0, 1.0, 0.85, false, Some(0.005)); }
+        for _ in 0..160 { ga.decay_absent(0.92f32.powf(1.0 / 6.0)); }
+        assert!(ga.authority() < 0.30 && ga.retractions == 1 && ga.expected_err() < 0.05);
     }
 
     #[test] fn appearance_and_episodic_memory_work_both_modes() {

@@ -13,7 +13,7 @@ use isla_core::percept::AuthorityGate;
 use serde::Serialize;
 use std::time::Instant;
 
-const SEEDS: [u64; 12] = [4740, 4741, 4742, 4743, 4744, 4745, 4746, 4747, 4748, 4749, 4750, 4751];
+const SEEDS: [u64; 12] = [4840, 4841, 4842, 4843, 4844, 4845, 4846, 4847, 4848, 4849, 4850, 4851];
 
 #[derive(Clone, Serialize)]
 pub struct NoiseShiftSeed {
@@ -264,7 +264,7 @@ pub fn run_stage37(out_path: Option<&str>, threads: usize) -> Result<(), String>
         bench_tp(Mode::SparseScalar, "SparseScalar", false), bench_tp(Mode::SparseScalar, "SparseScalar", true),
     ];
     let report = Stage37Report {
-        prereg_version: "stage3-7-frozen-cd459c5", prereg_commit: "cd459c5",
+        prereg_version: "stage3-7-v2-frozen-5755b20", prereg_commit: "5755b20",
         seeds: SEEDS.to_vec(), elapsed_sec: t0.elapsed().as_secs_f64(),
         gates_spiking_binary: eval_s37_gates(&ns, &cal, &sb),
         gates_sparse_scalar_ref: eval_s37_gates(&ns, &cal, &ss),
