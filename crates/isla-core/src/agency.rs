@@ -1,0 +1,450 @@
+//! Zero-object-tracker dual-pathway reafference-cancellation agency field (`ReafferenceField`).
+//!
+//! Contains **ZERO** blob extraction, **ZERO** connected components, **ZERO** object IDs, and
+//! **ZERO** third-person assumptions. Separates controllable from autonomous dynamics purely via
+//! prediction-error advantage `Delta = err_world - err_self` across global shift (`ego_world` vs
+//! `ego_self`), shared-weight local `3x3` neighborhoods (`world_local` vs `self_local`), and a
+//! padded topographic `belief` field transported by the online-learned action kernel `K(a)`.
+
+use crate::graph::Mode;
+use crate::percept::{AuthorityGate, MotionCompLayer, argmax, sm_unit, sparse_topk};
+use crate::{CoreError, SensoryInput};
+use serde::{Deserialize, Serialize};
+
+pub const BELIEF_MARGIN: usize = 4;
+const STAY: usize = 4;
+const DIRS: [(i32, i32); 9] = [(-1,-1),(0,-1),(1,-1),(-1,0),(0,0),(1,0),(-1,1),(0,1),(1,1)];
+const NBR8: [(i32, i32); 8] = [(-1,-1),(0,-1),(1,-1),(-1,0),(1,0),(-1,1),(0,1),(1,1)];
+const CARD4: [(i32, i32); 4] = [(-1,0),(1,0),(0,-1),(0,1)];
+
+#[inline] fn dir_idx(dx: i32, dy: i32) -> usize { ((dy + 1) * 3 + (dx + 1)) as usize }
+#[inline] fn top2_conf(p: &[f32; 9]) -> f32 {
+    let (mut m1, mut m2) = (0.0f32, 0.0f32);
+    for &v in p { if v > m1 { m2 = m1; m1 = v; } else if v > m2 { m2 = v; } }
+    (m1 - m2).clamp(0.0, 1.0)
+}
+#[inline] fn brier_of(conf: f32, err: f32) -> f64 { f64::from(((0.5 + 0.5 * conf) - (1.0 - err)).powi(2)) }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AgencyMode { #[default] Unknown, LocalBody, EgoMotion, Both }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgencyConfig {
+    pub width: u16, pub height: u16, pub num_actions: u16, pub seed: u64,
+    pub mode: Mode, pub base_hold: u8, pub use_motion_comp: bool, pub use_transport: bool,
+}
+
+impl AgencyConfig {
+    pub fn new(width: u16, height: u16, num_actions: u16, seed: u64, mode: Mode) -> Self {
+        Self { width, height, num_actions, seed, mode, base_hold: 1, use_motion_comp: true, use_transport: true }
+    }
+    pub fn validate(&self) -> Result<(), CoreError> {
+        let n = usize::from(self.width) * usize::from(self.height);
+        if n == 0 || n > usize::from(u16::MAX) { return Err(CoreError::InvalidDimensions { width: self.width, height: self.height }); }
+        if self.num_actions < 2 { return Err(CoreError::InvalidActionCount { actions: self.num_actions }); }
+        if self.base_hold == 0 { return Err(CoreError::InvalidHoldLength); }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AgencyStep {
+    pub tick: u64, pub global_shift: (i8, i8), pub pred_ego_shift: (i8, i8), pub exafferent_shift: (i8, i8),
+    pub ego_auth: f32, pub local_auth: f32, pub vis_conf: f32, pub occluded: bool,
+    pub mode: AgencyMode, pub peak_pos: Option<(i32, i32)>, pub peak_val: f32, pub pre_belief_at_onset: f32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct SparseMap { in_dim: usize, h: usize, k: usize, mode: Mode, w_in: Vec<f32>, w_out: Vec<f32> }
+
+impl SparseMap {
+    fn new(in_dim: usize, h: usize, k: usize, seed: u64, mode: Mode) -> Self {
+        let mut s = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        Self { in_dim, h, k, mode, w_in: (0..h * in_dim).map(|_| 2.0 * sm_unit(&mut s) - 1.0).collect(), w_out: vec![0.0; 9 * h] }
+    }
+    fn predict_from(&self, act: &[(usize, f32)]) -> [f32; 9] {
+        let mut out = [0.0f32; 9];
+        for (o, dst) in out.iter_mut().enumerate() {
+            let row = o * self.h;
+            *dst = act.iter().map(|&(j, v)| self.w_out[row + j] * v).sum::<f32>().clamp(0.0, 1.0);
+        }
+        out
+    }
+    fn predict(&self, x: &[u8]) -> [f32; 9] {
+        let act = sparse_topk(&self.w_in, x, self.h, self.in_dim, self.k, self.mode);
+        if act.is_empty() { [0.0; 9] } else { self.predict_from(&act) }
+    }
+    fn update(&mut self, x: &[u8], target: usize, lr: f32) {
+        let act = sparse_topk(&self.w_in, x, self.h, self.in_dim, self.k, self.mode);
+        if act.is_empty() { return; }
+        let (norm, pred) = (act.iter().map(|&(_, v)| v * v).sum::<f32>().max(1.0), self.predict_from(&act));
+        for (o, &po) in pred.iter().enumerate() {
+            let (step, row) = ((lr / norm) * (if o == target { 1.0 } else { 0.0 } - po), o * self.h);
+            for &(j, v) in &act { self.w_out[row + j] = (self.w_out[row + j] + step * v).clamp(-1.5, 1.5); }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ReafferenceField {
+    cfg: AgencyConfig, tick: u64, mc: MotionCompLayer,
+    ego_world: SparseMap, ego_self: SparseMap, world_local: SparseMap, self_local: SparseMap,
+    pub ego_gate: AuthorityGate, pub local_gate: AuthorityGate,
+    has_prev1: bool, has_prev2: bool, prev1: Vec<u8>, prev2: Vec<u8>,
+    prev_shift_dir: usize, last_act: Option<u16>, key_streak: u16,
+    pw: usize, ph: usize, belief: Vec<f32>, pre_belief: Vec<f32>,
+    agency_map: Vec<f32>, delta_map: Vec<f32>, vis_conf: f32, occluded: bool,
+    pub action_updates: u64, pub missing_ticks: u64,
+}
+
+impl ReafferenceField {
+    pub fn new(cfg: AgencyConfig) -> Result<Self, CoreError> {
+        cfg.validate()?;
+        let (w, h, na, s) = (usize::from(cfg.width), usize::from(cfg.height), usize::from(cfg.num_actions), cfg.seed);
+        let (pw, ph) = (w + 2 * BELIEF_MARGIN, h + 2 * BELIEF_MARGIN);
+        Ok(Self {
+            cfg, tick: 0, mc: MotionCompLayer::new(cfg.width, cfg.height)?,
+            ego_world: SparseMap::new(9, 64, 8, s.wrapping_add(0x101), cfg.mode),
+            ego_self: SparseMap::new(na, 64, 8, s.wrapping_add(0x202), cfg.mode),
+            world_local: SparseMap::new(17, 256, 8, s.wrapping_add(0x303), cfg.mode),
+            self_local: SparseMap::new(na, 128, 8, s.wrapping_add(0x404), cfg.mode),
+            ego_gate: AuthorityGate::new(4), local_gate: AuthorityGate::new(4),
+            has_prev1: false, has_prev2: false, prev1: vec![0; w * h], prev2: vec![0; w * h],
+            prev_shift_dir: STAY, last_act: None, key_streak: 0,
+            pw, ph, belief: vec![0.0; pw * ph], pre_belief: vec![0.0; pw * ph],
+            agency_map: vec![0.0; w * h], delta_map: vec![0.0; w * h],
+            vis_conf: 0.0, occluded: false, action_updates: 0, missing_ticks: 0,
+        })
+    }
+
+    pub fn config(&self) -> AgencyConfig { self.cfg }
+    pub fn agency_map(&self) -> &[f32] { &self.agency_map }
+    pub fn delta_map(&self) -> &[f32] { &self.delta_map }
+    pub fn is_occluded(&self) -> bool { self.occluded }
+    pub fn vis_conf(&self) -> f32 { self.vis_conf }
+    pub fn mode(&self) -> AgencyMode {
+        match (self.local_gate.authority() >= 0.50, self.ego_gate.authority() >= 0.50) {
+            (true, true) => AgencyMode::Both, (true, false) => AgencyMode::LocalBody,
+            (false, true) => AgencyMode::EgoMotion, (false, false) => AgencyMode::Unknown,
+        }
+    }
+    fn pad_get(&self, buf: &[f32], x: i32, y: i32) -> f32 {
+        let (bx, by) = (x + BELIEF_MARGIN as i32, y + BELIEF_MARGIN as i32);
+        if bx < 0 || by < 0 || bx >= self.pw as i32 || by >= self.ph as i32 { 0.0 } else { buf[by as usize * self.pw + bx as usize] }
+    }
+    fn pad_peak(&self, buf: &[f32]) -> Option<(i32, i32, f32)> {
+        let mut best: Option<(usize, f32)> = None;
+        for (i, &v) in buf.iter().enumerate() { if v > 1e-4 && best.is_none_or(|(_, bv)| v > bv) { best = Some((i, v)); } }
+        best.map(|(i, v)| ((i % self.pw) as i32 - BELIEF_MARGIN as i32, (i / self.pw) as i32 - BELIEF_MARGIN as i32, v))
+    }
+    pub fn pre_belief_at(&self, x: i32, y: i32) -> f32 { self.pad_get(&self.pre_belief, x, y) }
+    pub fn belief_at(&self, x: i32, y: i32) -> f32 { self.pad_get(&self.belief, x, y) }
+    pub fn belief_peak(&self) -> Option<(i32, i32, f32)> { self.pad_peak(&self.belief) }
+    pub fn pre_belief_peak(&self) -> Option<(i32, i32, f32)> { self.pad_peak(&self.pre_belief) }
+
+    pub fn top_agency_cells(&self, k: usize) -> Vec<(i32, i32, f32)> {
+        let w = usize::from(self.cfg.width);
+        let mut v: Vec<(usize, f32)> = self.agency_map.iter().enumerate().filter(|&(_, &s)| s > 0.05).map(|(i, &s)| (i, s)).collect();
+        v.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        v.into_iter().take(k).map(|(i, s)| ((i % w) as i32, (i / w) as i32, s)).collect()
+    }
+    pub fn query_local(&self, action: u16) -> Result<([f32; 9], (i32, i32), f32), CoreError> {
+        if action >= self.cfg.num_actions { return Err(CoreError::InvalidAction { action, num_actions: self.cfg.num_actions }); }
+        let mut oh = vec![0u8; usize::from(self.cfg.num_actions)]; oh[usize::from(action)] = 1;
+        let p = self.self_local.predict(&oh); let d = argmax(&p);
+        Ok((p, if p[d] >= 0.35 { DIRS[d] } else { (0, 0) }, top2_conf(&p)))
+    }
+    pub fn query_ego(&self, action: u16) -> Result<([f32; 9], (i8, i8), f32), CoreError> {
+        if action >= self.cfg.num_actions { return Err(CoreError::InvalidAction { action, num_actions: self.cfg.num_actions }); }
+        let mut oh = vec![0u8; usize::from(self.cfg.num_actions)]; oh[usize::from(action)] = 1;
+        let p = self.ego_self.predict(&oh); let d = argmax(&p);
+        Ok((p, if p[d] >= 0.35 { (DIRS[d].0 as i8, DIRS[d].1 as i8) } else { (0, 0) }, top2_conf(&p)))
+    }
+
+    fn clear_transient(&mut self) {
+        self.has_prev1 = false; self.has_prev2 = false; self.prev_shift_dir = STAY;
+        self.last_act = None; self.key_streak = 0; self.vis_conf = 0.0; self.occluded = false;
+        self.belief.fill(0.0); self.pre_belief.fill(0.0); self.agency_map.fill(0.0); self.delta_map.fill(0.0);
+    }
+    pub fn missing(&mut self) { self.mc.clear_continuity(); self.clear_transient(); self.missing_ticks += 1; }
+    pub fn reconnect(&mut self, opening: SensoryInput<'_>) -> Result<(), CoreError> {
+        self.mc.reconnect(opening)?; self.clear_transient();
+        self.prev1.copy_from_slice(opening.cells); self.has_prev1 = true; Ok(())
+    }
+
+    pub fn step(&mut self, frame: Option<SensoryInput<'_>>, prev_action: Option<u16>, learn: bool) -> Result<AgencyStep, CoreError> {
+        if let Some(a) = prev_action && a >= self.cfg.num_actions { return Err(CoreError::InvalidAction { action: a, num_actions: self.cfg.num_actions }); }
+        self.tick += 1;
+        let Some(frame) = frame else { self.missing(); return Ok(self.receipt((0, 0), (0, 0), 0.0)); };
+        let mco = self.mc.observe(frame, self.cfg.use_motion_comp)?;
+        let (w, h, (gx, gy)) = (usize::from(self.cfg.width), usize::from(self.cfg.height), mco.shift);
+        self.delta_map.fill(0.0);
+        match prev_action {
+            Some(a) if self.last_act == Some(a) => self.key_streak = self.key_streak.saturating_add(1),
+            Some(a) => { self.last_act = Some(a); self.key_streak = 1; }
+            None => { self.last_act = None; self.key_streak = 0; }
+        }
+        let clean_a = if self.cfg.base_hold <= 1 || self.key_streak >= 3 { prev_action } else { None };
+        let mut pred_ego = (0i8, 0i8);
+
+        // 1. Global shift dual pathway (first-person off-screen ego-motion vs jitter / auto-scroll).
+        if mco.transition_valid {
+            let gd = dir_idx(i32::from(gx), i32::from(gy));
+            let mut psoh = [0u8; 9]; psoh[self.prev_shift_dir] = 1;
+            let ew_p = self.ego_world.predict(&psoh);
+            let ew_alt = (if argmax(&ew_p) == gd && ew_p[gd] >= 0.35 { 0.0f32 } else { 1.0 }).min(if gd == self.prev_shift_dir { 0.0 } else { 1.0 });
+            if let Some(a) = clean_a {
+                let mut aoh = vec![0u8; usize::from(self.cfg.num_actions)]; aoh[usize::from(a)] = 1;
+                let es_p = self.ego_self.predict(&aoh); let pd = argmax(&es_p);
+                if es_p[pd] >= 0.35 { pred_ego = (DIRS[pd].0 as i8, DIRS[pd].1 as i8); }
+                let (es_err, conf) = (if pd == gd && es_p[gd] >= 0.35 { 0.0 } else { 1.0 }, top2_conf(&es_p));
+                if learn {
+                    self.ego_gate.observe(self.tick, es_err, ew_alt, conf, es_err > 0.5, Some(brier_of(conf, es_err)));
+                    self.ego_self.update(&aoh, gd, 0.28); self.action_updates += 1;
+                }
+            }
+            if learn { self.ego_world.update(&psoh, gd, 0.50); }
+            self.prev_shift_dir = gd;
+        }
+        if !self.has_prev1 { self.prev1.copy_from_slice(frame.cells); self.has_prev1 = true; return Ok(self.receipt((gx, gy), pred_ego, 0.0)); }
+        if gx != 0 || gy != 0 { self.warp(gx, gy); }
+        let curr = frame.cells;
+        if !self.has_prev2 { self.prev2.copy_from_slice(&self.prev1); self.prev1.copy_from_slice(curr); self.has_prev2 = true; return Ok(self.receipt((gx, gy), pred_ego, 0.0)); }
+
+        // 2. Read-only action kernel K(a) & pre-observation belief transport (off-screen / occluded).
+        let (ps_vec, k_dir, ps_conf) = if let Some(a) = clean_a {
+            let mut aoh = vec![0u8; usize::from(self.cfg.num_actions)]; aoh[usize::from(a)] = 1;
+            let p = self.self_local.predict(&aoh); let d = argmax(&p);
+            (Some((aoh, p)), if p[d] >= 0.40 && d != STAY { DIRS[d] } else { (0, 0) }, top2_conf(&p))
+        } else { (None, (0, 0), 0.0) };
+        let prior_peak = self.belief_peak();
+        let has_any_onset = (0..w * h).any(|i| curr[i] == 1 && self.prev1[i] == 0);
+        let peak_left = prior_peak.is_some_and(|(px, py, _)| {
+            px < 0 || py < 0 || px >= w as i32 || py >= h as i32 || self.occluded
+                || curr[py as usize * w + px as usize] == 0 || self.edge_shifted_near(curr, px, py, k_dir)
+        });
+        if self.cfg.use_transport && k_dir != (0, 0) && peak_left { self.transport_belief(k_dir.0, k_dir.1); }
+        self.pre_belief.copy_from_slice(&self.belief);
+        self.shift_agency_map(curr, k_dir);
+
+        // 3. Shared-weight local 3x3 dual pathway (`world_local` vs `self_local`) over lit pixels.
+        let mut pre_at_onset = 0.0f32;
+        for i in 0..w * h { if curr[i] == 1 && self.prev1[i] == 0 { pre_at_onset = pre_at_onset.max(self.pre_belief_at((i % w) as i32, (i / w) as i32)); } }
+        let (mut gate_sample, mut seed_cand, mut any_pos_vis) = (None::<(f32, f32, f32, f32)>, None::<(i32, i32, f32)>, false);
+
+        for y in 0..h as i32 { for x in 0..w as i32 {
+            let pi = y as usize * w + x as usize;
+            if self.prev1[pi] == 0 { continue; }
+            let (wf, inert) = self.world_feat(x, y);
+            let pw = self.world_local.predict(&wf);
+            if curr[pi] == 1 {
+                if learn && (self.prev2[pi] == 0 || pw[STAY] < 0.95) { self.world_local.update(&wf, STAY, 0.45); }
+                continue;
+            }
+            let (mut onsets, mut n_on) = ([(0usize, 0i32, 0i32); 8], 0usize);
+            for &(ox, oy) in &NBR8 {
+                let (nx, ny) = (x + ox, y + oy);
+                if nx >= 0 && ny >= 0 && nx < w as i32 && ny < h as i32 && curr[ny as usize * w + nx as usize] == 1 && self.prev1[ny as usize * w + nx as usize] == 0 {
+                    onsets[n_on] = (dir_idx(ox, oy), nx, ny); n_on += 1;
+                }
+            }
+            if n_on == 0 && has_any_onset {
+                let (mut cont, mut nc) = ([(0usize, 0i32, 0i32); 8], 0usize);
+                for &(ox, oy) in &CARD4 {
+                    let (nx, ny) = (x + ox, y + oy);
+                    if nx >= 0 && ny >= 0 && nx < w as i32 && ny < h as i32 && curr[ny as usize * w + nx as usize] == 1 && self.prev1[ny as usize * w + nx as usize] == 1 && self.has_aligned_edge(curr, x, y, ox, oy, true) {
+                        cont[nc] = (dir_idx(ox, oy), nx, ny); nc += 1;
+                    }
+                }
+                if nc == 1 { onsets[0] = cont[0]; n_on = 1; }
+            }
+            if n_on == 0 { continue; } // Entered off-screen margin or opaque static occluder!
+
+            let prior_p = prior_peak.map_or(0.0, |(bx, by, bv)| if (bx - x).abs() <= 1 && (by - y).abs() <= 1 { bv } else { 0.0 });
+            for &(d, nx, ny) in &onsets[..n_on] {
+                let ew = (if argmax(&pw) == d && pw[d] >= 0.35 { 0.0f32 } else { 1.0 }).min(if inert == Some(d) { 0.0 } else { 1.0 });
+                if let Some((_, ref ps)) = ps_vec {
+                    let es = if argmax(ps) == d && ps[d] >= 0.40 { 0.0 } else { 1.0 };
+                    let (delta, ni, bi) = (ew - es, ny as usize * w + nx as usize, (ny as usize + BELIEF_MARGIN) * self.pw + (nx as usize + BELIEF_MARGIN));
+                    self.delta_map[ni] = self.delta_map[ni].max(delta);
+                    if delta > 0.25 {
+                        self.agency_map[ni] = (self.agency_map[ni] * 0.4 + 0.6).min(1.0);
+                        if seed_cand.is_none_or(|(_, _, bs)| ps[d] > bs) { seed_cand = Some((nx, ny, ps[d])); }
+                        if self.pre_belief[bi] > 0.08 || prior_p > 0.08 { self.belief[bi] = (self.belief[bi] + 0.85).min(2.0); any_pos_vis = true; }
+                    } else if delta < -0.25 {
+                        self.agency_map[ni] = 0.0; self.belief[bi] *= 0.05;
+                    }
+                    let gsc = prior_p + self.pre_belief_at(nx, ny);
+                    if prior_p > 0.10 && (n_on == 1 || self.pre_belief_at(nx, ny) > 0.15) && gate_sample.is_none_or(|(bp,_,_,_)| gsc > bp) {
+                        gate_sample = Some((gsc, es, ew, ps_conf));
+                    }
+                }
+            }
+            if learn && n_on == 1 {
+                let d = onsets[0].0;
+                let ew_surp = (1.0 - pw[d]).min(if inert == Some(d) { 0.0 } else { 1.0 });
+                if let Some((ref aoh, _)) = ps_vec && ew_surp > 0.45 { self.self_local.update(aoh, d, 0.35 * ew_surp); self.action_updates += 1; }
+                self.world_local.update(&wf, d, 0.55);
+            }
+        } }
+        // Multi-pixel rigid body leading edge (verified by aligned trailing offset so static walls never fire).
+        if let Some((_, ref ps)) = ps_vec {
+            for y in 0..h as i32 { for x in 0..w as i32 {
+                let i = y as usize * w + x as usize;
+                if curr[i] != 1 || self.prev1[i] != 0 { continue; }
+                for &(ox, oy) in &CARD4 {
+                    let (bx, by) = (x - ox, y - oy);
+                    if bx >= 0 && by >= 0 && bx < w as i32 && by < h as i32 && self.prev1[by as usize * w + bx as usize] == 1 && curr[by as usize * w + bx as usize] == 1 && self.has_aligned_edge(curr, x, y, -ox, -oy, false) {
+                        let d = dir_idx(ox, oy);
+                        let es = if argmax(ps) == d && ps[d] >= 0.40 { 0.0 } else { 1.0 };
+                        let near = prior_peak.filter(|&(px, py, _)| (px - bx).abs() + (py - by).abs() <= 2);
+                        if es < 0.5 {
+                            self.agency_map[i] = (self.agency_map[i] * 0.4 + 0.6).min(1.0);
+                            if near.is_some() { self.belief[(y as usize + BELIEF_MARGIN) * self.pw + (x as usize + BELIEF_MARGIN)] += 0.65; any_pos_vis = true; }
+                            if seed_cand.is_none_or(|(_, _, bs)| ps[d] > bs) { seed_cand = Some((x, y, ps[d])); }
+                        }
+                        if let Some((_, _, pv)) = near && gate_sample.is_none_or(|(bp,_,_,_)| pv > bp) { gate_sample = Some((pv, es, 1.0, ps_conf)); }
+                    }
+                }
+            } }
+        }
+
+        // 4. Suppress visibly empty interior cells ONLY (preserve off-screen margin & opaque occluders!).
+        for y in 0..h { let r = (y + BELIEF_MARGIN) * self.pw + BELIEF_MARGIN; for x in 0..w { if curr[y * w + x] == 0 { self.belief[r + x] = 0.0; } } }
+        if self.belief.iter().copied().fold(0.0f32, f32::max) < 0.08 {
+            if let Some((sx, sy, sc)) = seed_cand && sc >= 0.45 {
+                self.belief.fill(0.0); self.belief[(sy as usize + BELIEF_MARGIN) * self.pw + (sx as usize + BELIEF_MARGIN)] = 1.0;
+                self.occluded = false; self.vis_conf = 0.5;
+            } else { self.vis_conf *= 0.85; if self.vis_conf < 0.02 { self.occluded = false; } }
+        } else {
+            let sum: f32 = self.belief.iter().sum();
+            if sum > 1e-6 { for v in &mut self.belief { *v /= sum; } }
+            if let Some((px, py, _)) = self.belief_peak() {
+                if px < 0 || py < 0 || px >= w as i32 || py >= h as i32 { self.occluded = true; self.vis_conf *= 0.90; }
+                else if any_pos_vis || (self.occluded && self.prev1[py as usize * w + px as usize] == 0 && curr[py as usize * w + px as usize] == 1) {
+                    self.occluded = false; self.vis_conf = (self.vis_conf * 0.5 + 0.5).min(1.0);
+                } else if peak_left && self.prev1[py as usize * w + px as usize] == 1 && curr[py as usize * w + px as usize] == 1 && !self.edge_shifted_near(curr, px, py, k_dir) {
+                    self.occluded = true; self.vis_conf *= 0.90;
+                }
+            }
+        }
+        if learn {
+            if let Some((_, es, ew, conf)) = gate_sample { self.local_gate.observe(self.tick, es, ew, conf, es > 0.5, Some(brier_of(conf, es))); }
+            else if !self.occluded && self.belief_peak().is_none() { self.local_gate.decay_absent(0.92); }
+        }
+        self.prev2.copy_from_slice(&self.prev1); self.prev1.copy_from_slice(curr);
+        Ok(self.receipt((gx, gy), pred_ego, pre_at_onset))
+    }
+
+    fn receipt(&self, gs: (i8, i8), pe: (i8, i8), pre_on: f32) -> AgencyStep {
+        let pk = self.belief_peak();
+        AgencyStep { tick: self.tick, global_shift: gs, pred_ego_shift: pe, exafferent_shift: (gs.0 - pe.0, gs.1 - pe.1),
+            ego_auth: self.ego_gate.authority(), local_auth: self.local_gate.authority(), vis_conf: self.vis_conf,
+            occluded: self.occluded, mode: self.mode(), peak_pos: pk.map(|(x, y, _)| (x, y)), peak_val: pk.map_or(0.0, |(_, _, v)| v), pre_belief_at_onset: pre_on }
+    }
+    fn world_feat(&self, x: i32, y: i32) -> ([u8; 17], Option<usize>) {
+        let (w, h, mut f) = (i32::from(self.cfg.width), i32::from(self.cfg.height), [0u8; 17]);
+        let was = self.prev2[y as usize * w as usize + x as usize] == 1;
+        f[STAY] = u8::from(was);
+        let (mut sc, mut sd) = (0u8, (0i32, 0i32));
+        for (k, &(ox, oy)) in NBR8.iter().enumerate() {
+            let (nx, ny) = (x + ox, y + oy);
+            if nx < 0 || ny < 0 || nx >= w || ny >= h { f[9 + k] = 1; continue; }
+            let ni = ny as usize * w as usize + nx as usize;
+            if self.prev2[ni] == 1 && self.prev1[ni] == 0 { f[dir_idx(ox, oy)] = 1; sc += 1; sd = (ox, oy); }
+            if self.prev1[ni] == 1 && self.prev2[ni] == 1 { f[9 + k] = 1; }
+        }
+        (f, if !was && sc == 1 { Some(dir_idx(-sd.0, -sd.1)) } else if was && sc == 0 { Some(STAY) } else { None })
+    }
+    fn has_aligned_edge(&self, curr: &[u8], x: i32, y: i32, ox: i32, oy: i32, want_onset: bool) -> bool {
+        let (w, h) = (i32::from(self.cfg.width), i32::from(self.cfg.height));
+        for s in 1..=5 {
+            let (nx, ny) = (x + ox * s, y + oy * s);
+            if nx < 0 || ny < 0 || nx >= w || ny >= h { return false; }
+            let i = ny as usize * w as usize + nx as usize;
+            if want_onset { if curr[i] == 1 && self.prev1[i] == 0 { return true; } if self.prev1[i] == 0 { return false; } }
+            else { if curr[i] == 0 && self.prev1[i] == 1 { return true; } if curr[i] == 0 { return false; } }
+        }
+        false
+    }
+    fn edge_shifted_near(&self, curr: &[u8], x: i32, y: i32, kd: (i32, i32)) -> bool {
+        if kd == (0, 0) { return false; }
+        let (w, h) = (i32::from(self.cfg.width), i32::from(self.cfg.height));
+        for dir in [1, -1] { for s in 1..=3 {
+            let (nx, ny) = (x + kd.0 * s * dir, y + kd.1 * s * dir);
+            if nx < 0 || ny < 0 || nx >= w || ny >= h { break; }
+            let i = ny as usize * w as usize + nx as usize;
+            if curr[i] == 1 && self.prev1[i] == 0 { return true; }
+            if curr[i] == 0 { break; }
+        } }
+        false
+    }
+    fn shift_agency_map(&mut self, curr: &[u8], kd: (i32, i32)) {
+        let (w, h) = (usize::from(self.cfg.width), usize::from(self.cfg.height));
+        if kd == (0, 0) { for (i, v) in self.agency_map.iter_mut().enumerate() { *v = if curr[i] == 1 { *v * 0.94 } else { 0.0 }; } return; }
+        let mut na = vec![0.0f32; w * h];
+        for y in 0..h { for x in 0..w {
+            let s = self.agency_map[y * w + x]; if s <= 0.02 { continue; }
+            let (nx, ny) = (x as i32 + kd.0, y as i32 + kd.1);
+            if nx >= 0 && ny >= 0 && nx < w as i32 && ny < h as i32 && curr[ny as usize * w + nx as usize] == 1 {
+                let ni = ny as usize * w + nx as usize; na[ni] = na[ni].max(s * 0.90);
+            } else if curr[y * w + x] == 1 { na[y * w + x] = na[y * w + x].max(s * 0.70); }
+        } }
+        self.agency_map = na;
+    }
+    fn transport_belief(&mut self, dx: i32, dy: i32) {
+        let mut next = vec![0.0f32; self.pw * self.ph];
+        for by in 0..self.ph as i32 { for bx in 0..self.pw as i32 {
+            let v = self.belief[by as usize * self.pw + bx as usize]; if v <= 1e-5 { continue; }
+            let (tx, ty) = ((bx + dx).clamp(0, self.pw as i32 - 1), (by + dy).clamp(0, self.ph as i32 - 1));
+            next[ty as usize * self.pw + tx as usize] += v * 0.88;
+            for (ox, oy) in CARD4 {
+                let (sx, sy) = ((tx + ox).clamp(0, self.pw as i32 - 1), (ty + oy).clamp(0, self.ph as i32 - 1));
+                next[sy as usize * self.pw + sx as usize] += v * 0.03;
+            }
+        } }
+        self.belief = next;
+    }
+    fn warp(&mut self, gx: i8, gy: i8) {
+        let (w, h, dx, dy) = (usize::from(self.cfg.width), usize::from(self.cfg.height), i32::from(gx), i32::from(gy));
+        let (mut p1, mut p2, mut am, mut nb) = (vec![0u8; w * h], vec![0u8; w * h], vec![0.0f32; w * h], vec![0.0f32; self.pw * self.ph]);
+        for y in 0..h { let sy = y as i32 - dy; if sy < 0 || sy >= h as i32 { continue; }
+            for x in 0..w { let sx = x as i32 - dx; if sx < 0 || sx >= w as i32 { continue; }
+                let (di, si) = (y * w + x, sy as usize * w + sx as usize);
+                p1[di] = self.prev1[si]; p2[di] = self.prev2[si]; am[di] = self.agency_map[si];
+            }
+        }
+        for y in 0..self.ph { let sy = y as i32 - dy; if sy < 0 || sy >= self.ph as i32 { continue; }
+            for x in 0..self.pw { let sx = x as i32 - dx; if sx < 0 || sx >= self.pw as i32 { continue; } nb[y * self.pw + x] = self.belief[sy as usize * self.pw + sx as usize]; }
+        }
+        self.prev1 = p1; self.prev2 = p2; self.agency_map = am; self.belief = nb;
+    }
+    pub fn save_bytes(&self) -> Result<Vec<u8>, CoreError> { serde_json::to_vec(self).map_err(|e| CoreError::Serialization(e.to_string())) }
+    pub fn load_bytes(bytes: &[u8]) -> Result<Self, CoreError> { let a: Self = serde_json::from_slice(bytes).map_err(|e| CoreError::Serialization(e.to_string()))?; a.cfg.validate()?; Ok(a) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test] fn read_only_query_missing_and_actionless_invariants() {
+        for mode in [Mode::SpikingBinary, Mode::SparseScalar] {
+            let mut rf = ReafferenceField::new(AgencyConfig::new(10, 8, 4, 42, mode)).unwrap();
+            let mut f = vec![0u8; 80]; f[3 * 10 + 4] = 1;
+            rf.reconnect(SensoryInput::new(10, 8, &f)).unwrap();
+            for t in 0..20usize {
+                f.fill(0); f[(2 + (t % 4)) * 10 + (2 + ((t * 3) % 6))] = 1;
+                rf.step(Some(SensoryInput::new(10, 8, &f)), None, true).unwrap();
+            }
+            assert_eq!(rf.action_updates, 0);
+            let snap = rf.save_bytes().unwrap();
+            for c in 0..4 { let _ = rf.query_local(c).unwrap(); let _ = rf.query_ego(c).unwrap(); }
+            assert!(rf.query_local(4).is_err() && rf.save_bytes().unwrap() == snap);
+            let mut cp = ReafferenceField::load_bytes(&snap).unwrap();
+            for t in 0..10usize {
+                let inp = if t == 4 { None } else { f.fill(0); f[4 * 10 + (1 + t % 7)] = 1; Some(SensoryInput::new(10, 8, &f)) };
+                assert_eq!(rf.step(inp, Some((t % 4) as u16), true).unwrap(), cp.step(inp, Some((t % 4) as u16), true).unwrap());
+            }
+            assert_eq!((rf.missing_ticks, rf.save_bytes().unwrap()), (1, cp.save_bytes().unwrap()));
+        }
+    }
+}

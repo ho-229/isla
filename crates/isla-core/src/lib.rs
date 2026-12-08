@@ -7,6 +7,7 @@
 //!   `AuthorityGate` L3, `SelfMonitor`, `rollout_external_target`);
 //! - Single canonical isotropic 2D visual frontend [`vision::VisualFrontend`] (`ZERO` duplicate agents).
 
+pub mod agency;
 pub mod events;
 pub mod graph;
 pub mod percept;

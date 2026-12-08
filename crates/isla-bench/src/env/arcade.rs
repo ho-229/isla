@@ -300,6 +300,23 @@ impl ArcadeWorld {
         }
         values
     }
+
+    /// Observer-only ground-truth `16x9` retina cells for paddle and ball (`NEVER` passed to `isla-core`).
+    pub fn observer_paddle_ball_cells(&self) -> (Vec<(i32, i32)>, (i32, i32)) {
+        let site = |p: [f64; 2]| ((p[0] * 31.).round() as i32, (p[1] * 17.).round() as i32);
+        let (px, py) = site(self.view.screen(PADDLE_DEPTH, self.paddle));
+        let mut pcells = Vec::new();
+        let mut push = |rx: i32, ry: i32| {
+            if (0..RAW_W as i32).contains(&rx) && (0..RAW_H as i32).contains(&ry) {
+                let c = (rx / 2, ry / 2);
+                if !pcells.contains(&c) { pcells.push(c); }
+            }
+        };
+        if self.view == View::Bottom { for o in -3..=3 { push(px + o, py); } }
+        else { for o in -2..=2 { push(px, py + o); } }
+        let (bx, by) = site(self.view.screen(self.ball[0], self.ball[1]));
+        (pcells, ((bx / 2).clamp(0, 15), (by / 2).clamp(0, 8)))
+    }
 }
 
 impl Environment for ArcadeWorld {

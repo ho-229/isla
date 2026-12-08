@@ -7,6 +7,7 @@ mod stage3;
 mod stage32;
 mod stage33;
 mod stage34;
+mod stage35;
 
 use env::arcade::{ArcadeWorld, CourtKind};
 use env::grid::{ActionMap, GridLayout, GridProbe};
@@ -225,7 +226,7 @@ fn main() -> Result<(), String> {
     match args.first().map(String::as_str) {
         Some("info") | None => {
             println!("isla v0.2 (2-crate workspace: isla-core + isla-bench)");
-            println!("commands: info | verify | bench [--ticks N] | stage1 | stage2 | stage3 | stage32 | stage33 | stage34 [--out PATH] [--threads N]");
+            println!("commands: info | verify | bench [--ticks N] | stage1 | stage2 | stage3 | stage32 | stage33 | stage34 | stage35 [--out PATH] [--threads N]");
             println!("arcade courts: wall-side, wall-bottom, bricks-side, bricks-bottom (3 actions, native polarity)");
             println!("grid probe:    grid-pillars-a, grid-bar-b (4 actions, identity/rotate90/reverse180)");
             Ok(())
@@ -242,7 +243,7 @@ fn main() -> Result<(), String> {
             }
             run_bench(ticks)
         }
-        Some(cmd @ ("stage1" | "stage2" | "stage3" | "stage32" | "stage33" | "stage34")) => {
+        Some(cmd @ ("stage1" | "stage2" | "stage3" | "stage32" | "stage33" | "stage34" | "stage35")) => {
             let mut out: Option<String> = None;
             let mut threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
             let mut i = 1usize;
@@ -268,9 +269,10 @@ fn main() -> Result<(), String> {
                 "stage3" => stage3::run_stage3(out.as_deref(), threads),
                 "stage32" => stage32::run_stage32(out.as_deref(), threads),
                 "stage33" => stage33::run_stage33(out.as_deref(), threads),
-                _ => stage34::run_stage34(out.as_deref(), threads),
+                "stage34" => stage34::run_stage34(out.as_deref(), threads),
+                _ => stage35::run_stage35(out.as_deref(), threads),
             }
         }
-        Some(other) => Err(format!("unknown subcommand `{other}` (expected info | verify | bench | stage1 | stage2 | stage3 | stage32 | stage33 | stage34)")),
+        Some(other) => Err(format!("unknown subcommand `{other}` (expected info | verify | bench | stage1 | stage2 | stage3 | stage32 | stage33 | stage34 | stage35)")),
     }
 }

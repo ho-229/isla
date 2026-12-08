@@ -294,7 +294,7 @@ pub fn rollout_external_landing(
     (fx.round() as i32, st)
 }
 
-fn sparse_topk(w_in: &[f32], x: &[u8], h: usize, d: usize, k: usize, mode: Mode) -> Vec<(usize, f32)> {
+pub(crate) fn sparse_topk(w_in: &[f32], x: &[u8], h: usize, d: usize, k: usize, mode: Mode) -> Vec<(usize, f32)> {
     let ones: u32 = x.iter().map(|&b| u32::from(b)).sum();
     if ones == 0 { return Vec::new(); }
     let (inv, mut best) = (1.0 / (ones as f32).sqrt(), Vec::with_capacity(k));
