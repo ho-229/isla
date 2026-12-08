@@ -127,6 +127,7 @@ impl AppearanceValenceNet {
 pub struct EpisodicMemory {
     key_dim: usize, out_dim: usize, feat_dim: usize, use_dg_sep: bool, mode: Mode,
     w_in: Vec<f32>, w_mem: Vec<f32>, fam: Vec<f32>, conflict: Vec<f32>,
+    #[serde(default)] pub high_conf_errors: u64,
 }
 
 impl EpisodicMemory {
@@ -134,7 +135,7 @@ impl EpisodicMemory {
         let feat_dim = if use_dg_sep { H_DG } else { key_dim };
         let mut s = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let w_in = if use_dg_sep { (0..H_DG * key_dim).map(|_| 2.0 * sm_unit(&mut s) - 1.0).collect() } else { Vec::new() };
-        Self { key_dim, out_dim, feat_dim, use_dg_sep, mode, w_in, w_mem: vec![0.0; out_dim * feat_dim], fam: vec![0.0; feat_dim], conflict: vec![0.0; feat_dim] }
+        Self { key_dim, out_dim, feat_dim, use_dg_sep, mode, w_in, w_mem: vec![0.0; out_dim * feat_dim], fam: vec![0.0; feat_dim], conflict: vec![0.0; feat_dim], high_conf_errors: 0 }
     }
     fn encode(&self, key: &[u8]) -> Vec<(usize, f32)> {
         if self.use_dg_sep { sparse_topk(&self.w_in, key, H_DG, self.key_dim, K_DG, self.mode) }
@@ -167,7 +168,23 @@ impl EpisodicMemory {
             if hce { self.conflict[j] += 1.0; self.fam[j] *= 0.5; } else { self.conflict[j] *= 0.7; }
             self.fam[j] = (self.fam[j] + 1.0).min(100.0);
         }
+        if hce { self.high_conf_errors += 1; }
         (pre_arg, pre_conf, hce)
+    }
+    /// Read-only signed utility `(val in [-1, 1], conf in [0, 1])` for 2-channel `(neg, pos)` memories.
+    pub fn query_signed(&self, key: &[u8]) -> (f32, f32) { if self.out_dim < 2 || key.len() != self.key_dim { (0.0, 0.0) } else { let (sc, cf) = self.query(key); ((sc[1] - sc[0]).clamp(-1.0, 1.0), cf) } }
+    /// 1-shot signed scalar write preserving magnitude (conflict on sign flip or jump `>= 0.55`).
+    pub fn write_signed(&mut self, key: &[u8], value: f32) -> (f32, f32, bool) {
+        if self.out_dim < 2 || key.len() != self.key_dim { return (0.0, 0.0, false); }
+        let ((sc, pc), act, val) = (self.query(key), self.encode(key), value.clamp(-1.0, 1.0));
+        let pv = (sc[1] - sc[0]).clamp(-1.0, 1.0);
+        let hce = pc >= 0.45 && pv.abs() >= 0.25 && pv * val < 0.0;
+        let ch = hce || (pc >= 0.45 && (pv - val).abs() >= 0.55);
+        if act.is_empty() { return (pv, pc, false); }
+        let (norm, tgts) = (act.iter().map(|&(_, v)| v * v).sum::<f32>().max(1e-6), [(-val).max(0.0), val.max(0.0)]);
+        for (o, &tgt) in tgts.iter().enumerate() { let (step, row) = ((tgt - sc[o]) / norm, o * self.feat_dim); for &(j, v) in &act { self.w_mem[row + j] = (self.w_mem[row + j] + step * v).clamp(-2.0, 2.0); } }
+        for &(j, _) in &act { if ch { self.conflict[j] += 1.0; self.fam[j] *= 0.5; } else { self.conflict[j] *= 0.7; } self.fam[j] = (self.fam[j] + 1.0).min(100.0); }
+        if hce { self.high_conf_errors += 1; } (pv, pc, hce)
     }
     pub fn save_bytes(&self) -> Result<Vec<u8>, CoreError> { serde_json::to_vec(self).map_err(|e| CoreError::Serialization(e.to_string())) }
     pub fn load_bytes(bytes: &[u8]) -> Result<Self, CoreError> { serde_json::from_slice(bytes).map_err(|e| CoreError::Serialization(e.to_string())) }
@@ -279,11 +296,13 @@ impl AuthorityGate {
     }
 }
 
-/// Functional self-monitoring bundle owning 3 independent developmental authority gates
-/// plus an explicit evidence-source and real-cost ledger for active verification.
+fn default_mem_gate() -> AuthorityGate { AuthorityGate::new(1) }
+
+/// Functional self-monitoring bundle owning independent developmental authority gates
+/// (`body`, `valence`, `ext`, `memory`) plus an explicit evidence-source and real-cost ledger.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SelfMonitor {
-    pub body: AuthorityGate, pub valence: AuthorityGate, pub ext: AuthorityGate, pub verify_ticks: u64,
+    pub body: AuthorityGate, pub valence: AuthorityGate, pub ext: AuthorityGate, #[serde(default = "default_mem_gate")] pub memory: AuthorityGate, pub verify_ticks: u64,
     #[serde(default)] pub verify_episodes: u64, #[serde(default)] pub verify_handbacks: u64, #[serde(default)] pub verify_aborts: u64,
     #[serde(default)] pub verify_distinguishable: u64, #[serde(default)] pub verify_equal_ties: u64,
     #[serde(default)] pub verify_self_sampled_wins: u64, #[serde(default)] pub verify_effort: f64, #[serde(default)] pub verify_utility: f64,
@@ -291,7 +310,7 @@ pub struct SelfMonitor {
 impl SelfMonitor {
     pub fn with_first_order(first_order: bool) -> Self {
         let mk = |gap| if first_order { AuthorityGate::new_first_order(gap) } else { AuthorityGate::new(gap) };
-        Self { body: mk(2), valence: mk(1), ext: mk(4), verify_ticks: 0, verify_episodes: 0, verify_handbacks: 0, verify_aborts: 0, verify_distinguishable: 0, verify_equal_ties: 0, verify_self_sampled_wins: 0, verify_effort: 0.0, verify_utility: 0.0 }
+        Self { body: mk(2), valence: mk(1), ext: mk(4), memory: mk(1), verify_ticks: 0, verify_episodes: 0, verify_handbacks: 0, verify_aborts: 0, verify_distinguishable: 0, verify_equal_ties: 0, verify_self_sampled_wins: 0, verify_effort: 0.0, verify_utility: 0.0 }
     }
     #[inline] pub fn verify_info_ratio(&self) -> f64 {
         let tot = self.verify_distinguishable + self.verify_equal_ties;
@@ -441,6 +460,9 @@ mod tests {
             assert!(em.query(&kn).1 < 0.25);
             let mut k0 = [0u8; 7]; k0[0]=1; k0[3]=1;
             assert!(em.write(&k0, 2).2 && argmax(&em.query(&k0).0) == 2);
+            let mut es = EpisodicMemory::new(7, 2, 4041, mode, true); es.write_signed(&k0, 0.35);
+            let (v0, c0) = es.query_signed(&k0); assert!((v0 - 0.35).abs() < 0.05 && c0 > 0.55);
+            assert!(es.write_signed(&k0, -0.90).2 && es.query_signed(&k0).0 < -0.75 && es.query_signed(&k0).1 < 0.5 * c0 && es.high_conf_errors == 1);
         }
     }
 }

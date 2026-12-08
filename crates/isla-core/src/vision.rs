@@ -11,12 +11,13 @@
 //! 5. Event-driven autonomous external-object observation (`ExtObs`) for `ext_graph` bounce rollout.
 
 use crate::graph::Mode;
-use crate::percept::{AppearanceValenceNet, PATCH_DIM};
+use crate::percept::{AppearanceValenceNet, EpisodicMemory, PATCH_DIM};
 use crate::{CoreError, SensoryInput};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
 pub const VISUAL_FEAT_DIM: usize = 6;
+pub const EPI_KEY_DIM: usize = 48;
 const MAX_TRACKS: usize = 32;
 const MATCH_MAX_L1_2X: i32 = 6;
 const VEL_LEAD_TICKS: f32 = 6.0;
@@ -60,6 +61,7 @@ pub struct VisionStep {
     pub unobstructed_stay: bool,
     pub self_found: bool,
     pub contact_pre: Option<(f32, f32, bool)>,
+    pub contact_epi: Option<(f32, f32, bool, f32)>,
     pub ext: Option<ExtObs>,
 }
 
@@ -67,10 +69,12 @@ pub struct VisionStep {
 pub struct VisualFrontend {
     width: u16, height: u16,
     valence_respawn: bool, use_appearance: bool, use_value_wave: bool, td_trace_only: bool,
-    val_net: AppearanceValenceNet,
+    #[serde(default)] use_episodic: bool, #[serde(default)] use_cost_gate: bool,
+    val_net: AppearanceValenceNet, epi_mem: EpisodicMemory,
+    #[serde(default)] mem_auth: f32, #[serde(default)] mem_distrust: bool,
     has_prev: bool, next_id: u32,
     on_streak: Vec<u16>, prev_owner: Vec<u32>, blocked_cells: Vec<u8>,
-    val_field: Vec<f32>, haz_mask: Vec<bool>, visit_adapt: Vec<f32>, td_val: Vec<f32>, td_elig: Vec<f32>,
+    val_field: Vec<f32>, #[serde(default)] cell_effort: Vec<f32>, haz_mask: Vec<bool>, visit_adapt: Vec<f32>, td_val: Vec<f32>, td_elig: Vec<f32>,
     last_static: Vec<u8>,
     tracks: Vec<Track>,
     self_id: Option<u32>, self_ctrl: f32,
@@ -85,14 +89,16 @@ pub struct VisualFrontend {
 impl VisualFrontend {
     #[allow(clippy::too_many_arguments)]
     pub fn new(width: u16, height: u16, seed: u64, mode: Mode,
-               valence_respawn: bool, use_appearance: bool, use_value_wave: bool, td_trace_only: bool) -> Result<Self, CoreError> {
+               valence_respawn: bool, use_appearance: bool, use_value_wave: bool, td_trace_only: bool,
+               use_episodic: bool, use_dg_sep: bool, use_cost_gate: bool) -> Result<Self, CoreError> {
         let n = usize::from(width) * usize::from(height);
         if n == 0 || n > usize::from(u16::MAX) { return Err(CoreError::InvalidDimensions { width, height }); }
         Ok(Self {
-            width, height, valence_respawn, use_appearance, use_value_wave, td_trace_only,
-            val_net: AppearanceValenceNet::new(seed, mode), has_prev: false, next_id: 1,
+            width, height, valence_respawn, use_appearance, use_value_wave, td_trace_only, use_episodic, use_cost_gate,
+            val_net: AppearanceValenceNet::new(seed, mode), epi_mem: EpisodicMemory::new(EPI_KEY_DIM, 2, seed ^ 0x41e0_a5a5, mode, use_dg_sep),
+            mem_auth: 0.0, mem_distrust: false, has_prev: false, next_id: 1,
             on_streak: vec![0; n], prev_owner: vec![0; n], blocked_cells: vec![0; n],
-            val_field: vec![0.0; n], haz_mask: vec![false; n], visit_adapt: vec![0.0; n], td_val: vec![0.0; n], td_elig: vec![0.0; n],
+            val_field: vec![0.0; n], cell_effort: vec![0.0; n], haz_mask: vec![false; n], visit_adapt: vec![0.0; n], td_val: vec![0.0; n], td_elig: vec![0.0; n],
             last_static: vec![0; n], tracks: Vec::new(), self_id: None, self_ctrl: 0.0,
             ever_moved_x: false, ever_moved_y: false, focus_id: None, focus_cell: None,
             ext_override_f32: None, last_pred_dir: None, last_ext: None, respawn_triggers: 0,
@@ -105,6 +111,19 @@ impl VisualFrontend {
     pub fn trying_to_move(&self) -> bool { self.last_pred_dir.is_some() }
     pub fn set_last_pred_dir(&mut self, dir: Option<(i32, i32)>) { self.last_pred_dir = dir; }
     pub fn set_ext_override(&mut self, tgt: Option<(f32, f32)>) { self.ext_override_f32 = tgt; }
+    pub fn set_memory_gate(&mut self, auth: f32, distrust: bool) { self.mem_auth = auth; self.mem_distrust = distrust; }
+    pub fn episodic(&self) -> &EpisodicMemory { &self.epi_mem }
+    pub fn query_episode(&self, key: &[u8]) -> (f32, f32) { self.epi_mem.query_signed(key) }
+    pub fn cell_effort_at(&self, x: usize, y: usize) -> f32 { let (w, h) = (usize::from(self.width), usize::from(self.height)); if x < w && y < h { self.cell_effort[y * w + x] } else { 0.0 } }
+    pub fn epi_key_for_patch(&self, patch: &[u8; PATCH_DIM]) -> [u8; EPI_KEY_DIM] {
+        let (w, h, mut key) = (usize::from(self.width), usize::from(self.height), [0u8; EPI_KEY_DIM]);
+        for tr in &self.tracks {
+            if Some(tr.id) == self.self_id || tr.total_moves != 0 || tr.area < 4 { continue; }
+            for &ci in &tr.cells { let (gx, gy) = (((usize::from(ci) % w) * 4) / w, ((usize::from(ci) / w) * 4) / h); key[gy * 4 + gx] = 1; }
+            for i in 0..PATCH_DIM { key[16 + i] |= tr.patch[i]; }
+        }
+        key[32..48].copy_from_slice(patch); key
+    }
     pub fn static_frame(&self) -> &[u8] { &self.last_static }
     pub fn self_axes(&self) -> (bool, bool, Option<(f32, f32)>) {
         (self.ever_moved_x, self.ever_moved_y, self.self_track().map(|s| (f32::from(s.cx2) * 0.5, f32::from(s.cy2) * 0.5)))
@@ -179,7 +198,7 @@ impl VisualFrontend {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn observe(&mut self, frame: SensoryInput<'_>, shift: (i8, i8), self_hint: Option<(i32, i32)>, self_ctrl: f32, utility: f32, learn: bool, graph_uncertain: bool) -> Result<VisionStep, CoreError> {
+    pub fn observe(&mut self, frame: SensoryInput<'_>, shift: (i8, i8), self_hint: Option<(i32, i32)>, self_ctrl: f32, utility: f32, effort: f32, learn: bool, graph_uncertain: bool) -> Result<VisionStep, CoreError> {
         self.warp(shift.0, shift.1);
         let (w, h) = (usize::from(self.width), usize::from(self.height));
         for i in 0..(w * h) {
@@ -188,7 +207,7 @@ impl VisualFrontend {
         let blobs = self.extract_blobs(frame.cells);
         if !self.has_prev {
             self.seed_from_blobs(&blobs);
-            return Ok(VisionStep { bits: self.encode_bits(0, 0), self_moved: false, clean_self_move: false, unobstructed_stay: false, self_found: false, contact_pre: None, ext: None });
+            return Ok(VisionStep { bits: self.encode_bits(0, 0), self_moved: false, clean_self_move: false, unobstructed_stay: false, self_found: false, contact_pre: None, contact_epi: None, ext: None });
         }
 
         let mut pairs = Vec::new();
@@ -255,12 +274,14 @@ impl VisualFrontend {
 
         for a in &mut self.visit_adapt { *a *= 0.80; }
         for e in &mut self.td_elig { *e *= 0.85; }
-        let (self_moved, mut contact_pre) = (sdx2 != 0 || sdy2 != 0, None);
+        if learn && self.use_cost_gate { for ce in &mut self.cell_effort { if *ce > 0.0 { *ce *= 0.9992; if *ce < 1e-5 { *ce = 0.0; } } } }
+        let (self_moved, mut contact_pre, mut contact_epi) = (sdx2 != 0 || sdy2 != 0, None, None);
         if let Some(st) = self.self_track().cloned() {
             for &c in &st.cells { self.blocked_cells[usize::from(c)] = 0; }
             let si = usize::from(st.min_y) * w + usize::from(st.min_x);
             self.visit_adapt[si] = (self.visit_adapt[si] + 0.30).min(2.0);
             self.td_elig[si] = 1.0;
+            if learn && self.use_cost_gate && (self_moved || effort > 0.0) { self.cell_effort[si] = 0.40 * self.cell_effort[si] + 0.60 * effort.clamp(0.0, 2.0); }
             if learn && utility != 0.0 {
                 for i in 0..(w * h) { if self.td_elig[i] > 0.01 { self.td_val[i] = (self.td_val[i] * 0.95 + 0.25 * utility * self.td_elig[i]).clamp(-1.0, 1.0); } }
             }
@@ -280,6 +301,12 @@ impl VisualFrontend {
                 let hit_vt = vanished.iter().find(|vt| vt.id != st.id && vt.total_moves == 0 && st.cells.iter().any(|c| vt.cells.contains(c)));
                 if let Some(vt) = hit_vt {
                     if self.use_appearance && !self.valence_respawn {
+                        let sem_pre = self.val_net.predict(&vt.patch).0;
+                        if self.use_episodic {
+                            let key = self.epi_key_for_patch(&vt.patch);
+                            let (ev, ec, eh) = if learn { self.epi_mem.write_signed(&key, utility) } else { let (v, c) = self.epi_mem.query_signed(&key); (v, c, c >= 0.45 && v.abs() >= 0.25 && v * utility < 0.0) };
+                            contact_epi = Some((ev, ec, eh, sem_pre));
+                        }
                         contact_pre = Some(if learn { self.val_net.update(&vt.patch, utility) } else { let (p, c, _) = self.val_net.predict(&vt.patch); (p, c, p.abs() >= 0.5 && p * utility < 0.0) });
                     } else if learn && self_moved && self.valence_respawn && spawned.len() == 1 {
                         let si_t = spawned[0];
@@ -304,7 +331,7 @@ impl VisualFrontend {
                 && !(self.ever_moved_x && (self.is_blocked_dir(st, -1, 0) || self.is_blocked_dir(st, 1, 0)))
                 && !(self.ever_moved_y && (self.is_blocked_dir(st, 0, -1) || self.is_blocked_dir(st, 0, 1)))
         });
-        Ok(VisionStep { bits: self.encode_bits(sdx2, sdy2), self_moved, clean_self_move, unobstructed_stay, self_found: self.self_id.is_some(), contact_pre, ext })
+        Ok(VisionStep { bits: self.encode_bits(sdx2, sdy2), self_moved, clean_self_move, unobstructed_stay, self_found: self.self_id.is_some(), contact_pre, contact_epi, ext })
     }
 
     fn extract_ext(&mut self, cells: &[u8]) -> Option<ExtObs> {
@@ -330,8 +357,15 @@ impl VisualFrontend {
     }
 
     fn track_val(&self, t: &Track) -> (f32, f32, f32) {
-        if self.use_appearance && !self.valence_respawn && t.total_moves == 0 { self.val_net.predict(&t.patch) }
-        else { (t.valence, if t.valence != 0.0 { 0.8 } else { 0.0 }, 0.0) }
+        if self.use_appearance && !self.valence_respawn && t.total_moves == 0 {
+            let (sv, sc, st) = self.val_net.predict(&t.patch);
+            if !self.use_episodic { return (sv, sc, st); }
+            let (ev, ec) = self.epi_mem.query_signed(&self.epi_key_for_patch(&t.patch));
+            if ec < 0.05 { return (sv, sc, st); }
+            let (ew, sw) = (ec * if self.mem_distrust { 0.20 } else { 1.0 }, sc * (0.30 * (1.0 - 0.70 * self.mem_auth)));
+            let w = ew / (ew + sw + 1e-4);
+            (w * ev + (1.0 - w) * sv, sc.max(ec), st)
+        } else { (t.valence, if t.valence != 0.0 { 0.8 } else { 0.0 }, 0.0) }
     }
 
     fn relax_value_field(&mut self) {
@@ -365,7 +399,8 @@ impl VisualFrontend {
                     if x + 1 < w { mx = mx.max(self.val_field[i + 1]); }
                     if y > 0 { mx = mx.max(self.val_field[i - w]); }
                     if y + 1 < h { mx = mx.max(self.val_field[i + w]); }
-                    buf[i] = src[i].max(WAVE_GAMMA * mx);
+                    let eff = if self.use_cost_gate { self.cell_effort[i] } else { 0.0 };
+                    buf[i] = src[i].max((WAVE_GAMMA * mx - eff).max(0.0));
                 }
             }
             std::mem::swap(&mut self.val_field, &mut buf);

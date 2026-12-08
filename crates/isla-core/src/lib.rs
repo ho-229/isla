@@ -104,6 +104,12 @@ pub struct CoreConfig {
     #[serde(default)] pub verify_mode: VerifyMode,
     /// Opt-in legacy random action-hash projection ablation (default `false` = disjoint sparse assemblies).
     #[serde(default)] pub random_action_hash: bool,
+    /// Enable live 1-shot `EpisodicMemory` inside `Agent` (default `true`; ablatable for causal checks).
+    #[serde(default = "default_true")] pub use_episodic: bool,
+    /// Opt-in ablation disabling DG sparse pattern separation in `EpisodicMemory` (default `false`).
+    #[serde(default)] pub episodic_no_dg: bool,
+    /// Enable realized-effort Bellman value wave & verification cost budget (default `true`).
+    #[serde(default = "default_true")] pub use_cost_gate: bool,
 }
 
 impl CoreConfig {
@@ -114,6 +120,7 @@ impl CoreConfig {
             use_motion_comp: true, use_appearance: true, use_value_wave: true,
             td_trace_only: false, use_ext_rollout: true, use_l3_gate: true, first_order_gate: false,
             verify_mode: VerifyMode::Disagreement, random_action_hash: false,
+            use_episodic: true, episodic_no_dg: false, use_cost_gate: true,
         }
     }
     pub fn validate(&self) -> Result<(), CoreError> {
@@ -140,7 +147,7 @@ pub struct Agent {
     #[serde(default)] verifying: bool, #[serde(default)] verify_used_probe: bool,
     #[serde(default)] verify_steps: u16, #[serde(default)] verify_cooldown: u16,
     #[serde(default)] verify_hold_left: u8, #[serde(default)] last_verify_action: Option<u16>,
-    #[serde(default)] last_was_verify: bool,
+    #[serde(default)] last_was_verify: bool, #[serde(default)] episode_verify_effort: f32,
     missing_ticks: u64, reconnect_count: u64, action_transitions: u64,
     cumulative_utility: f64, cumulative_effort: f64,
 }
@@ -152,9 +159,11 @@ impl Agent {
         let mut acfg = AgencyConfig::new(config.width, config.height, config.num_actions, config.seed, config.graph_mode);
         acfg.base_hold = config.base_hold; acfg.use_motion_comp = config.use_motion_comp; acfg.first_order_gate = config.first_order_gate; acfg.random_action_hash = config.random_action_hash;
         let agency = ReafferenceField::new(acfg)?;
+        let use_epi = config.use_episodic && matches!(config.ablation, Ablation::WithMemory | Ablation::Full);
         let vision = VisualFrontend::new(
             config.width, config.height, config.seed, config.graph_mode,
             config.valence_respawn, config.use_appearance, config.use_value_wave, config.td_trace_only,
+            use_epi, !config.episodic_no_dg, config.use_cost_gate,
         )?;
         let graph = SparseGraph::new(GraphConfig::new(VISUAL_FEAT_DIM, config.num_actions, config.seed, config.graph_mode)
             .with_ablations(GraphAblations { single_slot: config.single_slot, ..Default::default() }))?;
@@ -170,7 +179,7 @@ impl Agent {
             action_obs: vec![0; usize::from(config.num_actions)], last_exec_action: None,
             key_streak: 0, key_moves: 0, prev_key_dir: (0, 0), last_move_dir: (0, 0),
             verifying: false, verify_used_probe: false, verify_steps: 0, verify_cooldown: 0,
-            verify_hold_left: 0, last_verify_action: None, last_was_verify: false,
+            verify_hold_left: 0, last_verify_action: None, last_was_verify: false, episode_verify_effort: 0.0,
             missing_ticks: 0, reconnect_count: 0, action_transitions: 0,
             cumulative_utility: 0.0, cumulative_effort: 0.0,
         })
@@ -190,6 +199,13 @@ impl Agent {
     #[inline] pub fn graph(&self) -> &SparseGraph { &self.graph }
     #[inline] pub fn ext_graph(&self) -> &SparseGraph { &self.ext_graph }
     #[inline] pub fn monitor(&self) -> &SelfMonitor { &self.monitor }
+    #[inline] pub fn episodic(&self) -> &percept::EpisodicMemory { self.vision.episodic() }
+    #[inline] pub fn query_episode(&self, key: &[u8]) -> (f32, f32) { self.vision.query_episode(key) }
+    #[inline] pub fn current_episode_key(&self, patch: &[u8; percept::PATCH_DIM]) -> [u8; vision::EPI_KEY_DIM] { self.vision.epi_key_for_patch(patch) }
+    #[inline] pub fn cell_effort_at(&self, x: usize, y: usize) -> f32 { self.vision.cell_effort_at(x, y) }
+    #[inline] pub fn cumulative_utility(&self) -> f64 { self.cumulative_utility }
+    #[inline] pub fn cumulative_effort(&self) -> f64 { self.cumulative_effort }
+    #[inline] pub fn net_utility(&self) -> f64 { self.cumulative_utility - self.cumulative_effort }
     #[inline] pub fn graph_events(&self) -> u64 { self.graph_events }
     #[inline] pub fn respawn_triggers(&self) -> u64 { self.vision.respawn_triggers }
     #[inline] pub fn self_found(&self) -> bool { self.agency.local_gate.authority() >= 0.30 && self.agency.belief_peak().is_some() }
@@ -203,7 +219,7 @@ impl Agent {
         self.key_streak = 0; self.key_moves = 0; self.prev_key_dir = (0, 0); self.last_move_dir = (0, 0);
         self.ext_track_id = None; self.ext_ready = false;
         self.verifying = false; self.verify_used_probe = false; self.verify_steps = 0;
-        self.verify_hold_left = 0; self.last_was_verify = false;
+        self.verify_hold_left = 0; self.last_was_verify = false; self.episode_verify_effort = 0.0;
     }
 
     pub fn reconnect(&mut self, opening: SensoryInput<'_>) -> Result<(), CoreError> {
@@ -255,7 +271,9 @@ impl Agent {
                     shift = ast.global_shift;
                     let self_hint = if ast.local_auth >= 0.30 && !ast.occluded { ast.peak_pos } else { None };
                     let uncertain = self.context == ContextState::Unknown || self.graph.is_paused();
-                    let vs = self.vision.observe(frame, shift, self_hint, ast.local_auth, input.utility, learn, uncertain)?;
+                    let mem_dis = self.monitor.memory.losses >= 3 && self.monitor.memory.authority() < 0.10 && self.monitor.memory.expected_err() > 0.40;
+                    self.vision.set_memory_gate(self.monitor.memory.authority(), mem_dis);
+                    let vs = self.vision.observe(frame, shift, self_hint, ast.local_auth, input.utility, input.effort, learn, uncertain)?;
                     sf = vs.self_found;
                     if let Some((pre, pconf, err)) = vs.contact_pre {
                         contact_pre_pred = Some(pre); hce = err;
@@ -264,6 +282,10 @@ impl Agent {
                             let prob = 0.5 * (pre.clamp(-1.0, 1.0) + 1.0);
                             self.monitor.valence.observe(self.tick, (prob - y).abs(), 0.5, pconf.max(pre.abs()), err, Some(f64::from((prob - y).powi(2))));
                         }
+                    }
+                    if learn && input.utility != 0.0 && let Some((ev, ec, ehce, sv)) = vs.contact_epi && ec >= 0.25 {
+                        let (y, pe, ps) = (0.5 * (input.utility.clamp(-1.0, 1.0) + 1.0), 0.5 * (ev + 1.0), 0.5 * (sv + 1.0));
+                        self.monitor.memory.observe(self.tick, (2.0 * (pe - y).powi(2)).min(1.0), (2.0 * (ps - y).powi(2)).min(1.0), ec, ehce, Some(f64::from((pe - y).powi(2))));
                     }
                     let move_dir = (vs.bits[1] as i8 - vs.bits[0] as i8, vs.bits[3] as i8 - vs.bits[2] as i8);
                     if vs.self_moved {
@@ -295,6 +317,7 @@ impl Agent {
                     self.update_external(&vs.ext, learn)?;
                     if was_verify && input.prev_action.is_some() {
                         self.monitor.verify_effort += f64::from(input.effort); self.monitor.verify_utility += f64::from(input.utility);
+                        self.episode_verify_effort += input.effort.max(0.0);
                         let (dd, dw, dg) = (self.agency.local_gate.distinguishable.saturating_sub(prev_ld), self.agency.local_gate.wins.saturating_sub(prev_lw), self.graph_events.saturating_sub(prev_ge));
                         if dd > 0 || dg > 0 { self.monitor.verify_distinguishable += 1; self.monitor.verify_self_sampled_wins += dw; } else { self.monitor.verify_equal_ties += 1; }
                     }
@@ -319,13 +342,13 @@ impl Agent {
                 let (need, vlim) = (slot_unc || ag_vol || post_ret, bh.saturating_mul(if slot_unc { 24 } else { 12 }));
                 if resolved && self.verify_used_probe { self.monitor.verify_handbacks += 1; self.verify_used_probe = false; }
                 if self.verifying && resolved {
-                    self.verifying = false; self.verify_steps = 0; self.verify_hold_left = 0; self.verify_cooldown = bh.saturating_mul(4);
-                } else if self.verifying && self.verify_steps >= vlim {
-                    self.verifying = false; self.verify_steps = 0; self.verify_hold_left = 0; self.monitor.verify_aborts += 1; self.verify_cooldown = bh.saturating_mul(48);
+                    self.verifying = false; self.verify_steps = 0; self.verify_hold_left = 0; self.episode_verify_effort = 0.0; self.verify_cooldown = bh.saturating_mul(4);
+                } else if self.verifying && (self.verify_steps >= vlim || (self.config.use_cost_gate && self.episode_verify_effort >= 1.5)) {
+                    self.verifying = false; self.verify_steps = 0; self.verify_hold_left = 0; self.episode_verify_effort = 0.0; self.monitor.verify_aborts += 1; self.verify_cooldown = bh.saturating_mul(48);
                 } else if self.verifying && !need && self.verify_hold_left == 0 {
-                    self.verifying = false; self.verify_steps = 0;
+                    self.verifying = false; self.verify_steps = 0; self.episode_verify_effort = 0.0;
                 } else if !self.verifying && need && self.verify_cooldown == 0 {
-                    self.verifying = true; self.verify_steps = 0; self.verify_hold_left = 0; self.monitor.verify_episodes += 1;
+                    self.verifying = true; self.verify_steps = 0; self.verify_hold_left = 0; self.episode_verify_effort = 0.0; self.monitor.verify_episodes += 1;
                 }
             }
         }
