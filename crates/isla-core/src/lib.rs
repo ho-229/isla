@@ -84,6 +84,7 @@ pub struct StepStats {
 
 fn default_true() -> bool { true }
 fn default_stream_lag() -> u8 { 6 }
+fn default_plan_depth() -> u8 { 3 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CoreConfig {
@@ -121,6 +122,9 @@ pub struct CoreConfig {
     #[serde(default = "default_stream_lag")] pub stream_max_lag: u8,
     #[serde(default = "default_true")] pub use_stream_conj: bool,
     #[serde(default)] pub use_stream_cross: bool,
+    /// Opt-in utility attribution (`StreamGoalZone`) & read-only multi-step causal planner (`depth 1..=5`).
+    #[serde(default)] pub use_stream_planner: bool,
+    #[serde(default = "default_plan_depth")] pub stream_plan_depth: u8,
 }
 
 impl CoreConfig {
@@ -132,14 +136,14 @@ impl CoreConfig {
             td_trace_only: false, use_ext_rollout: true, use_l3_gate: true, first_order_gate: false,
             verify_mode: VerifyMode::Disagreement, random_action_hash: false,
             use_episodic: true, episodic_no_dg: false, use_cost_gate: true, use_wm_zone: true, wm_event_gated: true, use_tool_zone: true,
-            stream_channels: 0, stream_max_lag: 6, use_stream_conj: true, use_stream_cross: false,
+            stream_channels: 0, stream_max_lag: 6, use_stream_conj: true, use_stream_cross: false, use_stream_planner: false, stream_plan_depth: 3,
         }
     }
     pub fn validate(&self) -> Result<(), CoreError> {
         let n = usize::from(self.width) * usize::from(self.height);
         if n == 0 || n > usize::from(u16::MAX) { return Err(CoreError::InvalidDimensions { width: self.width, height: self.height }); }
         if self.num_actions < 2 { return Err(CoreError::InvalidActionCount { actions: self.num_actions }); }
-        if self.base_hold == 0 || (self.stream_channels > 0 && (self.stream_max_lag == 0 || self.stream_max_lag > 16)) { return Err(CoreError::InvalidHoldLength); }
+        if self.base_hold == 0 || (self.stream_channels > 0 && (self.stream_max_lag == 0 || self.stream_max_lag > 16)) || (self.use_stream_planner && !(1..=5).contains(&self.stream_plan_depth)) { return Err(CoreError::InvalidHoldLength); }
         Ok(())
     }
 }
@@ -149,7 +153,7 @@ impl CoreConfig {
 pub struct Agent {
     config: CoreConfig, tick: u64, rng: u64,
     events: EventLayer, agency: ReafferenceField, tool: stream::ContactToolTracker, vision: VisualFrontend, graph: SparseGraph, ext_graph: SparseGraph,
-    #[serde(default)] stream: Option<stream::ChannelAgency>, #[serde(default)] stream_conj: Option<zone::ConjunctiveDelayZone>, #[serde(default)] stream_cross: Option<zone::CrossChannelConjZone>,
+    #[serde(default)] stream: Option<stream::ChannelAgency>, #[serde(default)] stream_conj: Option<zone::ConjunctiveDelayZone>, #[serde(default)] stream_cross: Option<zone::CrossChannelConjZone>, #[serde(default)] stream_goal: Option<zone::StreamGoalZone>,
     monitor: SelfMonitor,
     graph_ready: bool, graph_events: u64, context: ContextState,
     ext_track_id: Option<u32>, ext_sx: i8, ext_sy: i8, ext_ready: bool,
@@ -186,9 +190,10 @@ impl Agent {
         let stream = if config.stream_channels > 0 { Some(stream::ChannelAgency::new(stream::StreamConfig::new(config.stream_channels, config.num_actions, config.stream_max_lag, config.seed ^ 0x57ea_0001, config.graph_mode))?) } else { None };
         let stream_conj = if config.stream_channels > 0 && config.use_stream_conj && config.stream_max_lag >= 2 { Some(zone::ConjunctiveDelayZone::new(config.stream_channels, config.num_actions, config.stream_max_lag, config.seed ^ 0x57ea_0002, config.graph_mode)?) } else { None };
         let stream_cross = if config.stream_channels >= 2 && config.use_stream_cross { Some(zone::CrossChannelConjZone::new(config.stream_channels, config.num_actions, 2, config.stream_max_lag.min(4), config.seed ^ 0x57ea_0003, config.graph_mode)?) } else { None };
+        let stream_goal = if config.stream_channels > 0 && config.use_stream_planner { Some(zone::StreamGoalZone::new(config.stream_channels, config.num_actions, config.graph_mode)?) } else { None };
         Ok(Self {
             config, tick: 0, rng: config.seed.wrapping_add(0x9e37_79b9_7f4a_7c15),
-            events, agency, tool, vision, graph, ext_graph, stream, stream_conj, stream_cross, monitor: SelfMonitor::with_first_order(config.first_order_gate),
+            events, agency, tool, vision, graph, ext_graph, stream, stream_conj, stream_cross, stream_goal, monitor: SelfMonitor::with_first_order(config.first_order_gate),
             graph_ready: false, graph_events: 0, context: ContextState::ProvisionalInitial,
             ext_track_id: None, ext_sx: 1, ext_sy: 1, ext_ready: false,
             held_action: 0, hold_left: 0, explore_left: 0, explore_random_each: false,
@@ -216,6 +221,10 @@ impl Agent {
     #[inline] pub fn stream(&self) -> Option<&stream::ChannelAgency> { self.stream.as_ref() }
     #[inline] pub fn stream_conj(&self) -> Option<&zone::ConjunctiveDelayZone> { self.stream_conj.as_ref() }
     #[inline] pub fn stream_cross(&self) -> Option<&zone::CrossChannelConjZone> { self.stream_cross.as_ref() }
+    #[inline] pub fn stream_goal(&self) -> Option<&zone::StreamGoalZone> { self.stream_goal.as_ref() }
+    #[inline] pub fn set_stream_plan_depth(&mut self, depth: u8) -> Result<(), CoreError> { if !(1..=5).contains(&depth) { Err(CoreError::InvalidHoldLength) } else { self.config.stream_plan_depth = depth; Ok(()) } }
+    pub fn query_plan_stream(&self, depth: u8) -> Result<Option<(u16, f32, f32)>, CoreError> { if !(1..=5).contains(&depth) { return Err(CoreError::InvalidHoldLength); } Ok(self.stream.as_ref().zip(self.stream_goal.as_ref()).and_then(|(s, g)| zone::plan_stream_action(s, self.stream_cross.as_ref(), g, depth, self.config.use_cost_gate).map(|(a, q, ga, _)| (a, q, ga)))) }
+    pub fn query_plan_stream_scores(&self, depth: u8) -> Result<Option<Vec<f32>>, CoreError> { if !(1..=5).contains(&depth) { return Err(CoreError::InvalidHoldLength); } Ok(self.stream.as_ref().zip(self.stream_goal.as_ref()).and_then(|(s, g)| zone::plan_stream_action(s, self.stream_cross.as_ref(), g, depth, self.config.use_cost_gate).map(|(_, _, _, qs)| qs))) }
     pub fn query_stream_disagreement(&self, c: u16) -> Result<f32, CoreError> { if c >= self.config.num_actions { Err(CoreError::InvalidAction { action: c, num_actions: self.config.num_actions }) } else { self.stream.as_ref().map_or(Ok(0.0), |s| s.query_disagreement(c)) } }
     pub fn stream_max_auth(&self) -> f32 { let ch = usize::from(self.config.stream_channels); self.stream.as_ref().map_or(0.0f32, |s| (0..ch).map(|c| s.max_authority(c)).fold(0.0, f32::max)).max(self.stream_conj.as_ref().map_or(0.0f32, |z| (0..ch).map(|c| z.max_authority(c)).fold(0.0, f32::max))).max(self.stream_cross.as_ref().map_or(0.0f32, |x| (0..ch).map(|c| x.max_authority(c)).fold(0.0, f32::max))) }
     #[inline] pub fn agency_mode(&self) -> AgencyMode { self.agency.mode() }
@@ -364,6 +373,7 @@ impl Agent {
             if let Some(st) = self.stream.as_mut() { st.step(stream_obs, input.prev_action, learn)?; }
             if let Some(cz) = self.stream_conj.as_mut() { cz.step(stream_obs, input.prev_action, learn)?; }
             if let Some(xc) = self.stream_cross.as_mut() { xc.step(stream_obs, input.prev_action, learn)?; }
+            if let Some(sg) = self.stream_goal.as_mut() { sg.step(stream_obs, input.prev_action, input.utility, input.effort, learn)?; }
             if input.frame.is_none() && stream_obs.is_some() {
                 tv = true; atv = input.prev_action.is_some();
                 if learn && self.stream.as_ref().is_some_and(|s| s.action_updates() > prev_au) { self.action_transitions += 1; }
@@ -408,10 +418,14 @@ impl Agent {
         let (chosen_action, authority, upper_authority) = if input.frame.is_none() {
             self.vision.set_last_pred_dir(None);
             if stream_obs.is_some() && let Some(st) = self.stream.as_ref() {
-                let s_need = (0..usize::from(self.config.stream_channels)).any(|c| (1..=usize::from(self.config.stream_max_lag)).any(|l| st.gate(c, l).is_some_and(|g| g.volatility() >= 0.45 || (g.retractions > 0 && g.authority() < 0.50))));
+                let s_need = (0..usize::from(self.config.stream_channels)).any(|c| {
+                    let calm_x = self.config.use_stream_planner && self.stream_cross.as_ref().is_some_and(|x| x.best_plan_edge(c, 0.50).is_some_and(|(s, ls, _, _)| x.cross_gate(c, s, ls, 1).is_some_and(|xg| xg.volatility() < 0.45)));
+                    !calm_x && (1..=usize::from(self.config.stream_max_lag)).any(|l| st.gate(c, l).is_some_and(|g| if self.config.use_stream_planner { g.authority() >= 0.30 && g.volatility() >= 0.45 } else { g.volatility() >= 0.45 || (g.retractions > 0 && g.authority() < 0.50) }))
+                });
                 let bok = !(self.config.use_cost_gate && self.episode_verify_effort >= 1.5);
                 if self.config.verify_mode == VerifyMode::Always || (s_need && bok && self.config.verify_mode == VerifyMode::Disagreement) { let sc: Vec<f32> = (0..self.config.num_actions).map(|a| self.query_stream_disagreement(a).unwrap_or(0.0)).collect(); (self.issue_verify_probe_from(&sc), AuthoritySource::Verification, 0.0) }
                 else if s_need && self.config.verify_mode == VerifyMode::RandomOnly { self.monitor.verify_ticks += 1; self.verify_used_probe = true; (local_action, AuthoritySource::Verification, 0.0) }
+                else if self.config.use_stream_planner && ((self.next_u32() & 0xffff) as f32 / 65536.0) >= 0.08 && let Some((pa, _, ga)) = self.query_plan_stream(self.config.stream_plan_depth).ok().flatten() { (pa, AuthoritySource::UpperProposal, ga) }
                 else { (local_action, AuthoritySource::Exploration, self.stream_max_auth()) }
             } else { (local_action, AuthoritySource::UnknownFallback, 0.0) }
         } else if use_graph && let Some((px, py, _)) = offscreen_pk {

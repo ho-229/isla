@@ -142,10 +142,16 @@ impl ChannelAgency {
         if u.flips >= 4 { CausalRole::ExternalWorld } else { CausalRole::UnknownOrStatic }
     }
     pub fn query_world(&self, ch: usize) -> Result<f32, CoreError> { Ok(self.units.get(ch).ok_or(CoreError::LengthMismatch { expected: self.units.len(), got: ch + 1 })?.predict_world(self.config.mode).0) }
+    #[inline] pub fn prev_bit(&self, ch: usize) -> u8 { self.units.get(ch).map_or(0, |u| u.prev) }
     pub fn query_channel(&self, ch: usize, lag_1based: usize, action: u16) -> Result<f32, CoreError> {
-        self.val_act(action)?; let u = self.units.get(ch).ok_or(CoreError::LengthMismatch { expected: self.units.len(), got: ch + 1 })?;
+        let pv = self.units.get(ch).ok_or(CoreError::LengthMismatch { expected: self.units.len(), got: ch + 1 })?.prev;
+        self.query_channel_from(ch, lag_1based, pv, action)
+    }
+    pub fn query_channel_from(&self, ch: usize, lag_1based: usize, prev_bit: u8, action: u16) -> Result<f32, CoreError> {
+        self.val_act(action)?; if prev_bit > 1 { return Err(CoreError::NonBinaryCell { index: ch, value: prev_bit }); }
+        let u = self.units.get(ch).ok_or(CoreError::LengthMismatch { expected: self.units.len(), got: ch + 1 })?;
         if lag_1based == 0 || lag_1based > u.self_maps.len() { return Err(CoreError::InvalidHoldLength); }
-        Ok(u.self_maps[lag_1based - 1].predict(usize::from(u.prev) * usize::from(self.config.num_actions) + usize::from(action), 0))
+        Ok(u.self_maps[lag_1based - 1].predict(usize::from(prev_bit) * usize::from(self.config.num_actions) + usize::from(action), 0))
     }
     /// Strictly read-only hypothesis-disagreement score (`|P_self - P_world|`) weighted by uncertainty/volatility.
     pub fn query_disagreement(&self, action: u16) -> Result<f32, CoreError> {
