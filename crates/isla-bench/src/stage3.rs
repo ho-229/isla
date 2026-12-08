@@ -1,6 +1,6 @@
 //! Stage 3.1 frozen bare-graph second-order crucibles (`Zone` + emergent `Assembly`).
 //!
-//! Unseen seeds `3540..=3551` (Stage 3.1 v2). Reports `Mode::SpikingBinary` (primary) and
+//! Unseen seeds `3640..=3651` (Stage 3.1 v3). Reports `Mode::SpikingBinary` (primary) and
 //! `Mode::SparseScalar` (isomorphic continuous reference) separately.
 
 use isla_core::graph::Mode;
@@ -9,7 +9,7 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-const SEEDS: [u64; 12] = [3540, 3541, 3542, 3543, 3544, 3545, 3546, 3547, 3548, 3549, 3550, 3551];
+const SEEDS: [u64; 12] = [3640, 3641, 3642, 3643, 3644, 3645, 3646, 3647, 3648, 3649, 3650, 3651];
 const ARMS: [&str; 8] = ["full", "no_delay", "z1_only", "z1_4trace", "no_rec", "fixed_z2", "no_z2_fb", "no_td_ctx"];
 
 #[derive(Clone, Copy)]
@@ -32,6 +32,7 @@ fn make_graph(arm: &str, d: usize, na: u16, seed: u64, mode: Mode) -> ZoneGraph 
         "no_delay" => ZoneGraphConfig::two_zone(d, na, seed, mode).with_ablations(ZoneAblations { no_delay: true, ..Default::default() }),
         "no_rec" => ZoneGraphConfig::two_zone(d, na, seed, mode).with_ablations(ZoneAblations { no_rec: true, ..Default::default() }),
         "no_hebb_rec" => ZoneGraphConfig::two_zone(d, na, seed, mode).with_ablations(ZoneAblations { no_hebb_rec: true, ..Default::default() }),
+        "with_hebb" => { let mut c = ZoneGraphConfig::two_zone(d, na, seed, mode); c.zones[1].hebb_rec = true; c },
         "fixed_z2" => ZoneGraphConfig::two_zone(d, na, seed, mode).with_ablations(ZoneAblations { fixed_upper: true, ..Default::default() }),
         "no_z2_fb" => ZoneGraphConfig::two_zone(d, na, seed, mode).with_ablations(ZoneAblations { no_upper_fb: true, ..Default::default() }),
         "no_td_ctx" => ZoneGraphConfig::two_zone(d, na, seed, mode).with_ablations(ZoneAblations { no_td_ctx: true, ..Default::default() }),
@@ -507,8 +508,8 @@ fn run_t3_seed(seed: u64, mode: Mode, arm: &str) -> T3Seed {
 
 fn bench_mode(mode: Mode, label: &str) -> ThroughputRow {
     const TICKS: usize = 32_768;
-    let mut g = ZoneGraph::new(ZoneGraphConfig::two_zone(10, 2, 3540, mode)).unwrap();
-    let mut rng = Rng::new(3540, 0x3505);
+    let mut g = ZoneGraph::new(ZoneGraphConfig::two_zone(10, 2, 3640, mode)).unwrap();
+    let mut rng = Rng::new(3640, 0x3505);
     g.reconnect(&[0u8; 10]).unwrap();
     let mut visits = 0u64;
     let t0 = Instant::now();
@@ -555,7 +556,7 @@ fn run_mode(mode: Mode, label: &str, threads: usize) -> ModeReport {
         t1.insert(arm.into(), pmap(&SEEDS, threads, |&s| run_t1_seed(s, mode, arm)));
         t2.insert(arm.into(), pmap(&SEEDS, threads, |&s| run_t2_seed(s, mode, arm)));
     }
-    for arm in ["full", "no_rec", "no_hebb_rec"] {
+    for arm in ["full", "no_rec", "no_delay", "with_hebb"] {
         t3.insert(arm.into(), pmap(&SEEDS, threads, |&s| run_t3_seed(s, mode, arm)));
     }
     ModeReport { mode: label.into(), t1, t2, t3 }
@@ -601,13 +602,13 @@ fn eval_gates(r: &ModeReport) -> Vec<GateRow> {
         detail: format!("{t2s_ok}/12 (need >=9); swap_flip={:.4} mute_acc={:.4}",
             mean(t2f.iter().map(|x| x.swap_flip)), mean(t2f.iter().map(|x| x.mute_acc))),
     });
-    let (t3f, t3nr, t3nh) = (&r.t3["full"], &r.t3["no_rec"], &r.t3["no_hebb_rec"]);
+    let (t3f, t3nr, t3nd, t3wh) = (&r.t3["full"], &r.t3["no_rec"], &r.t3["no_delay"], &r.t3["with_hebb"]);
     let t3_ok = t3f.iter().filter(|x| x.partial_acc >= 0.85 && x.jac_gap >= 0.15).count();
     let (mpf, mpnr, mwg) = (mean(t3f.iter().map(|x| x.partial_acc)), mean(t3nr.iter().map(|x| x.partial_acc)), mean(t3f.iter().map(|x| x.washout_gap)));
     g.push(GateRow {
         id: "S3_T3_complete".into(), pass: t3_ok >= 10 && mpf > mpnr && mwg < 0.15,
-        detail: format!("{t3_ok}/12 (need >=10); full_cue={:.4} partial={mpf:.4} no_rec={mpnr:.4} no_hebb={:.4} jac_gap={:.3} (nr={:.3}) washout_gap={mwg:.3}",
-            mean(t3f.iter().map(|x| x.full_acc)), mean(t3nh.iter().map(|x| x.partial_acc)),
+        detail: format!("{t3_ok}/12 (need >=10); full_cue={:.4} partial={mpf:.4} no_rec={mpnr:.4} no_del={:.4} with_hebb={:.4} jac_gap={:.3} (nr={:.3}) washout_gap={mwg:.3}",
+            mean(t3f.iter().map(|x| x.full_acc)), mean(t3nd.iter().map(|x| x.partial_acc)), mean(t3wh.iter().map(|x| x.partial_acc)),
             mean(t3f.iter().map(|x| x.jac_gap)), mean(t3nr.iter().map(|x| x.jac_gap))),
     });
     let a1_ok = t1f.iter().filter(|x| x.active_cov >= 0.50 && x.reuse_frac >= 0.25 && (x.jac_same - x.jac_diff) >= 0.12 && x.query_ro_ok && x.ckpt_ok).count();
@@ -631,7 +632,7 @@ pub fn run_stage3(out_path: Option<&str>, threads: usize) -> Result<(), String> 
         bench_mode(Mode::SparseScalar, "SparseScalar"),
     ];
     let report = Stage3Report {
-        prereg_version: "stage3-1-v2-frozen-9f4dd16",
+        prereg_version: "stage3-1-v3-frozen-f9fc7d7",
         seeds: SEEDS.to_vec(),
         elapsed_sec: t0.elapsed().as_secs_f64(),
         gates_spiking_binary: eval_gates(&spiking_binary),

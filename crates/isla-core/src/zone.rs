@@ -1,4 +1,4 @@
-//! Opt-in isomorphic multi-zone sparse spiking graph (`Stage 3.1 v2`: `Zone` + emergent `Assembly`).
+//! Opt-in isomorphic multi-zone sparse spiking graph (`Stage 3.1 v3`: `Zone` + emergent `Assembly`).
 //!
 //! - [`Zone`]: fixed neuron pool sharing local thresholded `top-k` competition, adaptation, and timescales.
 //! - `Assembly`: transient sparse subset of co-firing neurons emerging dynamically for input + history.
@@ -13,11 +13,11 @@ const ALPHA_BG: f32 = 1.0 / 256.0; const ALPHA_SKILL: f64 = 1.0 / 256.0; const A
 const DEADZONE: f32 = 0.04; const WEBER_SLOPE: f32 = 0.08; const GAIN_CAP: f32 = 2.5;
 const FIRE_THRESH: f32 = 0.15; const ADAPT_DECAY: f32 = 0.85; const ADAPT_INC: f32 = 0.15; const ADAPT_GAIN: f32 = 0.65;
 const SKILL_WARMUP: u64 = 64; const BETA_FB: f32 = 0.75; const BETA_Z: f32 = 0.50;
-const FB_CAP: f32 = 0.50; const TD_CAP: f32 = 0.50; const HEBB_DRIVE_MIN: f32 = 2.0;
-const ETA_H: f32 = 0.20; const ETA_REC_H: f32 = 0.16; const ETA_TD: f32 = 0.12;
-const ETA_HEBB: f32 = 0.02; const ETA_O: f32 = 0.20; const ETA_THETA: f32 = 0.01;
-const LAMBDA_IN: f32 = 3e-3; const LAMBDA_REC: f32 = 5e-3; const LAMBDA_O: f32 = 5e-4;
-const W_MAX: f32 = 6.0; const W_REC_MAX: f32 = 0.30; const W_TD_MAX: f32 = 1.50; const THETA_MAX: f32 = 2.0;
+const FB_CAP: f32 = 0.50; const TD_CAP: f32 = 0.50; const HEBB_DRIVE_MIN: f32 = 2.0; const FB_ERR_MIN: f32 = 0.08;
+const ETA_H: f32 = 0.40; const ETA_REC_H: f32 = 0.40; const ETA_TD: f32 = 0.12;
+const ETA_HEBB: f32 = 0.02; const ETA_O: f32 = 0.60; const ETA_THETA: f32 = 0.01;
+const LAMBDA_IN: f32 = 3e-3; const LAMBDA_REC: f32 = 5e-3; const LAMBDA_O: f32 = 1e-4;
+const W_MAX: f32 = 6.0; const W_REC_MAX: f32 = 0.80; const W_TD_MAX: f32 = 1.50; const THETA_MAX: f32 = 4.0;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ZoneSpec {
@@ -44,7 +44,7 @@ impl ZoneGraphConfig {
             input_dim, num_actions, seed, mode, ablations: ZoneAblations::default(),
             zones: vec![
                 ZoneSpec { dim: 64, top_k: 8, alphas: vec![1.0, 0.5], delays: Vec::new(), delay_alpha: 0.0, rec_alpha: 0.0, plastic: true, hebb_rec: false, init_scale: 0.25 },
-                ZoneSpec { dim: 64, top_k: 8, alphas: vec![1.0, 0.25, 0.0625], delays: vec![0, 2, 4, 8], delay_alpha: 0.35, rec_alpha: 0.20, plastic: true, hebb_rec: true, init_scale: 0.18 },
+                ZoneSpec { dim: 64, top_k: 8, alphas: vec![1.0, 0.25, 0.0625], delays: vec![0, 2, 4, 8], delay_alpha: 0.25, rec_alpha: 0.20, plastic: true, hebb_rec: false, init_scale: 0.18 },
             ],
         }
     }
@@ -97,7 +97,7 @@ pub struct Zone {
 impl Zone {
     fn new(spec: ZoneSpec, in_dim: usize, td_dim: usize, no_delay: bool, rng: &mut SplitMix64) -> Self {
         let use_delay = !spec.delays.is_empty() && !no_delay;
-        let levels = if use_delay { spec.delays.len() } else { spec.alphas.len() };
+        let levels = if use_delay { spec.delays.len() + 1 } else { spec.alphas.len() };
         let (feat, d, sc) = (levels * in_dim, spec.dim, spec.init_scale);
         let ring_len = if use_delay { spec.delays.iter().copied().max().unwrap_or(0) + 1 } else { 0 };
         Self {
@@ -114,7 +114,7 @@ impl Zone {
         }
     }
 
-    #[inline] fn levels(&self) -> usize { if self.use_delay { self.spec.delays.len() } else { self.spec.alphas.len() } }
+    #[inline] fn levels(&self) -> usize { if self.use_delay { self.spec.delays.len() + 1 } else { self.spec.alphas.len() } }
     #[inline] fn feat_dim(&self) -> usize { self.levels() * self.in_dim }
 
     fn clear_dynamic(&mut self) {
@@ -138,10 +138,11 @@ impl Zone {
         for lv in 0..lv_cnt {
             let dst = lv * d;
             for (i, &ri) in raw_in.iter().enumerate() {
-                let r = if self.use_delay {
+                let r = if self.use_delay && lv < self.spec.delays.len() {
                     st.delay_ring[((st.delay_head + rlen - self.spec.delays[lv]) % rlen) * d + i]
                 } else {
-                    ((if had_prev { (1.0 - self.spec.alphas[lv]) * st.in_traces[dst + i] } else { 0.0 }) + ri).min(1.0)
+                    let al = if self.use_delay { *self.spec.alphas.last().unwrap() } else { self.spec.alphas[lv] };
+                    ((if had_prev { (1.0 - al) * st.in_traces[dst + i] } else { 0.0 }) + ri).min(1.0)
                 };
                 st.in_traces[dst + i] = r;
                 if learn_bg { self.in_mean[dst + i] += ALPHA_BG * (r - self.in_mean[dst + i]); }
@@ -225,7 +226,7 @@ impl Zone {
         if plastic && self.spec.plastic {
             let (sw, keep, sr, st) = (ETA_H / c.nx_ff, 1.0 - LAMBDA_IN, ETA_REC_H / c.nx_rec, ETA_TD / (1.0 + c.td_in.len() as f32));
             for &(j, dh) in &diffs {
-                self.bias[j] = (self.bias[j] * keep + ETA_H * dh).clamp(-W_MAX, W_MAX);
+                self.bias[j] = (self.bias[j] * keep + sw * dh).clamp(-1.0, 1.0);
                 let row = j * f;
                 for w in &mut self.w_ff[row..row + f] { *w *= keep; }
                 for &(i, xv) in &c.ax_ff { self.w_ff[row + i] = (self.w_ff[row + i] + sw * dh * xv).clamp(-W_MAX, W_MAX); }
@@ -239,11 +240,14 @@ impl Zone {
                     visits += c.td_in.len() as u32;
                 }
             }
-            let (rho, mut hd) = (self.spec.top_k as f32 / h as f32, vec![0.0f32; h]);
-            for &(j, v) in &c.h_minus { hd[j] = v; }
-            for j in 0..h { self.theta[j] = (self.theta[j] + ETA_THETA * (hd[j] - rho)).clamp(0.0, THETA_MAX); }
         }
         (diffs, flipped, visits)
+    }
+
+    fn update_theta(&mut self) {
+        let (h, rho, mut hd) = (self.spec.dim, self.spec.top_k as f32 / self.spec.dim as f32, vec![0.0f32; self.spec.dim]);
+        for &(j, v) in &self.dyn_st.cached.h_minus { hd[j] = v; }
+        for j in 0..h { self.theta[j] = (self.theta[j] + ETA_THETA * (hd[j] - rho)).clamp(0.0, THETA_MAX); }
     }
 
     fn project_flips_back(&self, diffs: &[(usize, f32)], out: &mut [f32]) -> u32 {
@@ -385,7 +389,7 @@ impl ZoneGraph {
                 let (mut delta, mut any_d, mut any_fb) = (vec![0.0f32; d], false, false);
                 for i in 0..d {
                     delta[i] = f32::from(s_curr[i]) - pred[i];
-                    if delta[i].abs() > 1e-3 { any_d = true; if self.skill_gate(i) > 0.0 { any_fb = true; } }
+                    if delta[i].abs() > 1e-3 { any_d = true; if self.skill_gate(i) > 0.0 && delta[i].abs() >= FB_ERR_MIN { any_fb = true; } }
                 }
                 if any_fb {
                     let mut carry: Vec<f32> = Vec::new();
@@ -395,7 +399,7 @@ impl ZoneGraph {
                             let wz = &self.heads[usize::from(a)].w_zones[zi];
                             for (di, &dd) in delta.iter().enumerate() {
                                 let gd = self.skill_gate(di);
-                                if dd != 0.0 && gd != 0.0 {
+                                if dd.abs() >= FB_ERR_MIN && gd != 0.0 {
                                     let sc = BETA_FB * gd * dd;
                                     for (dst, &w) in du.iter_mut().zip(&wz[di * h..di * h + h]) { *dst += sc * w; }
                                     visits += h as u32;
@@ -412,6 +416,7 @@ impl ZoneGraph {
                         } else { Vec::new() };
                     }
                 }
+                for (zi, z) in self.zones.iter_mut().enumerate() { if z.spec.plastic && !(zi > 0 && abl.fixed_upper) { z.update_theta(); } }
                 if any_d {
                     let skip = self.skip_active();
                     let n_skip = 1.0 + skip.iter().map(|&(_, v)| v * v).sum::<f32>();
