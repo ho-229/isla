@@ -12,7 +12,7 @@ use isla_core::{Agent, CoreConfig, SensoryInput, StepInput};
 use serde::Serialize;
 use std::time::Instant;
 
-const SEEDS: [u64; 12] = [5140, 5141, 5142, 5143, 5144, 5145, 5146, 5147, 5148, 5149, 5150, 5151];
+const SEEDS: [u64; 12] = [5240, 5241, 5242, 5243, 5244, 5245, 5246, 5247, 5248, 5249, 5250, 5251];
 
 #[derive(Clone, Serialize)]
 pub struct CrosstalkSeed {
@@ -20,7 +20,7 @@ pub struct CrosstalkSeed {
     pub max_leak_disjoint: f32,
     pub max_leak_rand_hash: f32,
     pub rh_leaked_frac: f64,
-    pub na12_true_self: f64, pub na12_end_auth: f32, pub na12_null_max_p: f32,
+    pub na12_true_self: f64, pub na12_end_auth: f32, pub na12_null_max_p: f32, pub na12_null_stay_mean: f32,
     pub na12_rh_true_self: f64, pub na12_rh_end_auth: f32, pub na12_rh_null_max_p: f32,
 }
 
@@ -72,7 +72,7 @@ fn measure_leak(seed: u64, na: u16, mode: Mode, random_hash: bool) -> (f32, u64,
     (mx, leaked, tot)
 }
 
-fn run_na12(seed: u64, mode: Mode, random_hash: bool) -> (f64, f32, f32) {
+fn run_na12(seed: u64, mode: Mode, random_hash: bool) -> (f64, f32, f32, f32) {
     const W: i32 = 16; const H: i32 = 10; const TICKS: usize = 2_048;
     let mut cfg = CoreConfig::new(W as u16, H as u16, 12, seed + 0x3912);
     cfg.base_hold = 1; cfg.graph_mode = mode; cfg.random_action_hash = random_hash;
@@ -93,8 +93,10 @@ fn run_na12(seed: u64, mode: Mode, random_hash: bool) -> (f64, f32, f32) {
         }
         pa = Some(a);
     }
-    let null_mx = (4..12u16).map(|b| ag.agency().query_local(b).unwrap().0.iter().copied().fold(0.0f32, f32::max)).fold(0.0f32, f32::max);
-    (ok as f64 / tot.max(1) as f64, ag.agency().local_gate.authority(), null_mx)
+    // Check max spurious *directional* (k != STAY=4) leakage on executed neutral keys, plus learned p[STAY].
+    let null_mx = (4..12u16).map(|b| ag.agency().query_local(b).unwrap().0.iter().enumerate().filter(|&(k, _)| k != 4).map(|(_, &v)| v).fold(0.0f32, f32::max)).fold(0.0f32, f32::max);
+    let stay_m = (4..12u16).map(|b| ag.agency().query_local(b).unwrap().0[4]).sum::<f32>() / 8.0;
+    (ok as f64 / tot.max(1) as f64, ag.agency().local_gate.authority(), null_mx, stay_m)
 }
 
 fn run_crosstalk(seed: u64, mode: Mode) -> CrosstalkSeed {
@@ -104,11 +106,11 @@ fn run_crosstalk(seed: u64, mode: Mode) -> CrosstalkSeed {
         let (rm, rl, rt) = measure_leak(seed, na, mode, true);
         mr = mr.max(rm); lk += rl; tot += rt;
     }
-    let (dt, da, dn) = run_na12(seed, mode, false);
-    let (rt, ra, rn) = run_na12(seed, mode, true);
+    let (dt, da, dn, ds) = run_na12(seed, mode, false);
+    let (rt, ra, rn, _) = run_na12(seed, mode, true);
     CrosstalkSeed {
         seed, max_leak_disjoint: md, max_leak_rand_hash: mr, rh_leaked_frac: lk as f64 / tot.max(1) as f64,
-        na12_true_self: dt, na12_end_auth: da, na12_null_max_p: dn,
+        na12_true_self: dt, na12_end_auth: da, na12_null_max_p: dn, na12_null_stay_mean: ds,
         na12_rh_true_self: rt, na12_rh_end_auth: ra, na12_rh_null_max_p: rn,
     }
 }
@@ -123,11 +125,12 @@ fn eval_s39_gates(ns: &[NoiseShiftSeed], cal: &[CalibSeed], m: &ModeStage39) -> 
     g.push(GateRow {
         id: "S39_zero_crosstalk".into(),
         pass: ct_ok == 12 && dn < rn && dt >= rt,
-        detail: format!("{ct_ok}/12 (need 12/12); leak={:.6} vs rh={:.3}({:.1}% keys) | na12: true={dt:.4}(a={:.2},null={dn:.4}) vs rh={rt:.4}(a={:.2},null={rn:.3})",
+        detail: format!("{ct_ok}/12 (need 12/12); leak={:.6} vs rh={:.3}({:.1}% keys) | na12: true={dt:.4}(a={:.2},dir_null={dn:.4},stay={:.2}) vs rh={rt:.4}(a={:.2},dir_null={rn:.3})",
             m.crosstalk.iter().map(|x| x.max_leak_disjoint).fold(0.0f32, f32::max),
             mean(m.crosstalk.iter().map(|x| f64::from(x.max_leak_rand_hash))),
             100.0 * mean(m.crosstalk.iter().map(|x| x.rh_leaked_frac)),
             mean(m.crosstalk.iter().map(|x| f64::from(x.na12_end_auth))),
+            mean(m.crosstalk.iter().map(|x| f64::from(x.na12_null_stay_mean))),
             mean(m.crosstalk.iter().map(|x| f64::from(x.na12_rh_end_auth)))),
     });
     let mut base = eval_s38_gates_prefixed(ns, cal, &m.s38, "S39");
@@ -164,7 +167,7 @@ pub fn run_stage39(out_path: Option<&str>, threads: usize) -> Result<(), String>
         bench_tp(Mode::SparseScalar, "SparseScalar", false), bench_tp(Mode::SparseScalar, "SparseScalar", true),
     ];
     let report = Stage39Report {
-        prereg_version: "stage3-9-frozen-2302bb4", prereg_commit: "2302bb4",
+        prereg_version: "stage3-9-v2-frozen-30d05c6", prereg_commit: "30d05c6",
         seeds: SEEDS.to_vec(), elapsed_sec: t0.elapsed().as_secs_f64(),
         gates_spiking_binary: eval_s39_gates(&ns, &cal, &sb),
         gates_sparse_scalar_ref: eval_s39_gates(&ns, &cal, &ss),

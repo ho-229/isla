@@ -13,7 +13,7 @@ use crate::{CoreError, SensoryInput};
 use serde::{Deserialize, Serialize};
 
 const BELIEF_MARGIN_I32: i32 = BELIEF_MARGIN as i32;
-pub const BELIEF_MARGIN: usize = 4; const STAY: usize = 4; const EDGE_WIN: u8 = 4; const MIN_CONF: f32 = 0.35;
+pub const BELIEF_MARGIN: usize = 4; const STAY: usize = 4; const EDGE_WIN: u8 = 4;
 const DIRS: [(i32, i32); 9] = [(-1,-1),(0,-1),(1,-1),(-1,0),(0,0),(1,0),(-1,1),(0,1),(1,1)];
 const NBR8: [(i32, i32); 8] = [(-1,-1),(0,-1),(1,-1),(-1,0),(1,0),(-1,1),(0,1),(1,1)];
 const CARD4: [(i32, i32); 4] = [(-1,0),(1,0),(0,-1),(0,1)];
@@ -246,7 +246,7 @@ impl ReafferenceField {
         let (ps_vec, k_dir, ps_conf) = if let Some(a) = clean_a {
             let mut aoh = vec![0u8; usize::from(self.cfg.num_actions)]; aoh[usize::from(a)] = 1;
             let p = self.self_local.predict(&aoh); let (d, pc) = (argmax(&p), top2_conf(&p));
-            (Some((aoh, p)), if p[d] >= 0.40 && pc >= MIN_CONF && d != STAY { DIRS[d] } else { (0, 0) }, pc)
+            (Some((aoh, p)), if p[d] >= 0.40 && d != STAY { DIRS[d] } else { (0, 0) }, pc)
         } else { (None, (0, 0), 0.0) };
         let prior_peak = self.belief_peak();
         let has_recent_on = (0..w * h).any(|i| self.on_age[i] <= EDGE_WIN);
@@ -306,7 +306,7 @@ impl ReafferenceField {
                 let is_inert = inert == Some(d) || self.slow_inert_match(pi, d);
                 let ew = (if argmax(&pw) == d && pw[d] >= 0.35 { 0.0f32 } else { 1.0 }).min(if is_inert { 0.0 } else { 1.0 });
                 if let Some((_, ref ps)) = ps_vec {
-                    let es = if argmax(ps) == d && ps[d] >= 0.40 && ps_conf >= MIN_CONF { 0.0 } else { 1.0 };
+                    let es = if argmax(ps) == d && ps[d] >= 0.40 { 0.0 } else { 1.0 };
                     let (delta, ni, bi) = (ew - es, ny as usize * w + nx as usize, (ny as usize + BELIEF_MARGIN) * self.pw + (nx as usize + BELIEF_MARGIN));
                     self.delta_map[ni] = self.delta_map[ni].max(delta);
                     if delta > 0.25 {
@@ -352,7 +352,7 @@ impl ReafferenceField {
                         let slow_m = self.slow_inert_match(b_idx, d);
                         let ew = if slow_m { 0.0f32 } else { 1.0 };
                         if let Some((ref aoh, ref ps)) = ps_vec {
-                            let es = if argmax(ps) == d && ps[d] >= 0.40 && ps_conf >= MIN_CONF { 0.0 } else { 1.0 };
+                            let es = if argmax(ps) == d && ps[d] >= 0.40 { 0.0 } else { 1.0 };
                             let near = prior_peak.filter(|&(px, py, _)| (px - bx).abs() + (py - by).abs() <= 2);
                             if es < 0.5 {
                                 if ew > 0.5 { self.agency_map[i] = (self.agency_map[i] * 0.4 + 0.6).min(1.0); if seed_cand.is_none_or(|(_, _, bs)| ps[d] > bs) { seed_cand = Some((x, y, ps[d])); } }
@@ -396,6 +396,7 @@ impl ReafferenceField {
             }
         }
         if learn {
+            if !any_pos_vis && !self.occluded && self.local_gate.authority() >= 0.30 && let Some((ref aoh, _)) = ps_vec && self.belief_peak().is_some_and(|(px, py, _)| px >= 0 && py >= 0 && px < w as i32 && py < h as i32 && curr[py as usize * w + px as usize] == 1 && (k_dir == (0, 0) || ray_open)) { self.self_local.update(aoh, STAY, 0.018 * hold_scale); self.action_updates += 1; }
             if let Some((_, es, ew, conf)) = gate_sample { self.local_gate.observe(self.tick, es, ew, conf, es > 0.5, Some(brier_of(conf, es))); }
             else if !self.occluded && open_ahead && self.stale_peak >= stale_lim { self.local_gate.observe(self.tick, 1.0, 0.0, ps_conf, true, Some(brier_of(ps_conf, 1.0))); }
             else if !self.occluded && self.belief_peak().is_none() { self.local_gate.decay_absent(0.92f32.powf(1.0 / f32::from(self.cfg.base_hold))); }

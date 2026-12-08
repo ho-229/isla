@@ -189,7 +189,9 @@ fn run_drift_cost(seed: u64, mode: Mode) -> DriftCostSeed {
         if bx + dx >= 1 && bx + dx <= W - 2 && by + dy >= 1 && by + dy <= H - 2 { bx += dx; by += dy; }
         pa = Some(a);
     }
-    // Move 1x1 dot to x=2 then 3 clean rightward steps so `world_at_peak` predicts Right (+1, 0).
+    // Flush the final warmup step with its true `pa`, then move 1x1 dot to x=2 and 3 clean rightward steps.
+    draw_dot(&mut buf, bx, by);
+    let _ = base.step(StepInput { frame: Some(SensoryInput::new(W as u16, H as u16, &buf)), prev_action: pa, utility: 0.0, effort: 0.05 }, true).unwrap();
     let (mut x, y) = (bx, by);
     while x > 2 {
         x -= 1; draw_dot(&mut buf, x, y);
