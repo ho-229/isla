@@ -1,0 +1,267 @@
+//! Domain-agnostic non-2D multi-lag causal agency ([`ChannelAgency`]) and anonymous 2D
+//! conditional-contact indirect tool tracking ([`ContactToolTracker`]).
+//! Zero 2D coupling in [`ChannelAgency`]; zero object IDs/labels in [`ContactToolTracker`];
+//! reuses the unmodified 2nd-order [`AuthorityGate`] from [`crate::percept`].
+
+use crate::graph::Mode;
+use crate::percept::{AuthorityGate, sm_unit, sparse_topk};
+use crate::{CoreError, SensoryInput};
+use serde::{Deserialize, Serialize};
+
+const HIST_BITS: usize = 6; const HIST_DIM: usize = HIST_BITS * 2;
+const H_WORLD: usize = 64; const K_WORLD: usize = 8; const K_SELF: usize = 4;
+const LR_WORLD: f32 = 0.28; const LR_SELF: f32 = 0.05; const BASE_ALPHA: f32 = 0.15; const ERR_ALPHA: f32 = 0.04;
+const CARD4: [(i32, i32); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
+
+#[inline] fn sigmoid(x: f32) -> f32 { if x >= 0.0 { 1.0 / (1.0 + (-x).exp()) } else { let e = x.exp(); e / (1.0 + e) } }
+#[inline] fn brier_scaled(p: f32, y: f32) -> f32 { (2.0 * (p - y).powi(2)).min(1.0) }
+#[inline] fn dir_to_5(dx: i32, dy: i32) -> usize { match (dx, dy) { (-1, 0) => 0, (1, 0) => 1, (0, -1) => 2, (0, 1) => 3, _ => 4 } }
+#[inline] fn check_bin(cells: &[u8]) -> Result<(), CoreError> { cells.iter().enumerate().find(|&(_, &v)| v > 1).map_or(Ok(()), |(index, &value)| Err(CoreError::NonBinaryCell { index, value })) }
+
+/// Online-inferred causal role of an anonymous sensory channel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CausalRole { #[default] UnknownOrStatic, ExternalWorld, DirectSelf, DelayedOrIndirect }
+
+/// Configuration for [`ChannelAgency`] (1D unordered binary stream, zero 2D fields).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamConfig { pub channels: u16, pub num_actions: u16, pub max_lag: u8, pub seed: u64, pub mode: Mode }
+impl StreamConfig {
+    pub fn new(channels: u16, num_actions: u16, max_lag: u8, seed: u64, mode: Mode) -> Self { Self { channels, num_actions, max_lag, seed, mode } }
+    pub fn validate(&self) -> Result<(), CoreError> { if self.channels == 0 { Err(CoreError::LengthMismatch { expected: 1, got: 0 }) } else if self.num_actions < 2 { Err(CoreError::InvalidActionCount { actions: self.num_actions }) } else if self.max_lag == 0 || self.max_lag > 16 { Err(CoreError::InvalidHoldLength) } else { Ok(()) } }
+}
+
+/// Disjoint labeled-line sparse spiking readout (`K_SELF` non-overlapping neurons per class; zero action crosstalk).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct DisjointReadout { mode: Mode, slots: Vec<usize>, w_in: Vec<f32>, w_out: Vec<f32> }
+impl DisjointReadout {
+    fn new(classes: usize, out_dim: usize, init_p: f32, seed: u64, mode: Mode) -> Self {
+        let (mut s, h) = (seed.wrapping_add(0x9e37_79b9_7f4a_7c15), classes * K_SELF);
+        let mut slots: Vec<usize> = (0..h).collect();
+        for i in (1..h).rev() { slots.swap(i, (sm_unit(&mut s) * (i + 1) as f32) as usize % (i + 1)); }
+        let (w_in, mut w_out): (Vec<f32>, Vec<f32>) = ((0..h).map(|_| 0.8 + 0.4 * sm_unit(&mut s)).collect(), vec![0.0; out_dim * h]);
+        if init_p != 0.0 {
+            for c in 0..classes {
+                let sl = &slots[c * K_SELF..(c + 1) * K_SELF];
+                let w0 = init_p / sl.iter().map(|&j| Self::av(mode, w_in[j])).sum::<f32>().max(1e-6);
+                for o in 0..out_dim { for &j in sl { w_out[o * h + j] = w0; } }
+            }
+        }
+        Self { mode, slots, w_in, w_out }
+    }
+    #[inline] fn av(mode: Mode, w: f32) -> f32 { if mode == Mode::SpikingBinary { 1.0 } else { sigmoid(w) } }
+    fn predict(&self, class: usize, out: usize) -> f32 {
+        let (row, sl) = (out * self.w_in.len(), &self.slots[class * K_SELF..(class + 1) * K_SELF]);
+        sl.iter().map(|&j| self.w_out[row + j] * Self::av(self.mode, self.w_in[j])).sum::<f32>().clamp(0.0, 1.0)
+    }
+    fn update(&mut self, class: usize, out: usize, target: f32, lr: f32) {
+        let (pred, h, base) = (self.predict(class, out), self.w_in.len(), class * K_SELF);
+        let norm: f32 = (0..K_SELF).map(|t| Self::av(self.mode, self.w_in[self.slots[base + t]]).powi(2)).sum();
+        let (step, row) = ((lr / norm.max(1e-6)) * (target - pred), out * h);
+        for t in 0..K_SELF { let j = self.slots[base + t]; self.w_out[row + j] = (self.w_out[row + j] + step * Self::av(self.mode, self.w_in[j])).clamp(-0.5, 1.5); }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct ChannelUnit {
+    w_in: Vec<f32>, w_out: Vec<f32>, base_p: f32, ew_hist: f32, ew_base: f32,
+    self_maps: Vec<DisjointReadout>, gates: Vec<AuthorityGate>, hist: u8, prev: u8, flips: u64,
+}
+impl ChannelUnit {
+    fn new(na: usize, max_lag: usize, seed: u64, mode: Mode) -> Self {
+        let mut s = seed.wrapping_add(0x517c_c1b7_2722_0a95);
+        let w_in = (0..H_WORLD * HIST_DIM).map(|_| 2.0 * sm_unit(&mut s) - 1.0).collect();
+        let w0 = 0.5 / (K_WORLD as f32 * if mode == Mode::SpikingBinary { 1.0 } else { 0.75 });
+        let self_maps = (0..max_lag).map(|l| DisjointReadout::new(2 * na, 1, 0.5, seed.wrapping_mul(131).wrapping_add(l as u64 + 17), mode)).collect();
+        Self { w_in, w_out: vec![w0; H_WORLD], base_p: 0.5, ew_hist: 0.25, ew_base: 0.25, self_maps, gates: (0..max_lag).map(|_| AuthorityGate::new(2)).collect(), hist: 0, prev: 0, flips: 0 }
+    }
+    fn predict_world(&self, mode: Mode) -> (f32, f32, Vec<(usize, f32)>) {
+        let mut x = [0u8; HIST_DIM];
+        for b in 0..HIST_BITS { x[b * 2 + usize::from((self.hist >> b) & 1)] = 1; }
+        let act = sparse_topk(&self.w_in, &x, H_WORLD, HIST_DIM, K_WORLD, mode);
+        let ph = act.iter().map(|&(j, v)| self.w_out[j] * v).sum::<f32>().clamp(0.0, 1.0);
+        (if self.ew_hist <= self.ew_base { ph } else { self.base_p }, ph, act)
+    }
+}
+
+/// Non-2D multi-lag causal agency over an unordered binary sensory stream.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ChannelAgency { config: StreamConfig, tick: u64, action_updates: u64, has_prev: bool, act_hist: Vec<Option<u16>>, units: Vec<ChannelUnit> }
+impl ChannelAgency {
+    pub fn new(config: StreamConfig) -> Result<Self, CoreError> {
+        config.validate()?;
+        let (na, ml) = (usize::from(config.num_actions), usize::from(config.max_lag));
+        let units = (0..usize::from(config.channels)).map(|i| ChannelUnit::new(na, ml, config.seed.wrapping_add((i as u64 + 1).wrapping_mul(0x9e37_79b9)), config.mode)).collect();
+        Ok(Self { config, tick: 0, action_updates: 0, has_prev: false, act_hist: vec![None; ml], units })
+    }
+    fn val_obs(&self, obs: &[u8]) -> Result<(), CoreError> { if obs.len() != self.units.len() { Err(CoreError::LengthMismatch { expected: self.units.len(), got: obs.len() }) } else { check_bin(obs) } }
+    fn val_act(&self, a: u16) -> Result<(), CoreError> { if a >= self.config.num_actions { Err(CoreError::InvalidAction { action: a, num_actions: self.config.num_actions }) } else { Ok(()) } }
+    pub fn clear_continuity(&mut self) { self.has_prev = false; self.act_hist.fill(None); for u in &mut self.units { u.hist = 0; u.prev = 0; } }
+    pub fn reconnect(&mut self, opening: &[u8]) -> Result<(), CoreError> { self.val_obs(opening)?; self.clear_continuity(); for (u, &b) in self.units.iter_mut().zip(opening) { u.prev = b; u.hist = b; } self.has_prev = true; Ok(()) }
+    pub fn step(&mut self, obs: Option<&[u8]>, prev_action: Option<u16>, learn: bool) -> Result<(), CoreError> {
+        if let Some(a) = prev_action { self.val_act(a)?; }
+        if let Some(o) = obs { self.val_obs(o)?; }
+        self.tick = self.tick.saturating_add(1);
+        let Some(o) = obs else { self.clear_continuity(); return Ok(()); };
+        if !self.has_prev { for (u, &b) in self.units.iter_mut().zip(o) { u.prev = b; u.hist = b; } self.has_prev = true; return Ok(()); }
+        self.act_hist.rotate_right(1); self.act_hist[0] = prev_action;
+        let (mode, na, ml, has_act) = (self.config.mode, usize::from(self.config.num_actions), self.act_hist.len(), prev_action.is_some());
+        if learn && has_act { self.action_updates = self.action_updates.saturating_add(1); }
+        for (u, &b) in self.units.iter_mut().zip(o) {
+            if b != u.prev { u.flips = u.flips.saturating_add(1); }
+            if learn {
+                let (y, (pw, ph, act_w)) = (f32::from(b), u.predict_world(mode));
+                let ew = brier_scaled(pw, y);
+                if has_act {
+                    for l in 0..ml {
+                        let Some(al) = self.act_hist[l] else { continue; };
+                        let idx = usize::from(u.prev) * na + usize::from(al);
+                        let ps = u.self_maps[l].predict(idx, 0);
+                        u.gates[l].observe(self.tick, brier_scaled(ps, y), ew, (2.0 * ps - 1.0).abs(), (ps >= 0.5) != (b == 1), Some(f64::from((ps - y).powi(2))));
+                        u.self_maps[l].update(idx, 0, y, LR_SELF);
+                    }
+                }
+                u.ew_hist = (1.0 - ERR_ALPHA) * u.ew_hist + ERR_ALPHA * (ph - y).powi(2);
+                u.ew_base = (1.0 - ERR_ALPHA) * u.ew_base + ERR_ALPHA * (u.base_p - y).powi(2);
+                u.base_p = (1.0 - BASE_ALPHA) * u.base_p + BASE_ALPHA * y;
+                let sw = (LR_WORLD / act_w.iter().map(|&(_, v)| v * v).sum::<f32>().max(1e-6)) * (y - ph);
+                for &(j, v) in &act_w { u.w_out[j] = (u.w_out[j] + sw * v).clamp(-0.5, 1.5); }
+            }
+            u.prev = b; u.hist = ((u.hist << 1) | b) & ((1u8 << HIST_BITS) - 1);
+        }
+        Ok(())
+    }
+    #[inline] pub fn config(&self) -> StreamConfig { self.config }
+    #[inline] pub fn tick(&self) -> u64 { self.tick }
+    #[inline] pub fn action_updates(&self) -> u64 { self.action_updates }
+    pub fn gate(&self, ch: usize, lag_1based: usize) -> Option<&AuthorityGate> { (lag_1based > 0).then(|| self.units.get(ch)?.gates.get(lag_1based - 1)).flatten() }
+    pub fn max_authority(&self, ch: usize) -> f32 { self.units.get(ch).map_or(0.0, |u| u.gates.iter().map(AuthorityGate::authority).fold(0.0, f32::max)) }
+    pub fn best_lag(&self, ch: usize) -> Option<(usize, f32)> { let (mut bl, mut ba) = (0usize, 0.0f32); for (i, g) in self.units.get(ch)?.gates.iter().enumerate() { let a = g.authority(); if a > ba { ba = a; bl = i + 1; } } (bl > 0).then_some((bl, ba)) }
+    pub fn channel_role(&self, ch: usize) -> CausalRole {
+        let Some(u) = self.units.get(ch) else { return CausalRole::UnknownOrStatic; };
+        if let Some((lag, auth)) = self.best_lag(ch) && auth >= 0.50 { return if lag == 1 || u.gates[0].authority() >= 0.30 { CausalRole::DirectSelf } else { CausalRole::DelayedOrIndirect }; }
+        if u.flips >= 4 { CausalRole::ExternalWorld } else { CausalRole::UnknownOrStatic }
+    }
+    pub fn query_world(&self, ch: usize) -> Result<f32, CoreError> { Ok(self.units.get(ch).ok_or(CoreError::LengthMismatch { expected: self.units.len(), got: ch + 1 })?.predict_world(self.config.mode).0) }
+    pub fn query_channel(&self, ch: usize, lag_1based: usize, action: u16) -> Result<f32, CoreError> {
+        self.val_act(action)?; let u = self.units.get(ch).ok_or(CoreError::LengthMismatch { expected: self.units.len(), got: ch + 1 })?;
+        if lag_1based == 0 || lag_1based > u.self_maps.len() { return Err(CoreError::InvalidHoldLength); }
+        Ok(u.self_maps[lag_1based - 1].predict(usize::from(u.prev) * usize::from(self.config.num_actions) + usize::from(action), 0))
+    }
+    /// Strictly read-only hypothesis-disagreement score (`|P_self - P_world|`) weighted by uncertainty/volatility.
+    pub fn query_disagreement(&self, action: u16) -> Result<f32, CoreError> {
+        self.val_act(action)?; let (na, mode, mut sum) = (usize::from(self.config.num_actions), self.config.mode, 0.0f32);
+        for u in &self.units { let (pw, idx) = (u.predict_world(mode).0, usize::from(u.prev) * na + usize::from(action)); for (l, g) in u.gates.iter().enumerate() { if l == 0 || g.authority() >= 0.30 || g.volatility() > 0.05 { sum += (u.self_maps[l].predict(idx, 0) - pw).abs() * (0.25 + g.volatility() + g.epistemic_se()); } } }
+        Ok(sum)
+    }
+    pub fn save_bytes(&self) -> Result<Vec<u8>, CoreError> { serde_json::to_vec(self).map_err(|e| CoreError::Serialization(e.to_string())) }
+    pub fn load_bytes(bytes: &[u8]) -> Result<Self, CoreError> { let s: Self = serde_json::from_slice(bytes).map_err(|e| CoreError::Serialization(e.to_string()))?; s.config.validate()?; Ok(s) }
+}
+
+/// Anonymous 2D conditional-contact indirect tool tracker (zero object IDs or hardcoded labels).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ContactToolTracker {
+    width: u16, height: u16, num_actions: u16, tick: u64, action_updates: u64, has_prev: bool,
+    prev: Vec<u8>, auto_moved: Vec<u8>, belief: Vec<f32>, prev_self: Option<(i32, i32)>,
+    contact_net: DisjointReadout, pub gate: AuthorityGate,
+}
+impl ContactToolTracker {
+    pub fn new(width: u16, height: u16, num_actions: u16, seed: u64, mode: Mode) -> Result<Self, CoreError> {
+        let n = usize::from(width) * usize::from(height);
+        if n == 0 || n > usize::from(u16::MAX) { return Err(CoreError::InvalidDimensions { width, height }); }
+        if num_actions < 2 { return Err(CoreError::InvalidActionCount { actions: num_actions }); }
+        Ok(Self { width, height, num_actions, tick: 0, action_updates: 0, has_prev: false, prev: vec![0; n], auto_moved: vec![0; n], belief: vec![0.0; n], prev_self: None, contact_net: DisjointReadout::new(usize::from(num_actions), 5, 0.0, seed ^ 0x7001_c0de, mode), gate: AuthorityGate::new(2) })
+    }
+    #[inline] fn idx(&self, x: i32, y: i32) -> Option<usize> { (x >= 0 && y >= 0 && x < i32::from(self.width) && y < i32::from(self.height)).then(|| y as usize * usize::from(self.width) + x as usize) }
+    fn validate(&self, fr: SensoryInput<'_>) -> Result<(), CoreError> {
+        if fr.width != self.width || fr.height != self.height { return Err(CoreError::DimensionMismatch { expected: (self.width, self.height), got: (fr.width, fr.height) }); }
+        if fr.cells.len() != self.prev.len() { return Err(CoreError::LengthMismatch { expected: self.prev.len(), got: fr.cells.len() }); }
+        check_bin(fr.cells)
+    }
+    pub fn clear_continuity(&mut self) { self.has_prev = false; self.prev_self = None; self.auto_moved.fill(0); }
+    pub fn reconnect(&mut self, opening: SensoryInput<'_>, self_pos: Option<(i32, i32)>) -> Result<(), CoreError> { self.validate(opening)?; self.clear_continuity(); self.prev.copy_from_slice(opening.cells); self.prev_self = self_pos; self.has_prev = true; Ok(()) }
+    pub fn step(&mut self, frame: Option<SensoryInput<'_>>, prev_action: Option<u16>, self_pos: Option<(i32, i32)>, self_dir: Option<(i32, i32)>, learn: bool) -> Result<(), CoreError> {
+        if let Some(a) = prev_action && a >= self.num_actions { return Err(CoreError::InvalidAction { action: a, num_actions: self.num_actions }); }
+        if let Some(fr) = frame { self.validate(fr)?; }
+        self.tick = self.tick.saturating_add(1);
+        let Some(fr) = frame else { self.clear_continuity(); return Ok(()); };
+        if !self.has_prev { self.prev.copy_from_slice(fr.cells); self.prev_self = self_pos; self.has_prev = true; return Ok(()); }
+        let (curr, mut p_from, mut p_to) = (fr.cells, None, None);
+        if learn && let (Some(pa), Some((px, py)), Some((sdx, sdy))) = (prev_action, self.prev_self, self_dir) && sdx.abs() + sdy.abs() == 1
+            && let (Some(qi), Some(q2i)) = (self.idx(px + sdx, py + sdy), self.idx(px + 2 * sdx, py + 2 * sdy))
+            && self.prev[qi] == 1 && self.auto_moved[qi] == 0 && self.prev[q2i] == 0
+        {
+            let (d_cls, a, bq) = (dir_to_5(sdx, sdy), usize::from(pa), self.belief[qi]);
+            let (ps, p_stay) = (self.contact_net.predict(a, d_cls), self.contact_net.predict(a, 4));
+            if curr[q2i] == 1 && (curr[qi] == 0 || self_pos == Some((px + sdx, py + sdy))) {
+                self.action_updates = self.action_updates.saturating_add(1);
+                let err_t = (1.0 - ps).powi(2);
+                self.gate.observe(self.tick, err_t, 1.0, (ps - p_stay).abs().clamp(0.0, 1.0), false, Some(f64::from(err_t)));
+                for o in 0..5 { self.contact_net.update(a, o, if o == d_cls { 1.0 } else { 0.0 }, 0.22); }
+                for v in &mut self.belief { *v *= 0.85; }
+                self.belief[qi] = 0.0; self.belief[q2i] = (bq + 0.45).clamp(0.45, 1.0); p_from = Some(qi); p_to = Some(q2i);
+            } else if curr[qi] == 1 && bq >= 0.30 {
+                self.action_updates = self.action_updates.saturating_add(1);
+                self.gate.observe(self.tick, (2.0 * ps * ps).min(1.0), 0.0, ps.clamp(0.0, 1.0), ps >= 0.5, Some(f64::from(ps * ps)));
+                for o in 0..5 { self.contact_net.update(a, o, if o == 4 { 1.0 } else { 0.0 }, 0.06); }
+                self.belief[qi] *= 0.88;
+            } else if curr[qi] == 0 { self.belief[qi] = 0.0; }
+        }
+        let w = usize::from(self.width);
+        for (i, &c) in curr.iter().enumerate() {
+            if self.belief[i] > 0.0 && c == 0 && p_from != Some(i) { self.belief[i] = 0.0; }
+            self.auto_moved[i] = if self.prev[i] == 0 && c == 1 && p_to != Some(i) && self_pos != Some(((i % w) as i32, (i / w) as i32)) { 3 } else { self.auto_moved[i].saturating_sub(1) };
+        }
+        self.prev.copy_from_slice(curr); self.prev_self = self_pos; Ok(())
+    }
+    #[inline] pub fn action_updates(&self) -> u64 { self.action_updates }
+    pub fn tool_auth_at(&self, x: i32, y: i32) -> f32 { self.idx(x, y).map_or(0.0, |i| self.gate.authority() * self.belief[i]) }
+    pub fn max_tool_auth(&self) -> f32 { self.gate.authority() * self.belief.iter().copied().fold(0.0f32, f32::max) }
+    pub fn tool_peak(&self) -> Option<(i32, i32, f32)> { let (mut bi, mut bv) = (0usize, 0.0f32); for (i, &v) in self.belief.iter().enumerate() { if v > bv { bv = v; bi = i; } } (bv >= 0.25).then_some(((bi % usize::from(self.width)) as i32, (bi / usize::from(self.width)) as i32, bv)) }
+    pub fn query_push(&self, action: u16) -> Result<[f32; 5], CoreError> { if action >= self.num_actions { return Err(CoreError::InvalidAction { action, num_actions: self.num_actions }); } let mut out = [0.0f32; 5]; for (o, dst) in out.iter_mut().enumerate() { *dst = self.contact_net.predict(usize::from(action), o); } Ok(out) }
+    pub fn query_push_dir(&self, action: u16) -> Result<(i32, i32, f32), CoreError> { let (p, mut bi, mut bv) = (self.query_push(action)?, 0usize, 0.0f32); for (i, &v) in p[..4].iter().enumerate() { if v > bv { bv = v; bi = i; } } Ok(if bv > p[4] { (CARD4[bi].0, CARD4[bi].1, bv) } else { (0, 0, p[4]) }) }
+    pub fn save_bytes(&self) -> Result<Vec<u8>, CoreError> { serde_json::to_vec(self).map_err(|e| CoreError::Serialization(e.to_string())) }
+    pub fn load_bytes(bytes: &[u8]) -> Result<Self, CoreError> { let s: Self = serde_json::from_slice(bytes).map_err(|e| CoreError::Serialization(e.to_string()))?; let n = usize::from(s.width) * usize::from(s.height); if n == 0 || s.prev.len() != n || s.belief.len() != n { Err(CoreError::LengthMismatch { expected: n, got: s.prev.len() }) } else { Ok(s) } }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test] fn channel_agency_readonly_missing_and_checkpoint_both_modes() {
+        for mode in [Mode::SpikingBinary, Mode::SparseScalar] {
+            let mut ca = ChannelAgency::new(StreamConfig::new(4, 4, 4, 9100, mode)).unwrap();
+            ca.reconnect(&[0, 1, 0, 1]).unwrap();
+            for t in 0..24u8 { ca.step(Some(&[t & 1, 1, 0, (t + 1) & 1]), None, true).unwrap(); }
+            assert_eq!(ca.action_updates(), 0);
+            for t in 0..64usize { let a = (t % 4) as u16; ca.step(Some(&[u8::from(a == 0), u8::from(t % 2 == 0), 0, 1]), Some(a), true).unwrap(); }
+            let snap = ca.save_bytes().unwrap();
+            for a in 0..4 { assert!(ca.query_disagreement(a).unwrap() >= 0.0 && (0.0..=1.0).contains(&ca.query_channel(0, 1, a).unwrap())); }
+            assert!(ca.query_channel(0, 5, 0).is_err() && ca.query_disagreement(4).is_err() && ca.save_bytes().unwrap() == snap);
+            let mut b = ChannelAgency::load_bytes(&snap).unwrap();
+            for t in 64..120usize {
+                let (o, pa) = if t == 80 { (None, None) } else { (Some([u8::from(t % 4 == 0), 0, 1, 0]), Some((t % 4) as u16)) };
+                ca.step(o.as_ref().map(|x| &x[..]), pa, true).unwrap(); b.step(o.as_ref().map(|x| &x[..]), pa, true).unwrap();
+            }
+            assert_eq!(ca.save_bytes().unwrap(), b.save_bytes().unwrap());
+        }
+    }
+    #[test] fn contact_tool_tracker_learns_push_ignores_wall_and_retracts_on_nail() {
+        for mode in [Mode::SpikingBinary, Mode::SparseScalar] {
+            let mut tr = ContactToolTracker::new(8, 5, 4, 9200, mode).unwrap();
+            let mk = |ax: usize, bx: usize, wx: usize| { let mut f = vec![0u8; 40]; f[16+ax]=1; f[16+bx]=1; f[wx]=1; f };
+            tr.reconnect(SensoryInput::new(8, 5, &mk(1, 2, 4)), Some((1, 2))).unwrap();
+            assert_eq!(tr.action_updates(), 0);
+            for r in 0..48usize {
+                let (ax, bx) = (1 + (r % 4), 2 + (r % 4));
+                if r % 4 == 0 { tr.reconnect(SensoryInput::new(8, 5, &mk(ax, bx, 4)), Some((ax as i32, 2))).unwrap(); continue; }
+                tr.step(Some(SensoryInput::new(8, 5, &mk(ax, bx, 4))), Some(1), Some((ax as i32, 2)), Some((1, 0)), true).unwrap();
+            }
+            assert!(tr.gate.authority() >= 0.70 && tr.tool_auth_at(4, 0) == 0.0 && tr.query_push_dir(1).unwrap().0 == 1);
+            let snap = tr.save_bytes().unwrap();
+            for a in 0..4 { let _ = tr.query_push(a).unwrap(); }
+            assert_eq!(tr.save_bytes().unwrap(), snap);
+            let f_nail = mk(4, 5, 4);
+            for _ in 0..16 { tr.step(Some(SensoryInput::new(8, 5, &f_nail)), Some(1), Some((4, 2)), Some((1, 0)), true).unwrap(); }
+            assert!(tr.gate.authority() < 0.30 && tr.gate.retractions >= 1);
+        }
+    }
+}

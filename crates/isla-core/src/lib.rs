@@ -11,6 +11,7 @@ pub mod agency;
 pub mod events;
 pub mod graph;
 pub mod percept;
+pub mod stream;
 pub mod vision;
 pub mod zone;
 pub mod sensory_2d { pub use crate::events::*; pub use crate::percept::*; pub use crate::vision::*; }

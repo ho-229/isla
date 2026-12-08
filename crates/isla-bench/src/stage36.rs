@@ -115,7 +115,7 @@ fn mk_agent_cfg(w: u16, h: u16, na: u16, hold: u8, seed: u64, mode: Mode, first_
 fn mk_agent(w: u16, h: u16, na: u16, hold: u8, seed: u64, mode: Mode) -> Agent { mk_agent_cfg(w, h, na, hold, seed, mode, false) }
 
 // ---------- 1. S36_agent_no_body ----------
-fn run_no_body(seed: u64, mode: Mode) -> NoBodySeed {
+pub(crate) fn run_no_body(seed: u64, mode: Mode) -> NoBodySeed {
     let (w, h) = (16i32, 10i32);
     let wall = |x: i32, y: i32| (x == 5 && (3..=5).contains(&y)) || (x == 11 && (4..=6).contains(&y));
     let solid = |x: i32, y: i32| x < 0 || y < 0 || x >= w || y >= h || wall(x, y);
