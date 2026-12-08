@@ -321,7 +321,7 @@ impl ReafferenceField {
                         self.agency_map[ni] = (self.agency_map[ni] * 0.4 + 0.6).min(1.0);
                         if seed_cand.is_none_or(|(_, _, bs)| ps[d] > bs) { seed_cand = Some((nx, ny, ps[d])); }
                     }
-                    if es < 0.5 && (self.pre_belief[bi] > 0.08 || prior_p > 0.08) {
+                    if es < 0.5 && (self.pre_belief[bi] > 0.08 || prior_p > 0.08 || (delta > 0.25 && self.pre_belief_at(x, y) > 0.08)) {
                         self.belief[bi] = (self.belief[bi] + if delta > 0.25 { 0.85 } else { 0.45 }).min(2.0);
                         any_pos_vis = true;
                     } else if delta < -0.25 { self.agency_map[ni] = 0.0; self.belief[bi] *= 0.05; }

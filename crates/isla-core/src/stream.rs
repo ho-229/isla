@@ -234,7 +234,7 @@ impl ContactToolTracker {
                 for &(ox, oy) in &CARD4 {
                     if (ox, oy) == (dx, dy) { continue; }
                     if let Some(qi) = self.idx(px + ox, py + oy) && self.prev[qi] == 1 && self.auto_moved[qi] == 0 {
-                        if curr[qi] == 1 && !rigid { self.detached[qi] = 1; }
+                        if curr[qi] == 1 && !rigid && self.idx(px + ox + dx, py + oy + dy).is_some_and(|ni| curr[ni] == 0) { self.detached[qi] = 1; }
                         else if curr[qi] == 0 && let Some(qni) = self.idx(px + ox + dx, py + oy + dy) && curr[qni] == 1 && (self.prev[qni] == 0 || qni == pi) {
                             self.detached[qi] = 0; self.detached[qni] = 0;
                             if learn && self.belief[qi] >= 0.30 {
@@ -244,6 +244,25 @@ impl ContactToolTracker {
                                 w_from = Some(qi); w_to = Some(qni);
                             }
                         }
+                    }
+                }
+            }
+        }
+        // Fallback rigid-follow falsification using `self_dir` when `belief_peak` transiently stays on `prev_self` (`A B -> A' B'`).
+        if w_from.is_none() && prev_action.is_some() && let (Some((px, py)), Some((dx, dy))) = (self.prev_self, self_dir)
+            && dx.abs() + dy.abs() == 1 && let Some(pi) = self.idx(px, py) && self.prev[pi] == 1
+            && self.idx(px + dx, py + dy).is_some_and(|ni| self.prev[ni] == 0 && curr[ni] == 1)
+        {
+            for &(ox, oy) in &CARD4 {
+                if (ox, oy) != (dx, dy) && let Some(qi) = self.idx(px + ox, py + oy) && self.prev[qi] == 1 && curr[qi] == 0 && self.auto_moved[qi] == 0
+                    && let Some(qni) = self.idx(px + ox + dx, py + oy + dy) && curr[qni] == 1 && (self.prev[qni] == 0 || qni == pi)
+                {
+                    self.detached[qi] = 0; self.detached[qni] = 0;
+                    if learn && self.belief[qi] >= 0.30 {
+                        let bq = self.belief[qi]; self.action_updates = self.action_updates.saturating_add(1);
+                        self.gate.observe(self.tick, 1.0, 0.0, self.gate.authority().max(0.65), true, Some(1.0));
+                        self.belief[qi] = 0.0; self.belief[qni] = if self.gate.authority() >= 0.30 { (bq * 0.70).max(0.35) } else { 0.0 };
+                        w_from = Some(qi); w_to = Some(qni);
                     }
                 }
             }

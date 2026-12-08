@@ -83,6 +83,7 @@ pub struct StepStats {
 }
 
 fn default_true() -> bool { true }
+fn default_stream_lag() -> u8 { 6 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CoreConfig {
@@ -114,6 +115,10 @@ pub struct CoreConfig {
     #[serde(default = "default_true")] pub use_wm_zone: bool,
     /// Enable bidirectional `ContactToolTracker <-> ReafferenceField` decoupling zone (default `true`).
     #[serde(default = "default_true")] pub use_tool_zone: bool,
+    /// Optional non-2D anonymous binary stream (`0` = disabled), max lag (`1..=16`), & pairwise conjunctive zone.
+    #[serde(default)] pub stream_channels: u16,
+    #[serde(default = "default_stream_lag")] pub stream_max_lag: u8,
+    #[serde(default = "default_true")] pub use_stream_conj: bool,
 }
 
 impl CoreConfig {
@@ -125,13 +130,14 @@ impl CoreConfig {
             td_trace_only: false, use_ext_rollout: true, use_l3_gate: true, first_order_gate: false,
             verify_mode: VerifyMode::Disagreement, random_action_hash: false,
             use_episodic: true, episodic_no_dg: false, use_cost_gate: true, use_wm_zone: true, use_tool_zone: true,
+            stream_channels: 0, stream_max_lag: 6, use_stream_conj: true,
         }
     }
     pub fn validate(&self) -> Result<(), CoreError> {
         let n = usize::from(self.width) * usize::from(self.height);
         if n == 0 || n > usize::from(u16::MAX) { return Err(CoreError::InvalidDimensions { width: self.width, height: self.height }); }
         if self.num_actions < 2 { return Err(CoreError::InvalidActionCount { actions: self.num_actions }); }
-        if self.base_hold == 0 { return Err(CoreError::InvalidHoldLength); }
+        if self.base_hold == 0 || (self.stream_channels > 0 && (self.stream_max_lag == 0 || self.stream_max_lag > 16)) { return Err(CoreError::InvalidHoldLength); }
         Ok(())
     }
 }
@@ -141,6 +147,7 @@ impl CoreConfig {
 pub struct Agent {
     config: CoreConfig, tick: u64, rng: u64,
     events: EventLayer, agency: ReafferenceField, tool: stream::ContactToolTracker, vision: VisualFrontend, graph: SparseGraph, ext_graph: SparseGraph,
+    #[serde(default)] stream: Option<stream::ChannelAgency>, #[serde(default)] stream_conj: Option<zone::ConjunctiveDelayZone>,
     monitor: SelfMonitor,
     graph_ready: bool, graph_events: u64, context: ContextState,
     ext_track_id: Option<u32>, ext_sx: i8, ext_sy: i8, ext_ready: bool,
@@ -174,9 +181,11 @@ impl Agent {
             .with_ablations(GraphAblations { single_slot: config.single_slot, ..Default::default() }))?;
         let ext_graph = SparseGraph::new(GraphConfig::new(12, 2, config.seed.wrapping_add(0x5a5a), config.graph_mode)
             .with_ablations(GraphAblations { single_slot: true, single_fast_trace: true, ..Default::default() }))?;
+        let stream = if config.stream_channels > 0 { Some(stream::ChannelAgency::new(stream::StreamConfig::new(config.stream_channels, config.num_actions, config.stream_max_lag, config.seed ^ 0x57ea_0001, config.graph_mode))?) } else { None };
+        let stream_conj = if config.stream_channels > 0 && config.use_stream_conj && config.stream_max_lag >= 2 { Some(zone::ConjunctiveDelayZone::new(config.stream_channels, config.num_actions, config.stream_max_lag, config.seed ^ 0x57ea_0002, config.graph_mode)?) } else { None };
         Ok(Self {
             config, tick: 0, rng: config.seed.wrapping_add(0x9e37_79b9_7f4a_7c15),
-            events, agency, tool, vision, graph, ext_graph, monitor: SelfMonitor::with_first_order(config.first_order_gate),
+            events, agency, tool, vision, graph, ext_graph, stream, stream_conj, monitor: SelfMonitor::with_first_order(config.first_order_gate),
             graph_ready: false, graph_events: 0, context: ContextState::ProvisionalInitial,
             ext_track_id: None, ext_sx: 1, ext_sy: 1, ext_ready: false,
             held_action: 0, hold_left: 0, explore_left: 0, explore_random_each: false,
@@ -201,6 +210,10 @@ impl Agent {
     #[inline] pub fn reconnect_count(&self) -> u64 { self.reconnect_count }
     #[inline] pub fn agency(&self) -> &ReafferenceField { &self.agency }
     #[inline] pub fn tool(&self) -> &stream::ContactToolTracker { &self.tool }
+    #[inline] pub fn stream(&self) -> Option<&stream::ChannelAgency> { self.stream.as_ref() }
+    #[inline] pub fn stream_conj(&self) -> Option<&zone::ConjunctiveDelayZone> { self.stream_conj.as_ref() }
+    pub fn query_stream_disagreement(&self, c: u16) -> Result<f32, CoreError> { if c >= self.config.num_actions { Err(CoreError::InvalidAction { action: c, num_actions: self.config.num_actions }) } else { self.stream.as_ref().map_or(Ok(0.0), |s| s.query_disagreement(c)) } }
+    pub fn stream_max_auth(&self) -> f32 { let ch = usize::from(self.config.stream_channels); self.stream.as_ref().map_or(0.0f32, |s| (0..ch).map(|c| s.max_authority(c)).fold(0.0, f32::max)).max(self.stream_conj.as_ref().map_or(0.0f32, |z| (0..ch).map(|c| z.max_authority(c)).fold(0.0, f32::max))) }
     #[inline] pub fn agency_mode(&self) -> AgencyMode { self.agency.mode() }
     #[inline] pub fn graph(&self) -> &SparseGraph { &self.graph }
     #[inline] pub fn ext_graph(&self) -> &SparseGraph { &self.ext_graph }
@@ -229,31 +242,34 @@ impl Agent {
         self.verify_hold_left = 0; self.last_was_verify = false; self.episode_verify_effort = 0.0;
     }
 
-    pub fn reconnect(&mut self, opening: SensoryInput<'_>) -> Result<(), CoreError> {
-        self.events.reconnect(opening)?; self.agency.reconnect(opening)?; self.tool.reconnect(opening, None)?; self.vision.reconnect(opening)?;
-        self.graph.reconnect(&[0u8; VISUAL_FEAT_DIM])?; self.ext_graph.missing();
-        self.graph_ready = true; self.context = self.graph.context(); self.clear_transient(); self.reconnect_count += 1; Ok(())
+    fn validate_stream(&self, s: &[u8]) -> Result<(), CoreError> { let e = usize::from(self.config.stream_channels); if s.len() != e { Err(CoreError::LengthMismatch { expected: e, got: s.len() }) } else { s.iter().enumerate().find(|&(_, &v)| v > 1).map_or(Ok(()), |(index, &value)| Err(CoreError::NonBinaryCell { index, value })) } }
+    fn clear_2d_continuity(&mut self) { self.events.clear_continuity(); self.agency.missing(); self.tool.clear_continuity(); self.vision.clear_continuity(); self.graph.missing(); self.ext_graph.missing(); self.graph_ready = false; }
+    pub fn missing_stream(&mut self) { if let Some(s) = self.stream.as_mut() { s.clear_continuity(); } if let Some(z) = self.stream_conj.as_mut() { z.clear_continuity(); } }
+    pub fn reconnect(&mut self, opening: SensoryInput<'_>) -> Result<(), CoreError> { self.reconnect_multimodal(Some(opening), None) }
+    pub fn reconnect_multimodal(&mut self, opening: Option<SensoryInput<'_>>, stream_opening: Option<&[u8]>) -> Result<(), CoreError> {
+        if let Some(op) = opening { self.events.validate(op)?; }
+        if let Some(so) = stream_opening { self.validate_stream(so)?; }
+        if let Some(op) = opening { self.events.reconnect(op)?; self.agency.reconnect(op)?; self.tool.reconnect(op, None)?; self.vision.reconnect(op)?; self.graph.reconnect(&[0u8; VISUAL_FEAT_DIM])?; self.ext_graph.missing(); self.graph_ready = true; self.context = self.graph.context(); } else { self.clear_2d_continuity(); }
+        if let Some(so) = stream_opening { if let Some(s) = self.stream.as_mut() { s.reconnect(so)?; } if let Some(z) = self.stream_conj.as_mut() { z.reconnect(so)?; } } else { self.missing_stream(); }
+        self.clear_transient(); self.reconnect_count += 1; Ok(())
     }
-
-    pub fn missing(&mut self) {
-        self.events.clear_continuity(); self.agency.missing(); self.tool.clear_continuity(); self.vision.clear_continuity();
-        self.graph.missing(); self.ext_graph.missing();
-        self.graph_ready = false; self.clear_transient(); self.missing_ticks += 1;
-    }
-
-    pub fn step(&mut self, input: StepInput<'_>, learn: bool) -> Result<(u16, StepStats), CoreError> {
+    pub fn missing(&mut self) { self.clear_2d_continuity(); self.missing_stream(); self.clear_transient(); self.missing_ticks += 1; }
+    fn stream_counts(&self) -> (u64, u64) { let Some(s) = self.stream.as_ref() else { return (0, 0); }; let (mut d, mut w) = (0, 0); for c in 0..usize::from(self.config.stream_channels) { for l in 1..=usize::from(self.config.stream_max_lag) { if let Some(g) = s.gate(c, l) { d += g.distinguishable; w += g.wins; } } } (d, w) }
+    pub fn step(&mut self, input: StepInput<'_>, learn: bool) -> Result<(u16, StepStats), CoreError> { self.step_multimodal(input, None, learn) }
+    pub fn step_multimodal(&mut self, input: StepInput<'_>, stream_obs: Option<&[u8]>, learn: bool) -> Result<(u16, StepStats), CoreError> {
         if let Some(a) = input.prev_action && a >= self.config.num_actions { return Err(CoreError::InvalidAction { action: a, num_actions: self.config.num_actions }); }
         if !input.utility.is_finite() { return Err(CoreError::NonFiniteScalar { field: "utility" }); }
         if !input.effort.is_finite() { return Err(CoreError::NonFiniteScalar { field: "effort" }); }
         if let Some(frame) = input.frame { self.events.validate(frame)?; }
-
+        if let Some(so) = stream_obs { self.validate_stream(so)?; }
         self.tick += 1;
         let use_graph = self.config.ablation != Ablation::LocalOnly;
         let (mut graph_visits, mut shift, mut contact_pre_pred, mut hce) = (0u32, (0i8, 0i8), None, false);
         let (prev_ld, prev_lw, prev_ge, was_verify) = (self.agency.local_gate.distinguishable, self.agency.local_gate.wins, self.graph_events, self.last_was_verify);
+        let (prev_sd, prev_sw) = if was_verify && input.frame.is_none() { self.stream_counts() } else { (0, 0) };
         self.last_was_verify = false;
-        let (tv, atv, os, fs, ac, sh, sf) = match input.frame {
-            None => { self.missing(); (false, false, 0, 0, 0, [0, 0], false) }
+        let (mut tv, mut atv, os, fs, ac, sh, sf) = match input.frame {
+            None => { if stream_obs.is_none() { self.missing(); } else { if self.graph_ready { self.clear_2d_continuity(); } self.cumulative_utility += f64::from(input.utility); self.cumulative_effort += f64::from(input.effort); self.last_exec_action = input.prev_action; } (false, false, 0, 0, 0, [0, 0], false) }
             Some(frame) => {
                 let ev = self.events.observe(frame)?;
                 let (tv, os, fs, ac, sh) = (ev.transition_valid, ev.onset.len() as u32, ev.offset.len() as u32, ev.active_cells, ev.edge_shift);
@@ -339,6 +355,16 @@ impl Agent {
             }
         };
 
+        if self.stream.is_some() {
+            let prev_au = self.stream.as_ref().map_or(0, stream::ChannelAgency::action_updates);
+            if let Some(st) = self.stream.as_mut() { st.step(stream_obs, input.prev_action, learn)?; }
+            if let Some(cz) = self.stream_conj.as_mut() { cz.step(stream_obs, input.prev_action, learn)?; }
+            if input.frame.is_none() && stream_obs.is_some() {
+                tv = true; atv = input.prev_action.is_some();
+                if learn && self.stream.as_ref().is_some_and(|s| s.action_updates() > prev_au) { self.action_transitions += 1; }
+                if was_verify && input.prev_action.is_some() { self.monitor.verify_effort += f64::from(input.effort); self.monitor.verify_utility += f64::from(input.utility); self.episode_verify_effort += input.effort.max(0.0); let (cd, cw) = self.stream_counts(); if cd > prev_sd { self.monitor.verify_distinguishable += 1; self.monitor.verify_self_sampled_wins += cw.saturating_sub(prev_sw); } else { self.monitor.verify_equal_ties += 1; } }
+            }
+        }
         self.verify_cooldown = self.verify_cooldown.saturating_sub(1);
         let bh = u16::from(self.config.base_hold.max(1));
         let (slot_unc, ag_vol) = (input.frame.is_some() && use_graph && sf && (self.context == ContextState::Unknown || self.graph.is_paused()), input.frame.is_some() && use_graph && sf && self.agency.local_gate.volatility() >= 0.45);
@@ -375,7 +401,14 @@ impl Agent {
                 && (px < 0 || py < 0 || px >= i32::from(self.config.width) || py >= i32::from(self.config.height))
         });
         let (chosen_action, authority, upper_authority) = if input.frame.is_none() {
-            self.vision.set_last_pred_dir(None); (local_action, AuthoritySource::UnknownFallback, 0.0)
+            self.vision.set_last_pred_dir(None);
+            if stream_obs.is_some() && let Some(st) = self.stream.as_ref() {
+                let s_need = (0..usize::from(self.config.stream_channels)).any(|c| (1..=usize::from(self.config.stream_max_lag)).any(|l| st.gate(c, l).is_some_and(|g| g.volatility() >= 0.45 || (g.retractions > 0 && g.authority() < 0.50))));
+                let bok = !(self.config.use_cost_gate && self.episode_verify_effort >= 1.5);
+                if self.config.verify_mode == VerifyMode::Always || (s_need && bok && self.config.verify_mode == VerifyMode::Disagreement) { let sc: Vec<f32> = (0..self.config.num_actions).map(|a| self.query_stream_disagreement(a).unwrap_or(0.0)).collect(); (self.issue_verify_probe_from(&sc), AuthoritySource::Verification, 0.0) }
+                else if s_need && self.config.verify_mode == VerifyMode::RandomOnly { self.monitor.verify_ticks += 1; self.verify_used_probe = true; (local_action, AuthoritySource::Verification, 0.0) }
+                else { (local_action, AuthoritySource::Exploration, self.stream_max_auth()) }
+            } else { (local_action, AuthoritySource::UnknownFallback, 0.0) }
         } else if use_graph && let Some((px, py, _)) = offscreen_pk {
             self.vision.set_last_pred_dir(None);
             let (wi, hi) = (i32::from(self.config.width), i32::from(self.config.height));
@@ -653,5 +686,31 @@ mod tests {
             assert!(!s1.action_transition_valid && s1.onset_spikes == s2.onset_spikes && s1.edge_shift == s2.edge_shift);
         }
         assert_eq!((a1.action_transitions(), a1.event_layer()), (0, a2.event_layer()));
+    }
+
+    #[test] fn multimodal_stream_partial_dropout_and_checkpoint_invariants() {
+        for mode in [Mode::SpikingBinary, Mode::SparseScalar] {
+            let mut c = CoreConfig::new(6, 5, 4, 77); c.base_hold = 1; c.graph_mode = mode; c.stream_channels = 4; c.stream_max_lag = 4;
+            let (mut a, f0) = (Agent::new(c).unwrap(), dot_frame(6, 5, 2, 2));
+            a.reconnect_multimodal(Some(SensoryInput::new(6, 5, &f0)), Some(&[0, 1, 0, 1])).unwrap();
+            let s0 = a.save_bytes().unwrap();
+            assert!(a.step_multimodal(StepInput { frame: None, prev_action: None, utility: 0.0, effort: 0.0 }, Some(&[0, 1]), true).is_err());
+            assert!(a.step_multimodal(StepInput { frame: None, prev_action: None, utility: 0.0, effort: 0.0 }, Some(&[0, 2, 0, 0]), true).is_err());
+            assert_eq!(a.save_bytes().unwrap(), s0);
+            for t in 0..8u8 { let _ = a.step_multimodal(StepInput { frame: Some(SensoryInput::new(6, 5, &f0)), prev_action: None, utility: 0.0, effort: 0.0 }, Some(&[t & 1, 0, 1, 0]), true).unwrap(); }
+            assert_eq!((a.agency().action_updates, a.tool().action_updates(), a.stream().unwrap().action_updates(), a.stream_conj().unwrap().action_updates()), (0, 0, 0, 0));
+            for t in 0..24usize { let f = dot_frame(6, 5, (t + 1) % 6, 2); let _ = a.step_multimodal(StepInput { frame: Some(SensoryInput::new(6, 5, &f)), prev_action: Some((t % 4) as u16), utility: 0.0, effort: 0.0 }, Some(&[u8::from(t % 4 == 0), 0, 1, 0]), true).unwrap(); }
+            let snap = a.save_bytes().unwrap();
+            for act in 0..4 { assert!(a.query_stream_disagreement(act).unwrap() >= 0.0); }
+            assert!(a.query_stream_disagreement(4).is_err() && a.save_bytes().unwrap() == snap);
+            let mut b = Agent::load_bytes(&snap).unwrap();
+            for t in 24..56usize {
+                let f = dot_frame(6, 5, (t * 2) % 6, 2);
+                let (fr, so) = match t { 30 => (None, Some(&[1u8, 0, 0, 1][..])), 38 => (Some(SensoryInput::new(6, 5, &f)), None), 44 => (None, None), _ => (Some(SensoryInput::new(6, 5, &f)), Some(&[u8::from(t % 4 == 0), 1, 0, 0][..])) };
+                let inp = StepInput { frame: fr, prev_action: (t != 45).then_some((t % 4) as u16), utility: 0.0, effort: 0.0 };
+                assert_eq!(a.step_multimodal(inp, so, true).unwrap(), b.step_multimodal(inp, so, true).unwrap());
+            }
+            assert_eq!(a.save_bytes().unwrap(), b.save_bytes().unwrap());
+        }
     }
 }
