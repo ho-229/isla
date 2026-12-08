@@ -192,7 +192,7 @@ impl ReafferenceField {
             let gd = dir_idx(i32::from(gx), i32::from(gy));
             let mut psoh = [0u8; 9]; psoh[self.prev_shift_dir] = 1;
             let ew_p = self.ego_world.predict(&psoh);
-            let ew_alt = (if argmax(&ew_p) == gd && ew_p[gd] >= 0.35 { 0.0f32 } else { 1.0 }).min(if gd == self.prev_shift_dir { 0.0 } else { 1.0 });
+            let ew_alt = (if argmax(&ew_p) == gd && ew_p[gd] >= 0.35 { 0.0f32 } else { 1.0 }).min(if gd == self.prev_shift_dir || gd == STAY { 0.0 } else { 1.0 });
             if let Some(a) = clean_a {
                 let mut aoh = vec![0u8; usize::from(self.cfg.num_actions)]; aoh[usize::from(a)] = 1;
                 let es_p = self.ego_self.predict(&aoh); let pd = argmax(&es_p);
@@ -200,7 +200,7 @@ impl ReafferenceField {
                 let (es_err, conf) = (if pd == gd && es_p[gd] >= 0.35 { 0.0 } else { 1.0 }, top2_conf(&es_p));
                 if learn {
                     self.ego_gate.observe(self.tick, es_err, ew_alt, conf, es_err > 0.5, Some(brier_of(conf, es_err)));
-                    self.ego_self.update(&aoh, gd, 0.28); self.action_updates += 1;
+                    self.ego_self.update(&aoh, gd, 0.22); self.action_updates += 1;
                 }
             }
             if learn { self.ego_world.update(&psoh, gd, 0.50); }
@@ -223,7 +223,7 @@ impl ReafferenceField {
             px < 0 || py < 0 || px >= w as i32 || py >= h as i32 || self.occluded
                 || curr[py as usize * w + px as usize] == 0 || self.edge_shifted_near(curr, px, py, k_dir)
         });
-        if self.cfg.use_transport && k_dir != (0, 0) && peak_left { self.transport_belief(k_dir.0, k_dir.1); }
+        if self.cfg.use_transport && k_dir != (0, 0) && peak_left { self.transport_belief(curr, k_dir.0, k_dir.1); }
         self.pre_belief.copy_from_slice(&self.belief);
         self.shift_agency_map(curr, k_dir);
 
@@ -235,12 +235,9 @@ impl ReafferenceField {
         for y in 0..h as i32 { for x in 0..w as i32 {
             let pi = y as usize * w + x as usize;
             if self.prev1[pi] == 0 { continue; }
-            let (wf, inert) = self.world_feat(x, y);
-            let pw = self.world_local.predict(&wf);
-            if curr[pi] == 1 {
-                if learn && (self.prev2[pi] == 0 || pw[STAY] < 0.95) { self.world_local.update(&wf, STAY, 0.45); }
-                continue;
-            }
+            let (wf, _) = (if learn && (self.prev2[pi] == 0 || self.tick <= 256 || self.tick.is_multiple_of(16)) { Some(self.world_feat(x, y).0) } else { None }, ());
+            if curr[pi] == 1 { if let Some(wfb) = wf && (self.prev2[pi] == 0 || self.world_local.predict(&wfb)[STAY] < 0.95) { self.world_local.update(&wfb, STAY, 0.45); } continue; }
+            let ((wf, inert), pw) = { let t = self.world_feat(x, y); let p = self.world_local.predict(&t.0); (t, p) };
             let (mut onsets, mut n_on) = ([(0usize, 0i32, 0i32); 8], 0usize);
             for &(ox, oy) in &NBR8 {
                 let (nx, ny) = (x + ox, y + oy);
@@ -248,6 +245,7 @@ impl ReafferenceField {
                     onsets[n_on] = (dir_idx(ox, oy), nx, ny); n_on += 1;
                 }
             }
+            let mut rigid_trail = false;
             if n_on == 0 && has_any_onset {
                 let (mut cont, mut nc) = ([(0usize, 0i32, 0i32); 8], 0usize);
                 for &(ox, oy) in &CARD4 {
@@ -256,11 +254,10 @@ impl ReafferenceField {
                         cont[nc] = (dir_idx(ox, oy), nx, ny); nc += 1;
                     }
                 }
-                if nc == 1 { onsets[0] = cont[0]; n_on = 1; }
+                if nc == 1 { onsets[0] = cont[0]; n_on = 1; rigid_trail = true; }
             }
-            if n_on == 0 { continue; } // Entered off-screen margin or opaque static occluder!
-
-            let prior_p = prior_peak.map_or(0.0, |(bx, by, bv)| if (bx - x).abs() <= 1 && (by - y).abs() <= 1 { bv } else { 0.0 });
+            if n_on == 0 { continue; }
+            let prior_p = prior_peak.map_or(0.0, |(bx, by, bv)| if (bx == x && by == y) || (rigid_trail && (bx - x).abs() <= 1 && (by - y).abs() <= 1) { bv } else { 0.0 });
             for &(d, nx, ny) in &onsets[..n_on] {
                 let ew = (if argmax(&pw) == d && pw[d] >= 0.35 { 0.0f32 } else { 1.0 }).min(if inert == Some(d) { 0.0 } else { 1.0 });
                 if let Some((_, ref ps)) = ps_vec {
@@ -311,6 +308,7 @@ impl ReafferenceField {
 
         // 4. Suppress visibly empty interior cells ONLY (preserve off-screen margin & opaque occluders!).
         for y in 0..h { let r = (y + BELIEF_MARGIN) * self.pw + BELIEF_MARGIN; for x in 0..w { if curr[y * w + x] == 0 { self.belief[r + x] = 0.0; } } }
+        if !any_pos_vis && (!self.occluded || self.vis_conf < 0.35) && let Some((sx, sy, sc)) = seed_cand && sc >= 0.65 { self.belief[(sy as usize + BELIEF_MARGIN) * self.pw + (sx as usize + BELIEF_MARGIN)] += 0.45; any_pos_vis = true; }
         if self.belief.iter().copied().fold(0.0f32, f32::max) < 0.08 {
             if let Some((sx, sy, sc)) = seed_cand && sc >= 0.45 {
                 self.belief.fill(0.0); self.belief[(sy as usize + BELIEF_MARGIN) * self.pw + (sx as usize + BELIEF_MARGIN)] = 1.0;
@@ -388,20 +386,19 @@ impl ReafferenceField {
             let (nx, ny) = (x as i32 + kd.0, y as i32 + kd.1);
             if nx >= 0 && ny >= 0 && nx < w as i32 && ny < h as i32 && curr[ny as usize * w + nx as usize] == 1 {
                 let ni = ny as usize * w + nx as usize; na[ni] = na[ni].max(s * 0.90);
-            } else if curr[y * w + x] == 1 { na[y * w + x] = na[y * w + x].max(s * 0.70); }
+            } else if curr[y * w + x] == 1 { na[y * w + x] = na[y * w + x].max(s * 0.88); }
         } }
         self.agency_map = na;
     }
-    fn transport_belief(&mut self, dx: i32, dy: i32) {
-        let mut next = vec![0.0f32; self.pw * self.ph];
+    fn transport_belief(&mut self, curr: &[u8], dx: i32, dy: i32) {
+        let (m, w, h, mut next) = (BELIEF_MARGIN as i32, i32::from(self.cfg.width), i32::from(self.cfg.height), vec![0.0f32; self.pw * self.ph]);
+        let iv = |px: i32, py: i32| px >= m && py >= m && px < m + w && py < m + h;
         for by in 0..self.ph as i32 { for bx in 0..self.pw as i32 {
             let v = self.belief[by as usize * self.pw + bx as usize]; if v <= 1e-5 { continue; }
-            let (tx, ty) = ((bx + dx).clamp(0, self.pw as i32 - 1), (by + dy).clamp(0, self.ph as i32 - 1));
-            next[ty as usize * self.pw + tx as usize] += v * 0.88;
-            for (ox, oy) in CARD4 {
-                let (sx, sy) = ((tx + ox).clamp(0, self.pw as i32 - 1), (ty + oy).clamp(0, self.ph as i32 - 1));
-                next[sy as usize * self.pw + sx as usize] += v * 0.03;
-            }
+            let (mut tx, mut ty) = ((bx + dx).clamp(0, self.pw as i32 - 1), (by + dy).clamp(0, self.ph as i32 - 1));
+            if iv(bx, by) && !iv(tx, ty) && curr[(by - m) as usize * w as usize + (bx - m) as usize] == 1 { tx = bx; ty = by; }
+            let (ti, tv) = (ty as usize * self.pw + tx as usize, iv(tx, ty)); next[ti] += v * 0.88;
+            for (ox, oy) in CARD4 { let (sx, sy) = ((tx + ox).clamp(0, self.pw as i32 - 1), (ty + oy).clamp(0, self.ph as i32 - 1)); if iv(sx, sy) == tv { next[sy as usize * self.pw + sx as usize] += v * 0.03; } else { next[ti] += v * 0.03; } }
         } }
         self.belief = next;
     }

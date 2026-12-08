@@ -9,7 +9,7 @@ use isla_core::graph::Mode;
 use serde::Serialize;
 use std::time::Instant;
 
-const SEEDS: [u64; 12] = [4140, 4141, 4142, 4143, 4144, 4145, 4146, 4147, 4148, 4149, 4150, 4151];
+const SEEDS: [u64; 12] = [4240, 4241, 4242, 4243, 4244, 4245, 4246, 4247, 4248, 4249, 4250, 4251];
 
 #[derive(Clone, Serialize)]
 pub struct GateRow { pub id: String, pub pass: bool, pub detail: String }
@@ -244,8 +244,9 @@ fn run_local_cross(seed: u64, mode: Mode) -> LocalCrossSeed {
         }
         let act = (next_u32(&mut rng) % 4) as u16;
         let (dx, dy) = map_dir(act, rot);
-        if !solid(h1.0 + dx, h1.1 + dy) { h1 = (h1.0 + dx, h1.1 + dy); }
-        if !solid(h2.0 + dx, h2.1 + dy) { h2 = (h2.0 + dx, h2.1 + dy); }
+        let n1 = if !solid(h1.0 + dx, h1.1 + dy) { (h1.0 + dx, h1.1 + dy) } else { h1 };
+        let n2 = if !solid(h2.0 + dx, h2.1 + dy) { (h2.0 + dx, h2.1 + dy) } else { h2 };
+        if n1 != n2 { h1 = n1; h2 = n2; }
         step_ball(&mut d, &solid);
         pa2 = Some(act);
     }
@@ -688,7 +689,7 @@ pub fn run_stage35(out_path: Option<&str>, threads: usize) -> Result<(), String>
         bench_tp(Mode::SparseScalar, "SparseScalar", true),
     ];
     let report = Stage35Report {
-        prereg_version: "stage3-5-frozen-5296e20", seeds: SEEDS.to_vec(), elapsed_sec: t0.elapsed().as_secs_f64(),
+        prereg_version: "stage3-5-v2-frozen-dbefc9f", seeds: SEEDS.to_vec(), elapsed_sec: t0.elapsed().as_secs_f64(),
         gates_spiking_binary: eval_gates(&sb), gates_sparse_scalar_ref: eval_gates(&ss),
         spiking_binary: sb, sparse_scalar_ref: ss, throughput_single_core: tp,
     };
