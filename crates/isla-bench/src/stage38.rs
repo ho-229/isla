@@ -391,9 +391,9 @@ fn run_passive(seed: u64, mode: Mode) -> PassiveSeed {
     }
 }
 
-fn check_ro_disagree_and_wb_vfrac(mode: Mode) -> (usize, f64) {
+fn check_ro_disagree_and_wb_vfrac(seeds: &[u64; 12], mode: Mode) -> (usize, f64) {
     let mut ok = 0usize; let mut vf_sum = 0.0;
-    for &s in &SEEDS {
+    for &s in seeds {
         let mut w = crate::env::arcade::ArcadeWorld::new(CourtKind::WallBottom, true, s);
         let mut cfg = CoreConfig::new(w.width(), w.height(), w.num_actions(), s);
         cfg.base_hold = 6; cfg.graph_mode = mode;
@@ -479,18 +479,24 @@ fn eval_s38_gates(ns: &[NoiseShiftSeed], cal: &[CalibSeed], m: &ModeStage38) -> 
     g
 }
 
-fn run_mode(mode: Mode, label: &str, th: usize) -> ModeStage38 {
-    let (ro_disagree_ok, arcade_wb_vfrac) = check_ro_disagree_and_wb_vfrac(mode);
+pub(crate) fn eval_s38_gates_prefixed(ns: &[NoiseShiftSeed], cal: &[CalibSeed], m: &ModeStage38, pfx: &str) -> Vec<GateRow> {
+    eval_s38_gates(ns, cal, m).into_iter().map(|mut r| { r.id = r.id.replacen("S38", pfx, 1); r }).collect()
+}
+
+pub(crate) fn run_mode_s38_seeds(seeds: &[u64; 12], mode: Mode, label: &str, th: usize) -> ModeStage38 {
+    let (ro_disagree_ok, arcade_wb_vfrac) = check_ro_disagree_and_wb_vfrac(seeds, mode);
     ModeStage38 {
         mode: label.into(),
-        remap: pmap(&SEEDS, th, |&s| run_remap(s, mode)),
-        drift_cost: pmap(&SEEDS, th, |&s| run_drift_cost(s, mode)),
-        transfer: pmap(&SEEDS, th, |&s| run_transfer(s, mode)),
-        passive: pmap(&SEEDS, th, |&s| run_passive(s, mode)),
+        remap: pmap(seeds, th, |&s| run_remap(s, mode)),
+        drift_cost: pmap(seeds, th, |&s| run_drift_cost(s, mode)),
+        transfer: pmap(seeds, th, |&s| run_transfer(s, mode)),
+        passive: pmap(seeds, th, |&s| run_passive(s, mode)),
         ro_disagree_ok, arcade_wb_vfrac,
-        s37: run_mode_s37_seeds(&SEEDS, mode, label, th),
+        s37: run_mode_s37_seeds(seeds, mode, label, th),
     }
 }
+
+fn run_mode(mode: Mode, label: &str, th: usize) -> ModeStage38 { run_mode_s38_seeds(&SEEDS, mode, label, th) }
 
 pub fn run_stage38(out_path: Option<&str>, threads: usize) -> Result<(), String> {
     let t0 = Instant::now();

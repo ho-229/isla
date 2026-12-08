@@ -101,6 +101,8 @@ pub struct CoreConfig {
     #[serde(default)] pub first_order_gate: bool,
     /// Active hypothesis-testing policy (`Disagreement` default; others for causal ablation).
     #[serde(default)] pub verify_mode: VerifyMode,
+    /// Opt-in legacy random action-hash projection ablation (default `false` = disjoint sparse assemblies).
+    #[serde(default)] pub random_action_hash: bool,
 }
 
 impl CoreConfig {
@@ -110,7 +112,7 @@ impl CoreConfig {
             valence_respawn: false, single_slot: false, graph_mode: Mode::SpikingBinary,
             use_motion_comp: true, use_appearance: true, use_value_wave: true,
             td_trace_only: false, use_ext_rollout: true, use_l3_gate: true, first_order_gate: false,
-            verify_mode: VerifyMode::Disagreement,
+            verify_mode: VerifyMode::Disagreement, random_action_hash: false,
         }
     }
     pub fn validate(&self) -> Result<(), CoreError> {
@@ -147,7 +149,7 @@ impl Agent {
         config.validate()?;
         let events = EventLayer::new(config.width, config.height)?;
         let mut acfg = AgencyConfig::new(config.width, config.height, config.num_actions, config.seed, config.graph_mode);
-        acfg.base_hold = config.base_hold; acfg.use_motion_comp = config.use_motion_comp; acfg.first_order_gate = config.first_order_gate;
+        acfg.base_hold = config.base_hold; acfg.use_motion_comp = config.use_motion_comp; acfg.first_order_gate = config.first_order_gate; acfg.random_action_hash = config.random_action_hash;
         let agency = ReafferenceField::new(acfg)?;
         let vision = VisualFrontend::new(
             config.width, config.height, config.seed, config.graph_mode,
@@ -244,7 +246,7 @@ impl Agent {
                     }
                     None => { self.last_exec_action = None; self.key_streak = 0; self.key_moves = 0; self.prev_key_dir = (0, 0); }
                 }
-                let eff_clean = self.config.base_hold <= 1 || self.key_streak >= 3;
+                let eff_clean = self.key_streak >= u16::from(self.config.base_hold.min(3));
                 let clean_pa = if eff_clean { input.prev_action } else { None };
                 let mut sf = false;
                 if use_graph {

@@ -12,9 +12,8 @@ use crate::percept::{AuthorityGate, MotionCompLayer, argmax, sm_unit, sparse_top
 use crate::{CoreError, SensoryInput};
 use serde::{Deserialize, Serialize};
 
-pub const BELIEF_MARGIN: usize = 4;
-const STAY: usize = 4;
-const EDGE_WIN: u8 = 4;
+const BELIEF_MARGIN_I32: i32 = BELIEF_MARGIN as i32;
+pub const BELIEF_MARGIN: usize = 4; const STAY: usize = 4; const EDGE_WIN: u8 = 4; const MIN_CONF: f32 = 0.35;
 const DIRS: [(i32, i32); 9] = [(-1,-1),(0,-1),(1,-1),(-1,0),(0,0),(1,0),(-1,1),(0,1),(1,1)];
 const NBR8: [(i32, i32); 8] = [(-1,-1),(0,-1),(1,-1),(-1,0),(1,0),(-1,1),(0,1),(1,1)];
 const CARD4: [(i32, i32); 4] = [(-1,0),(1,0),(0,-1),(0,1)];
@@ -35,11 +34,12 @@ pub struct AgencyConfig {
     pub width: u16, pub height: u16, pub num_actions: u16, pub seed: u64,
     pub mode: Mode, pub base_hold: u8, pub use_motion_comp: bool, pub use_transport: bool,
     #[serde(default)] pub first_order_gate: bool,
+    #[serde(default)] pub random_action_hash: bool,
 }
 
 impl AgencyConfig {
     pub fn new(width: u16, height: u16, num_actions: u16, seed: u64, mode: Mode) -> Self {
-        Self { width, height, num_actions, seed, mode, base_hold: 1, use_motion_comp: true, use_transport: true, first_order_gate: false }
+        Self { width, height, num_actions, seed, mode, base_hold: 1, use_motion_comp: true, use_transport: true, first_order_gate: false, random_action_hash: false }
     }
     pub fn validate(&self) -> Result<(), CoreError> {
         let n = usize::from(self.width) * usize::from(self.height);
@@ -64,6 +64,14 @@ impl SparseMap {
     fn new(in_dim: usize, h: usize, k: usize, seed: u64, mode: Mode) -> Self {
         let mut s = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
         Self { in_dim, h, k, mode, w_in: (0..h * in_dim).map(|_| 2.0 * sm_unit(&mut s) - 1.0).collect(), w_out: vec![0.0; 9 * h] }
+    }
+    fn new_disjoint(in_dim: usize, k: usize, seed: u64, mode: Mode) -> Self {
+        let (mut s, h) = (seed.wrapping_add(0x9e37_79b9_7f4a_7c15), (in_dim * k).min(256).max(k));
+        let mut perm: Vec<usize> = (0..h).collect();
+        for i in (1..h).rev() { perm.swap(i, (sm_unit(&mut s) * (i + 1) as f32) as usize % (i + 1)); }
+        let mut w_in = vec![0.0f32; h * in_dim];
+        for c in 0..in_dim { for t in 0..k { w_in[perm[(c * k + t) % h] * in_dim + c] = 0.8 + 0.4 * sm_unit(&mut s); } }
+        Self { in_dim, h, k, mode, w_in, w_out: vec![0.0; 9 * h] }
     }
     fn predict_from(&self, act: &[(usize, f32)]) -> [f32; 9] {
         let mut out = [0.0f32; 9];
@@ -109,10 +117,10 @@ impl ReafferenceField {
         let (n, pw, ph) = (w * h, w + 2 * BELIEF_MARGIN, h + 2 * BELIEF_MARGIN);
         Ok(Self {
             cfg, tick: 0, mc: MotionCompLayer::new(cfg.width, cfg.height)?,
-            ego_world: SparseMap::new(9, 64, 8, s.wrapping_add(0x101), cfg.mode),
-            ego_self: SparseMap::new(na, 64, 8, s.wrapping_add(0x202), cfg.mode),
+            ego_world: if cfg.random_action_hash { SparseMap::new(9, 64, 8, s.wrapping_add(0x101), cfg.mode) } else { SparseMap::new_disjoint(9, 8, s.wrapping_add(0x101), cfg.mode) },
+            ego_self: if cfg.random_action_hash { SparseMap::new(na, 64, 8, s.wrapping_add(0x202), cfg.mode) } else { SparseMap::new_disjoint(na, 8, s.wrapping_add(0x202), cfg.mode) },
             world_local: SparseMap::new(17, 256, 8, s.wrapping_add(0x303), cfg.mode),
-            self_local: SparseMap::new(na, 256, 8, s.wrapping_add(0x404), cfg.mode),
+            self_local: if cfg.random_action_hash { SparseMap::new(na, 256, 8, s.wrapping_add(0x404), cfg.mode) } else { SparseMap::new_disjoint(na, 8, s.wrapping_add(0x404), cfg.mode) },
             ego_gate: if cfg.first_order_gate { AuthorityGate::new_first_order(4) } else { AuthorityGate::new(4) },
             local_gate: if cfg.first_order_gate { AuthorityGate::new_first_order(4) } else { AuthorityGate::new(4) },
             has_prev1: false, has_prev2: false, prev1: vec![0; n], prev2: vec![0; n],
@@ -135,15 +143,8 @@ impl ReafferenceField {
             (false, true) => AgencyMode::EgoMotion, (false, false) => AgencyMode::Unknown,
         }
     }
-    fn pad_get(&self, buf: &[f32], x: i32, y: i32) -> f32 {
-        let (bx, by) = (x + BELIEF_MARGIN as i32, y + BELIEF_MARGIN as i32);
-        if bx < 0 || by < 0 || bx >= self.pw as i32 || by >= self.ph as i32 { 0.0 } else { buf[by as usize * self.pw + bx as usize] }
-    }
-    fn pad_peak(&self, buf: &[f32]) -> Option<(i32, i32, f32)> {
-        let mut best: Option<(usize, f32)> = None;
-        for (i, &v) in buf.iter().enumerate() { if v > 1e-4 && best.is_none_or(|(_, bv)| v > bv) { best = Some((i, v)); } }
-        best.map(|(i, v)| ((i % self.pw) as i32 - BELIEF_MARGIN as i32, (i / self.pw) as i32 - BELIEF_MARGIN as i32, v))
-    }
+    #[inline] fn pad_get(&self, buf: &[f32], x: i32, y: i32) -> f32 { let (bx, by) = (x + BELIEF_MARGIN_I32, y + BELIEF_MARGIN_I32); if bx < 0 || by < 0 || bx >= self.pw as i32 || by >= self.ph as i32 { 0.0 } else { buf[by as usize * self.pw + bx as usize] } }
+    fn pad_peak(&self, buf: &[f32]) -> Option<(i32, i32, f32)> { let mut best: Option<(usize, f32)> = None; for (i, &v) in buf.iter().enumerate() { if v > 1e-4 && best.is_none_or(|(_, bv)| v > bv) { best = Some((i, v)); } } best.map(|(i, v)| ((i % self.pw) as i32 - BELIEF_MARGIN_I32, (i / self.pw) as i32 - BELIEF_MARGIN_I32, v)) }
     pub fn pre_belief_at(&self, x: i32, y: i32) -> f32 { self.pad_get(&self.pre_belief, x, y) }
     pub fn belief_at(&self, x: i32, y: i32) -> f32 { self.pad_get(&self.belief, x, y) }
     pub fn belief_peak(&self) -> Option<(i32, i32, f32)> { self.pad_peak(&self.belief) }
@@ -161,19 +162,14 @@ impl ReafferenceField {
         let p = self.self_local.predict(&oh); let d = argmax(&p);
         Ok((p, if p[d] >= 0.35 { DIRS[d] } else { (0, 0) }, top2_conf(&p)))
     }
-    /// Strictly read-only world/inertia 9-direction prior at the current `belief_peak()` (defaults to `STAY`).
     pub fn query_world_at_peak(&self) -> [f32; 9] {
-        let mut stay = [0.0f32; 9]; stay[STAY] = 1.0;
-        let (w, h) = (i32::from(self.cfg.width), i32::from(self.cfg.height));
+        let (mut stay, w, h) = ([0.0f32; 9], i32::from(self.cfg.width), i32::from(self.cfg.height)); stay[STAY] = 1.0;
         let Some((px, py, _)) = self.belief_peak() else { return stay; };
         if !self.has_prev1 || !self.has_prev2 || px < 0 || py < 0 || px >= w || py >= h { return stay; }
-        let (wf, inert) = self.world_feat(px, py);
+        let ((wf, inert), pi) = (self.world_feat(px, py), py as usize * w as usize + px as usize);
         let mut pw = self.world_local.predict(&wf);
         if let Some(d) = inert { pw[d] = 1.0; }
-        let pi = py as usize * w as usize + px as usize;
-        if self.vel_age[pi] <= 48 && (self.vel_x[pi] != 0 || self.vel_y[pi] != 0) {
-            pw[dir_idx(i32::from(self.vel_x[pi]), i32::from(self.vel_y[pi]))] = 1.0;
-        }
+        if self.vel_age[pi] <= 48 && (self.vel_x[pi] != 0 || self.vel_y[pi] != 0) { pw[dir_idx(i32::from(self.vel_x[pi]), i32::from(self.vel_y[pi]))] = 1.0; }
         pw
     }
     pub fn query_ego(&self, action: u16) -> Result<([f32; 9], (i8, i8), f32), CoreError> {
@@ -245,14 +241,12 @@ impl ReafferenceField {
         }
         if !self.has_prev2 { self.prev2.copy_from_slice(&self.prev1); self.prev1.copy_from_slice(curr); self.has_prev2 = true; return Ok(self.receipt((gx, gy), pred_ego, 0.0)); }
 
-        // 2. Read-only action kernel K(a) & pre-observation belief transport (off-screen / occluded).
-        let inertial = self.cfg.base_hold > 1;
-        let min_conf = if inertial { 0.35 } else { 0.0 };
-        let hold_scale = 1.0 / f32::from(self.cfg.base_hold).sqrt();
+        // 2. Read-only action kernel K(a) & pre-observation belief transport (uniform across all `base_hold`).
+        let (hold_scale, attn_damp) = (1.0 / f32::from(self.cfg.base_hold).sqrt(), 1.0 - 0.80 * self.local_gate.authority() * self.vis_conf);
         let (ps_vec, k_dir, ps_conf) = if let Some(a) = clean_a {
             let mut aoh = vec![0u8; usize::from(self.cfg.num_actions)]; aoh[usize::from(a)] = 1;
             let p = self.self_local.predict(&aoh); let (d, pc) = (argmax(&p), top2_conf(&p));
-            (Some((aoh, p)), if p[d] >= 0.40 && pc >= min_conf && d != STAY { DIRS[d] } else { (0, 0) }, pc)
+            (Some((aoh, p)), if p[d] >= 0.40 && pc >= MIN_CONF && d != STAY { DIRS[d] } else { (0, 0) }, pc)
         } else { (None, (0, 0), 0.0) };
         let prior_peak = self.belief_peak();
         let has_recent_on = (0..w * h).any(|i| self.on_age[i] <= EDGE_WIN);
@@ -312,7 +306,7 @@ impl ReafferenceField {
                 let is_inert = inert == Some(d) || self.slow_inert_match(pi, d);
                 let ew = (if argmax(&pw) == d && pw[d] >= 0.35 { 0.0f32 } else { 1.0 }).min(if is_inert { 0.0 } else { 1.0 });
                 if let Some((_, ref ps)) = ps_vec {
-                    let es = if argmax(ps) == d && ps[d] >= 0.40 && ps_conf >= min_conf { 0.0 } else { 1.0 };
+                    let es = if argmax(ps) == d && ps[d] >= 0.40 && ps_conf >= MIN_CONF { 0.0 } else { 1.0 };
                     let (delta, ni, bi) = (ew - es, ny as usize * w + nx as usize, (ny as usize + BELIEF_MARGIN) * self.pw + (nx as usize + BELIEF_MARGIN));
                     self.delta_map[ni] = self.delta_map[ni].max(delta);
                     if delta > 0.25 {
@@ -339,7 +333,7 @@ impl ReafferenceField {
                     let is_inert = inert == Some(d) || self.slow_inert_match(pi, d);
                     let ew_surp = (1.0 - pw[d]).min(if is_inert { 0.0 } else { 1.0 });
                     let blr = 0.35 * hold_scale;
-                    let dw = if inertial && self.vis_conf >= 0.50 && !self.occluded && !prior_peak.is_some_and(|(px, py, _)| (px - x).abs() + (py - y).abs() <= 2) { 0.20 } else { 1.0 };
+                    let dw = if !self.occluded && !prior_peak.is_some_and(|(px, py, _)| (px - x).abs() + (py - y).abs() <= 2) { attn_damp } else { 1.0 };
                     if let Some((ref aoh, _)) = ps_vec && ew_surp > 0.45 { self.self_local.update(aoh, d, blr * dw * ew_surp); self.action_updates += 1; }
                     self.world_local.update(&wf, d, 0.55);
                 }
@@ -358,14 +352,14 @@ impl ReafferenceField {
                         let slow_m = self.slow_inert_match(b_idx, d);
                         let ew = if slow_m { 0.0f32 } else { 1.0 };
                         if let Some((ref aoh, ref ps)) = ps_vec {
-                            let es = if argmax(ps) == d && ps[d] >= 0.40 && ps_conf >= min_conf { 0.0 } else { 1.0 };
+                            let es = if argmax(ps) == d && ps[d] >= 0.40 && ps_conf >= MIN_CONF { 0.0 } else { 1.0 };
                             let near = prior_peak.filter(|&(px, py, _)| (px - bx).abs() + (py - by).abs() <= 2);
                             if es < 0.5 {
                                 if ew > 0.5 { self.agency_map[i] = (self.agency_map[i] * 0.4 + 0.6).min(1.0); if seed_cand.is_none_or(|(_, _, bs)| ps[d] > bs) { seed_cand = Some((x, y, ps[d])); } }
                                 if near.is_some() { self.belief[(y as usize + BELIEF_MARGIN) * self.pw + (x as usize + BELIEF_MARGIN)] += 0.60; any_pos_vis = true; }
                             }
                             if !(k_dir == (0, 0) && ew < 0.5) && let Some((_, _, pv)) = near && gate_sample.is_none_or(|(bp,_,_,_)| pv > bp) { gate_sample = Some((pv, es, ew, ps_conf)); }
-                            let llr = (0.25 * hold_scale) * if inertial && self.vis_conf >= 0.50 && !self.occluded && near.is_none() { 0.20 } else { 1.0 };
+                            let llr = (0.25 * hold_scale) * if !self.occluded && near.is_none() { attn_damp } else { 1.0 };
                             if learn && ew > 0.5 { self.self_local.update(aoh, d, llr); self.action_updates += 1; }
                         }
                         let (nvx, nvy) = (if ox != 0 { ox as i8 } else { self.vel_x[b_idx] }, if oy != 0 { oy as i8 } else { self.vel_y[b_idx] });
@@ -379,9 +373,9 @@ impl ReafferenceField {
 
         // 4. Suppress visibly empty interior cells ONLY (preserve off-screen margin & opaque occluders!).
         for y in 0..h { let r = (y + BELIEF_MARGIN) * self.pw + BELIEF_MARGIN; for x in 0..w { if curr[y * w + x] == 0 { self.belief[r + x] = 0.0; } } }
-        let at_border = inertial && self.belief_peak().is_some_and(|(mut cx, mut cy, _)| { for _ in 0..4 { cx += k_dir.0; cy += k_dir.1; if cx < 0 || cy < 0 || cx >= w as i32 || cy >= h as i32 { return true; } if curr[cy as usize * w + cx as usize] == 0 { return false; } } false });
         let open_ahead = k_dir != (0, 0) && self.belief_peak().is_some_and(|(px, py, _)| { let (nx, ny) = (px + k_dir.0, py + k_dir.1); nx >= 0 && ny >= 0 && nx < w as i32 && ny < h as i32 && curr[ny as usize * w + nx as usize] == 0 });
-        if any_pos_vis { self.stale_peak = 0; } else if !self.occluded && k_dir != (0, 0) && (open_ahead || (inertial && !at_border)) { self.stale_peak = self.stale_peak.saturating_add(1); }
+        let ray_open = k_dir != (0, 0) && self.belief_peak().is_some_and(|(mut cx, mut cy, _)| { let (po, qo) = (-k_dir.1, k_dir.0); for s in 1..=4 { cx += k_dir.0; cy += k_dir.1; if cx < 0 || cy < 0 || cx >= w as i32 || cy >= h as i32 { return false; } if curr[cy as usize * w + cx as usize] == 0 { return true; } if s == 1 && [(po, qo), (-po, -qo)].iter().any(|&(ox, oy)| { let (qx, qy) = (cx + ox, cy + oy); qx >= 0 && qy >= 0 && qx < w as i32 && qy < h as i32 && curr[qy as usize * w + qx as usize] == 1 && self.prev1[qy as usize * w + qx as usize] == 1 }) { return false; } } false });
+        if any_pos_vis { self.stale_peak = 0; } else if !self.occluded && ray_open { self.stale_peak = self.stale_peak.saturating_add(1); }
         let bmax = self.belief.iter().copied().fold(0.0f32, f32::max);
         let stale_lim = 16u16 * u16::from(self.cfg.base_hold.min(4));
         let allow_reanchor = bmax < 0.08 || (self.occluded && self.vis_conf < 0.35) || (!self.occluded && self.stale_peak >= stale_lim);
@@ -496,6 +490,14 @@ impl ReafferenceField {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn disjoint_action_assemblies_zero_crosstalk() {
+        for mode in [Mode::SpikingBinary, Mode::SparseScalar] {
+            let mut m = SparseMap::new_disjoint(16, 8, 5140, mode);
+            let (mut x0, mut x2) = ([0u8; 16], [0u8; 16]); x0[0] = 1; x2[2] = 1;
+            for _ in 0..40 { m.update(&x0, 5, 0.35); m.update(&x2, 3, 0.35); }
+            for b in (0..16).filter(|&i| i != 0 && i != 2) { let mut xb = [0u8; 16]; xb[b] = 1; assert!(m.predict(&xb).iter().all(|&v| v == 0.0)); }
+        }
+    }
     #[test] fn read_only_query_missing_and_actionless_invariants() {
         for mode in [Mode::SpikingBinary, Mode::SparseScalar] {
             let mut rf = ReafferenceField::new(AgencyConfig::new(10, 8, 4, 42, mode)).unwrap();
