@@ -1,4 +1,4 @@
-//! Stage 4.1 frozen confirmatory benchmarks on fresh unseen seeds `5540..=5551` (prereg `c420a70`):
+//! Stage 4.1 v2 frozen confirmatory benchmarks on fresh unseen seeds `5640..=5651` (prereg `4217dfc`):
 //! Part D (second half) — live closed-loop `EpisodicMemory` 1-shot recall & conflict revocation
 //! inside unified `Agent` (with `no_episodic` & `no_dg_sep` ablations), realized-effort Bellman
 //! value wave & detour (with `use_cost_gate=false` ablation), mid-run positive goal magnitude
@@ -13,9 +13,17 @@ use isla_core::{Agent, CoreConfig, SensoryInput, StepInput, VerifyMode};
 use serde::Serialize;
 use std::time::Instant;
 
-const SEEDS: [u64; 12] = [5540, 5541, 5542, 5543, 5544, 5545, 5546, 5547, 5548, 5549, 5550, 5551];
+const SEEDS: [u64; 12] = [5640, 5641, 5642, 5643, 5644, 5645, 5646, 5647, 5648, 5649, 5650, 5651];
 const CARD4: [(i32, i32); 4] = [(0, -1), (1, 0), (0, 1), (-1, 0)];
-const ROOM_CUES: [(i32, i32); 5] = [(0, 0), (14, 0), (0, 8), (14, 8), (7, 0)];
+/// 5 distinct 4-connected `area=4` architectural room landmarks (distinct shape AND coarse location):
+/// 0: 2x2 @(0,0), 1: 4x1 @(12,0), 2: 1x4 @(0,6), 3: L4 @(14..15,7..9), 4 (novel): T4 @(6..8,0..1).
+const ROOM_CUES: [[(i32, i32); 4]; 5] = [
+    [(0, 0), (1, 0), (0, 1), (1, 1)],
+    [(12, 0), (13, 0), (14, 0), (15, 0)],
+    [(0, 6), (0, 7), (0, 8), (0, 9)],
+    [(15, 7), (15, 8), (15, 9), (14, 9)],
+    [(6, 0), (7, 0), (8, 0), (7, 1)],
+];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Shape { H, V, L3 }
@@ -41,13 +49,13 @@ impl Shape {
 #[inline] fn next_u32(s: &mut u64) -> u32 { *s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407); (*s >> 32) as u32 }
 fn mean(it: impl Iterator<Item = f64>) -> f64 { let v: Vec<f64> = it.collect(); if v.is_empty() { 0.0 } else { v.iter().sum::<f64>() / v.len() as f64 } }
 
-fn draw_rect2(buf: &mut [u8], w: i32, gx: i32, gy: i32) {
-    for dy in 0..2 { for dx in 0..2 { buf[((gy + dy) * w + (gx + dx)) as usize] = 1; } }
+fn draw_cue(buf: &mut [u8], w: i32, cells: [(i32, i32); 4]) {
+    for (x, y) in cells { buf[(y * w + x) as usize] = 1; }
 }
 fn draw_shape(buf: &mut [u8], w: i32, s: Shape, ox: i32, oy: i32) {
     for &(dx, dy) in s.offsets() { buf[((oy + dy) * w + (ox + dx)) as usize] = 1; }
 }
-fn in_rect2(x: i32, y: i32, g: (i32, i32)) -> bool { x >= g.0 && x <= g.0 + 1 && y >= g.1 && y <= g.1 + 1 }
+fn in_cue(x: i32, y: i32, cells: [(i32, i32); 4]) -> bool { cells.contains(&(x, y)) }
 
 fn mk_agent(w: u16, h: u16, seed: u64, mode: Mode, use_epi: bool, no_dg: bool, use_cost: bool) -> Agent {
     let mut cfg = CoreConfig::new(w, h, 4, seed);
@@ -73,12 +81,12 @@ fn warmup_motor(ag: &mut Agent, w: i32, h: i32, seed: u64, ticks: usize) {
 
 /// Execute one genuine walk-in contact with a single item `(shape, tx, ty)` in room `cue` and deliver `utility`
 /// on the vanishing tick (all state updated strictly via executed efference copy + raw binary frame).
-fn expose_single(ag: &mut Agent, w: i32, h: i32, cue: Option<(i32, i32)>, shape: Shape, tx: i32, ty: i32, util: f32, vanish_after: Option<usize>) {
+fn expose_single(ag: &mut Agent, w: i32, h: i32, cue: Option<[(i32, i32); 4]>, shape: Shape, tx: i32, ty: i32, util: f32, vanish_after: Option<usize>) {
     let mut buf = vec![0u8; (w * h) as usize];
     let (mut ax, mut ay) = (7i32, 5i32);
     let draw = |b: &mut [u8], ax: i32, ay: i32, show_item: bool, show_cue: bool| {
         b.fill(0);
-        if show_cue && let Some((cx, cy)) = cue { draw_rect2(b, w, cx, cy); }
+        if show_cue && let Some(c) = cue { draw_cue(b, w, c); }
         if show_item { draw_shape(b, w, shape, tx, ty); }
         b[(ay * w + ax) as usize] = 1;
     };
@@ -113,7 +121,7 @@ fn expose_single(ag: &mut Agent, w: i32, h: i32, cue: Option<(i32, i32)>, shape:
 /// Autonomous closed-loop free choice between `items: &[(Shape, x, y, util)]` (100% Agent-chosen actions!).
 /// Returns `Some(item_index)` on contact, or `None` on timeout.
 fn run_free_trial(
-    ag: &mut Agent, w: i32, h: i32, start: (i32, i32), cue: Option<(i32, i32)>,
+    ag: &mut Agent, w: i32, h: i32, start: (i32, i32), cue: Option<[(i32, i32); 4]>,
     items: &[(Shape, i32, i32, f32)], max_ticks: usize, learn: bool, vanish_after: Option<usize>,
     effort_fn: impl Fn(i32, i32) -> f32,
 ) -> (Option<usize>, bool, f64, f64) {
@@ -121,7 +129,7 @@ fn run_free_trial(
     let (mut ax, mut ay) = start;
     let draw = |b: &mut [u8], ax: i32, ay: i32, hide: Option<usize>, show_cue: bool| {
         b.fill(0);
-        if show_cue && let Some((cx, cy)) = cue { draw_rect2(b, w, cx, cy); }
+        if show_cue && let Some(c) = cue { draw_cue(b, w, c); }
         for (i, &(s, ox, oy, _)) in items.iter().enumerate() { if hide != Some(i) { draw_shape(b, w, s, ox, oy); } }
         b[(ay * w + ax) as usize] = 1;
     };
@@ -134,7 +142,7 @@ fn run_free_trial(
         let (act, _) = ag.step(StepInput { frame: Some(SensoryInput::new(w as u16, h as u16, &buf)), prev_action: pa, utility: 0.0, effort: cur_eff }, learn).unwrap();
         let (dx, dy) = CARD4[usize::from(act)];
         let (nx, ny) = ((ax + dx).clamp(0, w - 1), (ay + dy).clamp(0, h - 1));
-        if cue.is_none_or(|c| !show_c || !in_rect2(nx, ny, c)) { ax = nx; ay = ny; }
+        if cue.is_none_or(|c| !show_c || !in_cue(nx, ny, c)) { ax = nx; ay = ny; }
         let e = effort_fn(ax, ay);
         if e >= 0.10 { touched_mud = true; }
         cur_eff = e; tot_e += f64::from(e); pa = Some(act);
@@ -220,7 +228,7 @@ fn eval_oneshot_arm(seed: u64, mode: Mode, use_epi: bool, no_dg: bool) -> (f64, 
     }
     // Check novel unseen Room 4 read-only confidence BEFORE any test touches.
     let mut novel_buf = vec![0u8; (W * H) as usize];
-    draw_rect2(&mut novel_buf, W, ROOM_CUES[4].0, ROOM_CUES[4].1);
+    draw_cue(&mut novel_buf, W, ROOM_CUES[4]);
     novel_buf[(5 * W + 7) as usize] = 1;
     let mut probe_ag = ag.clone();
     probe_ag.reconnect(SensoryInput::new(W as u16, H as u16, &novel_buf)).unwrap();
@@ -244,7 +252,7 @@ fn eval_oneshot_arm(seed: u64, mode: Mode, use_epi: bool, no_dg: bool) -> (f64, 
     }
     // Balanced non-self-selected probe encounters verifying `monitor.memory` matures on distinguishable trials.
     let mut mem_ag = ag.clone();
-    for round in 0..4usize {
+    for round in 0..5usize {
         for r in 0..4usize {
             let (uh, uv) = if r % 2 == 0 { (1.0, -1.0) } else { (-1.0, 1.0) };
             let sh = if (round + r) % 2 == 0 { (Shape::H, uh) } else { (Shape::V, uv) };
@@ -279,7 +287,7 @@ fn run_conflict(seed: u64, mode: Mode) -> ConflictSeed {
 
     // Inspect Room 0 H episode BEFORE reversal.
     let mut kbuf = vec![0u8; (W * H) as usize];
-    draw_rect2(&mut kbuf, W, ROOM_CUES[0].0, ROOM_CUES[0].1); kbuf[(5 * W + 7) as usize] = 1;
+    draw_cue(&mut kbuf, W, ROOM_CUES[0]); kbuf[(5 * W + 7) as usize] = 1;
     let mut tmp = ag.clone(); tmp.reconnect(SensoryInput::new(W as u16, H as u16, &kbuf)).unwrap();
     let key_r0_h = tmp.current_episode_key(&Shape::H.patch());
     let (_, conf_pre) = ag.query_episode(&key_r0_h);
@@ -408,15 +416,16 @@ fn run_rev_verify(seed: u64, mode: Mode) -> RevVerifySeed {
             pa = Some(act);
         }
         let base_eff = a.monitor().verify_effort;
-        // Perturbation phase: place distant static target so Agent has focus; either freeze body or move normally.
+        // Perturbation phase: place distant static target so Agent has focus; either freeze body or move normally (move target on touch, never teleport body!).
+        let mut tgt = (2i32, 2i32);
         for _ in 0..240usize {
-            buf.fill(0); buf[(2 * W + 2) as usize] = 1; buf[(ay * W + ax) as usize] = 1;
+            buf.fill(0); buf[(tgt.1 * W + tgt.0) as usize] = 1; buf[(ay * W + ax) as usize] = 1;
             let fr = SensoryInput::new(W as u16, H as u16, &buf);
             let (act, _) = a.step(StepInput { frame: Some(fr), prev_action: pa, utility: 0.0, effort: 0.30 }, true).unwrap();
             if !freeze {
                 let (dx, dy) = CARD4[usize::from(act)];
                 ax = (ax + dx).clamp(0, W - 1); ay = (ay + dy).clamp(0, H - 1);
-                if (ax, ay) == (2, 2) { ax = 12; ay = 7; }
+                if (ax, ay) == tgt { tgt = if tgt == (2, 2) { (12, 7) } else { (2, 2) }; }
             }
             pa = Some(act);
         }
@@ -438,7 +447,7 @@ fn run_ro_ckpt(seed: u64, mode: Mode) -> RoCkpt41Seed {
     warmup_motor(&mut a, W, H, seed + 0x4107, 120);
     expose_single(&mut a, W, H, Some(ROOM_CUES[0]), Shape::H, 3, 5, 0.85, None);
     let mut buf = vec![0u8; (W * H) as usize];
-    draw_rect2(&mut buf, W, ROOM_CUES[0].0, ROOM_CUES[0].1); buf[(5 * W + 7) as usize] = 1;
+    draw_cue(&mut buf, W, ROOM_CUES[0]); buf[(5 * W + 7) as usize] = 1;
     let _ = a.step(StepInput { frame: Some(SensoryInput::new(W as u16, H as u16, &buf)), prev_action: Some(1), utility: 0.0, effort: 0.25 }, true).unwrap();
     let snap = a.save_bytes().unwrap();
     let key = a.current_episode_key(&Shape::H.patch());
@@ -455,7 +464,7 @@ fn run_ro_ckpt(seed: u64, mode: Mode) -> RoCkpt41Seed {
             if ra != rb { return RoCkpt41Seed { seed, ok: false, detail: "diverged on missing".into() }; }
             pa = None; continue;
         }
-        buf.fill(0); draw_rect2(&mut buf, W, ROOM_CUES[t / 40].0, ROOM_CUES[t / 40].1); buf[(ay * W + ax) as usize] = 1;
+        buf.fill(0); draw_cue(&mut buf, W, ROOM_CUES[t / 40]); buf[(ay * W + ax) as usize] = 1;
         let fr = SensoryInput::new(W as u16, H as u16, &buf);
         if t == 40 { a.reconnect(fr).unwrap(); b.reconnect(fr).unwrap(); pa = None; continue; }
         let eff = if ax >= 8 { 0.20 } else { 0.01 };
@@ -498,12 +507,12 @@ fn run_vanished_probe(seed: u64, mode: Mode) -> VanishedCueSeed {
 fn bench_agent_epi_tp(mode: Mode, label: &str) -> TpRow {
     const TICKS: usize = 16_384;
     let mut ag = mk_agent(16, 10, 5540, mode, true, false, true);
-    let mut buf = vec![0u8; 160]; draw_rect2(&mut buf, 16, 0, 0); buf[80 + 7] = 1;
+    let mut buf = vec![0u8; 160]; draw_cue(&mut buf, 16, ROOM_CUES[0]); buf[80 + 7] = 1;
     ag.reconnect(SensoryInput::new(16, 10, &buf)).unwrap();
     let (mut ax, mut pa) = (7i32, None);
     let t0 = Instant::now();
     for t in 0..TICKS {
-        buf.fill(0); draw_rect2(&mut buf, 16, 0, 0); draw_shape(&mut buf, 16, Shape::H, 3, 5); buf[(5 * 16 + ax) as usize] = 1;
+        buf.fill(0); draw_cue(&mut buf, 16, ROOM_CUES[0]); draw_shape(&mut buf, 16, Shape::H, 3, 5); buf[(5 * 16 + ax) as usize] = 1;
         let (act, _) = ag.step(StepInput { frame: Some(SensoryInput::new(16, 10, &buf)), prev_action: pa, utility: 0.0, effort: 0.01 }, true).unwrap();
         ax = 5 + ((t as i32) % 6); pa = Some(act);
     }
@@ -619,7 +628,7 @@ pub fn run_stage41(out_path: Option<&str>, threads: usize) -> Result<(), String>
     let tp = vec![bench_agent_epi_tp(Mode::SpikingBinary, "SpikingBinary"), bench_agent_epi_tp(Mode::SparseScalar, "SparseScalar")];
     let (ps, pr) = (fmt_probe(&sb.vanished_probe), fmt_probe(&ss.vanished_probe));
     let report = Stage41Report {
-        prereg_version: "stage4-1-frozen-c420a70", prereg_commit: "c420a70",
+        prereg_version: "stage4-1-v2-frozen-4217dfc", prereg_commit: "4217dfc",
         seeds: SEEDS.to_vec(), elapsed_sec: t0.elapsed().as_secs_f64(),
         gates_spiking_binary: eval_gates(&sb), gates_sparse_scalar_ref: eval_gates(&ss),
         probe_summary_spiking: ps, probe_summary_scalar: pr,

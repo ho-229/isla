@@ -399,7 +399,7 @@ impl ReafferenceField {
             if !any_pos_vis && !self.occluded && self.local_gate.authority() >= 0.30 && let Some((ref aoh, _)) = ps_vec && self.belief_peak().is_some_and(|(px, py, _)| px >= 0 && py >= 0 && px < w as i32 && py < h as i32 && curr[py as usize * w + px as usize] == 1 && (k_dir == (0, 0) || ray_open)) { self.self_local.update(aoh, STAY, 0.018 * hold_scale); self.action_updates += 1; }
             if let Some((_, es, ew, conf)) = gate_sample { self.local_gate.observe(self.tick, es, ew, conf, es > 0.5, Some(brier_of(conf, es))); }
             else if !self.occluded && open_ahead && self.stale_peak >= stale_lim { self.local_gate.observe(self.tick, 1.0, 0.0, ps_conf, true, Some(brier_of(ps_conf, 1.0))); }
-            else if !self.occluded && self.belief_peak().is_none() { self.local_gate.decay_absent(0.92f32.powf(1.0 / f32::from(self.cfg.base_hold))); }
+            else if !self.occluded && self.belief_peak().is_none() && prev_action.is_some() { self.local_gate.decay_absent(0.92f32.powf(1.0 / f32::from(self.cfg.base_hold))); }
         }
         self.prev2.copy_from_slice(&self.prev1); self.prev1.copy_from_slice(curr);
         Ok(self.receipt((gx, gy), pred_ego, pre_at_onset))
