@@ -110,6 +110,8 @@ pub struct CoreConfig {
     #[serde(default)] pub episodic_no_dg: bool,
     /// Enable realized-effort Bellman value wave & verification cost budget (default `true`).
     #[serde(default = "default_true")] pub use_cost_gate: bool,
+    /// Enable minimal C1 slow working-memory context zone (`ContextMemoryZone`, default `true`).
+    #[serde(default = "default_true")] pub use_wm_zone: bool,
 }
 
 impl CoreConfig {
@@ -120,7 +122,7 @@ impl CoreConfig {
             use_motion_comp: true, use_appearance: true, use_value_wave: true,
             td_trace_only: false, use_ext_rollout: true, use_l3_gate: true, first_order_gate: false,
             verify_mode: VerifyMode::Disagreement, random_action_hash: false,
-            use_episodic: true, episodic_no_dg: false, use_cost_gate: true,
+            use_episodic: true, episodic_no_dg: false, use_cost_gate: true, use_wm_zone: true,
         }
     }
     pub fn validate(&self) -> Result<(), CoreError> {
@@ -163,7 +165,7 @@ impl Agent {
         let vision = VisualFrontend::new(
             config.width, config.height, config.seed, config.graph_mode,
             config.valence_respawn, config.use_appearance, config.use_value_wave, config.td_trace_only,
-            use_epi, !config.episodic_no_dg, config.use_cost_gate,
+            use_epi, !config.episodic_no_dg, config.use_cost_gate, config.use_wm_zone,
         )?;
         let graph = SparseGraph::new(GraphConfig::new(VISUAL_FEAT_DIM, config.num_actions, config.seed, config.graph_mode)
             .with_ablations(GraphAblations { single_slot: config.single_slot, ..Default::default() }))?;
@@ -200,6 +202,7 @@ impl Agent {
     #[inline] pub fn ext_graph(&self) -> &SparseGraph { &self.ext_graph }
     #[inline] pub fn monitor(&self) -> &SelfMonitor { &self.monitor }
     #[inline] pub fn episodic(&self) -> &percept::EpisodicMemory { self.vision.episodic() }
+    #[inline] pub fn wm_zone(&self) -> &zone::ContextMemoryZone { self.vision.wm_zone() }
     #[inline] pub fn query_episode(&self, key: &[u8]) -> (f32, f32) { self.vision.query_episode(key) }
     #[inline] pub fn current_episode_key(&self, patch: &[u8; percept::PATCH_DIM]) -> [u8; vision::EPI_KEY_DIM] { self.vision.epi_key_for_patch(patch) }
     #[inline] pub fn cell_effort_at(&self, x: usize, y: usize) -> f32 { self.vision.cell_effort_at(x, y) }

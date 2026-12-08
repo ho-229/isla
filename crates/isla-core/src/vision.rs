@@ -12,6 +12,7 @@
 
 use crate::graph::Mode;
 use crate::percept::{AppearanceValenceNet, EpisodicMemory, PATCH_DIM};
+use crate::zone::ContextMemoryZone;
 use crate::{CoreError, SensoryInput};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -69,8 +70,8 @@ pub struct VisionStep {
 pub struct VisualFrontend {
     width: u16, height: u16,
     valence_respawn: bool, use_appearance: bool, use_value_wave: bool, td_trace_only: bool,
-    #[serde(default)] use_episodic: bool, #[serde(default)] use_cost_gate: bool,
-    val_net: AppearanceValenceNet, epi_mem: EpisodicMemory,
+    #[serde(default)] use_episodic: bool, #[serde(default)] use_cost_gate: bool, #[serde(default)] use_wm_zone: bool,
+    val_net: AppearanceValenceNet, epi_mem: EpisodicMemory, wm_zone: ContextMemoryZone,
     #[serde(default)] mem_auth: f32, #[serde(default)] mem_distrust: bool,
     has_prev: bool, next_id: u32,
     on_streak: Vec<u16>, prev_owner: Vec<u32>, blocked_cells: Vec<u8>,
@@ -90,12 +91,13 @@ impl VisualFrontend {
     #[allow(clippy::too_many_arguments)]
     pub fn new(width: u16, height: u16, seed: u64, mode: Mode,
                valence_respawn: bool, use_appearance: bool, use_value_wave: bool, td_trace_only: bool,
-               use_episodic: bool, use_dg_sep: bool, use_cost_gate: bool) -> Result<Self, CoreError> {
+               use_episodic: bool, use_dg_sep: bool, use_cost_gate: bool, use_wm_zone: bool) -> Result<Self, CoreError> {
         let n = usize::from(width) * usize::from(height);
         if n == 0 || n > usize::from(u16::MAX) { return Err(CoreError::InvalidDimensions { width, height }); }
         Ok(Self {
-            width, height, valence_respawn, use_appearance, use_value_wave, td_trace_only, use_episodic, use_cost_gate,
+            width, height, valence_respawn, use_appearance, use_value_wave, td_trace_only, use_episodic, use_cost_gate, use_wm_zone,
             val_net: AppearanceValenceNet::new(seed, mode), epi_mem: EpisodicMemory::new(EPI_KEY_DIM, 2, seed ^ 0x41e0_a5a5, mode, use_dg_sep),
+            wm_zone: ContextMemoryZone::new(32, 0.975, 0.25, mode),
             mem_auth: 0.0, mem_distrust: false, has_prev: false, next_id: 1,
             on_streak: vec![0; n], prev_owner: vec![0; n], blocked_cells: vec![0; n],
             val_field: vec![0.0; n], cell_effort: vec![0.0; n], haz_mask: vec![false; n], visit_adapt: vec![0.0; n], td_val: vec![0.0; n], td_elig: vec![0.0; n],
@@ -113,15 +115,22 @@ impl VisualFrontend {
     pub fn set_ext_override(&mut self, tgt: Option<(f32, f32)>) { self.ext_override_f32 = tgt; }
     pub fn set_memory_gate(&mut self, auth: f32, distrust: bool) { self.mem_auth = auth; self.mem_distrust = distrust; }
     pub fn episodic(&self) -> &EpisodicMemory { &self.epi_mem }
+    pub fn wm_zone(&self) -> &ContextMemoryZone { &self.wm_zone }
     pub fn query_episode(&self, key: &[u8]) -> (f32, f32) { self.epi_mem.query_signed(key) }
     pub fn cell_effort_at(&self, x: usize, y: usize) -> f32 { let (w, h) = (usize::from(self.width), usize::from(self.height)); if x < w && y < h { self.cell_effort[y * w + x] } else { 0.0 } }
-    pub fn epi_key_for_patch(&self, patch: &[u8; PATCH_DIM]) -> [u8; EPI_KEY_DIM] {
-        let (w, h, mut key) = (usize::from(self.width), usize::from(self.height), [0u8; EPI_KEY_DIM]);
+    fn raw_scene_context_32(&self) -> [u8; 32] {
+        let (w, h, mut ctx) = (usize::from(self.width), usize::from(self.height), [0u8; 32]);
         for tr in &self.tracks {
             if Some(tr.id) == self.self_id || tr.total_moves != 0 || tr.area < 4 { continue; }
-            for &ci in &tr.cells { let (gx, gy) = (((usize::from(ci) % w) * 4) / w, ((usize::from(ci) / w) * 4) / h); key[gy * 4 + gx] = 1; }
-            for i in 0..PATCH_DIM { key[16 + i] |= tr.patch[i]; }
+            for &ci in &tr.cells { let (gx, gy) = (((usize::from(ci) % w) * 4) / w, ((usize::from(ci) / w) * 4) / h); ctx[gy * 4 + gx] = 1; }
+            for i in 0..PATCH_DIM { ctx[16 + i] |= tr.patch[i]; }
         }
+        ctx
+    }
+    pub fn epi_key_for_patch(&self, patch: &[u8; PATCH_DIM]) -> [u8; EPI_KEY_DIM] {
+        let mut key = [0u8; EPI_KEY_DIM];
+        if self.use_wm_zone { self.wm_zone.write_bits_into(&mut key[..32]); }
+        else { key[..32].copy_from_slice(&self.raw_scene_context_32()); }
         key[32..48].copy_from_slice(patch); key
     }
     pub fn static_frame(&self) -> &[u8] { &self.last_static }
@@ -136,7 +145,7 @@ impl VisualFrontend {
         self.val_field.fill(0.0); self.haz_mask.fill(false); self.visit_adapt.fill(0.0); self.td_elig.fill(0.0);
         self.last_static.fill(0); self.tracks.clear(); self.self_id = None; self.self_ctrl = 0.0;
         self.ever_moved_x = false; self.ever_moved_y = false; self.focus_id = None; self.focus_cell = None;
-        self.ext_override_f32 = None; self.last_pred_dir = None; self.last_ext = None;
+        self.ext_override_f32 = None; self.last_pred_dir = None; self.last_ext = None; self.wm_zone.clear();
     }
 
     pub fn reconnect(&mut self, opening: SensoryInput<'_>) -> Result<(), CoreError> {
@@ -145,10 +154,11 @@ impl VisualFrontend {
         self.val_field.fill(0.0); self.haz_mask.fill(false); self.visit_adapt.fill(0.0); self.td_elig.fill(0.0);
         self.last_static.fill(0); self.tracks.clear(); self.self_id = None; self.self_ctrl = 0.0;
         self.ever_moved_x = false; self.ever_moved_y = false; self.focus_id = None; self.focus_cell = None;
-        self.ext_override_f32 = None; self.last_pred_dir = None; self.last_ext = None;
+        self.ext_override_f32 = None; self.last_pred_dir = None; self.last_ext = None; self.wm_zone.clear();
         for (i, &c) in opening.cells.iter().enumerate() { self.on_streak[i] = u16::from(c); }
         let blobs = self.extract_blobs(opening.cells);
         self.seed_from_blobs(&blobs);
+        if self.use_wm_zone { let c = self.raw_scene_context_32(); self.wm_zone.step(&c); }
         Ok(())
     }
 
@@ -271,6 +281,7 @@ impl VisualFrontend {
                 .map(|t| t.id)
         });
         self.self_ctrl = if self.self_id.is_some() { self_ctrl } else { 0.0 };
+        if self.use_wm_zone { let c = self.raw_scene_context_32(); self.wm_zone.step(&c); }
 
         for a in &mut self.visit_adapt { *a *= 0.80; }
         for e in &mut self.td_elig { *e *= 0.85; }

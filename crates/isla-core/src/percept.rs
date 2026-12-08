@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 pub const PATCH_DIM: usize = 16;
 const VAL_HIDDEN: usize = 64; const VAL_K: usize = 8; const ETA_VAL: f32 = 0.65;
-const H_DG: usize = 256; const K_DG: usize = 8;
+const H_DG: usize = 512; const K_DG: usize = 8;
 
 /// Receipt returned by [`MotionCompLayer::observe`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -148,9 +148,10 @@ impl EpisodicMemory {
         let mut cf = 0.0f32;
         for &(j, v) in &act {
             for (o, dst) in scores.iter_mut().enumerate() { *dst += self.w_mem[o * self.feat_dim + j] * v; }
-            cf += self.fam[j] / (self.fam[j] + 0.25 + 2.0 * self.conflict[j]);
+            let fj = self.fam[j] / (self.fam[j] + 0.25 + 2.0 * self.conflict[j]);
+            cf += (fj + 0.02).ln();
         }
-        let m = cf / act.len() as f32;
+        let m = ((cf / act.len() as f32).exp() - 0.02).max(0.0);
         (scores, m * m)
     }
     pub fn write(&mut self, key: &[u8], target: usize) -> (usize, f32, bool) {

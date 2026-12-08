@@ -7,6 +7,7 @@
 
 use crate::CoreError;
 use crate::graph::Mode;
+use crate::percept::{AuthorityGate, sm_unit, sparse_topk};
 use serde::{Deserialize, Serialize};
 
 const ALPHA_BG: f32 = 1.0 / 256.0; const ALPHA_SKILL: f64 = 1.0 / 256.0; const ALPHA_PERSIST: f32 = 1.0 / 64.0;
@@ -494,6 +495,142 @@ impl SplitMix64 {
     }
 }
 
+/// Minimal interpretable C1 slow working-memory maintenance zone (engineering persistent-activity
+/// buffer with feed-forward lateral-inhibition reset on non-empty cue and exponential decay;
+/// clears on `missing()` / `reconnect()` — not claimed as biological PFC equivalence).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ContextMemoryZone { dim: usize, gamma: f32, thresh: f32, mode: Mode, mem: Vec<f32>, age: u32, updates: u64 }
+impl ContextMemoryZone {
+    pub fn new(dim: usize, gamma: f32, thresh: f32, mode: Mode) -> Self { Self { dim, gamma, thresh, mode, mem: vec![0.0; dim], age: 0, updates: 0 } }
+    pub fn clear(&mut self) { self.mem.fill(0.0); self.age = 0; }
+    pub fn step(&mut self, ctx_in: &[u8]) {
+        if ctx_in.len() != self.dim { return; }
+        if ctx_in.iter().any(|&b| b != 0) { for (m, &b) in self.mem.iter_mut().zip(ctx_in) { *m = if b != 0 { 1.0 } else { 0.0 }; } self.age = 0; self.updates = self.updates.saturating_add(1); }
+        else { for m in &mut self.mem { *m *= self.gamma; if *m < 1e-4 { *m = 0.0; } } if self.is_active() { self.age = self.age.saturating_add(1); } }
+    }
+    #[inline] pub fn is_active(&self) -> bool { self.mem.iter().any(|&m| m >= self.thresh) }
+    #[inline] pub fn active_count(&self) -> usize { self.mem.iter().filter(|&&m| m >= self.thresh).count() }
+    #[inline] pub fn age(&self) -> u32 { self.age }
+    #[inline] pub fn updates(&self) -> u64 { self.updates }
+    pub fn write_bits_into(&self, dst: &mut [u8]) { for (d, &m) in dst.iter_mut().zip(&self.mem) { *d = u8::from(m >= self.thresh); } }
+    pub fn active_bits(&self) -> Vec<u8> { self.mem.iter().map(|&m| u8::from(m >= self.thresh)).collect() }
+    pub fn spikes(&self) -> Vec<(usize, f32)> { self.mem.iter().enumerate().filter(|&(_, &m)| m >= self.thresh).map(|(i, &m)| (i, if self.mode == Mode::SpikingBinary { 1.0 } else { sigmoid(4.0 * m - 1.0) })).collect() }
+}
+
+const CONJ_K: usize = 4; const CONJ_HW: usize = 64; const CONJ_KW: usize = 8;
+const CONJ_LR_W: f32 = 0.28; const CONJ_LR_S: f32 = 0.08; const CONJ_LR_C: f32 = 0.10;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct CoincMap { mode: Mode, slots: Vec<usize>, w_in: Vec<f32>, w_out: Vec<f32> }
+impl CoincMap {
+    fn new(classes: usize, seed: u64, mode: Mode) -> Self {
+        let (mut s, h) = (seed.wrapping_add(0x9e37_79b9_7f4a_7c15), classes * CONJ_K);
+        let mut slots: Vec<usize> = (0..h).collect();
+        for i in (1..h).rev() { slots.swap(i, (sm_unit(&mut s) * (i + 1) as f32) as usize % (i + 1)); }
+        let (w_in, mut w_out): (Vec<f32>, Vec<f32>) = ((0..h).map(|_| 0.8 + 0.4 * sm_unit(&mut s)).collect(), vec![0.0; h]);
+        for c in 0..classes { let sl = &slots[c * CONJ_K..(c + 1) * CONJ_K]; let w0 = 0.5 / sl.iter().map(|&j| Self::av(mode, w_in[j])).sum::<f32>().max(1e-6); for &j in sl { w_out[j] = w0; } }
+        Self { mode, slots, w_in, w_out }
+    }
+    #[inline] fn av(mode: Mode, w: f32) -> f32 { if mode == Mode::SpikingBinary { 1.0 } else { sigmoid(w) } }
+    #[inline] fn predict(&self, class: usize) -> f32 { self.slots[class * CONJ_K..(class + 1) * CONJ_K].iter().map(|&j| self.w_out[j] * Self::av(self.mode, self.w_in[j])).sum::<f32>().clamp(0.0, 1.0) }
+    fn update(&mut self, class: usize, y: f32, lr: f32) {
+        let (pred, base) = (self.predict(class), class * CONJ_K);
+        let norm: f32 = (0..CONJ_K).map(|t| Self::av(self.mode, self.w_in[self.slots[base + t]]).powi(2)).sum();
+        let step = (lr / norm.max(1e-6)) * (y - pred);
+        for t in 0..CONJ_K { let j = self.slots[base + t]; self.w_out[j] = (self.w_out[j] + step * Self::av(self.mode, self.w_in[j])).clamp(-0.5, 1.5); }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct ConjUnit {
+    w_in: Vec<f32>, w_out: Vec<f32>, base_p: f32, ew_hist: f32, ew_base: f32, hist: u8,
+    s_p: Vec<f32>, s_eb: Vec<f32>, add_eb: Vec<f32>, c_maps: Vec<CoincMap>, gates: Vec<AuthorityGate>,
+}
+impl ConjUnit {
+    fn new(na: usize, ml: usize, np: usize, seed: u64, mode: Mode) -> Self {
+        let mut s = seed.wrapping_add(0x517c_c1b7_2722_0a95);
+        let w0 = 0.5 / (CONJ_KW as f32 * if mode == Mode::SpikingBinary { 1.0 } else { 0.75 });
+        let c_maps = (0..np).map(|pi| CoincMap::new(na * na, seed.wrapping_mul(193).wrapping_add(pi as u64 + 31), mode)).collect();
+        Self { w_in: (0..CONJ_HW * 12).map(|_| 2.0 * sm_unit(&mut s) - 1.0).collect(), w_out: vec![w0; CONJ_HW], base_p: 0.5, ew_hist: 0.25, ew_base: 0.25, hist: 0, s_p: vec![0.5; ml * na], s_eb: vec![0.25; ml], add_eb: vec![0.25; np], c_maps, gates: (0..np).map(|_| AuthorityGate::new(2)).collect() }
+    }
+    fn predict_world(&self, mode: Mode) -> (f32, f32, f32, Vec<(usize, f32)>) {
+        let mut x = [0u8; 12]; for b in 0..6 { x[b * 2 + usize::from((self.hist >> b) & 1)] = 1; }
+        let act = sparse_topk(&self.w_in, &x, CONJ_HW, 12, CONJ_KW, mode);
+        let ph = act.iter().map(|&(j, v)| self.w_out[j] * v).sum::<f32>().clamp(0.0, 1.0);
+        if self.ew_hist <= self.ew_base { (ph, self.ew_hist, ph, act) } else { (self.base_p, self.ew_base, ph, act) }
+    }
+}
+
+/// Minimal interpretable C1 pairwise dendritic-coincidence spiking zone over axonal action delays
+/// `1 <= l1 < l2 <= max_lag`. Competes against causal lower-order alternative `{H_world, H_single, p_add}`
+/// so simple single-lag channels stay silent (Occam's razor) while non-linear `XOR / EQ / AND` mature.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ConjunctiveDelayZone {
+    channels: u16, num_actions: u16, max_lag: u8, mode: Mode, tick: u64, action_updates: u64,
+    has_prev: bool, act_hist: Vec<Option<u16>>, pairs: Vec<(usize, usize)>, units: Vec<ConjUnit>,
+}
+impl ConjunctiveDelayZone {
+    pub fn new(channels: u16, num_actions: u16, max_lag: u8, seed: u64, mode: Mode) -> Result<Self, CoreError> {
+        if channels == 0 { return Err(CoreError::LengthMismatch { expected: 1, got: 0 }); }
+        if num_actions < 2 { return Err(CoreError::InvalidActionCount { actions: num_actions }); }
+        if !(2..=12).contains(&max_lag) { return Err(CoreError::InvalidHoldLength); }
+        let (na, ml) = (usize::from(num_actions), usize::from(max_lag));
+        let mut pairs = Vec::with_capacity(ml * (ml - 1) / 2);
+        for i in 0..ml { for j in (i + 1)..ml { pairs.push((i, j)); } }
+        let units = (0..usize::from(channels)).map(|c| ConjUnit::new(na, ml, pairs.len(), seed.wrapping_add((c as u64 + 1).wrapping_mul(0x9e37_79b9)), mode)).collect();
+        Ok(Self { channels, num_actions, max_lag, mode, tick: 0, action_updates: 0, has_prev: false, act_hist: vec![None; ml], pairs, units })
+    }
+    fn val_obs(&self, obs: &[u8]) -> Result<(), CoreError> { if obs.len() != self.units.len() { Err(CoreError::LengthMismatch { expected: self.units.len(), got: obs.len() }) } else { obs.iter().enumerate().find(|&(_, &v)| v > 1).map_or(Ok(()), |(index, &value)| Err(CoreError::NonBinaryCell { index, value })) } }
+    fn val_act(&self, a: u16) -> Result<(), CoreError> { if a >= self.num_actions { Err(CoreError::InvalidAction { action: a, num_actions: self.num_actions }) } else { Ok(()) } }
+    fn pair_idx(&self, l1: usize, l2: usize) -> Option<usize> { (l1 >= 1 && l1 < l2 && l2 <= usize::from(self.max_lag)).then(|| self.pairs.iter().position(|&(i, j)| i + 1 == l1 && j + 1 == l2)).flatten() }
+    pub fn clear_continuity(&mut self) { self.has_prev = false; self.act_hist.fill(None); for u in &mut self.units { u.hist = 0; } }
+    pub fn reconnect(&mut self, opening: &[u8]) -> Result<(), CoreError> { self.val_obs(opening)?; self.clear_continuity(); for (u, &b) in self.units.iter_mut().zip(opening) { u.hist = b; } self.has_prev = true; Ok(()) }
+    pub fn step(&mut self, obs: Option<&[u8]>, prev_action: Option<u16>, learn: bool) -> Result<(), CoreError> {
+        if let Some(a) = prev_action { self.val_act(a)?; }
+        if let Some(o) = obs { self.val_obs(o)?; }
+        self.tick = self.tick.saturating_add(1);
+        let Some(o) = obs else { self.clear_continuity(); return Ok(()); };
+        if !self.has_prev { for (u, &b) in self.units.iter_mut().zip(o) { u.hist = b; } self.has_prev = true; return Ok(()); }
+        self.act_hist.rotate_right(1); self.act_hist[0] = prev_action;
+        let (na, ml, mode, has_act) = (usize::from(self.num_actions), usize::from(self.max_lag), self.mode, prev_action.is_some());
+        if learn && has_act { self.action_updates = self.action_updates.saturating_add(1); }
+        for (u, &b) in self.units.iter_mut().zip(o) {
+            if learn {
+                let (y, (pw, we, ph, act_w)) = (f32::from(b), u.predict_world(mode));
+                let (mut bp, mut be) = (pw, we);
+                for l in 0..ml { if let Some(al) = self.act_hist[l] && u.s_eb[l] < be { be = u.s_eb[l]; bp = u.s_p[l * na + usize::from(al)]; } }
+                if has_act {
+                    for (pi, &(i, j)) in self.pairs.iter().enumerate() {
+                        let (Some(ai), Some(aj)) = (self.act_hist[i], self.act_hist[j]) else { continue; };
+                        let p_add = (u.s_p[i * na + usize::from(ai)] + u.s_p[j * na + usize::from(aj)] - u.base_p).clamp(0.0, 1.0);
+                        let alt_p = if u.add_eb[pi] < be { p_add } else { bp };
+                        let (cls, ea) = (usize::from(ai) * na + usize::from(aj), (2.0 * (alt_p - y).powi(2)).min(1.0));
+                        let pc = u.c_maps[pi].predict(cls);
+                        u.gates[pi].observe(self.tick, (2.0 * (pc - y).powi(2)).min(1.0), ea, (2.0 * pc - 1.0).abs(), (pc >= 0.5) != (b == 1), Some(f64::from((pc - y).powi(2))));
+                        u.c_maps[pi].update(cls, y, CONJ_LR_C);
+                        u.add_eb[pi] = 0.96 * u.add_eb[pi] + 0.04 * (p_add - y).powi(2);
+                    }
+                    for l in 0..ml { if let Some(al) = self.act_hist[l] { let idx = l * na + usize::from(al); let ps = u.s_p[idx]; u.s_eb[l] = 0.96 * u.s_eb[l] + 0.04 * (ps - y).powi(2); u.s_p[idx] = (ps + CONJ_LR_S * (y - ps)).clamp(0.0, 1.0); } }
+                }
+                u.ew_hist = 0.96 * u.ew_hist + 0.04 * (ph - y).powi(2); u.ew_base = 0.96 * u.ew_base + 0.04 * (u.base_p - y).powi(2); u.base_p = 0.85 * u.base_p + 0.15 * y;
+                let sw = (CONJ_LR_W / act_w.iter().map(|&(_, v)| v * v).sum::<f32>().max(1e-6)) * (y - ph);
+                for &(j, v) in &act_w { u.w_out[j] = (u.w_out[j] + sw * v).clamp(-0.5, 1.5); }
+            }
+            u.hist = ((u.hist << 1) | b) & 0x3F;
+        }
+        Ok(())
+    }
+    #[inline] pub fn action_updates(&self) -> u64 { self.action_updates }
+    pub fn conj_gate(&self, ch: usize, l1: usize, l2: usize) -> Option<&AuthorityGate> { Some(&self.units.get(ch)?.gates[self.pair_idx(l1, l2)?]) }
+    pub fn max_authority(&self, ch: usize) -> f32 { self.units.get(ch).map_or(0.0, |u| u.gates.iter().map(AuthorityGate::authority).fold(0.0, f32::max)) }
+    pub fn best_pair(&self, ch: usize) -> Option<(usize, usize, f32)> { let (mut bi, mut ba) = (usize::MAX, 0.0f32); for (pi, g) in self.units.get(ch)?.gates.iter().enumerate() { let a = g.authority(); if a > ba { ba = a; bi = pi; } } (bi != usize::MAX).then(|| (self.pairs[bi].0 + 1, self.pairs[bi].1 + 1, ba)) }
+    pub fn query_pair(&self, ch: usize, l1: usize, l2: usize, u: u16, v: u16) -> Result<f32, CoreError> { self.val_act(u)?; self.val_act(v)?; let pi = self.pair_idx(l1, l2).ok_or(CoreError::InvalidHoldLength)?; Ok(self.units.get(ch).ok_or(CoreError::LengthMismatch { expected: self.units.len(), got: ch + 1 })?.c_maps[pi].predict(usize::from(u) * usize::from(self.num_actions) + usize::from(v))) }
+    /// Read-only next-tick prediction combining candidate `a_now` (at `l1 == 1`) with live buffered `act_hist[l2 - 2]`.
+    pub fn query_conj(&self, ch: usize, l1: usize, l2: usize, a_now: u16) -> Result<f32, CoreError> { self.val_act(a_now)?; let pi = self.pair_idx(l1, l2).ok_or(CoreError::InvalidHoldLength)?; let cu = self.units.get(ch).ok_or(CoreError::LengthMismatch { expected: self.units.len(), got: ch + 1 })?; Ok(if l1 != 1 { 0.5 } else { self.act_hist[l2 - 2].map_or(0.5, |prev| cu.c_maps[pi].predict(usize::from(a_now) * usize::from(self.num_actions) + usize::from(prev))) }) }
+    pub fn save_bytes(&self) -> Result<Vec<u8>, CoreError> { serde_json::to_vec(self).map_err(|e| CoreError::Serialization(e.to_string())) }
+    pub fn load_bytes(bytes: &[u8]) -> Result<Self, CoreError> { let s: Self = serde_json::from_slice(bytes).map_err(|e| CoreError::Serialization(e.to_string()))?; if s.channels == 0 || s.units.len() != usize::from(s.channels) { Err(CoreError::LengthMismatch { expected: usize::from(s.channels), got: s.units.len() }) } else { Ok(s) } }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -542,5 +679,37 @@ mod tests {
         let o = g.step(Some(&[0, 1, 0, 1, 0, 1]), Some(1), true).unwrap();
         assert_eq!((g.num_zones(), o.flipped_by_zone.len()), (3, 3));
         assert!(!g.zone_spikes(2).is_empty() && g.zone_spikes(2).len() <= 4);
+    }
+
+    #[test]
+    fn context_memory_and_conjunctive_delay_zones_invariants() {
+        for mode in [Mode::SpikingBinary, Mode::SparseScalar] {
+            let mut wm = ContextMemoryZone::new(8, 0.975, 0.25, mode);
+            wm.step(&[1, 0, 1, 0, 0, 0, 0, 0]);
+            for _ in 0..20 { wm.step(&[0; 8]); }
+            assert_eq!(wm.active_bits(), vec![1, 0, 1, 0, 0, 0, 0, 0]);
+            assert_eq!(wm.spikes().len(), 2);
+            wm.step(&[0, 1, 0, 0, 0, 0, 0, 0]); // lateral-inhibition reset
+            assert_eq!(wm.active_bits(), vec![0, 1, 0, 0, 0, 0, 0, 0]);
+            for _ in 0..60 { wm.step(&[0; 8]); } // passive expiry
+            assert!(!wm.is_active());
+            wm.step(&[1, 0, 0, 0, 0, 0, 0, 0]); wm.clear(); assert!(!wm.is_active());
+
+            let mut cz = ConjunctiveDelayZone::new(2, 4, 5, 9500, mode).unwrap();
+            cz.reconnect(&[0, 0]).unwrap();
+            for t in 0..16u8 { cz.step(Some(&[t & 1, 0]), None, true).unwrap(); }
+            assert_eq!(cz.action_updates(), 0);
+            for t in 0..48usize { cz.step(Some(&[(t & 1) as u8, 0]), Some((t % 4) as u16), true).unwrap(); }
+            let snap = cz.save_bytes().unwrap();
+            for a in 0..4 { assert!((0.0..=1.0).contains(&cz.query_conj(0, 1, 4, a).unwrap())); }
+            assert!(cz.query_pair(0, 4, 1, 0, 0).is_err() && cz.save_bytes().unwrap() == snap);
+            let mut b = ConjunctiveDelayZone::load_bytes(&snap).unwrap();
+            for t in 48..80usize {
+                let o = if t == 60 { None } else { Some([(t % 2) as u8, 1]) };
+                let pa = if t == 60 { None } else { Some((t % 4) as u16) };
+                cz.step(o.as_ref().map(|x| &x[..]), pa, true).unwrap(); b.step(o.as_ref().map(|x| &x[..]), pa, true).unwrap();
+            }
+            assert_eq!(cz.save_bytes().unwrap(), b.save_bytes().unwrap());
+        }
     }
 }
