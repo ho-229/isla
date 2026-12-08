@@ -18,22 +18,17 @@ pub mod sensory_2d { pub use crate::events::*; pub use crate::percept::*; pub us
 use agency::{AgencyConfig, AgencyMode, ReafferenceField};
 use events::{EventLayer, EventView};
 use graph::{GraphAblations, GraphConfig, Mode, SparseGraph};
-use percept::{SelfMonitor, rollout_external_target};
+use percept::{SelfMonitor, argmax, rollout_external_target};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use vision::{VISUAL_FEAT_DIM, VisualFrontend, quantize_step};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CoreError {
-    InvalidDimensions { width: u16, height: u16 },
-    InvalidActionCount { actions: u16 },
-    InvalidHoldLength,
-    DimensionMismatch { expected: (u16, u16), got: (u16, u16) },
-    LengthMismatch { expected: usize, got: usize },
-    NonBinaryCell { index: usize, value: u8 },
-    InvalidAction { action: u16, num_actions: u16 },
-    NonFiniteScalar { field: &'static str },
-    Serialization(String),
+    InvalidDimensions { width: u16, height: u16 }, InvalidActionCount { actions: u16 }, InvalidHoldLength,
+    DimensionMismatch { expected: (u16, u16), got: (u16, u16) }, LengthMismatch { expected: usize, got: usize },
+    NonBinaryCell { index: usize, value: u8 }, InvalidAction { action: u16, num_actions: u16 },
+    NonFiniteScalar { field: &'static str }, Serialization(String),
 }
 
 impl fmt::Display for CoreError {
@@ -67,7 +62,11 @@ pub enum ContextState { #[default] ProvisionalInitial, Provisional(u16), Unknown
 pub enum Ablation { LocalOnly, WithWorldModel, WithMemory, #[default] Full }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum AuthoritySource { Exploration, LocalPolicy, UpperProposal, UnknownFallback }
+pub enum AuthoritySource { Exploration, LocalPolicy, Verification, UpperProposal, UnknownFallback }
+
+/// Active verification policy (default `Disagreement`; others for controlled ablation).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VerifyMode { #[default] Disagreement, RandomOnly, Disabled, Always }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct QueryOut { pub candidate: u16, pub predicted_spikes: u32, pub predicted_utility: f32, pub confidence: f32, pub controllability: f32, pub context: ContextState }
@@ -100,6 +99,8 @@ pub struct CoreConfig {
     #[serde(default = "default_true")] pub use_l3_gate: bool,
     /// Opt-in legacy Stage 3.6 first-order cliff gate ablation (default `false` = 2nd-order).
     #[serde(default)] pub first_order_gate: bool,
+    /// Active hypothesis-testing policy (`Disagreement` default; others for causal ablation).
+    #[serde(default)] pub verify_mode: VerifyMode,
 }
 
 impl CoreConfig {
@@ -109,6 +110,7 @@ impl CoreConfig {
             valence_respawn: false, single_slot: false, graph_mode: Mode::SpikingBinary,
             use_motion_comp: true, use_appearance: true, use_value_wave: true,
             td_trace_only: false, use_ext_rollout: true, use_l3_gate: true, first_order_gate: false,
+            verify_mode: VerifyMode::Disagreement,
         }
     }
     pub fn validate(&self) -> Result<(), CoreError> {
@@ -132,6 +134,10 @@ pub struct Agent {
     stall_ticks: u16, since_self_move: u16, warmup_ticks: u16, rr_cursor: u16,
     action_obs: Vec<u16>, last_exec_action: Option<u16>,
     key_streak: u16, key_moves: u16, prev_key_dir: (i8, i8), last_move_dir: (i8, i8),
+    #[serde(default)] verifying: bool, #[serde(default)] verify_used_probe: bool,
+    #[serde(default)] verify_steps: u16, #[serde(default)] verify_cooldown: u16,
+    #[serde(default)] verify_hold_left: u8, #[serde(default)] last_verify_action: Option<u16>,
+    #[serde(default)] last_was_verify: bool,
     missing_ticks: u64, reconnect_count: u64, action_transitions: u64,
     cumulative_utility: f64, cumulative_effort: f64,
 }
@@ -160,11 +166,14 @@ impl Agent {
             stall_ticks: 0, since_self_move: 0, warmup_ticks: 0, rr_cursor: 0,
             action_obs: vec![0; usize::from(config.num_actions)], last_exec_action: None,
             key_streak: 0, key_moves: 0, prev_key_dir: (0, 0), last_move_dir: (0, 0),
+            verifying: false, verify_used_probe: false, verify_steps: 0, verify_cooldown: 0,
+            verify_hold_left: 0, last_verify_action: None, last_was_verify: false,
             missing_ticks: 0, reconnect_count: 0, action_transitions: 0,
             cumulative_utility: 0.0, cumulative_effort: 0.0,
         })
     }
 
+    #[inline] pub fn set_verify_mode(&mut self, mode: VerifyMode) { self.config.verify_mode = mode; }
     #[inline] pub fn config(&self) -> CoreConfig { self.config }
     #[inline] pub fn tick(&self) -> u64 { self.tick }
     #[inline] pub fn context(&self) -> ContextState { self.context }
@@ -178,36 +187,26 @@ impl Agent {
     #[inline] pub fn graph(&self) -> &SparseGraph { &self.graph }
     #[inline] pub fn ext_graph(&self) -> &SparseGraph { &self.ext_graph }
     #[inline] pub fn monitor(&self) -> &SelfMonitor { &self.monitor }
+    #[inline] pub fn graph_events(&self) -> u64 { self.graph_events }
+    #[inline] pub fn respawn_triggers(&self) -> u64 { self.vision.respawn_triggers }
     #[inline] pub fn self_found(&self) -> bool { self.agency.local_gate.authority() >= 0.30 && self.agency.belief_peak().is_some() }
     #[inline] pub fn self_center_2x(&self) -> Option<(i16, i16)> { (self.agency.local_gate.authority() >= 0.30).then(|| self.agency.belief_peak().map(|(x, y, _)| ((x * 2) as i16, (y * 2) as i16))).flatten() }
     /// Strictly read-only first-person action selection querying `agency.query_ego(a)` (zero avatar needed).
-    pub fn choose_ego_action(&self, target_dx: i32, target_dy: i32) -> u16 {
-        (0..self.config.num_actions).min_by_key(|&a| {
-            let (_, (gx, gy), _) = self.agency.query_ego(a).expect("valid action");
-            (target_dx + i32::from(gx)).abs() + (target_dy + i32::from(gy)).abs()
-        }).unwrap_or(0)
-    }
-    #[inline] pub fn graph_events(&self) -> u64 { self.graph_events }
-    #[inline] pub fn respawn_triggers(&self) -> u64 { self.vision.respawn_triggers }
+    pub fn choose_ego_action(&self, target_dx: i32, target_dy: i32) -> u16 { (0..self.config.num_actions).min_by_key(|&a| { let (_, (gx, gy), _) = self.agency.query_ego(a).expect("valid action"); (target_dx + i32::from(gx)).abs() + (target_dy + i32::from(gy)).abs() }).unwrap_or(0) }
 
     fn clear_transient(&mut self) {
         self.hold_left = 0; self.explore_left = 0; self.explore_random_each = false;
         self.stall_ticks = 0; self.since_self_move = 0; self.last_exec_action = None;
         self.key_streak = 0; self.key_moves = 0; self.prev_key_dir = (0, 0); self.last_move_dir = (0, 0);
         self.ext_track_id = None; self.ext_ready = false;
+        self.verifying = false; self.verify_used_probe = false; self.verify_steps = 0;
+        self.verify_hold_left = 0; self.last_was_verify = false;
     }
 
     pub fn reconnect(&mut self, opening: SensoryInput<'_>) -> Result<(), CoreError> {
-        self.events.reconnect(opening)?;
-        self.agency.reconnect(opening)?;
-        self.vision.reconnect(opening)?;
-        self.graph.reconnect(&[0u8; VISUAL_FEAT_DIM])?;
-        self.ext_graph.missing();
-        self.graph_ready = true;
-        self.context = self.graph.context();
-        self.clear_transient();
-        self.reconnect_count += 1;
-        Ok(())
+        self.events.reconnect(opening)?; self.agency.reconnect(opening)?; self.vision.reconnect(opening)?;
+        self.graph.reconnect(&[0u8; VISUAL_FEAT_DIM])?; self.ext_graph.missing();
+        self.graph_ready = true; self.context = self.graph.context(); self.clear_transient(); self.reconnect_count += 1; Ok(())
     }
 
     pub fn missing(&mut self) {
@@ -225,6 +224,8 @@ impl Agent {
         self.tick += 1;
         let use_graph = self.config.ablation != Ablation::LocalOnly;
         let (mut graph_visits, mut shift, mut contact_pre_pred, mut hce) = (0u32, (0i8, 0i8), None, false);
+        let (prev_ld, prev_lw, prev_ge, was_verify) = (self.agency.local_gate.distinguishable, self.agency.local_gate.wins, self.graph_events, self.last_was_verify);
+        self.last_was_verify = false;
         let (tv, atv, os, fs, ac, sh, sf) = match input.frame {
             None => { self.missing(); (false, false, 0, 0, 0, [0, 0], false) }
             Some(frame) => {
@@ -289,10 +290,42 @@ impl Agent {
                     }
                     // Event-driven external autonomous object bounce prediction + L3 gated read-only rollout.
                     self.update_external(&vs.ext, learn)?;
+                    if was_verify && input.prev_action.is_some() {
+                        self.monitor.verify_effort += f64::from(input.effort); self.monitor.verify_utility += f64::from(input.utility);
+                        let (dd, dw, dg) = (self.agency.local_gate.distinguishable.saturating_sub(prev_ld), self.agency.local_gate.wins.saturating_sub(prev_lw), self.graph_events.saturating_sub(prev_ge));
+                        if dd > 0 || dg > 0 { self.monitor.verify_distinguishable += 1; self.monitor.verify_self_sampled_wins += dw; } else { self.monitor.verify_equal_ties += 1; }
+                    }
                 }
                 (tv, atv, os, fs, ac, sh, sf)
             }
         };
+
+        self.verify_cooldown = self.verify_cooldown.saturating_sub(1);
+        let bh = u16::from(self.config.base_hold.max(1));
+        let (slot_unc, ag_vol) = (input.frame.is_some() && use_graph && sf && (self.context == ContextState::Unknown || self.graph.is_paused()), input.frame.is_some() && use_graph && sf && self.agency.local_gate.volatility() >= 0.45);
+        let post_ret = input.frame.is_some() && use_graph && !sf && self.agency.local_gate.retractions > 0 && self.agency.local_gate.distinguishable > 0;
+        let resolved = input.frame.is_some() && use_graph && sf && self.context != ContextState::Unknown && !self.graph.is_paused() && self.agency.local_gate.volatility() < 0.25 && self.agency.local_gate.authority() >= 0.65;
+        match self.config.verify_mode {
+            VerifyMode::Disabled => { self.verifying = false; self.verify_used_probe = false; self.verify_steps = 0; self.verify_hold_left = 0; }
+            VerifyMode::Always => { if input.frame.is_some() && use_graph && !self.verifying { self.verifying = true; self.monitor.verify_episodes += 1; } }
+            VerifyMode::RandomOnly => {
+                if self.verifying && resolved { if self.verify_used_probe { self.monitor.verify_handbacks += 1; } self.verifying = false; self.verify_used_probe = false; self.verify_steps = 0; }
+                else if !self.verifying && (slot_unc || post_ret) { self.verifying = true; self.verify_used_probe = false; self.verify_steps = 0; self.monitor.verify_episodes += 1; }
+            }
+            VerifyMode::Disagreement => {
+                let need = slot_unc || ag_vol || post_ret;
+                if self.verifying && resolved {
+                    if self.verify_used_probe { self.monitor.verify_handbacks += 1; }
+                    self.verifying = false; self.verify_used_probe = false; self.verify_steps = 0; self.verify_hold_left = 0; self.verify_cooldown = bh.saturating_mul(4);
+                } else if self.verifying && self.verify_steps >= bh.saturating_mul(12) {
+                    self.verifying = false; self.verify_used_probe = false; self.verify_steps = 0; self.verify_hold_left = 0; self.monitor.verify_aborts += 1; self.verify_cooldown = bh.saturating_mul(48);
+                } else if self.verifying && !need && self.verify_hold_left == 0 {
+                    self.verifying = false; self.verify_used_probe = false; self.verify_steps = 0;
+                } else if !self.verifying && need && self.verify_cooldown == 0 {
+                    self.verifying = true; self.verify_used_probe = false; self.verify_steps = 0; self.verify_hold_left = 0; self.monitor.verify_episodes += 1;
+                }
+            }
+        }
 
         let warm_need = if self.config.base_hold <= 1 { 6 } else { 3 };
         let warm_cap = self.config.num_actions.saturating_mul(u16::from(self.config.base_hold)).saturating_mul(10);
@@ -317,9 +350,12 @@ impl Agent {
             (act, AuthoritySource::UpperProposal, self.agency.local_gate.authority())
         } else if !use_graph || !sf || needs_warmup {
             self.vision.set_last_pred_dir(None);
-            if use_graph && sf && needs_warmup { self.monitor.verify_ticks += 1; }
-            (local_action, AuthoritySource::Exploration, 0.0)
+            if use_graph && !sf && post_ret && self.verifying {
+                if matches!(self.config.verify_mode, VerifyMode::Disagreement | VerifyMode::Always) { (self.issue_verify_probe(), AuthoritySource::Verification, 0.0) }
+                else { self.monitor.verify_ticks += 1; self.verify_used_probe = true; (local_action, AuthoritySource::Verification, 0.0) }
+            } else { if use_graph && sf && needs_warmup { self.monitor.verify_ticks += 1; } (local_action, AuthoritySource::Exploration, 0.0) }
         } else { self.select_graph_action(local_action) };
+        if authority == AuthoritySource::Verification { self.last_was_verify = true; }
 
         Ok((chosen_action, StepStats {
             tick: self.tick, transition_valid: tv, action_transition_valid: atv,
@@ -389,9 +425,31 @@ impl Agent {
             self.vision.set_last_pred_dir(None);
             return (fallback, AuthoritySource::Exploration, 0.0);
         }
+        let slot_unc = self.context == ContextState::Unknown || self.graph.is_paused();
+        let auth = if self.config.use_l3_gate { self.agency.local_gate.authority().max(max_mag.min(1.0) * 0.5) } else { max_mag.min(1.0) };
+        let (mut best_a, mut best_s) = (0u16, f32::NEG_INFINITY);
+        for (i, &(dx, dy)) in motions.iter().enumerate() {
+            let s = self.vision.score_motion(dx, dy) + 1e-4 * ((self.next_u32() & 0xffff) as f32 / 65536.0);
+            if s > best_s { best_s = s; best_a = i as u16; }
+        }
+        if matches!(self.config.verify_mode, VerifyMode::Disagreement | VerifyMode::Always) && self.verifying {
+            let scores = self.all_disagreements();
+            let max_d = scores.iter().copied().fold(0.0f32, f32::max);
+            let do_probe = if self.verify_hold_left > 0 { true }
+                else if self.config.verify_mode == VerifyMode::Always { max_d > 0.05 && self.next_u32() % 2 == 0 }
+                else if slot_unc && self.graph.num_slots() < 2 { max_d > 0.15 && self.verify_steps.is_multiple_of(2) }
+                else { max_d > 0.15 && scores[usize::from(best_a)] < 0.50 * max_d };
+            if do_probe {
+                let act = self.issue_verify_probe_from(&scores);
+                let qd = quantize_step(motions[usize::from(act)].0, motions[usize::from(act)].1);
+                self.vision.set_last_pred_dir((qd != (0, 0)).then_some(qd));
+                return (act, AuthoritySource::Verification, auth);
+            }
+            if slot_unc && self.graph.num_slots() < 2 { self.verify_steps = self.verify_steps.saturating_add(1); }
+        }
         let stall_lim = if self.config.base_hold > 1 { u16::from(self.config.base_hold).saturating_mul(5) } else { 4 };
         let stalled = self.stall_ticks >= stall_lim;
-        let eps_num: u32 = if self.context == ContextState::Unknown || self.graph.is_paused() { self.monitor.verify_ticks += 1; 500 }
+        let eps_num: u32 = if slot_unc && self.config.verify_mode == VerifyMode::RandomOnly { 500 }
             else if stalled { self.stall_ticks = 0; 1000 }
             else if self.config.base_hold > 1 { 8 } else if self.config.use_value_wave && !self.config.valence_respawn { 0 } else { 40 };
         if self.explore_left == 0 && eps_num > 0 && self.next_u32() % 1000 < eps_num {
@@ -406,17 +464,43 @@ impl Agent {
             self.explore_left -= 1;
             let qd = quantize_step(motions[usize::from(act)].0, motions[usize::from(act)].1);
             self.vision.set_last_pred_dir((qd != (0, 0)).then_some(qd));
+            if slot_unc && self.config.verify_mode == VerifyMode::RandomOnly {
+                self.monitor.verify_ticks += 1; self.verify_used_probe = true;
+                return (act, AuthoritySource::Verification, 0.0);
+            }
             return (act, AuthoritySource::Exploration, 0.0);
-        }
-        let (mut best_a, mut best_s) = (0u16, f32::NEG_INFINITY);
-        for (i, &(dx, dy)) in motions.iter().enumerate() {
-            let s = self.vision.score_motion(dx, dy) + 1e-4 * ((self.next_u32() & 0xffff) as f32 / 65536.0);
-            if s > best_s { best_s = s; best_a = i as u16; }
         }
         let qd = quantize_step(motions[usize::from(best_a)].0, motions[usize::from(best_a)].1);
         self.vision.set_last_pred_dir((qd != (0, 0)).then_some(qd));
-        let auth = if self.config.use_l3_gate { self.agency.local_gate.authority().max(max_mag.min(1.0) * 0.5) } else { max_mag.min(1.0) };
         (best_a, AuthoritySource::UpperProposal, auth)
+    }
+
+    /// Strictly read-only disagreement score across competing learned hypotheses (`SparseGraph` slots + `self_local` vs `world_local`/inertia).
+    pub fn query_disagreement(&self, candidate: u16) -> Result<f32, CoreError> {
+        if candidate >= self.config.num_actions { return Err(CoreError::InvalidAction { action: candidate, num_actions: self.config.num_actions }); }
+        let (m, mut d_slot) = (self.graph.num_slots(), 0.0f32);
+        if m >= 2 {
+            let preds: Vec<Vec<f32>> = (0..m).map(|s| self.graph.predict_slot(s, candidate)).collect::<Result<_, _>>()?;
+            for i in 0..m { for j in (i + 1)..m { d_slot = d_slot.max(preds[i].iter().zip(&preds[j]).map(|(a, b)| (a - b).abs()).sum::<f32>()); } }
+        }
+        let ((ps, _, _), pw) = (self.agency.query_local(candidate)?, self.agency.query_world_at_peak());
+        let d_ag = (ps[argmax(&ps)] * (1.0 - pw[argmax(&ps)])).clamp(0.0, 1.0);
+        Ok(if m >= 2 && (self.context == ContextState::Unknown || self.graph.is_paused()) { 2.0 * d_slot + 0.1 * d_ag } else { d_ag + 0.5 * d_slot })
+    }
+    fn all_disagreements(&self) -> Vec<f32> { (0..self.config.num_actions).map(|a| self.query_disagreement(a).unwrap_or(0.0)).collect() }
+    fn issue_verify_probe(&mut self) -> u16 { let s = self.all_disagreements(); self.issue_verify_probe_from(&s) }
+    fn issue_verify_probe_from(&mut self, scores: &[f32]) -> u16 {
+        let act = if self.verify_hold_left > 0 && let Some(prev) = self.last_verify_action { self.verify_hold_left -= 1; prev } else {
+            let (mut ba, mut bs) = (0u16, f32::NEG_INFINITY);
+            for (i, &sc) in scores.iter().enumerate() {
+                let a = i as u16;
+                let fresh = if self.last_verify_action == Some(a) { 0.70 } else if self.last_exec_action == Some(a) { 0.85 } else { 1.0 };
+                let tot = sc * fresh + 1e-3 * ((self.next_u32() & 0xffff) as f32 / 65536.0);
+                if tot > bs { bs = tot; ba = a; }
+            }
+            self.verify_hold_left = self.config.base_hold.saturating_sub(1); self.last_verify_action = Some(ba); ba
+        };
+        self.verify_steps = self.verify_steps.saturating_add(1); self.verify_used_probe = true; self.monitor.verify_ticks += 1; act
     }
 
     pub fn query(&self, candidate: u16) -> Result<QueryOut, CoreError> {
@@ -453,6 +537,21 @@ impl Agent {
 mod tests {
     use super::*;
     fn dot_frame(w: usize, h: usize, x: usize, y: usize) -> Vec<u8> { let mut c = vec![0u8; w * h]; c[y * w + x] = 1; c }
+
+    #[test] fn query_disagreement_is_read_only_and_transfer_resets_auth() {
+        let mut ag = Agent::new(CoreConfig::new(8, 6, 4, 99)).unwrap();
+        let f = dot_frame(8, 6, 4, 3);
+        ag.reconnect(SensoryInput::new(8, 6, &f)).unwrap();
+        let snap = ag.save_bytes().unwrap();
+        for a in 0..4 { assert!(ag.query_disagreement(a).unwrap() >= 0.0); }
+        assert!(ag.query_disagreement(4).is_err() && ag.save_bytes().unwrap() == snap);
+        let mut g = percept::AuthorityGate::new(4);
+        for i in 0..20u64 { g.observe(1 + i * 5, 0.0, 1.0, 0.9, false, Some(0.002)); }
+        assert!(g.authority() >= 0.95);
+        g.reset_for_transfer();
+        assert_eq!((g.authority(), g.transfer_proposals, g.retractions), (0.0, 1, 1));
+        assert!(g.expected_err() < 0.05 && ag.monitor().verify_info_ratio() == 0.0);
+    }
 
     #[test] fn rejects_invalid_frames_without_mutating_state() {
         let mut agent = Agent::new(CoreConfig::new(4, 3, 3, 7)).unwrap();

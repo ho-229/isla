@@ -97,7 +97,7 @@ fn run_stat_pair(seed: u64, tag: u64, p_loss: f64, n: usize, warm: usize) -> (Au
     (g2, s2 / d, sf2 as f64 / d, g1, s1 / d, sf1 as f64 / d, tick)
 }
 
-fn run_noise_shift(seed: u64) -> NoiseShiftSeed {
+pub(crate) fn run_noise_shift(seed: u64) -> NoiseShiftSeed {
     const N: usize = 1_000; const WARM: usize = 40;
     // 0% clean
     let (mut g0, p0_mean, _, _, _, _, mut t0) = run_stat_pair(seed, 0x3700, 0.0, 400, WARM);
@@ -136,7 +136,7 @@ fn run_noise_shift(seed: u64) -> NoiseShiftSeed {
     }
 }
 
-fn run_calib(seed: u64) -> CalibSeed {
+pub(crate) fn run_calib(seed: u64) -> CalibSeed {
     let rates = [0.0f64, 0.10, 0.15, 0.45];
     let (mut est_err, mut est_var, mut end_mae) = ([0.0; 4], [0.0; 4], 0.0);
     let (mut base_vol_mean, mut shift_vol_1, mut shift_vol_mean, mut shift_vol_peak) = (0.0, 0.0f32, 0.0, 0.0f32);
@@ -244,15 +244,21 @@ fn eval_s37_gates(ns: &[NoiseShiftSeed], cal: &[CalibSeed], m: &ModeStage37) -> 
     g
 }
 
-fn run_mode(mode: Mode, label: &str, th: usize) -> ModeStage37 {
+pub(crate) fn eval_s37_gates_prefixed(ns: &[NoiseShiftSeed], cal: &[CalibSeed], m: &ModeStage37, pfx: &str) -> Vec<GateRow> {
+    eval_s37_gates(ns, cal, m).into_iter().map(|mut r| { r.id = r.id.replacen("S37", pfx, 1); r }).collect()
+}
+
+pub(crate) fn run_mode_s37_seeds(seeds: &[u64; 12], mode: Mode, label: &str, th: usize) -> ModeStage37 {
     ModeStage37 {
         mode: label.into(),
-        l3_revoke: pmap(&SEEDS, th, |&s| run_l3_revoke(s, mode)),
-        unified: run_mode_seeds(&SEEDS, mode, label, th),
-        ablation_wb_first_order: pmap(&SEEDS, th, |&s| run_arcade_cfg(CourtKind::WallBottom, s, mode, false, true)),
-        ablation_cross_first_order: pmap(&SEEDS, th, |&s| run_cross_cfg(s, mode, true)),
+        l3_revoke: pmap(seeds, th, |&s| run_l3_revoke(s, mode)),
+        unified: run_mode_seeds(seeds, mode, label, th),
+        ablation_wb_first_order: pmap(seeds, th, |&s| run_arcade_cfg(CourtKind::WallBottom, s, mode, false, true)),
+        ablation_cross_first_order: pmap(seeds, th, |&s| run_cross_cfg(s, mode, true)),
     }
 }
+
+fn run_mode(mode: Mode, label: &str, th: usize) -> ModeStage37 { run_mode_s37_seeds(&SEEDS, mode, label, th) }
 
 pub fn run_stage37(out_path: Option<&str>, threads: usize) -> Result<(), String> {
     let t0 = Instant::now();

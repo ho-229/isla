@@ -98,6 +98,7 @@ pub struct ReafferenceField {
     prev_shift_dir: usize, last_act: Option<u16>, key_streak: u16, stale_peak: u16,
     pw: usize, ph: usize, belief: Vec<f32>, pre_belief: Vec<f32>,
     agency_map: Vec<f32>, delta_map: Vec<f32>, vis_conf: f32, occluded: bool,
+    #[serde(default)] last_anchor: Option<(i32, i32)>,
     pub action_updates: u64, pub missing_ticks: u64,
 }
 
@@ -119,7 +120,7 @@ impl ReafferenceField {
             prev_shift_dir: STAY, last_act: None, key_streak: 0, stale_peak: 0,
             pw, ph, belief: vec![0.0; pw * ph], pre_belief: vec![0.0; pw * ph],
             agency_map: vec![0.0; n], delta_map: vec![0.0; n],
-            vis_conf: 0.0, occluded: false, action_updates: 0, missing_ticks: 0,
+            vis_conf: 0.0, occluded: false, last_anchor: None, action_updates: 0, missing_ticks: 0,
         })
     }
 
@@ -160,6 +161,21 @@ impl ReafferenceField {
         let p = self.self_local.predict(&oh); let d = argmax(&p);
         Ok((p, if p[d] >= 0.35 { DIRS[d] } else { (0, 0) }, top2_conf(&p)))
     }
+    /// Strictly read-only world/inertia 9-direction prior at the current `belief_peak()` (defaults to `STAY`).
+    pub fn query_world_at_peak(&self) -> [f32; 9] {
+        let mut stay = [0.0f32; 9]; stay[STAY] = 1.0;
+        let (w, h) = (i32::from(self.cfg.width), i32::from(self.cfg.height));
+        let Some((px, py, _)) = self.belief_peak() else { return stay; };
+        if !self.has_prev1 || !self.has_prev2 || px < 0 || py < 0 || px >= w || py >= h { return stay; }
+        let (wf, inert) = self.world_feat(px, py);
+        let mut pw = self.world_local.predict(&wf);
+        if let Some(d) = inert { pw[d] = 1.0; }
+        let pi = py as usize * w as usize + px as usize;
+        if self.vel_age[pi] <= 48 && (self.vel_x[pi] != 0 || self.vel_y[pi] != 0) {
+            pw[dir_idx(i32::from(self.vel_x[pi]), i32::from(self.vel_y[pi]))] = 1.0;
+        }
+        pw
+    }
     pub fn query_ego(&self, action: u16) -> Result<([f32; 9], (i8, i8), f32), CoreError> {
         if action >= self.cfg.num_actions { return Err(CoreError::InvalidAction { action, num_actions: self.cfg.num_actions }); }
         let mut oh = vec![0u8; usize::from(self.cfg.num_actions)]; oh[usize::from(action)] = 1;
@@ -169,7 +185,7 @@ impl ReafferenceField {
 
     fn clear_transient(&mut self) {
         self.has_prev1 = false; self.has_prev2 = false; self.prev_shift_dir = STAY;
-        self.last_act = None; self.key_streak = 0; self.stale_peak = 0; self.vis_conf = 0.0; self.occluded = false;
+        self.last_act = None; self.key_streak = 0; self.stale_peak = 0; self.vis_conf = 0.0; self.occluded = false; self.last_anchor = None;
         self.vel_x.fill(0); self.vel_y.fill(0); self.vel_age.fill(255); self.on_age.fill(255); self.off_age.fill(255);
         self.belief.fill(0.0); self.pre_belief.fill(0.0); self.agency_map.fill(0.0); self.delta_map.fill(0.0);
     }
@@ -364,13 +380,15 @@ impl ReafferenceField {
         // 4. Suppress visibly empty interior cells ONLY (preserve off-screen margin & opaque occluders!).
         for y in 0..h { let r = (y + BELIEF_MARGIN) * self.pw + BELIEF_MARGIN; for x in 0..w { if curr[y * w + x] == 0 { self.belief[r + x] = 0.0; } } }
         let at_border = inertial && self.belief_peak().is_some_and(|(mut cx, mut cy, _)| { for _ in 0..4 { cx += k_dir.0; cy += k_dir.1; if cx < 0 || cy < 0 || cx >= w as i32 || cy >= h as i32 { return true; } if curr[cy as usize * w + cx as usize] == 0 { return false; } } false });
-        if any_pos_vis { self.stale_peak = 0; } else if !self.occluded && k_dir != (0, 0) && !at_border { self.stale_peak = self.stale_peak.saturating_add(1); }
+        let open_ahead = k_dir != (0, 0) && self.belief_peak().is_some_and(|(px, py, _)| { let (nx, ny) = (px + k_dir.0, py + k_dir.1); nx >= 0 && ny >= 0 && nx < w as i32 && ny < h as i32 && curr[ny as usize * w + nx as usize] == 0 });
+        if any_pos_vis { self.stale_peak = 0; } else if !self.occluded && k_dir != (0, 0) && (open_ahead || (inertial && !at_border)) { self.stale_peak = self.stale_peak.saturating_add(1); }
         let bmax = self.belief.iter().copied().fold(0.0f32, f32::max);
         let stale_lim = 16u16 * u16::from(self.cfg.base_hold.min(4));
         let allow_reanchor = bmax < 0.08 || (self.occluded && self.vis_conf < 0.35) || (!self.occluded && self.stale_peak >= stale_lim);
         if allow_reanchor && let Some((sx, sy, sc)) = seed_cand && sc >= if bmax < 0.08 { 0.45 } else { 0.65 } {
+            if learn && self.last_anchor.is_some_and(|(lx, ly)| (lx - sx).abs() + (ly - sy).abs() > 3) { self.local_gate.reset_for_transfer(); }
             self.belief.fill(0.0); self.belief[(sy as usize + BELIEF_MARGIN) * self.pw + (sx as usize + BELIEF_MARGIN)] = 1.0;
-            self.occluded = false; self.vis_conf = 0.5; self.stale_peak = 0;
+            self.occluded = false; self.vis_conf = 0.5; self.stale_peak = 0; self.last_anchor = Some((sx, sy));
         } else if bmax < 0.08 {
             self.vis_conf *= 0.85; if self.vis_conf < 0.02 { self.occluded = false; }
         } else {
@@ -379,12 +397,13 @@ impl ReafferenceField {
             if let Some((px, py, _)) = self.belief_peak() {
                 if px < 0 || py < 0 || px >= w as i32 || py >= h as i32 { self.occluded = true; self.vis_conf *= 0.90; }
                 else if any_pos_vis || (self.occluded && self.prev1[py as usize * w + px as usize] == 0 && curr[py as usize * w + px as usize] == 1) {
-                    self.occluded = false; self.vis_conf = (self.vis_conf * 0.5 + 0.5).min(1.0);
+                    self.occluded = false; self.vis_conf = (self.vis_conf * 0.5 + 0.5).min(1.0); self.last_anchor = Some((px, py));
                 } else if peak_left && self.prev1[py as usize * w + px as usize] == 1 && curr[py as usize * w + px as usize] == 1 && !self.edge_shifted_near(curr, px, py, k_dir) && CARD4.iter().filter(|&&(ox, oy)| { let (nx, ny) = (px + ox, py + oy); nx >= 0 && ny >= 0 && nx < w as i32 && ny < h as i32 && self.prev1[ny as usize * w + nx as usize] == 1 && curr[ny as usize * w + nx as usize] == 1 }).count() >= 2 { self.occluded = true; self.vis_conf *= 0.90; }
             }
         }
         if learn {
             if let Some((_, es, ew, conf)) = gate_sample { self.local_gate.observe(self.tick, es, ew, conf, es > 0.5, Some(brier_of(conf, es))); }
+            else if !self.occluded && open_ahead && self.stale_peak >= stale_lim { self.local_gate.observe(self.tick, 1.0, 0.0, ps_conf, true, Some(brier_of(ps_conf, 1.0))); }
             else if !self.occluded && self.belief_peak().is_none() { self.local_gate.decay_absent(0.92f32.powf(1.0 / f32::from(self.cfg.base_hold))); }
         }
         self.prev2.copy_from_slice(&self.prev1); self.prev1.copy_from_slice(curr);
@@ -468,6 +487,7 @@ impl ReafferenceField {
         for (y, x) in (0..self.ph).flat_map(|y| (0..self.pw).map(move |x| (y, x))) { let (sx, sy) = (x as i32 - dx, y as i32 - dy); if sx >= 0 && sy >= 0 && sx < self.pw as i32 && sy < self.ph as i32 { nb[y * self.pw + x] = self.belief[sy as usize * self.pw + sx as usize]; } }
         self.prev1 = p1; self.prev2 = p2; self.agency_map = am; self.belief = nb;
         self.vel_x = vx; self.vel_y = vy; self.vel_age = va; self.on_age = oa; self.off_age = fa;
+        if let Some((lx, ly)) = self.last_anchor { self.last_anchor = Some((lx + dx, ly + dy)); }
     }
     pub fn save_bytes(&self) -> Result<Vec<u8>, CoreError> { serde_json::to_vec(self).map_err(|e| CoreError::Serialization(e.to_string())) }
     pub fn load_bytes(bytes: &[u8]) -> Result<Self, CoreError> { let a: Self = serde_json::from_slice(bytes).map_err(|e| CoreError::Serialization(e.to_string()))?; a.cfg.validate()?; Ok(a) }

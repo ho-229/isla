@@ -186,6 +186,7 @@ pub struct AuthorityGate {
     armed: bool, was_mature: bool, first_order: bool, last_ev_tick: u64, min_gap: u64,
     pub distinguishable: u64, pub wins: u64, pub losses: u64, pub passive_wins: u64, pub active_wins: u64,
     pub high_conf_errors: u64, pub retractions: u64, pub handbacks: u64, pub unknown_judgments: u64,
+    #[serde(default)] pub transfer_proposals: u64,
     brier_sum: f64, brier_n: u64, brier_ema: f32,
 }
 
@@ -193,7 +194,7 @@ impl AuthorityGate {
     pub fn new(min_gap: u64) -> Self { Self::with_mode(min_gap, false) }
     pub fn new_first_order(min_gap: u64) -> Self { Self::with_mode(min_gap, true) }
     fn with_mode(min_gap: u64, first_order: bool) -> Self {
-        Self { evidence: 0.0, win_m: 0.0, loss_m: 0.0, err_m: 0.0, var_m: 0.0, cnt_m: 0.0, cusum: 0.0, authority: 0.0, armed: false, was_mature: false, first_order, last_ev_tick: 0, min_gap, distinguishable: 0, wins: 0, losses: 0, passive_wins: 0, active_wins: 0, high_conf_errors: 0, retractions: 0, handbacks: 0, unknown_judgments: 0, brier_sum: 0.0, brier_n: 0, brier_ema: 0.25 }
+        Self { evidence: 0.0, win_m: 0.0, loss_m: 0.0, err_m: 0.0, var_m: 0.0, cnt_m: 0.0, cusum: 0.0, authority: 0.0, armed: false, was_mature: false, first_order, last_ev_tick: 0, min_gap, distinguishable: 0, wins: 0, losses: 0, passive_wins: 0, active_wins: 0, high_conf_errors: 0, retractions: 0, handbacks: 0, unknown_judgments: 0, transfer_proposals: 0, brier_sum: 0.0, brier_n: 0, brier_ema: 0.25 }
     }
     #[inline] pub fn authority(&self) -> f32 { self.authority }
     #[inline] pub fn evidence(&self) -> f32 { if self.first_order { self.evidence } else { self.win_m - self.loss_m } }
@@ -227,6 +228,17 @@ impl AuthorityGate {
         }
         for v in [&mut self.win_m, &mut self.loss_m, &mut self.cusum] { *v *= factor; }
         self.authority = self.compute_auth(); self.update_latch(prev);
+    }
+
+    /// Reset epistemic mass to tentative `0.0` when re-anchoring onto a distant candidate source,
+    /// keeping empirical baseline error moments intact so the new source must confirm itself.
+    pub fn reset_for_transfer(&mut self) {
+        let prev = self.authority;
+        self.transfer_proposals += 1;
+        self.evidence = 0.0; self.win_m = 0.0; self.loss_m = 0.0; self.cusum = 0.0;
+        self.authority = 0.0;
+        if self.first_order { if prev >= 0.50 { self.retractions += 1; self.was_mature = true; } }
+        else { self.update_latch(prev); }
     }
 
     pub fn observe(&mut self, tick: u64, model_err: f32, alt_err: f32, conf: f32, wrong: bool, brier: Option<f64>) {
@@ -267,13 +279,23 @@ impl AuthorityGate {
     }
 }
 
-/// Functional self-monitoring bundle owning 3 independent developmental authority gates.
+/// Functional self-monitoring bundle owning 3 independent developmental authority gates
+/// plus an explicit evidence-source and real-cost ledger for active verification.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct SelfMonitor { pub body: AuthorityGate, pub valence: AuthorityGate, pub ext: AuthorityGate, pub verify_ticks: u64 }
+pub struct SelfMonitor {
+    pub body: AuthorityGate, pub valence: AuthorityGate, pub ext: AuthorityGate, pub verify_ticks: u64,
+    #[serde(default)] pub verify_episodes: u64, #[serde(default)] pub verify_handbacks: u64, #[serde(default)] pub verify_aborts: u64,
+    #[serde(default)] pub verify_distinguishable: u64, #[serde(default)] pub verify_equal_ties: u64,
+    #[serde(default)] pub verify_self_sampled_wins: u64, #[serde(default)] pub verify_effort: f64, #[serde(default)] pub verify_utility: f64,
+}
 impl SelfMonitor {
     pub fn with_first_order(first_order: bool) -> Self {
         let mk = |gap| if first_order { AuthorityGate::new_first_order(gap) } else { AuthorityGate::new(gap) };
-        Self { body: mk(2), valence: mk(1), ext: mk(4), verify_ticks: 0 }
+        Self { body: mk(2), valence: mk(1), ext: mk(4), verify_ticks: 0, verify_episodes: 0, verify_handbacks: 0, verify_aborts: 0, verify_distinguishable: 0, verify_equal_ties: 0, verify_self_sampled_wins: 0, verify_effort: 0.0, verify_utility: 0.0 }
+    }
+    #[inline] pub fn verify_info_ratio(&self) -> f64 {
+        let tot = self.verify_distinguishable + self.verify_equal_ties;
+        if tot == 0 { 0.0 } else { self.verify_distinguishable as f64 / tot as f64 }
     }
 }
 impl Default for SelfMonitor { fn default() -> Self { Self::with_first_order(false) } }
