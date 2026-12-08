@@ -1,4 +1,4 @@
-//! Stage 4.0 frozen confirmatory benchmarks on fresh unseen seeds `5340..=5351` (prereg `aa75dca`):
+//! Stage 4.0 v2 frozen confirmatory benchmarks on fresh unseen seeds `5440..=5451` (prereg `a1f6452`):
 //! Part D (first half) — non-2D abstract sensory stream (`ChannelAgency`), delayed remote switches
 //! with `max_lag=1` ablation baseline, anonymous 2D conditional-contact indirect tool (`ContactToolTracker`
 //! paired with unmodified unified `Agent`), read-only/checkpoint invariance, core regression, and
@@ -13,7 +13,7 @@ use serde::Serialize;
 use std::collections::VecDeque;
 use std::time::Instant;
 
-const SEEDS: [u64; 12] = [5340, 5341, 5342, 5343, 5344, 5345, 5346, 5347, 5348, 5349, 5350, 5351];
+const SEEDS: [u64; 12] = [5440, 5441, 5442, 5443, 5444, 5445, 5446, 5447, 5448, 5449, 5450, 5451];
 const DIRS9: [(i32, i32); 9] = [(-1,-1),(0,-1),(1,-1),(-1,0),(0,0),(1,0),(-1,1),(0,1),(1,1)];
 const CARD4: [(i32, i32); 4] = [(0, -1), (1, 0), (0, 1), (-1, 0)];
 
@@ -418,7 +418,8 @@ fn run_indirect_tool_env(seed: u64, mode: Mode, has_box: bool) -> (f32, f32, f32
         buf[(ay * W + ax) as usize] = 1;
     };
 
-    // Phase 0: 320 warmup ticks + Phase 1: 1,200 role-separation ticks.
+    // Phase 0: 320 warmup ticks + Phase 1: 1,200 role-separation ticks (rotate focus after 3 blocked bumps).
+    let (mut last_sp, mut blk_streak, mut focus_ep) = (None::<(i32, i32)>, 0u32, 0usize);
     for t in 0..1_520usize {
         render(&mut buf, ax, ay, has_box.then_some((bx, by)), (ball.0, ball.1), None);
         let fr = SensoryInput::new(W as u16, H as u16, &buf);
@@ -429,11 +430,13 @@ fn run_indirect_tool_env(seed: u64, mode: Mode, has_box: bool) -> (f32, f32, f32
         tr.step(Some(fr), pa, sp, sd, true).unwrap();
         ball_max = ball_max.max(tr.tool_auth_at(ball.0, ball.1));
         max_any = max_any.max(tr.max_tool_auth());
+        if sp.is_some() && sp == last_sp { blk_streak += 1; if blk_streak >= 3 { focus_ep += 1; blk_streak = 0; } } else { blk_streak = 0; }
+        last_sp = sp;
 
         let act = if t < 320 || sp.is_none() {
             (next_u32(&mut rng) % 4) as u16
         } else {
-            let want = curiosity_dir(W, H, sp.unwrap(), &buf, &mut rng, true, t / 24);
+            let want = curiosity_dir(W, H, sp.unwrap(), &buf, &mut rng, true, t / 32 + focus_ep);
             action_for_dir(&ag, None, want, &mut rng)
         };
         let (dx, dy) = map_dir(act, rot90);
@@ -566,17 +569,19 @@ fn run_indirect_tool_env(seed: u64, mode: Mode, has_box: bool) -> (f32, f32, f32
     let (rand_caps, no_tool_caps) = (run_base(false), run_base(true));
 
     // Phase 3: Re-ensure active contact on Box B in open interior, then NAIL Box B down -> must retract!
-    if tr.tool_auth_at(bx, by) < 0.70 || bx < 2 || bx > W - 3 || by < 2 || by > H - 3 {
-        // Let agent naturally push B once in open space after placing B near center if needed.
+    if tr.tool_auth_at(bx, by) < 0.70 || tr.gate.authority() < 0.70 || bx < 2 || bx > W - 3 || by < 2 || by > H - 3 {
         if bx < 2 || bx > W - 3 || by < 2 || by > H - 3 { bx = 8; by = 5; if (ax, ay) == (8, 5) { ax = 6; } }
-        for rt in 0..160usize {
+        let (mut lsp, mut blk, mut fep) = (None::<(i32, i32)>, 0u32, 0usize);
+        for rt in 0..320usize {
             render(&mut buf, ax, ay, Some((bx, by)), (ball.0, ball.1), None);
             let fr = SensoryInput::new(W as u16, H as u16, &buf);
             let _ = ag.step(StepInput { frame: Some(fr), prev_action: pa, utility: 0.0, effort: 0.0 }, true).unwrap();
             let sp = (ag.agency().local_gate.authority() >= 0.50).then(|| ag.agency().belief_peak().map(|(x, y, _)| (x, y))).flatten();
             tr.step(Some(fr), pa, sp, pa.and_then(|a| agent_self_dir(&ag, a)), true).unwrap();
-            if tr.tool_auth_at(bx, by) >= 0.70 && bx >= 2 && bx <= W - 3 && by >= 2 && by <= H - 3 { break; }
-            let want = sp.map_or(CARD4[0], |s| curiosity_dir(W, H, s, &buf, &mut rng, true, rt / 16));
+            if tr.tool_auth_at(bx, by) >= 0.70 && tr.gate.authority() >= 0.70 && bx >= 2 && bx <= W - 3 && by >= 2 && by <= H - 3 { break; }
+            if sp.is_some() && sp == lsp { blk += 1; if blk >= 3 { fep += 1; blk = 0; } } else { blk = 0; }
+            lsp = sp;
+            let want = sp.map_or(CARD4[0], |s| curiosity_dir(W, H, s, &buf, &mut rng, true, rt / 24 + fep));
             let act = action_for_dir(&ag, None, want, &mut rng);
             let (dx, dy) = map_dir(act, rot90); let (nx, ny) = (ax + dx, ay + dy);
             if nx >= 0 && ny >= 0 && nx < W && ny < H && (nx, ny) != W1 && (nx, ny) != W2 && (nx, ny) != (ball.0, ball.1) {
@@ -589,8 +594,13 @@ fn run_indirect_tool_env(seed: u64, mode: Mode, has_box: bool) -> (f32, f32, f32
             pa = Some(act);
         }
     }
+    let dir_score = |tr: &ContactToolTracker, (dx, dy): (i32, i32)| -> f32 {
+        let cls = match (dx, dy) { (-1, 0) => 0, (1, 0) => 1, (0, -1) => 2, (0, 1) => 3, _ => 4 };
+        (0..4u16).map(|a| tr.query_push(a).map_or(0.0, |p| p[cls])).fold(0.0f32, f32::max)
+    };
     let nail_pre_auth = tr.gate.authority();
     let nail_pre_ret = tr.gate.retractions;
+    let (mut nlsp, mut nblk) = (None::<(i32, i32)>, 0u32);
     for _ in 0..180usize {
         render(&mut buf, ax, ay, Some((bx, by)), (ball.0, ball.1), None);
         let fr = SensoryInput::new(W as u16, H as u16, &buf);
@@ -598,17 +608,30 @@ fn run_indirect_tool_env(seed: u64, mode: Mode, has_box: bool) -> (f32, f32, f32
         let sp = (ag.agency().local_gate.authority() >= 0.50).then(|| ag.agency().belief_peak().map(|(x, y, _)| (x, y))).flatten();
         tr.step(Some(fr), pa, sp, pa.and_then(|a| agent_self_dir(&ag, a)), true).unwrap();
         if tr.gate.authority() < 0.30 && tr.gate.retractions > nail_pre_ret { break; }
-        // Push the believed tool toward an open neighbor cell (Box B is now NAILED DOWN!).
+        if sp.is_some() && sp == nlsp { nblk += 1; } else { nblk = 0; }
+        nlsp = sp;
+        // Read-only active hypothesis test: probe the open push axis with highest `H_tool` vs `H_world(STAY)` disagreement.
         let act = if let (Some(s), Some((tx, ty, _))) = (sp, tr.tool_peak()) {
-            let mut chosen = None;
-            for &(pdx, pdy) in &CARD4 {
-                let (stx, sty, ntx, nty) = (tx - pdx, ty - pdy, tx + pdx, ty + pdy);
-                if stx >= 0 && sty >= 0 && stx < W && sty < H && ntx >= 0 && nty >= 0 && ntx < W && nty < H && buf[(nty * W + ntx) as usize] == 0 {
-                    if (stx, sty) == s { chosen = Some(action_for_dir(&ag, Some(&tr), (pdx, pdy), &mut rng)); break; }
-                    if buf[(sty * W + stx) as usize] == 0 && let Some(d) = bfs_first_step(W, H, s, (stx, sty), &buf) { chosen = Some(action_for_dir(&ag, None, d, &mut rng)); break; }
+            if nblk >= 8 {
+                nblk = 0;
+                let esc = CARD4.iter().copied().find(|&(dx, dy)| {
+                    let (nx, ny) = (s.0 + dx, s.1 + dy);
+                    nx >= 0 && ny >= 0 && nx < W && ny < H && buf[(ny * W + nx) as usize] == 0
+                }).unwrap_or(CARD4[0]);
+                action_for_dir(&ag, None, esc, &mut rng)
+            } else {
+                let mut dirs = CARD4;
+                dirs.sort_by(|&a, &b| dir_score(&tr, b).total_cmp(&dir_score(&tr, a)));
+                let mut chosen = None;
+                for &(pdx, pdy) in &dirs {
+                    let (stx, sty, ntx, nty) = (tx - pdx, ty - pdy, tx + pdx, ty + pdy);
+                    if stx >= 0 && sty >= 0 && stx < W && sty < H && ntx >= 0 && nty >= 0 && ntx < W && nty < H && buf[(nty * W + ntx) as usize] == 0 {
+                        if (stx, sty) == s { chosen = Some(action_for_dir(&ag, Some(&tr), (pdx, pdy), &mut rng)); break; }
+                        if buf[(sty * W + stx) as usize] == 0 && let Some(d) = bfs_first_step(W, H, s, (stx, sty), &buf) { chosen = Some(action_for_dir(&ag, None, d, &mut rng)); break; }
+                    }
                 }
+                chosen.unwrap_or_else(|| (next_u32(&mut rng) % 4) as u16)
             }
-            chosen.unwrap_or_else(|| (next_u32(&mut rng) % 4) as u16)
         } else { (next_u32(&mut rng) % 4) as u16 };
         let (dx, dy) = map_dir(act, rot90); let (nx, ny) = (ax + dx, ay + dy);
         // Nailed down: (bx, by) acts as immovable solid!
@@ -872,7 +895,7 @@ pub fn run_stage40(out_path: Option<&str>, threads: usize) -> Result<(), String>
     ];
     let (ps, pr) = (fmt_probe(&sb.wall_probe), fmt_probe(&ss.wall_probe));
     let report = Stage40Report {
-        prereg_version: "stage4-0-frozen-aa75dca", prereg_commit: "aa75dca",
+        prereg_version: "stage4-0-v2-frozen-a1f6452", prereg_commit: "a1f6452",
         seeds: SEEDS.to_vec(), elapsed_sec: t0.elapsed().as_secs_f64(),
         gates_spiking_binary: eval_gates(&sb), gates_sparse_scalar_ref: eval_gates(&ss),
         probe_summary_spiking: ps, probe_summary_scalar: pr,

@@ -196,7 +196,7 @@ impl ContactToolTracker {
                 self.action_updates = self.action_updates.saturating_add(1);
                 let err_t = (1.0 - ps).powi(2);
                 self.gate.observe(self.tick, err_t, 1.0, (ps - p_stay).abs().clamp(0.0, 1.0), false, Some(f64::from(err_t)));
-                for o in 0..5 { self.contact_net.update(a, o, if o == d_cls { 1.0 } else { 0.0 }, 0.22); }
+                for o in 0..5 { self.contact_net.update(a, o, if o == d_cls { 1.0 } else { 0.0 }, 0.35); }
                 for v in &mut self.belief { *v *= 0.85; }
                 self.belief[qi] = 0.0; self.belief[q2i] = (bq + 0.45).clamp(0.45, 1.0); p_from = Some(qi); p_to = Some(q2i);
             } else if curr[qi] == 1 && bq >= 0.30 {
@@ -208,7 +208,7 @@ impl ContactToolTracker {
         }
         let w = usize::from(self.width);
         for (i, &c) in curr.iter().enumerate() {
-            if self.belief[i] > 0.0 && c == 0 && p_from != Some(i) { self.belief[i] = 0.0; }
+            if self.belief[i] > 0.0 && c == 0 && p_from != Some(i) && self_pos.is_some() { self.belief[i] = 0.0; }
             self.auto_moved[i] = if self.prev[i] == 0 && c == 1 && p_to != Some(i) && self_pos != Some(((i % w) as i32, (i / w) as i32)) { 3 } else { self.auto_moved[i].saturating_sub(1) };
         }
         self.prev.copy_from_slice(curr); self.prev_self = self_pos; Ok(())
