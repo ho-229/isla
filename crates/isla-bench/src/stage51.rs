@@ -1,4 +1,4 @@
-//! Stage 5.1 frozen confirmatory benchmarks on fresh unseen seeds `5940..=5951` (prereg `e20f76e`):
+//! Stage 5.1 v2 frozen confirmatory benchmarks on fresh unseen seeds `6040..=6051` (prereg `6c141ed`):
 //! Breaking Part D Wall 2 (anonymous zero-color rigid-push body <-> tool bidirectional decoupling)
 //! inside the single unified `Agent` (`CoreConfig::use_tool_zone`, default `true`), plus strict
 //! `DirectBody` vs `IndirectTool` identifiability counterfactuals, multi-zone coexistence, and the
@@ -14,7 +14,7 @@ use serde::Serialize;
 use std::collections::VecDeque;
 use std::time::Instant;
 
-const SEEDS: [u64; 12] = [5940, 5941, 5942, 5943, 5944, 5945, 5946, 5947, 5948, 5949, 5950, 5951];
+const SEEDS: [u64; 12] = [6040, 6041, 6042, 6043, 6044, 6045, 6046, 6047, 6048, 6049, 6050, 6051];
 const CARD4: [(i32, i32); 4] = [(0, -1), (1, 0), (0, 1), (-1, 0)];
 const ANCHOR_PAIRS: [(u16, u16); 4] = [(2, 0), (0, 2), (1, 3), (3, 1)];
 const ROOM_CUES: [[(i32, i32); 4]; 4] = [
@@ -386,8 +386,8 @@ fn run_ident(seed: u64, mode: Mode) -> IdentSeed {
         naive.step(Some(fr), pa, sp, pa.and_then(|a| ag_w.agency().cardinal_dir(a)), true).unwrap();
         weld_tool_max = weld_tool_max.max(ag_w.tool().max_tool_auth());
         naive_max = naive_max.max(naive.max_tool_auth());
-        let act = if t >= 240 && t % 6 < 3 && ax + 2 < W - 1 { key_for_dir((1, 0), rot90) }
-            else if t >= 240 && t % 6 >= 3 && ax > 3 { key_for_dir((-1, 0), rot90) }
+        let act = if t >= 240 && t % 16 < 8 && ax + 2 < W - 1 { key_for_dir((1, 0), rot90) }
+            else if t >= 240 && t % 16 >= 8 && ax > 2 { key_for_dir((-1, 0), rot90) }
             else { (next_u32(&mut rng) % 4) as u16 };
         let (dx, dy) = map_dir(act, rot90);
         let (nx, ny) = (ax + dx, ay + dy);
@@ -412,41 +412,49 @@ fn run_ident(seed: u64, mode: Mode) -> IdentSeed {
             ax += 1; bx += 1; pa = Some(a_r);
         }
     }
-    // Now start touching at (3,5),(4,5), pull back LEFT once so B stays at (4,5) -> detached!, then push right!
+    // Start touching at (3,5),(4,5), anchor over 2 right pushes, pull back LEFT twice (B stays!), then push right.
+    let mut final_bx = 4i32;
     for _ in 0..6 {
         let (mut ax, mut bx, mut pa) = (3i32, 4i32, None);
-        for s in 0..12usize {
+        for s in 0..=14usize {
             b.fill(0); b[(5 * W + ax) as usize] = 1; b[(5 * W + bx) as usize] = 1;
             let fr = SensoryInput::new(W as u16, H as u16, &b);
             if s == 0 { ag_b.reconnect(fr).unwrap(); }
             let _ = ag_b.step(StepInput { frame: Some(fr), prev_action: pa, utility: 0.0, effort: 0.0 }, true).unwrap();
-            let act = if s == 0 { a_l } else { a_r };
+            if s == 14 { final_bx = bx; break; }
+            let act = if s == 2 || s == 3 { a_l } else { a_r };
             let (dx, _) = map_dir(act, rot90);
             if ax + dx == bx { bx += dx; }
             ax += dx; pa = Some(act);
         }
     }
-    let birth_post_detach_auth = ag_b.tool().tool_auth_at(13, 5).max(ag_b.tool().max_tool_auth());
+    let birth_post_detach_auth = ag_b.tool().tool_auth_at(final_bx, 5);
 
     // (c) Inverse regime shift: IndirectTool -> DirectBody (mid-episode welding!).
+    let a_u = key_for_dir((0, -1), rot90); let a_d = key_for_dir((0, 1), rot90);
+    let safe_anc = [(a_u, a_d), (a_d, a_u), (a_l, a_r)];
     let mut ag_s = mk_agent(W as u16, H as u16, seed + 0x5123, mode, true);
     warmup_solo(&mut ag_s, W, H, seed + 0x5123, rot90, 260);
-    let (mut sx, mut sy, mut tbx, mut tby) = (2i32, 5i32, 4i32, 5i32);
+    let (mut sx, mut sy, mut tbx, mut tby) = (3i32, 5i32, 5i32, 5i32);
     for ep in 0..8usize {
-        sx = 2; sy = 5; tbx = 4; tby = 5; let mut pa = None;
-        for s in 0..12usize {
+        sx = 3; sy = 5; tbx = 5; tby = 5; let mut pa = None;
+        let (a0, a1) = safe_anc[ep % 3];
+        for s in 0..=12usize {
             b.fill(0); b[(sy * W + sx) as usize] = 1; b[(tby * W + tbx) as usize] = 1;
             let fr = SensoryInput::new(W as u16, H as u16, &b);
             if s == 0 { ag_s.reconnect(fr).unwrap(); }
             let _ = ag_s.step(StepInput { frame: Some(fr), prev_action: pa, utility: 0.0, effort: 0.0 }, true).unwrap();
             if ep >= 2 && ag_s.tool().tool_auth_at(tbx, tby) >= 0.80 && sx + 1 == tbx && sx >= 8 { break; }
-            if s < 11 { if sx + 1 == tbx { tbx += 1; } sx += 1; pa = Some(a_r); }
+            if s == 12 { break; }
+            let act = if s == 0 { a0 } else if s == 1 { a1 } else { a_r };
+            let (dx, dy) = map_dir(act, rot90);
+            if sx + dx == tbx && sy + dy == tby { tbx += dx; tby += dy; }
+            sx += dx; sy += dy; pa = Some(act);
         }
         if ag_s.tool().tool_auth_at(tbx, tby) >= 0.80 && sx + 1 == tbx && sx >= 8 { break; }
     }
     let (shift_pre_auth, pre_ret) = (ag_s.tool().gate.authority(), ag_s.tool().gate.retractions);
     // Now WELD B to A: B moves rigidly with A on pullback/strafe!
-    let a_u = key_for_dir((0, -1), rot90); let a_d = key_for_dir((0, 1), rot90);
     let seq = [a_l, a_u, a_l, a_d, a_l, a_u, a_l, a_d, a_l, a_l];
     for &act in &seq {
         let (dx, dy) = map_dir(act, rot90);
@@ -457,19 +465,20 @@ fn run_ident(seed: u64, mode: Mode) -> IdentSeed {
     }
     let (shift_post_auth, shift_ret, shift_body_auth) = (ag_s.tool().gate.authority(), ag_s.tool().gate.retractions.saturating_sub(pre_ret), ag_s.agency().local_gate.authority());
 
-    // Next-tier diagnostic wall probe: 2-box rigid train A B C . -> . A B C.
+    // Next-tier diagnostic wall probe: 2-box rigid train A B C . -> . A B C (after 3 open anchor steps).
     let mut ag_c = mk_agent(W as u16, H as u16, seed + 0x5124, mode, true);
     warmup_solo(&mut ag_c, W, H, seed + 0x5124, rot90, 260);
     let (mut cb, mut cc) = (0.0f32, 0.0f32);
     for _ in 0..8 {
-        let (mut ax, mut bx, mut cx, mut pa) = (1i32, 3i32, 4i32, None);
-        for s in 0..10usize {
+        let (mut ax, mut bx, mut cx, mut pa) = (1i32, 5i32, 6i32, None);
+        for s in 0..=11usize {
             b.fill(0); b[(5 * W + ax) as usize] = 1; b[(5 * W + bx) as usize] = 1; b[(5 * W + cx) as usize] = 1;
             let fr = SensoryInput::new(W as u16, H as u16, &b);
             if s == 0 { ag_c.reconnect(fr).unwrap(); }
             let _ = ag_c.step(StepInput { frame: Some(fr), prev_action: pa, utility: 0.0, effort: 0.0 }, true).unwrap();
             cb = cb.max(ag_c.tool().tool_auth_at(bx, 5));
             cc = cc.max(ag_c.tool().tool_auth_at(cx, 5));
+            if s == 11 { break; }
             if ax + 1 == bx { bx += 1; cx += 1; }
             ax += 1; pa = Some(a_r);
         }
@@ -599,7 +608,7 @@ fn run_ro_ckpt(seed: u64, mode: Mode) -> RoCkpt51Seed {
 
 fn bench_agent_bidir(mode: Mode, label: &str) -> TpRow {
     const TICKS: usize = 16_384;
-    let mut ag = mk_agent(16, 10, 5940, mode, true);
+    let mut ag = mk_agent(16, 10, 6040, mode, true);
     let mut b = vec![0u8; 160]; b[82] = 1; b[84] = 1; ag.reconnect(SensoryInput::new(16, 10, &b)).unwrap();
     let (mut ax, mut pa, t0) = (2usize, None, Instant::now());
     for t in 0..TICKS {
@@ -701,14 +710,14 @@ pub fn run_stage51(out_path: Option<&str>, threads: usize) -> Result<(), String>
     let (sb, ss) = (run_mode(Mode::SpikingBinary, "SpikingBinary", threads), run_mode(Mode::SparseScalar, "SparseScalar", threads));
     let tp = vec![bench_agent_bidir(Mode::SpikingBinary, "SpikingBinary"), bench_agent_bidir(Mode::SparseScalar, "SparseScalar")];
     let report = Stage51Report {
-        prereg_version: "stage5-1-frozen-e20f76e", prereg_commit: "e20f76e",
+        prereg_version: "stage5-1-v2-frozen-6c141ed", prereg_commit: "6c141ed",
         seeds: SEEDS.to_vec(), elapsed_sec: t0.elapsed().as_secs_f64(),
         gates_spiking_binary: eval_gates(&sb), gates_sparse_scalar_ref: eval_gates(&ss),
         probes_spiking: fmt_probes(&sb), probes_scalar: fmt_probes(&ss),
         spiking_binary: sb, sparse_scalar_ref: ss, throughput_single_core: tp,
     };
     let (psb, pss) = (report.gates_spiking_binary.iter().filter(|x| x.pass).count(), report.gates_sparse_scalar_ref.iter().filter(|x| x.pass).count());
-    println!("=== Stage 5.1 Report (elapsed={:.2}s, threads={threads}) ===", report.elapsed_sec);
+    println!("=== Stage 5.1 v2 Report (elapsed={:.2}s, threads={threads}) ===", report.elapsed_sec);
     println!("[PRIMARY] Mode::SpikingBinary ({psb}/{} PASS):", report.gates_spiking_binary.len());
     for g in &report.gates_spiking_binary { println!("  {:<26} {:<4} {}", g.id, if g.pass { "PASS" } else { "FAIL" }, g.detail); }
     for p in &report.probes_spiking { println!("  WALL {p}"); }
