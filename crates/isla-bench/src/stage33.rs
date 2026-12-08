@@ -13,9 +13,8 @@ use crate::env::Environment;
 use crate::env::async_grid::{ASYNC_H, ASYNC_LEN, ASYNC_W, AsyncShapeGrid, ShapePair};
 use crate::env::grid::ActionMap;
 use isla_core::graph::{GraphAblations, GraphConfig, Mode, SparseGraph};
-use isla_core::memory::{EpisodicMemory, GoalAgentConfig, Stage33GoalAgent, argmax, rollout_external_landing};
-use isla_core::percept::{Stage32Agent, Stage32Config};
-use isla_core::{SensoryInput, StepInput};
+use isla_core::percept::{EpisodicMemory, argmax, rollout_external_landing};
+use isla_core::{Agent, CoreConfig, SensoryInput, StepInput};
 use serde::Serialize;
 use std::time::Instant;
 
@@ -138,18 +137,21 @@ fn run_goal(arm: &str, pair: ShapePair, map: ActionMap, sacc: bool, use_mc: bool
     let mut world = AsyncShapeGrid::new(pair, map, seed % 2 == 1, sacc, seed);
     let mut buf = vec![0u8; ASYNC_LEN];
     let (mut pa, mut u, mut e, mut p2, mut n2, mut bs, mut bn, mut ro_ok) = (None, 0.0f32, 0.0f32, 0u64, 0u64, 0.0f64, 0u64, true);
+    let mut cfg = CoreConfig::new(ASYNC_W, ASYNC_H, 4, seed);
+    cfg.base_hold = 1;
+    cfg.graph_mode = mode;
+    cfg.valence_respawn = false;
+    cfg.use_motion_comp = use_mc;
+    cfg.use_appearance = use_app;
+    cfg.use_ext_rollout = false;
     if arm == "bfs_ref" {
-        let mut ag = Stage32Agent::new(Stage32Config { width: ASYNC_W, height: ASYNC_H, num_actions: 4, seed, mode, use_motion_comp: use_mc, use_appearance: use_app }).unwrap();
-        ag.reconnect(world.sensory_view(&mut buf)).unwrap();
-        for t in 0..TICKS {
-            let out = ag.step(StepInput { frame: Some(world.sensory_view(&mut buf)), prev_action: pa, utility: u, effort: e }, true).unwrap();
-            let rec = world.step(out.action).unwrap();
-            pa = Some(rec.accepted_key); u = rec.utility; e = rec.effort;
-            if t >= TICKS / 2 { p2 += u64::from(rec.meta.positive_event); n2 += u64::from(rec.meta.negative_event); }
-        }
-        return GoalSeed { seed, arm: arm.into(), prec_2h: prec(p2, n2), net_2h: p2 as i64 - n2 as i64, pos_2h: p2, neg_2h: n2, brier_2h: 0.0, respawn_triggers: ag.respawn_triggers, ro_ckpt_ok: true };
+        cfg.use_value_wave = false;
+        cfg.td_trace_only = false;
+    } else {
+        cfg.use_value_wave = use_wave;
+        cfg.td_trace_only = !use_wave;
     }
-    let mut ag = Stage33GoalAgent::new(GoalAgentConfig { width: ASYNC_W, height: ASYNC_H, num_actions: 4, seed, mode, use_motion_comp: use_mc, use_appearance: use_app, use_value_wave: use_wave }).unwrap();
+    let mut ag = Agent::new(cfg).unwrap();
     ag.reconnect(world.sensory_view(&mut buf)).unwrap();
     for t in 0..TICKS {
         let frame = world.sensory_view(&mut buf);
@@ -157,35 +159,37 @@ fn run_goal(arm: &str, pair: ShapePair, map: ActionMap, sacc: bool, use_mc: bool
             let snap = ag.save_bytes().unwrap();
             for c in 0..4 { let _ = ag.query(c).unwrap(); }
             if ag.save_bytes().unwrap() != snap { ro_ok = false; }
-            let mut cp = Stage33GoalAgent::load_bytes(&snap).unwrap();
+            let mut cp = Agent::load_bytes(&snap).unwrap();
             let inp = StepInput { frame: Some(frame), prev_action: pa, utility: u, effort: e };
             if ag.clone().step(inp, true).unwrap() != cp.step(inp, true).unwrap() { ro_ok = false; }
         }
-        let out = ag.step(StepInput { frame: Some(frame), prev_action: pa, utility: u, effort: e }, true).unwrap();
+        let (action, out) = ag.step(StepInput { frame: Some(frame), prev_action: pa, utility: u, effort: e }, true).unwrap();
         if t >= TICKS / 2 && u != 0.0 && let Some(pre) = out.contact_pre_pred {
             bs += (0.5 * (f64::from(pre.clamp(-1.0, 1.0)) + 1.0) - if u > 0.0 { 1.0 } else { 0.0 }).powi(2); bn += 1;
         }
-        let rec = world.step(out.action).unwrap();
+        let rec = world.step(action).unwrap();
         pa = Some(rec.accepted_key); u = rec.utility; e = rec.effort;
         if t >= TICKS / 2 { p2 += u64::from(rec.meta.positive_event); n2 += u64::from(rec.meta.negative_event); }
     }
-    GoalSeed { seed, arm: arm.into(), prec_2h: prec(p2, n2), net_2h: p2 as i64 - n2 as i64, pos_2h: p2, neg_2h: n2, brier_2h: if bn > 0 { bs / bn as f64 } else { 0.25 }, respawn_triggers: ag.respawn_triggers, ro_ckpt_ok: ro_ok }
+    GoalSeed { seed, arm: arm.into(), prec_2h: prec(p2, n2), net_2h: p2 as i64 - n2 as i64, pos_2h: p2, neg_2h: n2, brier_2h: if bn > 0 { bs / bn as f64 } else { 0.25 }, respawn_triggers: ag.respawn_triggers(), ro_ckpt_ok: ro_ok }
 }
 
 fn run_rev(seed: u64, mode: Mode) -> RevSeed {
     const SEG: usize = 4_096;
     let init_flip = seed % 2 == 1;
     let mut world = AsyncShapeGrid::new(ShapePair::BarPair, ActionMap::Identity, init_flip, false, seed);
-    let mut ag = Stage33GoalAgent::new(GoalAgentConfig { width: ASYNC_W, height: ASYNC_H, num_actions: 4, seed, mode, use_motion_comp: true, use_appearance: true, use_value_wave: true }).unwrap();
+    let mut cfg = CoreConfig::new(ASYNC_W, ASYNC_H, 4, seed);
+    cfg.base_hold = 1; cfg.graph_mode = mode; cfg.use_ext_rollout = false;
+    let mut ag = Agent::new(cfg).unwrap();
     let mut buf = vec![0u8; ASYNC_LEN]; ag.reconnect(world.sensory_view(&mut buf)).unwrap();
     let (mut pa, mut u, mut e, mut pos, mut neg, mut hce_rev) = (None, 0.0f32, 0.0f32, [0u64; 3], [0u64; 3], 0u64);
     for t in 0..(3 * SEG) {
         if t == SEG { world.set_valence_flipped(!init_flip); }
         if t == 2 * SEG { world.set_valence_flipped(init_flip); }
         let (seg, in_2h) = (t / SEG, (t % SEG) >= SEG / 2);
-        let out = ag.step(StepInput { frame: Some(world.sensory_view(&mut buf)), prev_action: pa, utility: u, effort: e }, true).unwrap();
+        let (action, out) = ag.step(StepInput { frame: Some(world.sensory_view(&mut buf)), prev_action: pa, utility: u, effort: e }, true).unwrap();
         if out.high_conf_error && t >= SEG { hce_rev += 1; }
-        let rec = world.step(out.action).unwrap();
+        let rec = world.step(action).unwrap();
         pa = Some(rec.accepted_key); u = rec.utility; e = rec.effort;
         if in_2h { pos[seg] += u64::from(rec.meta.positive_event); neg[seg] += u64::from(rec.meta.negative_event); }
     }
@@ -286,13 +290,15 @@ fn run_intercept(seed: u64, mode: Mode) -> InterceptSeed {
 fn bench_tp(mode: Mode, label: &str) -> TpRow {
     const TICKS: usize = 16_384;
     let mut world = AsyncShapeGrid::new(ShapePair::BarPair, ActionMap::Identity, false, true, 3940);
-    let mut ag = Stage33GoalAgent::new(GoalAgentConfig { width: ASYNC_W, height: ASYNC_H, num_actions: 4, seed: 3940, mode, use_motion_comp: true, use_appearance: true, use_value_wave: true }).unwrap();
+    let mut cfg = CoreConfig::new(ASYNC_W, ASYNC_H, 4, 3940);
+    cfg.base_hold = 1; cfg.graph_mode = mode; cfg.use_ext_rollout = false;
+    let mut ag = Agent::new(cfg).unwrap();
     let mut buf = vec![0u8; ASYNC_LEN]; ag.reconnect(world.sensory_view(&mut buf)).unwrap();
     let (mut pa, mut u, mut e, t0) = (None, 0.0f32, 0.0f32, Instant::now());
     for _ in 0..TICKS {
         world.render_into(&mut buf);
-        let o = ag.step(StepInput { frame: Some(SensoryInput::new(ASYNC_W, ASYNC_H, &buf)), prev_action: pa, utility: u, effort: e }, true).unwrap();
-        let rec = world.step(o.action).unwrap(); pa = Some(rec.accepted_key); u = rec.utility; e = rec.effort;
+        let (action, _) = ag.step(StepInput { frame: Some(SensoryInput::new(ASYNC_W, ASYNC_H, &buf)), prev_action: pa, utility: u, effort: e }, true).unwrap();
+        let rec = world.step(action).unwrap(); pa = Some(rec.accepted_key); u = rec.utility; e = rec.effort;
     }
     let tps = TICKS as f64 / t0.elapsed().as_secs_f64().max(1e-9);
     TpRow { mode: label.into(), task: "goal_wave_sacc".into(), ticks: TICKS, ticks_per_sec: tps, us_per_tick: 1e6 / tps.max(1e-9) }

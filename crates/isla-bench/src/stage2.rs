@@ -166,6 +166,7 @@ fn run_grid_cold(layout: GridLayout, map: ActionMap, seed: u64, arm: &str, ablat
     cfg.base_hold = GRID_HOLD;
     cfg.ablation = ablation;
     cfg.valence_respawn = valence_respawn;
+    cfg.use_appearance = false;
     let mut agent = Agent::new(cfg).unwrap();
     let mut buf = vec![0u8; RETINA_LEN];
     agent.reconnect(world.sensory_view(&mut buf)).unwrap();
@@ -206,6 +207,7 @@ fn run_switch<E: Environment>(
     cfg.base_hold = hold;
     cfg.ablation = ablation;
     cfg.single_slot = single_slot;
+    if !is_rate { cfg.valence_respawn = true; cfg.use_appearance = false; }
     let mut agent = Agent::new(cfg).unwrap();
     let mut buf = vec![0u8; RETINA_LEN];
     agent.reconnect(world.sensory_view(&mut buf)).unwrap();
