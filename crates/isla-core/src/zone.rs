@@ -758,7 +758,7 @@ impl StreamGoalZone {
         let (av, u) = (self.av(), utility.clamp(-1.0, 1.0));
         let u_hat = self.base_u + o.iter().enumerate().filter(|&(_, &b)| b != 0).map(|(c, _)| self.w_u[c] * av).sum::<f32>();
         let pw = u_hat.clamp(-1.0, 1.0);
-        for (c, &b) in o.iter().enumerate() { if b == 0 { continue; } let eff_w = self.w_u[c] * av; let pwo = (u_hat - eff_w).clamp(-1.0, 1.0); let (ew, ea) = ((0.25 * (pw - u).powi(2)).min(1.0), (0.25 * (pwo - u).powi(2)).min(1.0)); if (ea - ew).abs() > 0.05 { self.gates[c].observe(self.tick, ew, ea, eff_w.abs().min(1.0), eff_w.abs() >= 0.45 && ew > 0.25, Some(f64::from(ew))); } else if eff_w.abs() < 0.25 { self.gates[c].decay_absent(0.90); } }
+        for (c, &b) in o.iter().enumerate() { if b == 0 { continue; } let eff_w = self.w_u[c] * av; let pwo = (u_hat - eff_w).clamp(-1.0, 1.0); let (ew, ea) = (((pw - u).powi(2)).min(1.0), ((pwo - u).powi(2)).min(1.0)); if (ea - ew).abs() > 0.05 { self.gates[c].observe(self.tick, ew, ea, eff_w.abs().min(1.0), eff_w.abs() >= 0.45 && ew > 0.25, Some(f64::from(ew))); } else if eff_w.abs() < 0.25 { self.gates[c].decay_absent(0.90); } }
         let (ka, err) = (o.iter().filter(|&&b| b != 0).count(), u - pw);
         self.base_u = (self.base_u + 0.03 * err).clamp(-1.0, 1.0);
         if ka > 0 { let st = 0.25 * err / ((1.0 + ka as f32) * av); for (c, &b) in o.iter().enumerate() { if b == 0 { continue; } let (ow, nw) = (self.w_u[c], (self.w_u[c] + st).clamp(-1.5 / av, 1.5 / av)); self.w_u[c] = nw; if ow * nw < 0.0 && self.gates[c].authority() >= 0.30 { self.gates[c].reset_for_transfer(); } } }

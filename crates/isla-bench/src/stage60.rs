@@ -1,4 +1,4 @@
-//! Stage 6.0 frozen confirmatory benchmarks on fresh unseen seeds `6440..=6451` (prereg `3a8ea20`):
+//! Stage 6.0 v2 frozen confirmatory benchmarks on fresh unseen seeds `6540..=6551` (prereg `ae9da71`):
 //! Pure utility-driven multi-step abstract causal planning inside the single unified `Agent`:
 //! - `CrossChannelConjZone` upgraded with `self_prev` (`(pv, sv, a)`) + `H_self(pv, a)` Occam alternative;
 //! - `StreamGoalZone` online leave-one-out Rescorla-Wagner utility attribution (`AuthorityGate(1)`) + realized action effort;
@@ -14,7 +14,7 @@ use isla_core::{Agent, AuthoritySource, CoreConfig, SensoryInput, StepInput};
 use serde::Serialize;
 use std::time::Instant;
 
-const SEEDS: [u64; 12] = [6440, 6441, 6442, 6443, 6444, 6445, 6446, 6447, 6448, 6449, 6450, 6451];
+const SEEDS: [u64; 12] = [6540, 6541, 6542, 6543, 6544, 6545, 6546, 6547, 6548, 6549, 6550, 6551];
 #[inline] fn next_u32(s: &mut u64) -> u32 { *s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407); (*s >> 32) as u32 }
 #[inline] fn bern(s: &mut u64, p: f64) -> u8 { u8::from((next_u32(s) as f64) / (u32::MAX as f64 + 1.0) < p) }
 fn mean(it: impl Iterator<Item = f64>) -> f64 { let v: Vec<f64> = it.collect(); if v.is_empty() { 0.0 } else { v.iter().sum::<f64>() / v.len() as f64 } }
@@ -132,7 +132,7 @@ fn run_pulse_relay(seed: u64, mode: Mode) -> PulseRelaySeed {
     let mut ar = mk_plan_agent(seed + 0x6025, mode, 5, 4, 2, 3, true, false);
     ar.reconnect_multimodal(None, Some(&[0u8; 5])).unwrap();
     let (mut rr, mut r0, mut r1, mut pa) = (seed ^ 0x6025, 0u8, 0u8, None);
-    for t in 1..=1_800usize {
+    for t in 1..=3_600usize {
         let (c0, c1, c2) = (u8::from(pa == Some(3)), r0, u8::from(r1 == 1 && pa == Some(1)));
         let o = [c0, c1, c2, bern(&mut rr, 0.50), u8::from(t % 4 == 0)];
         r0 = c0; r1 = c1;
@@ -444,9 +444,9 @@ fn run_arcade_notool(seed: u64, mode: Mode) -> f64 {
 
 fn bench_plan_tp(mode: Mode, label: &str) -> TpRow {
     const TICKS: usize = 16_384;
-    let mut ag = mk_plan_agent(6440, mode, 8, 4, 2, 3, true, false);
+    let mut ag = mk_plan_agent(6540, mode, 8, 4, 2, 3, true, false);
     ag.reconnect_multimodal(None, Some(&[0u8; 8])).unwrap();
-    let (mut rng, mut ka, mut da, mut kb, mut tog, mut pr6, mut pa, t0) = (6440u64, 0, 0, 0, 0, 0, None, Instant::now());
+    let (mut rng, mut ka, mut da, mut kb, mut tog, mut pr6, mut pa, t0) = (6540u64, 0, 0, 0, 0, 0, None, Instant::now());
     for _ in 0..TICKS {
         let o = step_dual_latch(&mut ka, &mut da, &mut kb, &mut tog, &mut pr6, pa, &mut rng);
         let (a, _) = ag.step_multimodal(StepInput { frame: None, prev_action: pa, utility: f32::from(o[2]), effort: 0.0 }, Some(&o), true).unwrap();
@@ -525,14 +525,14 @@ pub fn run_stage60(out_path: Option<&str>, threads: usize) -> Result<(), String>
     let (sb, ss) = (run_mode(Mode::SpikingBinary, "SpikingBinary", threads), run_mode(Mode::SparseScalar, "SparseScalar", threads));
     let tp = vec![bench_plan_tp(Mode::SpikingBinary, "SpikingBinary"), bench_plan_tp(Mode::SparseScalar, "SparseScalar")];
     let report = Stage60Report {
-        prereg_version: "stage6-0-frozen-3a8ea20", prereg_commit: "3a8ea20",
+        prereg_version: "stage6-0-v2-frozen-ae9da71", prereg_commit: "ae9da71",
         seeds: SEEDS.to_vec(), elapsed_sec: t0.elapsed().as_secs_f64(),
         gates_spiking_binary: eval_gates(&sb), gates_sparse_scalar_ref: eval_gates(&ss),
         probes_spiking: fmt_probes(&sb), probes_scalar: fmt_probes(&ss),
         spiking_binary: sb, sparse_scalar_ref: ss, throughput_single_core: tp,
     };
     let (psb, pss) = (report.gates_spiking_binary.iter().filter(|x| x.pass).count(), report.gates_sparse_scalar_ref.iter().filter(|x| x.pass).count());
-    println!("=== Stage 6.0 Report (elapsed={:.2}s, threads={threads}) ===", report.elapsed_sec);
+    println!("=== Stage 6.0 v2 Report (elapsed={:.2}s, threads={threads}) ===", report.elapsed_sec);
     println!("[PRIMARY] Mode::SpikingBinary ({psb}/{} PASS):", report.gates_spiking_binary.len());
     for g in &report.gates_spiking_binary { println!("  {:<31} {:<4} {}", g.id, if g.pass { "PASS" } else { "FAIL" }, g.detail); }
     for p in &report.probes_spiking { println!("  WALL {p}"); }
