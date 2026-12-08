@@ -1,4 +1,4 @@
-//! Stage 5.0 frozen confirmatory benchmarks on fresh unseen seeds `5740..=5751` (prereg `c8002c9`):
+//! Stage 5.0 v2 frozen confirmatory benchmarks on fresh unseen seeds `5840..=5851` (prereg `55f2a3a`):
 //! Part D cleanup (DG H=512 + geometric conjunctive familiarity + unbiased anchor rotation) AND
 //! Step ③ minimal, interpretable multi-zone C1:
 //! - `ConjunctiveDelayZone` breaking Wall 1 (`XOR(1,4) / EQ(2,5) / AND(1,4) / XOR_noisy10` + Occam silence + closed-loop + wire-cut);
@@ -15,7 +15,7 @@ use isla_core::{Agent, CoreConfig, SensoryInput, StepInput, VerifyMode};
 use serde::Serialize;
 use std::time::Instant;
 
-const SEEDS: [u64; 12] = [5740, 5741, 5742, 5743, 5744, 5745, 5746, 5747, 5748, 5749, 5750, 5751];
+const SEEDS: [u64; 12] = [5840, 5841, 5842, 5843, 5844, 5845, 5846, 5847, 5848, 5849, 5850, 5851];
 const CARD4: [(i32, i32); 4] = [(0, -1), (1, 0), (0, 1), (-1, 0)];
 const ANCHOR_PAIRS: [(u16, u16); 4] = [(2, 0), (0, 2), (1, 3), (3, 1)];
 const ROOM_CUES: [[(i32, i32); 4]; 5] = [
@@ -378,10 +378,10 @@ fn run_cleanup_mem(seed: u64, mode: Mode) -> CleanupMemSeed {
             if hit.is_some_and(|i| items[i].3 > 0.0) { ok += 1; if tr < 4 { ok4 += 1; } }
         }
         let mut mg = ag.clone();
-        for round in 0..5usize { for r in 0..4usize {
+        for _ in 0..3usize { for r in 0..4usize {
             let (uh, uv) = if r % 2 == 0 { (1.0, -1.0) } else { (-1.0, 1.0) };
-            let (sh, u) = if (round + r) % 2 == 0 { (Shape::H, uh) } else { (Shape::V, uv) };
-            expose_single(&mut mg, W, H, Some(ROOM_CUES[r]), sh, 3, 5, u, None, &mut ci);
+            expose_single(&mut mg, W, H, Some(ROOM_CUES[r]), Shape::H, 3, 5, uh, None, &mut ci);
+            expose_single(&mut mg, W, H, Some(ROOM_CUES[r]), Shape::V, 11, 5, uv, None, &mut ci);
         } }
         (ok as f64 / 24.0, ok4 as f64 / 4.0, novel_conf, mg.monitor().memory.authority())
     };
@@ -550,7 +550,7 @@ fn run_ro_ckpt(seed: u64, mode: Mode) -> RoCkpt50Seed {
 
 fn bench_conj_tp(mode: Mode, label: &str) -> TpRow {
     const TICKS: usize = 16_384;
-    let mut cz = ConjunctiveDelayZone::new(8, 4, 6, 5740, mode).unwrap();
+    let mut cz = ConjunctiveDelayZone::new(8, 4, 6, 5840, mode).unwrap();
     let mut o = [0u8; 8]; cz.reconnect(&o).unwrap();
     let t0 = Instant::now();
     for t in 0..TICKS { o[0] = (t & 1) as u8; cz.step(Some(&o), Some((t & 3) as u16), true).unwrap(); }
@@ -665,14 +665,14 @@ pub fn run_stage50(out_path: Option<&str>, threads: usize) -> Result<(), String>
     let (sb, ss) = (run_mode(Mode::SpikingBinary, "SpikingBinary", threads), run_mode(Mode::SparseScalar, "SparseScalar", threads));
     let tp = vec![bench_conj_tp(Mode::SpikingBinary, "SpikingBinary"), bench_conj_tp(Mode::SparseScalar, "SparseScalar")];
     let report = Stage50Report {
-        prereg_version: "stage5-0-frozen-c8002c9", prereg_commit: "c8002c9",
+        prereg_version: "stage5-0-v2-frozen-55f2a3a", prereg_commit: "55f2a3a",
         seeds: SEEDS.to_vec(), elapsed_sec: t0.elapsed().as_secs_f64(),
         gates_spiking_binary: eval_gates(&sb), gates_sparse_scalar_ref: eval_gates(&ss),
         probes_spiking: fmt_probes(&sb), probes_scalar: fmt_probes(&ss),
         spiking_binary: sb, sparse_scalar_ref: ss, throughput_single_core: tp,
     };
     let (psb, pss) = (report.gates_spiking_binary.iter().filter(|x| x.pass).count(), report.gates_sparse_scalar_ref.iter().filter(|x| x.pass).count());
-    println!("=== Stage 5.0 Report (elapsed={:.2}s, threads={threads}) ===", report.elapsed_sec);
+    println!("=== Stage 5.0 v2 Report (elapsed={:.2}s, threads={threads}) ===", report.elapsed_sec);
     println!("[PRIMARY] Mode::SpikingBinary ({psb}/{} PASS):", report.gates_spiking_binary.len());
     for g in &report.gates_spiking_binary { println!("  {:<24} {:<4} {}", g.id, if g.pass { "PASS" } else { "FAIL" }, g.detail); }
     for p in &report.probes_spiking { println!("  WALL {p}"); }

@@ -285,14 +285,14 @@ impl VisualFrontend {
 
         for a in &mut self.visit_adapt { *a *= 0.80; }
         for e in &mut self.td_elig { *e *= 0.85; }
-        if learn && self.use_cost_gate { for ce in &mut self.cell_effort { if *ce > 0.0 { *ce *= 0.9992; if *ce < 1e-5 { *ce = 0.0; } } } }
+        if learn && self.use_cost_gate { for ce in &mut self.cell_effort { if *ce > 0.0 { *ce *= 0.9996; if *ce < 1e-5 { *ce = 0.0; } } } }
         let (self_moved, mut contact_pre, mut contact_epi) = (sdx2 != 0 || sdy2 != 0, None, None);
         if let Some(st) = self.self_track().cloned() {
             for &c in &st.cells { self.blocked_cells[usize::from(c)] = 0; }
             let si = usize::from(st.min_y) * w + usize::from(st.min_x);
             self.visit_adapt[si] = (self.visit_adapt[si] + 0.30).min(2.0);
             self.td_elig[si] = 1.0;
-            if learn && self.use_cost_gate && (self_moved || effort > 0.0) { self.cell_effort[si] = 0.40 * self.cell_effort[si] + 0.60 * effort.clamp(0.0, 2.0); }
+            if learn && self.use_cost_gate && (self_moved || effort > 0.0) { self.cell_effort[si] = 0.25 * self.cell_effort[si] + 0.75 * effort.clamp(0.0, 2.0); }
             if learn && utility != 0.0 {
                 for i in 0..(w * h) { if self.td_elig[i] > 0.01 { self.td_val[i] = (self.td_val[i] * 0.95 + 0.25 * utility * self.td_elig[i]).clamp(-1.0, 1.0); } }
             }
@@ -373,7 +373,7 @@ impl VisualFrontend {
             if !self.use_episodic { return (sv, sc, st); }
             let (ev, ec) = self.epi_mem.query_signed(&self.epi_key_for_patch(&t.patch));
             if ec < 0.05 { return (sv, sc, st); }
-            let (ew, sw) = (ec * if self.mem_distrust { 0.20 } else { 1.0 }, sc * (0.30 * (1.0 - 0.70 * self.mem_auth)));
+            let (ew, sw) = (ec * if self.mem_distrust { 0.20 } else { 1.0 }, sc * (0.15 * (1.0 - 0.70 * self.mem_auth)));
             let w = ew / (ew + sw + 1e-4);
             (w * ev + (1.0 - w) * sv, sc.max(ec), st)
         } else { (t.valence, if t.valence != 0.0 { 0.8 } else { 0.0 }, 0.0) }

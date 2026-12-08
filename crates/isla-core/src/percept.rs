@@ -138,7 +138,7 @@ impl EpisodicMemory {
         Self { key_dim, out_dim, feat_dim, use_dg_sep, mode, w_in, w_mem: vec![0.0; out_dim * feat_dim], fam: vec![0.0; feat_dim], conflict: vec![0.0; feat_dim], high_conf_errors: 0 }
     }
     fn encode(&self, key: &[u8]) -> Vec<(usize, f32)> {
-        if self.use_dg_sep { sparse_topk(&self.w_in, key, H_DG, self.key_dim, K_DG, self.mode) }
+        if self.use_dg_sep { sparse_topk_inner(&self.w_in, key, H_DG, self.key_dim, K_DG, self.mode, true) }
         else { key.iter().enumerate().filter(|&(_, &b)| b != 0).map(|(i, _)| (i, 1.0)).collect() }
     }
     pub fn query(&self, key: &[u8]) -> (Vec<f32>, f32) {
@@ -366,6 +366,9 @@ pub fn rollout_external_landing(
 }
 
 pub(crate) fn sparse_topk(w_in: &[f32], x: &[u8], h: usize, d: usize, k: usize, mode: Mode) -> Vec<(usize, f32)> {
+    sparse_topk_inner(w_in, x, h, d, k, mode, false)
+}
+fn sparse_topk_inner(w_in: &[f32], x: &[u8], h: usize, d: usize, k: usize, mode: Mode, ei_balanced: bool) -> Vec<(usize, f32)> {
     let ones: u32 = x.iter().map(|&b| u32::from(b)).sum();
     if ones == 0 { return Vec::new(); }
     let (inv, mut best) = (1.0 / (ones as f32).sqrt(), Vec::with_capacity(k));
@@ -373,7 +376,7 @@ pub(crate) fn sparse_topk(w_in: &[f32], x: &[u8], h: usize, d: usize, k: usize, 
     for j in 0..h {
         let row = j * d;
         let acc: f32 = x.iter().enumerate().filter(|&(_, &b)| b != 0).map(|(i, _)| w_in[row + i]).sum();
-        let c = (j, acc * inv);
+        let c = (j, if ei_balanced { 1.0 - (acc * inv).abs() } else { acc * inv });
         if best.len() < k { best.push(c); } else if better(c, best[k - 1]) { best[k - 1] = c; } else { continue; }
         let mut p = best.len() - 1;
         while p > 0 && better(best[p], best[p - 1]) { best.swap(p, p - 1); p -= 1; }
@@ -464,6 +467,10 @@ mod tests {
             let mut es = EpisodicMemory::new(7, 2, 4041, mode, true); es.write_signed(&k0, 0.35);
             let (v0, c0) = es.query_signed(&k0); assert!((v0 - 0.35).abs() < 0.05 && c0 > 0.55);
             assert!(es.write_signed(&k0, -0.90).2 && es.query_signed(&k0).0 < -0.75 && es.query_signed(&k0).1 < 0.5 * c0 && es.high_conf_errors == 1);
+            // E/I-balanced DG preserves subset V (+0.30) after superset L3 (-0.85) write and stays silent on all-zero key.
+            let (mut el, mut kl) = (EpisodicMemory::new(16, 2, 4042, mode, true), vb); kl[1] = 1;
+            el.write_signed(&vb, 0.30); el.write_signed(&kl, -0.85);
+            assert!(el.query_signed(&vb).0 >= 0.20 && el.query_signed(&[0; 16]) == (0.0, 0.0));
         }
     }
 }
