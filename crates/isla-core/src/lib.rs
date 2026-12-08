@@ -313,16 +313,16 @@ impl Agent {
                 else if !self.verifying && (slot_unc || post_ret) { self.verifying = true; self.verify_used_probe = false; self.verify_steps = 0; self.monitor.verify_episodes += 1; }
             }
             VerifyMode::Disagreement => {
-                let need = slot_unc || ag_vol || post_ret;
+                let (need, vlim) = (slot_unc || ag_vol || post_ret, bh.saturating_mul(if slot_unc { 24 } else { 12 }));
+                if resolved && self.verify_used_probe { self.monitor.verify_handbacks += 1; self.verify_used_probe = false; }
                 if self.verifying && resolved {
-                    if self.verify_used_probe { self.monitor.verify_handbacks += 1; }
-                    self.verifying = false; self.verify_used_probe = false; self.verify_steps = 0; self.verify_hold_left = 0; self.verify_cooldown = bh.saturating_mul(4);
-                } else if self.verifying && self.verify_steps >= bh.saturating_mul(12) {
-                    self.verifying = false; self.verify_used_probe = false; self.verify_steps = 0; self.verify_hold_left = 0; self.monitor.verify_aborts += 1; self.verify_cooldown = bh.saturating_mul(48);
+                    self.verifying = false; self.verify_steps = 0; self.verify_hold_left = 0; self.verify_cooldown = bh.saturating_mul(4);
+                } else if self.verifying && self.verify_steps >= vlim {
+                    self.verifying = false; self.verify_steps = 0; self.verify_hold_left = 0; self.monitor.verify_aborts += 1; self.verify_cooldown = bh.saturating_mul(48);
                 } else if self.verifying && !need && self.verify_hold_left == 0 {
-                    self.verifying = false; self.verify_used_probe = false; self.verify_steps = 0;
+                    self.verifying = false; self.verify_steps = 0;
                 } else if !self.verifying && need && self.verify_cooldown == 0 {
-                    self.verifying = true; self.verify_used_probe = false; self.verify_steps = 0; self.verify_hold_left = 0; self.monitor.verify_episodes += 1;
+                    self.verifying = true; self.verify_steps = 0; self.verify_hold_left = 0; self.monitor.verify_episodes += 1;
                 }
             }
         }
@@ -450,6 +450,7 @@ impl Agent {
         let stall_lim = if self.config.base_hold > 1 { u16::from(self.config.base_hold).saturating_mul(5) } else { 4 };
         let stalled = self.stall_ticks >= stall_lim;
         let eps_num: u32 = if slot_unc && self.config.verify_mode == VerifyMode::RandomOnly { 500 }
+            else if slot_unc && self.config.verify_mode == VerifyMode::Disabled { 0 }
             else if stalled { self.stall_ticks = 0; 1000 }
             else if self.config.base_hold > 1 { 8 } else if self.config.use_value_wave && !self.config.valence_respawn { 0 } else { 40 };
         if self.explore_left == 0 && eps_num > 0 && self.next_u32() % 1000 < eps_num {

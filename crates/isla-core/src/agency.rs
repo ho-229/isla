@@ -386,7 +386,7 @@ impl ReafferenceField {
         let stale_lim = 16u16 * u16::from(self.cfg.base_hold.min(4));
         let allow_reanchor = bmax < 0.08 || (self.occluded && self.vis_conf < 0.35) || (!self.occluded && self.stale_peak >= stale_lim);
         if allow_reanchor && let Some((sx, sy, sc)) = seed_cand && sc >= if bmax < 0.08 { 0.45 } else { 0.65 } {
-            if learn && self.last_anchor.is_some_and(|(lx, ly)| (lx - sx).abs() + (ly - sy).abs() > 3) { self.local_gate.reset_for_transfer(); }
+            if learn && bmax >= 0.08 && self.stale_peak >= stale_lim && self.last_anchor.is_some_and(|(lx, ly)| (lx - sx).abs() + (ly - sy).abs() > 3) { self.local_gate.reset_for_transfer(); }
             self.belief.fill(0.0); self.belief[(sy as usize + BELIEF_MARGIN) * self.pw + (sx as usize + BELIEF_MARGIN)] = 1.0;
             self.occluded = false; self.vis_conf = 0.5; self.stale_peak = 0; self.last_anchor = Some((sx, sy));
         } else if bmax < 0.08 {

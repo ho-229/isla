@@ -14,11 +14,12 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-const SEEDS: [u64; 12] = [4940, 4941, 4942, 4943, 4944, 4945, 4946, 4947, 4948, 4949, 4950, 4951];
+const SEEDS: [u64; 12] = [5040, 5041, 5042, 5043, 5044, 5045, 5046, 5047, 5048, 5049, 5050, 5051];
 
 #[derive(Clone, Serialize)]
 pub struct RemapArm {
-    pub info_frac: f64, pub v_ticks: u64, pub a2_ct: f64, pub handbacks: u64, pub aborts: u64,
+    pub info_frac: f64, pub v_ticks: u64, pub a2_ct_full: f64, pub a2_ct: f64, pub confirm_tick: u32,
+    pub handbacks: u64, pub aborts: u64,
     pub distinguishable: u64, pub equal_ties: u64, pub self_sampled_wins: u64,
     pub verify_effort: f64, pub verify_utility: f64, pub a2_caps: u64,
 }
@@ -127,7 +128,7 @@ fn run_remap(seed: u64, mode: Mode) -> RemapSeed {
         let m0 = a.monitor().clone();
         let (mut r, mut x, mut y, mut p, mut uu, mut ee) = (seed.wrapping_add(0x38a2).max(1), bx, by, pa, u, e);
         let (mut gx, mut gy) = (if x < 8 { 13 } else { 2 }, y);
-        let (mut b, mut vt, mut vi, mut a2ok, mut a2tot, mut caps) = (vec![0u8; (W * H) as usize], 0u64, 0u64, 0u64, 0u64, 0u64);
+        let (mut b, mut vt, mut vi, mut a2ok, mut a2tot, mut f_ok, mut c_tick, mut caps) = (vec![0u8; (W * H) as usize], 0u64, 0u64, 0u64, 0u64, 0u64, SEG as u32, 0u64);
         for off in 0..SEG {
             let unc = a.context() == ContextState::Unknown || a.graph().is_paused();
             if unc { gx = x; gy = if y < 5 { 8 } else { 1 }; }
@@ -136,6 +137,7 @@ fn run_remap(seed: u64, mode: Mode) -> RemapSeed {
             if st.authority == AuthoritySource::Verification && a.graph().num_slots() >= 2 {
                 vt += 1; if act == 1 || act == 3 { vi += 1; }
             }
+            if da.is_some() && slot_of(st.context) == da { f_ok += 1; if c_tick == SEG as u32 { c_tick = off as u32; } }
             if off >= SEG / 2 { a2tot += 1; if da.is_some() && slot_of(st.context) == da { a2ok += 1; } }
             let (dx, dy) = map_flip(act, false); // back to Identity!
             x = (x + dx).clamp(0, W - 1); y = (y + dy).clamp(0, H - 1);
@@ -150,7 +152,7 @@ fn run_remap(seed: u64, mode: Mode) -> RemapSeed {
         let m1 = a.monitor();
         RemapArm {
             info_frac: if vt == 0 { 0.0 } else { vi as f64 / vt as f64 }, v_ticks: vt,
-            a2_ct: a2ok as f64 / a2tot.max(1) as f64,
+            a2_ct_full: f_ok as f64 / SEG as f64, a2_ct: a2ok as f64 / a2tot.max(1) as f64, confirm_tick: c_tick,
             handbacks: m1.verify_handbacks.saturating_sub(m0.verify_handbacks),
             aborts: m1.verify_aborts.saturating_sub(m0.verify_aborts),
             distinguishable: m1.verify_distinguishable.saturating_sub(m0.verify_distinguishable),
@@ -171,47 +173,51 @@ fn run_drift_cost(seed: u64, mode: Mode) -> DriftCostSeed {
     let (a_right, a_left) = (inv_k(1, 0), inv_k(-1, 0));
     let mut base = mk_ag(W as u16, H as u16, 4, seed + 0x3802, mode, VerifyMode::Disagreement);
     let (mut rng, mut buf, mut bx, mut by, mut pa) = (seed.wrapping_add(0x3802).max(1), vec![0u8; (W * H) as usize], 6i32, 5i32, None);
+    let draw_dot = |b: &mut [u8], x: i32, y: i32| { b.fill(0); b[(y * W + x) as usize] = 1; };
     let draw_bar = |b: &mut [u8], x: i32, y: i32, tgt: Option<(i32, i32)>| {
         b.fill(0); for o in 0..3 { b[(y * W + (x + o)) as usize] = 1; }
         if let Some((tx, ty)) = tgt { b[(ty * W + tx) as usize] = 1; }
     };
+    // Warm up on a 1x1 body so `self_local` and `graph` learn all 4 directions (Up/Down/Left/Right).
     for t in 0..420usize {
-        draw_bar(&mut buf, bx, by, None);
+        draw_dot(&mut buf, bx, by);
         let fr = SensoryInput::new(W as u16, H as u16, &buf);
         if t == 0 { base.reconnect(fr).unwrap(); }
         let _ = base.step(StepInput { frame: Some(fr), prev_action: pa, utility: 0.0, effort: 0.05 }, true).unwrap();
         let a = (next_u32(&mut rng) % 4) as u16;
         let (dx, dy) = map_dir(a, rot);
-        if bx + dx >= 1 && bx + dx + 2 <= W - 2 && by + dy >= 1 && by + dy <= H - 2 { bx += dx; by += dy; }
+        if bx + dx >= 1 && bx + dx <= W - 2 && by + dy >= 1 && by + dy <= H - 2 { bx += dx; by += dy; }
         pa = Some(a);
     }
-    // Move bar left to x=2 then 2 clean rightward steps so world_at_peak predicts Right (+1, 0).
+    // Move 1x1 dot to x=2 then 3 clean rightward steps so `world_at_peak` predicts Right (+1, 0).
     let (mut x, y) = (bx, by);
     while x > 2 {
-        x -= 1; draw_bar(&mut buf, x, y, None);
+        x -= 1; draw_dot(&mut buf, x, y);
         let _ = base.step(StepInput { frame: Some(SensoryInput::new(W as u16, H as u16, &buf)), prev_action: Some(a_left), utility: 0.0, effort: 0.05 }, true).unwrap();
     }
     for _ in 0..3 {
-        x += 1; draw_bar(&mut buf, x, y, None);
+        x += 1; draw_dot(&mut buf, x, y);
         let _ = base.step(StepInput { frame: Some(SensoryInput::new(W as u16, H as u16, &buf)), prev_action: Some(a_right), utility: 0.0, effort: 0.05 }, true).unwrap();
     }
     let ds: Vec<f32> = (0..4).map(|a| base.query_disagreement(a).unwrap()).collect();
     let ro_d_right = ds[usize::from(a_right)];
     let ro_d_other_min = (0..4).filter(|&a| a != a_right).map(|a| ds[usize::from(a)]).fold(f32::INFINITY, f32::min);
     let ro_strict_ok = ro_d_other_min > ro_d_right + 0.30;
-    // Live probe test across 24 trials: 1 rightward drift contradicting a_left (vol >= 0.45), target directly Right!
+    // Live probe test across 24 trials: 3x1 rigid bar drifting right every 4 ticks (`vel_age=3` hits `slow_inert_match` & `min_gap=4`),
+    // then 1 rightward drift against `a_left` -> volatility spike >= 0.45 while target is directly Right (`best_a == a_right`)!
     let (mut dok, mut dtot, mut rok, mut rtot) = (0u64, 0u64, 0u64, 0u64);
     for tr in 0..24u64 {
         let mut ad = base.clone();
-        // Inject seed variance in tie-break via advancing dummy rng on clean bar step or fresh steps spaced by min_gap=4.
-        let mut xx = x;
-        for _ in 0..(4 + (tr % 4)) {
-            if xx >= 6 { xx -= 1; draw_bar(&mut buf, xx, y, Some((14, y))); let _ = ad.step(StepInput { frame: Some(SensoryInput::new(W as u16, H as u16, &buf)), prev_action: Some(a_left), utility: 0.0, effort: 0.05 }, true).unwrap(); }
-            else { xx += 1; draw_bar(&mut buf, xx, y, Some((14, y))); let _ = ad.step(StepInput { frame: Some(SensoryInput::new(W as u16, H as u16, &buf)), prev_action: Some(a_right), utility: 0.0, effort: 0.05 }, true).unwrap(); }
+        let mut xx = 3i32 + (tr % 2) as i32; // keeps prior_peak=5 on leading/middle cell of 3x1 bar
+        draw_bar(&mut buf, xx, y, Some((14, y)));
+        let _ = ad.step(StepInput { frame: Some(SensoryInput::new(W as u16, H as u16, &buf)), prev_action: None, utility: 0.0, effort: 0.05 }, true).unwrap();
+        // 1 clean rightward bar shift to seed `vel_x = +1` across all 3 cells, then 3 stationary hold ticks (`vel_age = 3`, `gap = 4`).
+        xx += 1; draw_bar(&mut buf, xx, y, Some((14, y)));
+        let _ = ad.step(StepInput { frame: Some(SensoryInput::new(W as u16, H as u16, &buf)), prev_action: Some(a_right), utility: 0.0, effort: 0.05 }, true).unwrap();
+        for _ in 0..3 {
+            draw_bar(&mut buf, xx, y, Some((14, y)));
+            let _ = ad.step(StepInput { frame: Some(SensoryInput::new(W as u16, H as u16, &buf)), prev_action: None, utility: 0.0, effort: 0.05 }, true).unwrap();
         }
-        while xx > 5 { xx -= 1; draw_bar(&mut buf, xx, y, Some((14, y))); let _ = ad.step(StepInput { frame: Some(SensoryInput::new(W as u16, H as u16, &buf)), prev_action: Some(a_left), utility: 0.0, effort: 0.05 }, true).unwrap(); }
-        // 5 clean rightward steps (exceeds min_gap=4) so inertia is Right and gate is ready, then 1 rightward drift against a_left!
-        for _ in 0..5 { xx += 1; draw_bar(&mut buf, xx, y, Some((14, y))); let _ = ad.step(StepInput { frame: Some(SensoryInput::new(W as u16, H as u16, &buf)), prev_action: Some(a_right), utility: 0.0, effort: 0.05 }, true).unwrap(); }
         let mut ar = ad.clone(); ar.set_verify_mode(VerifyMode::RandomOnly);
         xx += 1; draw_bar(&mut buf, xx, y, Some((14, y)));
         let (act_d, st_d) = ad.step(StepInput { frame: Some(SensoryInput::new(W as u16, H as u16, &buf)), prev_action: Some(a_left), utility: 0.0, effort: 0.05 }, true).unwrap();
@@ -413,15 +419,17 @@ fn check_ro_disagree_and_wb_vfrac(mode: Mode) -> (usize, f64) {
 fn eval_s38_gates(ns: &[NoiseShiftSeed], cal: &[CalibSeed], m: &ModeStage38) -> Vec<GateRow> {
     let mut g = Vec::new();
     let (di, ri) = (mean(m.remap.iter().map(|x| x.dis.info_frac)), mean(m.remap.iter().map(|x| x.rnd.info_frac)));
+    let (dctf, octf) = (mean(m.remap.iter().map(|x| x.dis.a2_ct_full)), mean(m.remap.iter().map(|x| x.off.a2_ct_full)));
     let (dct, oct) = (mean(m.remap.iter().map(|x| x.dis.a2_ct)), mean(m.remap.iter().map(|x| x.off.a2_ct)));
+    let (dk, ok) = (mean(m.remap.iter().map(|x| f64::from(x.dis.confirm_tick))), mean(m.remap.iter().map(|x| f64::from(x.off.confirm_tick))));
     let rhb = m.remap.iter().filter(|x| x.dis.handbacks >= 1 && x.dis.distinguishable > 0).count();
     g.push(GateRow {
         id: "S38_active_verify_remap".into(),
-        pass: di >= 0.80 && (di - ri) >= 0.20 && dct > oct && rhb >= 10,
-        detail: format!("info={di:.3} vs rnd={ri:.3} ({:+.3}) | a2_ct={dct:.3} vs off={oct:.3} | hb&dist={rhb}/12 (dist={:.1},tie={:.1},ssw={:.1},eff={:.2}) | alw_caps={:.1} vs dis={:.1}",
+        pass: di >= 0.80 && (di - ri) >= 0.20 && dctf > octf && rhb >= 10,
+        detail: format!("info={di:.3} vs rnd={ri:.3} ({:+.3}) | ct_full={dctf:.3} vs off={octf:.3} (ct2h={dct:.2}/{oct:.2}, k={dk:.0} vs {ok:.0}) | hb&dist={rhb}/12 (dist={:.1},tie={:.1},ssw={:.1},eff={:.2}) | caps={:.1} vs alw={:.1}",
             di - ri, mean(m.remap.iter().map(|x| x.dis.distinguishable as f64)), mean(m.remap.iter().map(|x| x.dis.equal_ties as f64)),
             mean(m.remap.iter().map(|x| x.dis.self_sampled_wins as f64)), mean(m.remap.iter().map(|x| x.dis.verify_effort)),
-            mean(m.remap.iter().map(|x| x.always.a2_caps as f64)), mean(m.remap.iter().map(|x| x.dis.a2_caps as f64))),
+            mean(m.remap.iter().map(|x| x.dis.a2_caps as f64)), mean(m.remap.iter().map(|x| x.always.a2_caps as f64))),
     });
     let ro_ok = m.drift_cost.iter().filter(|x| x.ro_strict_ok).count();
     let (dnd, rnd) = (mean(m.drift_cost.iter().map(|x| x.dis_non_drift)), mean(m.drift_cost.iter().map(|x| x.rnd_non_drift)));
@@ -493,7 +501,7 @@ pub fn run_stage38(out_path: Option<&str>, threads: usize) -> Result<(), String>
         bench_tp(Mode::SparseScalar, "SparseScalar", false), bench_tp(Mode::SparseScalar, "SparseScalar", true),
     ];
     let report = Stage38Report {
-        prereg_version: "stage3-8-frozen-2e5b0da", prereg_commit: "2e5b0da",
+        prereg_version: "stage3-8-v2-frozen-009538f", prereg_commit: "009538f",
         seeds: SEEDS.to_vec(), elapsed_sec: t0.elapsed().as_secs_f64(),
         gates_spiking_binary: eval_s38_gates(&ns, &cal, &sb),
         gates_sparse_scalar_ref: eval_s38_gates(&ns, &cal, &ss),
