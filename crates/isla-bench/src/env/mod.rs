@@ -5,6 +5,7 @@
 //! `ObserverMeta` is strictly for external scoring / logging.
 
 pub mod arcade;
+pub mod async_grid;
 pub mod grid;
 
 use isla_core::SensoryInput;
