@@ -108,9 +108,10 @@ fn make_tex(tw: usize, th: usize, seed: u64, pct: u32) -> Vec<u8> { let mut r = 
 fn render_vp(tex: &[u8], tw: usize, th: usize, cx: i32, cy: i32, vw: usize, vh: usize, out: &mut [u8]) {
     for y in 0..vh { let wy = (cy + y as i32).rem_euclid(th as i32) as usize; for x in 0..vw { out[y * vw + x] = tex[wy * tw + (cx + x as i32).rem_euclid(tw as i32) as usize]; } }
 }
-fn mk_agent(w: u16, h: u16, na: u16, hold: u8, seed: u64, mode: Mode) -> Agent {
-    let mut cfg = CoreConfig::new(w, h, na, seed); cfg.base_hold = hold; cfg.graph_mode = mode; Agent::new(cfg).unwrap()
+fn mk_agent_cfg(w: u16, h: u16, na: u16, hold: u8, seed: u64, mode: Mode, first_order: bool) -> Agent {
+    let mut cfg = CoreConfig::new(w, h, na, seed); cfg.base_hold = hold; cfg.graph_mode = mode; cfg.first_order_gate = first_order; Agent::new(cfg).unwrap()
 }
+fn mk_agent(w: u16, h: u16, na: u16, hold: u8, seed: u64, mode: Mode) -> Agent { mk_agent_cfg(w, h, na, hold, seed, mode, false) }
 
 // ---------- 1. S36_agent_no_body ----------
 fn run_no_body(seed: u64, mode: Mode) -> NoBodySeed {
@@ -168,13 +169,13 @@ fn run_no_body(seed: u64, mode: Mode) -> NoBodySeed {
 }
 
 // ---------- 2. S36_agent_cross (directly cures Stage 3.4 S34_self_no_body!) ----------
-fn run_cross(seed: u64, mode: Mode) -> CrossSeed {
+pub(crate) fn run_cross_cfg(seed: u64, mode: Mode, first_order: bool) -> CrossSeed {
     let (w, h, rot) = (16i32, 10i32, (seed % 2) as u16);
     let wall = |x: i32, y: i32| (x == 5 && (3..=5).contains(&y)) || (x == 11 && (4..=6).contains(&y));
     let solid = |x: i32, y: i32| x < 0 || y < 0 || x >= w || y >= h || wall(x, y);
     let mut rng = seed.wrapping_add(0x3602).max(1);
     let (mut bd, mut bc, mut body) = ((2, 2, 1, 1), (12, 7, -1, 0), (8, 5));
-    let mut ag = mk_agent(w as u16, h as u16, 4, 1, seed, mode);
+    let mut ag = mk_agent_cfg(w as u16, h as u16, 4, 1, seed, mode, first_order);
     let (mut buf, mut pa, mut ok, mut tot, mut wd, mut cross, mut pc_ok, mut pc_tot, mut was_c) = (vec![0u8; (w * h) as usize], None, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, false);
     for t in 0..2_048usize {
         buf.fill(0); for y in 0..h { for x in 0..w { if wall(x, y) { buf[(y * w + x) as usize] = 1; } } }
@@ -201,7 +202,7 @@ fn run_cross(seed: u64, mode: Mode) -> CrossSeed {
     }
     // Bonus diagnostic: two-hands agency_map through Agent.
     let (mut h1, mut h2, mut d) = ((4, 5), (12, 5), (8, 2, 1, 1));
-    let mut ag2 = mk_agent(w as u16, h as u16, 4, 1, seed + 99, mode);
+    let mut ag2 = mk_agent_cfg(w as u16, h as u16, 4, 1, seed + 99, mode, first_order);
     let (mut pa2, mut th_ok, mut th_tot) = (None, 0u64, 0u64);
     for t in 0..1_024usize {
         buf.fill(0); for y in 0..h { for x in 0..w { if wall(x, y) { buf[(y * w + x) as usize] = 1; } } }
@@ -451,10 +452,10 @@ fn run_grid_rot(seed: u64, mode: Mode) -> GridRotSeed {
 }
 
 // ---------- 7. S36_agent_arcade (4 real 16x9 ArcadeWorld courts via unified Agent!) ----------
-fn run_arcade(kind: CourtKind, seed: u64, mode: Mode, check_ro: bool) -> ArcadeSeed {
+pub(crate) fn run_arcade_cfg(kind: CourtKind, seed: u64, mode: Mode, check_ro: bool, first_order: bool) -> ArcadeSeed {
     const TICKS: usize = 16_384;
     let mut world = ArcadeWorld::new(kind, true, seed);
-    let mut ag = mk_agent(world.width(), world.height(), world.num_actions(), 6, seed, mode);
+    let mut ag = mk_agent_cfg(world.width(), world.height(), world.num_actions(), 6, seed, mode, first_order);
     let mut buf = vec![0u8; RETINA_LEN]; ag.reconnect(world.sensory_view(&mut buf)).unwrap();
     let (mut pa, mut u, mut e) = (None, 0.0f32, 0.0f32);
     let (mut p1, mut n1, mut p2, mut n2, mut tiles, mut sf, mut phit, mut bfp, mut ptot, mut mla, mut ro_ok) = (0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0.0f32,true);
@@ -492,7 +493,7 @@ fn run_arcade(kind: CourtKind, seed: u64, mode: Mode, check_ro: bool) -> ArcadeS
     }
 }
 
-fn bench_tp(mode: Mode, label: &str, arcade: bool) -> TpRow {
+pub(crate) fn bench_tp(mode: Mode, label: &str, arcade: bool) -> TpRow {
     const TICKS: usize = 16_384;
     let t0;
     if arcade {
@@ -512,7 +513,7 @@ fn bench_tp(mode: Mode, label: &str, arcade: bool) -> TpRow {
     TpRow { mode: label.into(), task: if arcade { "arcade_wall_bot" } else { "async_saccade" }.into(), ticks: TICKS, ticks_per_sec: tps, us_per_tick: 1e6 / tps.max(1e-9) }
 }
 
-fn pmap<T: Sync, R: Send, F: Fn(&T) -> R + Sync>(items: &[T], th: usize, f: F) -> Vec<R> {
+pub(crate) fn pmap<T: Sync, R: Send, F: Fn(&T) -> R + Sync>(items: &[T], th: usize, f: F) -> Vec<R> {
     let n = items.len(); if th <= 1 || n <= 1 { return items.iter().map(f).collect(); }
     let next = std::sync::atomic::AtomicUsize::new(0);
     let out: Vec<std::sync::Mutex<Option<R>>> = (0..n).map(|_| std::sync::Mutex::new(None)).collect();
@@ -520,26 +521,32 @@ fn pmap<T: Sync, R: Send, F: Fn(&T) -> R + Sync>(items: &[T], th: usize, f: F) -
     out.into_iter().map(|m| m.into_inner().unwrap().unwrap()).collect()
 }
 
-fn run_mode(mode: Mode, label: &str, th: usize) -> ModeStage36 {
+pub(crate) fn run_mode_seeds(seeds: &[u64; 12], mode: Mode, label: &str, th: usize) -> ModeStage36 {
     let mut arcade = BTreeMap::new();
     for kind in CourtKind::ALL {
-        arcade.insert(kind.label().into(), pmap(&SEEDS, th, |&s| run_arcade(kind, s, mode, kind == CourtKind::WallBottom)));
+        arcade.insert(kind.label().into(), pmap(seeds, th, |&s| run_arcade_cfg(kind, s, mode, kind == CourtKind::WallBottom, false)));
     }
     ModeStage36 {
         mode: label.into(),
-        no_body: pmap(&SEEDS, th, |&s| run_no_body(s, mode)),
-        cross: pmap(&SEEDS, th, |&s| run_cross(s, mode)),
-        first_person: pmap(&SEEDS, th, |&s| run_first_person(s, mode)),
-        offscreen: pmap(&SEEDS, th, |&s| run_offscreen(s, mode)),
-        async_bar_id: pmap(&SEEDS, th, |&s| run_async(ShapePair::BarPair, ActionMap::Identity, false, true, s, mode, true)),
-        async_bar_rot: pmap(&SEEDS, th, |&s| run_async(ShapePair::BarPair, ActionMap::Rotate90, false, true, s, mode, false)),
-        async_tri_id: pmap(&SEEDS, th, |&s| run_async(ShapePair::TriPair, ActionMap::Identity, false, true, s, mode, false)),
-        async_rev: pmap(&SEEDS, th, |&s| run_async_rev(s, mode)),
-        async_sacc: pmap(&SEEDS, th, |&s| run_async(ShapePair::BarPair, ActionMap::Identity, true, true, s, mode, false)),
-        async_sacc_no_mc: pmap(&SEEDS, th, |&s| run_async(ShapePair::BarPair, ActionMap::Identity, true, false, s, mode, false)),
-        grid_rot: pmap(&SEEDS, th, |&s| run_grid_rot(s, mode)),
+        no_body: pmap(seeds, th, |&s| run_no_body(s, mode)),
+        cross: pmap(seeds, th, |&s| run_cross_cfg(s, mode, false)),
+        first_person: pmap(seeds, th, |&s| run_first_person(s, mode)),
+        offscreen: pmap(seeds, th, |&s| run_offscreen(s, mode)),
+        async_bar_id: pmap(seeds, th, |&s| run_async(ShapePair::BarPair, ActionMap::Identity, false, true, s, mode, true)),
+        async_bar_rot: pmap(seeds, th, |&s| run_async(ShapePair::BarPair, ActionMap::Rotate90, false, true, s, mode, false)),
+        async_tri_id: pmap(seeds, th, |&s| run_async(ShapePair::TriPair, ActionMap::Identity, false, true, s, mode, false)),
+        async_rev: pmap(seeds, th, |&s| run_async_rev(s, mode)),
+        async_sacc: pmap(seeds, th, |&s| run_async(ShapePair::BarPair, ActionMap::Identity, true, true, s, mode, false)),
+        async_sacc_no_mc: pmap(seeds, th, |&s| run_async(ShapePair::BarPair, ActionMap::Identity, true, false, s, mode, false)),
+        grid_rot: pmap(seeds, th, |&s| run_grid_rot(s, mode)),
         arcade,
     }
+}
+
+fn run_mode(mode: Mode, label: &str, th: usize) -> ModeStage36 { run_mode_seeds(&SEEDS, mode, label, th) }
+
+pub(crate) fn eval_gates_prefixed(m: &ModeStage36, pfx: &str) -> Vec<GateRow> {
+    eval_gates(m).into_iter().map(|mut r| { r.id = r.id.replacen("S36", pfx, 1); r }).collect()
 }
 
 fn eval_gates(m: &ModeStage36) -> Vec<GateRow> {

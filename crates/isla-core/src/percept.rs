@@ -173,81 +173,110 @@ impl EpisodicMemory {
     pub fn load_bytes(bytes: &[u8]) -> Result<Self, CoreError> { serde_json::from_slice(bytes).map_err(|e| CoreError::Serialization(e.to_string())) }
 }
 
+const GATE_GAMMA: f32 = 0.97; const GATE_PRIOR: f32 = 1.2; const GATE_Z_LCB: f32 = 1.96;
+const GATE_LCB_SPAN: f32 = 0.22; const GATE_P1: f32 = 0.68; const GATE_H_VOL: f32 = 4.5; const GATE_BRIER_ALPHA: f32 = 0.05;
+
 /// `L3` developmental revocable authority gate competing against an explicit alternative explanation.
 /// Starts at `0.0` (silent observer), adds **zero** credit on equal predictions (`|adv| <= 0.05`),
-/// enforces temporal spacing (`min_gap`), retracts sharply on contradiction, and logs calibration.
+/// separates stationary expected noise (discounted Beta posterior + 2nd-order residual variance) from
+/// clustered unexpected regime shifts (Page-CUSUM LLR), and tracks online Brier calibration.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AuthorityGate {
-    evidence: f32,
-    authority: f32,
-    was_mature: bool,
-    last_ev_tick: u64,
-    min_gap: u64,
-    pub distinguishable: u64,
-    pub wins: u64,
-    pub losses: u64,
-    pub passive_wins: u64,
-    pub active_wins: u64,
-    pub high_conf_errors: u64,
-    pub retractions: u64,
-    pub handbacks: u64,
-    pub unknown_judgments: u64,
-    brier_sum: f64,
-    brier_n: u64,
+    evidence: f32, win_m: f32, loss_m: f32, err_m: f32, var_m: f32, cnt_m: f32, cusum: f32, authority: f32,
+    armed: bool, was_mature: bool, first_order: bool, last_ev_tick: u64, min_gap: u64,
+    pub distinguishable: u64, pub wins: u64, pub losses: u64, pub passive_wins: u64, pub active_wins: u64,
+    pub high_conf_errors: u64, pub retractions: u64, pub handbacks: u64, pub unknown_judgments: u64,
+    brier_sum: f64, brier_n: u64, brier_ema: f32,
 }
 
 impl AuthorityGate {
-    pub fn new(min_gap: u64) -> Self {
-        Self { evidence: 0.0, authority: 0.0, was_mature: false, last_ev_tick: 0, min_gap, distinguishable: 0, wins: 0, losses: 0, passive_wins: 0, active_wins: 0, high_conf_errors: 0, retractions: 0, handbacks: 0, unknown_judgments: 0, brier_sum: 0.0, brier_n: 0 }
+    pub fn new(min_gap: u64) -> Self { Self::with_mode(min_gap, false) }
+    pub fn new_first_order(min_gap: u64) -> Self { Self::with_mode(min_gap, true) }
+    fn with_mode(min_gap: u64, first_order: bool) -> Self {
+        Self { evidence: 0.0, win_m: 0.0, loss_m: 0.0, err_m: 0.0, var_m: 0.0, cnt_m: 0.0, cusum: 0.0, authority: 0.0, armed: false, was_mature: false, first_order, last_ev_tick: 0, min_gap, distinguishable: 0, wins: 0, losses: 0, passive_wins: 0, active_wins: 0, high_conf_errors: 0, retractions: 0, handbacks: 0, unknown_judgments: 0, brier_sum: 0.0, brier_n: 0, brier_ema: 0.25 }
     }
     #[inline] pub fn authority(&self) -> f32 { self.authority }
-    #[inline] pub fn evidence(&self) -> f32 { self.evidence }
+    #[inline] pub fn evidence(&self) -> f32 { if self.first_order { self.evidence } else { self.win_m - self.loss_m } }
+    #[inline] pub fn is_first_order(&self) -> bool { self.first_order }
     #[inline] pub fn mean_brier(&self) -> f64 { if self.brier_n == 0 { 0.25 } else { self.brier_sum / self.brier_n as f64 } }
+    #[inline] pub fn brier_ema(&self) -> f32 { self.brier_ema }
+    #[inline] pub fn expected_err(&self) -> f32 { (self.err_m + 0.25) / (self.cnt_m + 0.5) }
+    #[inline] pub fn err_var(&self) -> f32 { (self.var_m + 0.0625) / (self.cnt_m + 0.5) }
+    #[inline] pub fn volatility(&self) -> f32 { (self.cusum / GATE_H_VOL).clamp(0.0, 1.0) }
+    #[inline] pub fn epistemic_se(&self) -> f32 { let (a, b) = (self.win_m + GATE_PRIOR, self.loss_m + GATE_PRIOR); let mu = a / (a + b); (mu * (1.0 - mu) / (a + b + 1.0)).sqrt() }
+    #[inline] fn compute_auth(&self) -> f32 {
+        let (a, b) = (self.win_m + GATE_PRIOR, self.loss_m + GATE_PRIOR);
+        let mu = a / (a + b);
+        let base = (((mu - GATE_Z_LCB * (mu * (1.0 - mu) / (a + b + 1.0)).sqrt()) - 0.50) / GATE_LCB_SPAN).clamp(0.0, 1.0);
+        let r = self.volatility();
+        base * (1.0 - 0.40 * r * r).max(0.0)
+    }
+    #[inline] fn update_latch(&mut self, prev: f32) {
+        if self.authority >= 0.50 { self.armed = true; }
+        if self.armed && self.authority < 0.30 { self.retractions += 1; self.armed = false; self.was_mature = true; }
+        else if self.was_mature && prev < 0.65 && self.authority >= 0.65 { self.handbacks += 1; self.was_mature = false; }
+    }
 
     pub fn decay_absent(&mut self, factor: f32) {
         let prev = self.authority;
-        self.evidence = (self.evidence * factor).max(0.0);
-        self.authority = ((self.evidence - 2.0) / 5.0).clamp(0.0, 1.0);
-        if prev >= 0.50 && self.authority < 0.30 { self.retractions += 1; self.was_mature = true; }
+        if self.first_order {
+            self.evidence = (self.evidence * factor).max(0.0);
+            self.authority = ((self.evidence - 2.0) / 5.0).clamp(0.0, 1.0);
+            if prev >= 0.50 && self.authority < 0.30 { self.retractions += 1; self.was_mature = true; }
+            return;
+        }
+        for v in [&mut self.win_m, &mut self.loss_m, &mut self.err_m, &mut self.var_m, &mut self.cnt_m, &mut self.cusum] { *v *= factor; }
+        self.authority = self.compute_auth(); self.update_latch(prev);
     }
 
     pub fn observe(&mut self, tick: u64, model_err: f32, alt_err: f32, conf: f32, wrong: bool, brier: Option<f64>) {
-        if let Some(b) = brier { self.brier_sum += b; self.brier_n += 1; }
+        if let Some(b) = brier { self.brier_sum += b; self.brier_n += 1; self.brier_ema = self.brier_ema * (1.0 - GATE_BRIER_ALPHA) + GATE_BRIER_ALPHA * b as f32; }
         let c = conf.clamp(0.0, 1.0);
         if c < 0.25 { self.unknown_judgments += 1; }
         let adv = alt_err - model_err;
-        if adv.abs() <= 0.05 { return; } // Equal predictions add strictly zero relative advantage.
-        if self.last_ev_tick > 0 && tick.saturating_sub(self.last_ev_tick) < self.min_gap { return; }
-        self.last_ev_tick = tick;
-        self.distinguishable += 1;
+        if adv.abs() <= 0.05 || (self.last_ev_tick > 0 && tick.saturating_sub(self.last_ev_tick) < self.min_gap) { return; }
+        self.last_ev_tick = tick; self.distinguishable += 1;
         let prev = self.authority;
-        if adv > 0.05 {
-            self.wins += 1;
-            if prev < 0.50 { self.passive_wins += 1; } else { self.active_wins += 1; }
-            self.evidence = (self.evidence * 0.96 + 0.35 + 0.65 * c).clamp(0.0, 12.0);
-        } else {
-            self.losses += 1;
-            self.evidence = (self.evidence - 2.5 * (1.0 + c)).max(0.0);
-            if wrong && c >= 0.50 { self.high_conf_errors += 1; self.evidence *= 0.4; }
+        if self.first_order {
+            if adv > 0.05 { self.wins += 1; if prev < 0.50 { self.passive_wins += 1; } else { self.active_wins += 1; } self.evidence = (self.evidence * 0.96 + 0.35 + 0.65 * c).clamp(0.0, 12.0); }
+            else { self.losses += 1; self.evidence = (self.evidence - 2.5 * (1.0 + c)).max(0.0); if wrong && c >= 0.50 { self.high_conf_errors += 1; self.evidence *= 0.4; } }
+            self.authority = ((self.evidence - 2.0) / 5.0).clamp(0.0, 1.0);
+            if prev >= 0.50 && self.authority < 0.30 { self.retractions += 1; self.was_mature = true; }
+            else if self.was_mature && prev < 0.65 && self.authority >= 0.65 { self.handbacks += 1; self.was_mature = false; }
+            return;
         }
-        self.authority = ((self.evidence - 2.0) / 5.0).clamp(0.0, 1.0);
-        if prev >= 0.50 && self.authority < 0.30 { self.retractions += 1; self.was_mature = true; }
-        else if self.was_mature && prev < 0.65 && self.authority >= 0.65 { self.handbacks += 1; self.was_mature = false; }
+        let (m, is_loss, mu_pre) = (adv.abs().clamp(0.0, 1.0), adv < 0.0, (self.err_m + 0.5) / (self.cnt_m + 1.0));
+        let p0 = mu_pre.clamp(0.04, 0.35);
+        let (y, llr) = if is_loss {
+            self.losses += 1; if wrong && c >= 0.50 { self.high_conf_errors += 1; }
+            (1.0f32, m * (0.75 + 0.45 * c) * (GATE_P1 / p0).ln())
+        } else {
+            self.wins += 1; if prev < 0.50 { self.passive_wins += 1; } else { self.active_wins += 1; }
+            (0.0f32, m * ((1.0 - GATE_P1) / (1.0 - p0)).ln())
+        };
+        self.cusum = (self.cusum + llr).max(0.0);
+        self.err_m = self.err_m * GATE_GAMMA + m * y;
+        self.var_m = self.var_m * GATE_GAMMA + m * (y - mu_pre).powi(2);
+        self.cnt_m = self.cnt_m * GATE_GAMMA + m;
+        self.win_m *= GATE_GAMMA; self.loss_m *= GATE_GAMMA;
+        if is_loss { self.loss_m += m * (0.65 + 0.35 * c); } else { self.win_m += m * (0.35 + 0.65 * c); }
+        if self.win_m > self.loss_m && self.cusum >= GATE_H_VOL {
+            self.win_m = 0.0; self.loss_m = 0.0; self.err_m *= 0.5; self.var_m *= 0.5; self.cnt_m *= 0.5; self.cusum = 0.0;
+        } else if self.win_m <= self.loss_m { self.cusum = 0.0; }
+        self.authority = self.compute_auth(); self.update_latch(prev);
     }
 }
 
 /// Functional self-monitoring bundle owning 3 independent developmental authority gates.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct SelfMonitor {
-    pub body: AuthorityGate,
-    pub valence: AuthorityGate,
-    pub ext: AuthorityGate,
-    pub verify_ticks: u64,
+pub struct SelfMonitor { pub body: AuthorityGate, pub valence: AuthorityGate, pub ext: AuthorityGate, pub verify_ticks: u64 }
+impl SelfMonitor {
+    pub fn with_first_order(first_order: bool) -> Self {
+        let mk = |gap| if first_order { AuthorityGate::new_first_order(gap) } else { AuthorityGate::new(gap) };
+        Self { body: mk(2), valence: mk(1), ext: mk(4), verify_ticks: 0 }
+    }
 }
-
-impl Default for SelfMonitor {
-    fn default() -> Self { Self { body: AuthorityGate::new(2), valence: AuthorityGate::new(1), ext: AuthorityGate::new(4), verify_ticks: 0 } }
-}
+impl Default for SelfMonitor { fn default() -> Self { Self::with_first_order(false) } }
 
 /// Strictly read-only multi-step trajectory rollout over an anonymous static binary retina
 /// using an online-trained `&SparseGraph` (handles both diagonal & arbitrary subpixel slopes, 0 bounce equations).
@@ -353,6 +382,24 @@ mod tests {
         assert!(g.authority() < 0.30 && g.retractions == 1 && g.high_conf_errors >= 1);
         for i in 0..12 { g.observe(420 + i * 5, 0.0, 1.0, 0.9, false, Some(0.0)); }
         assert!(g.authority() >= 0.90 && g.handbacks == 1);
+    }
+
+    #[test] fn second_order_gate_tolerates_isolated_slip_and_retracts_on_shift() {
+        let (mut g2, mut g1) = (AuthorityGate::new(4), AuthorityGate::new_first_order(4));
+        for i in 0..60u64 {
+            let t = 1 + i * 5;
+            g2.observe(t, 0.0, 1.0, 0.85, false, Some(0.005));
+            g1.observe(t, 0.0, 1.0, 0.85, false, Some(0.005));
+        }
+        assert!(g2.expected_err() < 0.05 && g2.err_var() < 0.03 && g2.brier_ema() < 0.05 && g2.epistemic_se() < 0.06);
+        // Single isolated slip: 2nd-order stays confident (>0.70, 0 retractions), 1st-order collapses (<0.30).
+        g2.observe(400, 1.0, 0.0, 0.85, true, Some(0.85));
+        g1.observe(400, 1.0, 0.0, 0.85, true, Some(0.85));
+        assert!(g2.authority() >= 0.70 && g2.retractions == 0 && g2.volatility() > 0.40);
+        assert!(g1.authority() < 0.30 && g1.retractions == 1 && g1.is_first_order());
+        // Consecutive second loss: unexpected regime shift triggers immediate retraction.
+        g2.observe(405, 1.0, 0.0, 0.85, true, Some(0.85));
+        assert!(g2.authority() < 0.30 && g2.retractions == 1);
     }
 
     #[test] fn appearance_and_episodic_memory_work_both_modes() {

@@ -98,6 +98,8 @@ pub struct CoreConfig {
     #[serde(default)] pub td_trace_only: bool,
     #[serde(default = "default_true")] pub use_ext_rollout: bool,
     #[serde(default = "default_true")] pub use_l3_gate: bool,
+    /// Opt-in legacy Stage 3.6 first-order cliff gate ablation (default `false` = 2nd-order).
+    #[serde(default)] pub first_order_gate: bool,
 }
 
 impl CoreConfig {
@@ -106,7 +108,7 @@ impl CoreConfig {
             width, height, num_actions, seed, base_hold: 4, ablation: Ablation::Full,
             valence_respawn: false, single_slot: false, graph_mode: Mode::SpikingBinary,
             use_motion_comp: true, use_appearance: true, use_value_wave: true,
-            td_trace_only: false, use_ext_rollout: true, use_l3_gate: true,
+            td_trace_only: false, use_ext_rollout: true, use_l3_gate: true, first_order_gate: false,
         }
     }
     pub fn validate(&self) -> Result<(), CoreError> {
@@ -139,7 +141,7 @@ impl Agent {
         config.validate()?;
         let events = EventLayer::new(config.width, config.height)?;
         let mut acfg = AgencyConfig::new(config.width, config.height, config.num_actions, config.seed, config.graph_mode);
-        acfg.base_hold = config.base_hold; acfg.use_motion_comp = config.use_motion_comp;
+        acfg.base_hold = config.base_hold; acfg.use_motion_comp = config.use_motion_comp; acfg.first_order_gate = config.first_order_gate;
         let agency = ReafferenceField::new(acfg)?;
         let vision = VisualFrontend::new(
             config.width, config.height, config.seed, config.graph_mode,
@@ -151,7 +153,7 @@ impl Agent {
             .with_ablations(GraphAblations { single_slot: true, single_fast_trace: true, ..Default::default() }))?;
         Ok(Self {
             config, tick: 0, rng: config.seed.wrapping_add(0x9e37_79b9_7f4a_7c15),
-            events, agency, vision, graph, ext_graph, monitor: SelfMonitor::default(),
+            events, agency, vision, graph, ext_graph, monitor: SelfMonitor::with_first_order(config.first_order_gate),
             graph_ready: false, graph_events: 0, context: ContextState::ProvisionalInitial,
             ext_track_id: None, ext_sx: 1, ext_sy: 1, ext_ready: false,
             held_action: 0, hold_left: 0, explore_left: 0, explore_random_each: false,

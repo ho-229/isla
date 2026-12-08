@@ -331,7 +331,7 @@ fn run_revoke_arm(seed: u64, mode: Mode, use_l3: bool) -> (f32, f32, f32, f64, u
     (pre_s2, min_s2, gate.authority(), s3_sum / S3 as f64, gate.retractions, gate.handbacks, gate.high_conf_errors, hits, miss)
 }
 
-fn run_l3_revoke(seed: u64, mode: Mode) -> RevokeSeed {
+pub(crate) fn run_l3_revoke(seed: u64, mode: Mode) -> RevokeSeed {
     let (pre_s2, min_s2, end_s3, s3_mean, ret, hb, hce, hf, mf) = run_revoke_arm(seed, mode, true);
     let (_, _, _, _, _, _, _, ha, ma) = run_revoke_arm(seed, mode, false);
     RevokeSeed {
