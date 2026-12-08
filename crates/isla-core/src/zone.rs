@@ -1,4 +1,4 @@
-//! Opt-in isomorphic multi-zone sparse spiking graph (`Stage 3.1 v3`: `Zone` + emergent `Assembly`).
+//! Opt-in isomorphic multi-zone sparse spiking graph (`Stage 3.1 v4`: `Zone` + emergent `Assembly`).
 //!
 //! - [`Zone`]: fixed neuron pool sharing local thresholded `top-k` competition, adaptation, and timescales.
 //! - `Assembly`: transient sparse subset of co-firing neurons emerging dynamically for input + history.
@@ -15,7 +15,7 @@ const FIRE_THRESH: f32 = 0.15; const ADAPT_DECAY: f32 = 0.85; const ADAPT_INC: f
 const SKILL_WARMUP: u64 = 64; const BETA_FB: f32 = 0.75; const BETA_Z: f32 = 0.50;
 const FB_CAP: f32 = 0.50; const TD_CAP: f32 = 0.50; const HEBB_DRIVE_MIN: f32 = 2.0; const FB_ERR_MIN: f32 = 0.08;
 const ETA_H: f32 = 0.40; const ETA_REC_H: f32 = 0.40; const ETA_TD: f32 = 0.12;
-const ETA_HEBB: f32 = 0.02; const ETA_O: f32 = 0.60; const ETA_THETA: f32 = 0.01;
+const ETA_HEBB: f32 = 0.02; const ETA_O: f32 = 0.60; const ETA_THETA: f32 = 0.015;
 const LAMBDA_IN: f32 = 3e-3; const LAMBDA_REC: f32 = 5e-3; const LAMBDA_O: f32 = 1e-4;
 const W_MAX: f32 = 6.0; const W_REC_MAX: f32 = 0.80; const W_TD_MAX: f32 = 1.50; const THETA_MAX: f32 = 4.0;
 
@@ -23,13 +23,13 @@ const W_MAX: f32 = 6.0; const W_REC_MAX: f32 = 0.80; const W_TD_MAX: f32 = 1.50;
 pub struct ZoneSpec {
     pub dim: usize, pub top_k: usize, pub alphas: Vec<f32>,
     pub delays: Vec<usize>, pub delay_alpha: f32, pub rec_alpha: f32,
-    pub plastic: bool, pub hebb_rec: bool, pub init_scale: f32,
+    pub plastic: bool, pub hebb_rec: bool, pub init_scale: f32, pub dend_gain: f32,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ZoneAblations {
-    pub no_rec: bool, pub no_hebb_rec: bool, pub no_delay: bool,
-    pub fixed_upper: bool, pub no_upper_fb: bool, pub no_td_ctx: bool,
+    pub no_rec: bool, pub no_hebb_rec: bool, pub no_delay: bool, pub no_dend_gate: bool,
+    pub fixed_upper: bool, pub with_upper_fb: bool, pub no_td_ctx: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -43,8 +43,8 @@ impl ZoneGraphConfig {
         Self {
             input_dim, num_actions, seed, mode, ablations: ZoneAblations::default(),
             zones: vec![
-                ZoneSpec { dim: 64, top_k: 8, alphas: vec![1.0, 0.5], delays: Vec::new(), delay_alpha: 0.0, rec_alpha: 0.0, plastic: true, hebb_rec: false, init_scale: 0.25 },
-                ZoneSpec { dim: 64, top_k: 8, alphas: vec![1.0, 0.25, 0.0625], delays: vec![0, 2, 4, 8], delay_alpha: 0.25, rec_alpha: 0.20, plastic: true, hebb_rec: false, init_scale: 0.18 },
+                ZoneSpec { dim: 64, top_k: 8, alphas: vec![1.0, 0.5], delays: Vec::new(), delay_alpha: 0.0, rec_alpha: 0.0, plastic: true, hebb_rec: false, init_scale: 0.25, dend_gain: 0.0 },
+                ZoneSpec { dim: 64, top_k: 8, alphas: vec![1.0, 0.25, 0.0625], delays: vec![0, 2, 4, 8], delay_alpha: 0.25, rec_alpha: 0.20, plastic: true, hebb_rec: false, init_scale: 0.18, dend_gain: 1.0 },
             ],
         }
     }
@@ -52,7 +52,7 @@ impl ZoneGraphConfig {
     pub fn single_zone(input_dim: usize, num_actions: u16, seed: u64, mode: Mode, alphas: Vec<f32>) -> Self {
         Self {
             input_dim, num_actions, seed, mode, ablations: ZoneAblations::default(),
-            zones: vec![ZoneSpec { dim: 64, top_k: 8, alphas, delays: Vec::new(), delay_alpha: 0.0, rec_alpha: 0.0, plastic: true, hebb_rec: false, init_scale: 0.25 }],
+            zones: vec![ZoneSpec { dim: 64, top_k: 8, alphas, delays: Vec::new(), delay_alpha: 0.0, rec_alpha: 0.0, plastic: true, hebb_rec: false, init_scale: 0.25, dend_gain: 0.0 }],
         }
     }
 
@@ -78,6 +78,7 @@ pub struct ZonePassCache {
     pub u_minus: Vec<f32>, pub h_minus: Vec<(usize, f32)>,
     pub ax_ff: Vec<(usize, f32)>, pub nx_ff: f32,
     pub ax_rec: Vec<(usize, f32)>, pub nx_rec: f32, pub td_in: Vec<(usize, f32)>,
+    pub u_fast: Vec<f32>, pub u_hist: Vec<f32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -124,7 +125,7 @@ impl Zone {
     }
 
     fn advance(&mut self, raw_in: &[f32], had_prev: bool, td_spikes: &[(usize, f32)],
-               use_rec: bool, use_td: bool, use_hebb: bool, learn_bg: bool, mode: Mode) -> u32 {
+               use_rec: bool, use_td: bool, use_hebb: bool, use_dend: bool, learn_bg: bool, mode: Mode) -> u32 {
         let (d, h, lv_cnt) = (self.in_dim, self.spec.dim, self.levels());
         let st = &mut self.dyn_st;
         let (rlen, prev) = if self.use_delay { (st.delay_ring.len() / d, st.delay_head) } else { (0, 0) };
@@ -172,9 +173,13 @@ impl Zone {
             }
         }
 
-        let mut u: Vec<f32> = self.bias.iter().zip(&st.adapt).map(|(&b, &a)| b - ADAPT_GAIN * a).collect();
-        let mut visits = add_sparse_mv(&mut u, &self.w_ff, f, &ax_ff, false, None);
-        if rec_on && !ax_rec.is_empty() { visits += add_sparse_mv(&mut u, &self.w_rec, h, &ax_rec, true, None); }
+        let (dend_g, mut u_fast, mut u_hist) = (if use_dend && lv_cnt > 1 { self.spec.dend_gain } else { 0.0 }, vec![0.0f32; h], vec![0.0f32; h]);
+        let mut visits = if dend_g > 0.0 {
+            let sp = ax_ff.partition_point(|&(idx, _)| idx < d);
+            add_sparse_mv(&mut u_fast, &self.w_ff, f, &ax_ff[..sp], false, None) + add_sparse_mv(&mut u_hist, &self.w_ff, f, &ax_ff[sp..], false, None)
+        } else { add_sparse_mv(&mut u_fast, &self.w_ff, f, &ax_ff, false, None) };
+        if rec_on && !ax_rec.is_empty() { visits += add_sparse_mv(&mut u_hist, &self.w_rec, h, &ax_rec, true, None); }
+        let mut u: Vec<f32> = (0..h).map(|j| self.bias[j] - ADAPT_GAIN * st.adapt[j] + u_fast[j] + u_hist[j] + if dend_g > 0.0 { dend_g * u_fast[j].clamp(-2.0, 2.0) * u_hist[j].clamp(-2.0, 2.0) } else { 0.0 }).collect();
         let td_in = if use_td && !self.w_td.is_empty() && !td_spikes.is_empty() {
             visits += add_sparse_mv(&mut u, &self.w_td, self.td_dim, td_spikes, false, Some(TD_CAP));
             td_spikes.to_vec()
@@ -209,11 +214,11 @@ impl Zone {
             if learn_bg { for i in 0..h { self.rec_mean[i] += ALPHA_BG * (st.rec_trace[i] - self.rec_mean[i]); } }
         }
         st.last_spikes = hm.clone();
-        st.cached = ZonePassCache { u_minus: u, h_minus: hm, ax_ff, nx_ff: 1.0 + n2_ff, ax_rec, nx_rec: 1.0 + n2_rec, td_in };
+        st.cached = ZonePassCache { u_minus: u, h_minus: hm, ax_ff, nx_ff: 1.0 + n2_ff, ax_rec, nx_rec: 1.0 + n2_rec, td_in, u_fast, u_hist };
         visits
     }
 
-    fn apply_contrastive(&mut self, du: &[f32], mode: Mode, plastic: bool, use_rec: bool, use_td: bool) -> (Vec<(usize, f32)>, u32, u32) {
+    fn apply_contrastive(&mut self, du: &[f32], mode: Mode, plastic: bool, use_rec: bool, use_td: bool, use_dend: bool) -> (Vec<(usize, f32)>, u32, u32) {
         let (h, f, c) = (self.spec.dim, self.feat_dim(), &self.dyn_st.cached);
         let u_plus: Vec<f32> = c.u_minus.iter().zip(du).map(|(&u, &d)| u + d.clamp(-FB_CAP, FB_CAP)).collect();
         let mut diffs = Vec::with_capacity(self.spec.top_k);
@@ -229,10 +234,12 @@ impl Zone {
                 self.bias[j] = (self.bias[j] * keep + sw * dh).clamp(-1.0, 1.0);
                 let row = j * f;
                 for w in &mut self.w_ff[row..row + f] { *w *= keep; }
-                for &(i, xv) in &c.ax_ff { self.w_ff[row + i] = (self.w_ff[row + i] + sw * dh * xv).clamp(-W_MAX, W_MAX); }
+                let dg = if use_dend && self.levels() > 1 { self.spec.dend_gain } else { 0.0 };
+                let (mf, mh) = if dg > 0.0 { ((1.0 + dg * c.u_hist[j].clamp(-2.0, 2.0)).clamp(-2.5, 2.5), (1.0 + dg * c.u_fast[j].clamp(-2.0, 2.0)).clamp(-2.5, 2.5)) } else { (1.0, 1.0) };
+                for &(i, xv) in &c.ax_ff { self.w_ff[row + i] = (self.w_ff[row + i] + sw * dh * if i < self.in_dim { mf } else { mh } * xv).clamp(-W_MAX, W_MAX); }
                 visits += (f + c.ax_ff.len()) as u32;
                 if use_rec && !self.w_rec.is_empty() && !c.ax_rec.is_empty() {
-                    for &(i, rv) in &c.ax_rec { if i != j { self.w_rec[j * h + i] = (self.w_rec[j * h + i] + sr * dh * rv).clamp(-W_REC_MAX, W_REC_MAX); } }
+                    for &(i, rv) in &c.ax_rec { if i != j { self.w_rec[j * h + i] = (self.w_rec[j * h + i] + sr * dh * mh * rv).clamp(-W_REC_MAX, W_REC_MAX); } }
                     visits += c.ax_rec.len() as u32;
                 }
                 if use_td && !self.w_td.is_empty() && !c.td_in.is_empty() {
@@ -354,7 +361,7 @@ impl ZoneGraph {
         let (mut cur_in, mut visits): (Vec<f32>, u32) = (obs.iter().map(|&b| f32::from(b)).collect(), 0);
         for zi in 0..nz {
             let use_hebb = !abl.no_hebb_rec && !(zi > 0 && abl.fixed_upper);
-            visits += self.zones[zi].advance(&cur_in, had_prev, &prev_top[zi], !abl.no_rec, !abl.no_td_ctx, use_hebb, learn_bg, mode);
+            visits += self.zones[zi].advance(&cur_in, had_prev, &prev_top[zi], !abl.no_rec, !abl.no_td_ctx, use_hebb, !abl.no_dend_gate, learn_bg, mode);
             let mut next_in = vec![0.0f32; self.zones[zi].spec.dim];
             if !self.zones[zi].muted { for &(j, v) in &self.zones[zi].dyn_st.last_spikes { next_in[j] = v; } }
             cur_in = next_in;
@@ -407,9 +414,9 @@ impl ZoneGraph {
                             }
                         }
                         if carry.len() == h { for (dst, &c) in du.iter_mut().zip(&carry) { *dst += c; } }
-                        let (diffs, fl, ev) = self.zones[zi].apply_contrastive(&du, mode, !(zi > 0 && abl.fixed_upper), !abl.no_rec, !abl.no_td_ctx);
+                        let (diffs, fl, ev) = self.zones[zi].apply_contrastive(&du, mode, !(zi > 0 && abl.fixed_upper), !abl.no_rec, !abl.no_td_ctx, !abl.no_dend_gate);
                         flipped[zi] = fl; visits += ev;
-                        carry = if zi > 0 && !abl.no_upper_fb && !diffs.is_empty() {
+                        carry = if zi > 0 && abl.with_upper_fb && !diffs.is_empty() {
                             let mut back = vec![0.0f32; self.zones[zi - 1].spec.dim];
                             visits += self.zones[zi].project_flips_back(&diffs, &mut back);
                             back
@@ -529,7 +536,7 @@ mod tests {
     #[test]
     fn supports_three_or_more_isomorphic_zones() {
         let mut cfg = ZoneGraphConfig::two_zone(6, 2, 99, Mode::SpikingBinary);
-        cfg.zones.push(ZoneSpec { dim: 32, top_k: 4, alphas: vec![1.0, 0.125], delays: Vec::new(), delay_alpha: 0.0, rec_alpha: 0.1, plastic: true, hebb_rec: false, init_scale: 0.25 });
+        cfg.zones.push(ZoneSpec { dim: 32, top_k: 4, alphas: vec![1.0, 0.125], delays: Vec::new(), delay_alpha: 0.0, rec_alpha: 0.1, plastic: true, hebb_rec: false, init_scale: 0.25, dend_gain: 0.0 });
         let mut g = ZoneGraph::new(cfg).unwrap();
         g.reconnect(&[1, 0, 1, 0, 0, 0]).unwrap();
         let o = g.step(Some(&[0, 1, 0, 1, 0, 1]), Some(1), true).unwrap();
