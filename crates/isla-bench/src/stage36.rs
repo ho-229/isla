@@ -12,7 +12,7 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-const SEEDS: [u64; 12] = [4440, 4441, 4442, 4443, 4444, 4445, 4446, 4447, 4448, 4449, 4450, 4451];
+const SEEDS: [u64; 12] = [4540, 4541, 4542, 4543, 4544, 4545, 4546, 4547, 4548, 4549, 4550, 4551];
 
 #[derive(Clone, Serialize)]
 pub struct GateRow { pub id: String, pub pass: bool, pub detail: String }
@@ -597,7 +597,7 @@ pub fn run_stage36(out_path: Option<&str>, threads: usize) -> Result<(), String>
         bench_tp(Mode::SpikingBinary, "SpikingBinary", false), bench_tp(Mode::SpikingBinary, "SpikingBinary", true),
         bench_tp(Mode::SparseScalar, "SparseScalar", false), bench_tp(Mode::SparseScalar, "SparseScalar", true),
     ];
-    let report = Stage36Report { prereg_version: "stage3-6-v2-frozen-1e9bdec", seeds: SEEDS.to_vec(), elapsed_sec: t0.elapsed().as_secs_f64(), gates_spiking_binary: eval_gates(&sb), gates_sparse_scalar_ref: eval_gates(&ss), spiking_binary: sb, sparse_scalar_ref: ss, throughput_single_core: tp };
+    let report = Stage36Report { prereg_version: "stage3-6-v3-frozen-def9fe0", seeds: SEEDS.to_vec(), elapsed_sec: t0.elapsed().as_secs_f64(), gates_spiking_binary: eval_gates(&sb), gates_sparse_scalar_ref: eval_gates(&ss), spiking_binary: sb, sparse_scalar_ref: ss, throughput_single_core: tp };
     println!("=== Stage 3.6 Report (elapsed={:.2}s, threads={threads}) ===", report.elapsed_sec);
     println!("[PRIMARY] Mode::SpikingBinary:");
     for g in &report.gates_spiking_binary { println!("  {:<24} {:<4} {}", g.id, if g.pass { "PASS" } else { "FAIL" }, g.detail); }

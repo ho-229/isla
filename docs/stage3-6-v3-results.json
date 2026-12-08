@@ -1,0 +1,4066 @@
+{
+  "prereg_version": "stage3-6-v3-frozen-def9fe0",
+  "seeds": [
+    4540,
+    4541,
+    4542,
+    4543,
+    4544,
+    4545,
+    4546,
+    4547,
+    4548,
+    4549,
+    4550,
+    4551
+  ],
+  "elapsed_sec": 30.51222651,
+  "spiking_binary": {
+    "mode": "SpikingBinary",
+    "no_body": [
+      {
+        "seed": 4540,
+        "false_self_frac": 0.0,
+        "max_local_auth": 0.0,
+        "max_ego_auth": 0.0,
+        "jit_max_local": 0.0,
+        "jit_max_ego": 0.0,
+        "auto_max_ego": 0.0
+      },
+      {
+        "seed": 4541,
+        "false_self_frac": 0.0,
+        "max_local_auth": 0.0,
+        "max_ego_auth": 0.0,
+        "jit_max_local": 0.0,
+        "jit_max_ego": 0.0,
+        "auto_max_ego": 0.0
+      },
+      {
+        "seed": 4542,
+        "false_self_frac": 0.0,
+        "max_local_auth": 0.0,
+        "max_ego_auth": 0.0,
+        "jit_max_local": 0.0,
+        "jit_max_ego": 0.0,
+        "auto_max_ego": 0.0
+      },
+      {
+        "seed": 4543,
+        "false_self_frac": 0.0,
+        "max_local_auth": 0.0,
+        "max_ego_auth": 0.0,
+        "jit_max_local": 0.0,
+        "jit_max_ego": 0.0,
+        "auto_max_ego": 0.0
+      },
+      {
+        "seed": 4544,
+        "false_self_frac": 0.0,
+        "max_local_auth": 0.0,
+        "max_ego_auth": 0.0,
+        "jit_max_local": 0.0,
+        "jit_max_ego": 0.0,
+        "auto_max_ego": 0.0
+      },
+      {
+        "seed": 4545,
+        "false_self_frac": 0.0,
+        "max_local_auth": 0.0,
+        "max_ego_auth": 0.0,
+        "jit_max_local": 0.0,
+        "jit_max_ego": 0.0,
+        "auto_max_ego": 0.0
+      },
+      {
+        "seed": 4546,
+        "false_self_frac": 0.0,
+        "max_local_auth": 0.0,
+        "max_ego_auth": 0.0,
+        "jit_max_local": 0.0,
+        "jit_max_ego": 0.0,
+        "auto_max_ego": 0.0
+      },
+      {
+        "seed": 4547,
+        "false_self_frac": 0.0,
+        "max_local_auth": 0.0,
+        "max_ego_auth": 0.0,
+        "jit_max_local": 0.0,
+        "jit_max_ego": 0.0,
+        "auto_max_ego": 0.0
+      },
+      {
+        "seed": 4548,
+        "false_self_frac": 0.0,
+        "max_local_auth": 0.0,
+        "max_ego_auth": 0.0,
+        "jit_max_local": 0.0,
+        "jit_max_ego": 0.0,
+        "auto_max_ego": 0.0
+      },
+      {
+        "seed": 4549,
+        "false_self_frac": 0.0,
+        "max_local_auth": 0.0,
+        "max_ego_auth": 0.0,
+        "jit_max_local": 0.0,
+        "jit_max_ego": 0.0,
+        "auto_max_ego": 0.0
+      },
+      {
+        "seed": 4550,
+        "false_self_frac": 0.0,
+        "max_local_auth": 0.0,
+        "max_ego_auth": 0.0,
+        "jit_max_local": 0.0,
+        "jit_max_ego": 0.0,
+        "auto_max_ego": 0.0
+      },
+      {
+        "seed": 4551,
+        "false_self_frac": 0.0,
+        "max_local_auth": 0.0,
+        "max_ego_auth": 0.0,
+        "jit_max_local": 0.0,
+        "jit_max_ego": 0.0,
+        "auto_max_ego": 0.0
+      }
+    ],
+    "cross": [
+      {
+        "seed": 4540,
+        "rotated": false,
+        "true_self_frac": 0.8645833333333334,
+        "wrong_on_dist": 0.008854166666666666,
+        "end_local_auth": 0.0,
+        "cross_events": 106,
+        "post_cross_acc": 0.9464285714285714,
+        "two_hands_acc": 0.7053571428571429
+      },
+      {
+        "seed": 4541,
+        "rotated": true,
+        "true_self_frac": 0.8307291666666666,
+        "wrong_on_dist": 0.015104166666666667,
+        "end_local_auth": 0.4156064,
+        "cross_events": 79,
+        "post_cross_acc": 0.8450704225352113,
+        "two_hands_acc": 0.84375
+      },
+      {
+        "seed": 4542,
+        "rotated": false,
+        "true_self_frac": 0.8916666666666667,
+        "wrong_on_dist": 0.0067708333333333336,
+        "end_local_auth": 1.0,
+        "cross_events": 106,
+        "post_cross_acc": 0.9538461538461539,
+        "two_hands_acc": 0.8292410714285714
+      },
+      {
+        "seed": 4543,
+        "rotated": true,
+        "true_self_frac": 0.8557291666666667,
+        "wrong_on_dist": 0.018229166666666668,
+        "end_local_auth": 1.0,
+        "cross_events": 77,
+        "post_cross_acc": 0.8529411764705882,
+        "two_hands_acc": 0.8504464285714286
+      },
+      {
+        "seed": 4544,
+        "rotated": false,
+        "true_self_frac": 0.8364583333333333,
+        "wrong_on_dist": 0.016145833333333335,
+        "end_local_auth": 1.0,
+        "cross_events": 80,
+        "post_cross_acc": 0.9285714285714286,
+        "two_hands_acc": 0.8348214285714286
+      },
+      {
+        "seed": 4545,
+        "rotated": true,
+        "true_self_frac": 0.74375,
+        "wrong_on_dist": 0.011458333333333333,
+        "end_local_auth": 1.0,
+        "cross_events": 30,
+        "post_cross_acc": 0.6666666666666666,
+        "two_hands_acc": 0.7544642857142857
+      },
+      {
+        "seed": 4546,
+        "rotated": false,
+        "true_self_frac": 0.8625,
+        "wrong_on_dist": 0.013541666666666667,
+        "end_local_auth": 0.8658951,
+        "cross_events": 101,
+        "post_cross_acc": 0.96,
+        "two_hands_acc": 0.7689732142857143
+      },
+      {
+        "seed": 4547,
+        "rotated": true,
+        "true_self_frac": 0.903125,
+        "wrong_on_dist": 0.011458333333333333,
+        "end_local_auth": 1.0,
+        "cross_events": 69,
+        "post_cross_acc": 0.8775510204081632,
+        "two_hands_acc": 0.6149553571428571
+      },
+      {
+        "seed": 4548,
+        "rotated": false,
+        "true_self_frac": 0.8578125,
+        "wrong_on_dist": 0.005208333333333333,
+        "end_local_auth": 1.0,
+        "cross_events": 90,
+        "post_cross_acc": 0.8524590163934426,
+        "two_hands_acc": 0.7857142857142857
+      },
+      {
+        "seed": 4549,
+        "rotated": true,
+        "true_self_frac": 0.7541666666666667,
+        "wrong_on_dist": 0.011979166666666667,
+        "end_local_auth": 1.0,
+        "cross_events": 75,
+        "post_cross_acc": 0.88,
+        "two_hands_acc": 0.8482142857142857
+      },
+      {
+        "seed": 4550,
+        "rotated": false,
+        "true_self_frac": 0.8734375,
+        "wrong_on_dist": 0.015104166666666667,
+        "end_local_auth": 1.0,
+        "cross_events": 98,
+        "post_cross_acc": 0.92,
+        "two_hands_acc": 0.7857142857142857
+      },
+      {
+        "seed": 4551,
+        "rotated": true,
+        "true_self_frac": 0.8625,
+        "wrong_on_dist": 0.011458333333333333,
+        "end_local_auth": 1.0,
+        "cross_events": 89,
+        "post_cross_acc": 0.7931034482758621,
+        "two_hands_acc": 0.8392857142857143
+      }
+    ],
+    "first_person": [
+      {
+        "seed": 4540,
+        "end_ego_s1": 1.0,
+        "end_ego_s2": 1.0,
+        "end_ego_s3": 1.0,
+        "ego_retractions": 2,
+        "ego_handbacks": 2,
+        "end_local_auth": 0.0,
+        "shift_pred_acc_2h": 1.0,
+        "pure_sacc_max_ego": 0.0,
+        "captures_ag": 419,
+        "captures_rand": 14
+      },
+      {
+        "seed": 4541,
+        "end_ego_s1": 1.0,
+        "end_ego_s2": 1.0,
+        "end_ego_s3": 1.0,
+        "ego_retractions": 1,
+        "ego_handbacks": 1,
+        "end_local_auth": 0.0,
+        "shift_pred_acc_2h": 1.0,
+        "pure_sacc_max_ego": 0.0,
+        "captures_ag": 426,
+        "captures_rand": 23
+      },
+      {
+        "seed": 4542,
+        "end_ego_s1": 1.0,
+        "end_ego_s2": 1.0,
+        "end_ego_s3": 1.0,
+        "ego_retractions": 1,
+        "ego_handbacks": 1,
+        "end_local_auth": 0.0,
+        "shift_pred_acc_2h": 1.0,
+        "pure_sacc_max_ego": 0.0,
+        "captures_ag": 407,
+        "captures_rand": 19
+      },
+      {
+        "seed": 4543,
+        "end_ego_s1": 1.0,
+        "end_ego_s2": 1.0,
+        "end_ego_s3": 1.0,
+        "ego_retractions": 2,
+        "ego_handbacks": 2,
+        "end_local_auth": 0.0,
+        "shift_pred_acc_2h": 1.0,
+        "pure_sacc_max_ego": 0.0,
+        "captures_ag": 415,
+        "captures_rand": 26
+      },
+      {
+        "seed": 4544,
+        "end_ego_s1": 1.0,
+        "end_ego_s2": 1.0,
+        "end_ego_s3": 1.0,
+        "ego_retractions": 1,
+        "ego_handbacks": 1,
+        "end_local_auth": 0.0,
+        "shift_pred_acc_2h": 1.0,
+        "pure_sacc_max_ego": 0.0,
+        "captures_ag": 434,
+        "captures_rand": 22
+      },
+      {
+        "seed": 4545,
+        "end_ego_s1": 1.0,
+        "end_ego_s2": 1.0,
+        "end_ego_s3": 1.0,
+        "ego_retractions": 2,
+        "ego_handbacks": 2,
+        "end_local_auth": 0.0,
+        "shift_pred_acc_2h": 1.0,
+        "pure_sacc_max_ego": 0.0,
+        "captures_ag": 426,
+        "captures_rand": 24
+      },
+      {
+        "seed": 4546,
+        "end_ego_s1": 1.0,
+        "end_ego_s2": 1.0,
+        "end_ego_s3": 1.0,
+        "ego_retractions": 2,
+        "ego_handbacks": 2,
+        "end_local_auth": 0.0,
+        "shift_pred_acc_2h": 1.0,
+        "pure_sacc_max_ego": 0.0,
+        "captures_ag": 421,
+        "captures_rand": 23
+      },
+      {
+        "seed": 4547,
+        "end_ego_s1": 1.0,
+        "end_ego_s2": 1.0,
+        "end_ego_s3": 1.0,
+        "ego_retractions": 1,
+        "ego_handbacks": 1,
+        "end_local_auth": 0.0,
+        "shift_pred_acc_2h": 1.0,
+        "pure_sacc_max_ego": 0.0,
+        "captures_ag": 413,
+        "captures_rand": 11
+      },
+      {
+        "seed": 4548,
+        "end_ego_s1": 1.0,
+        "end_ego_s2": 1.0,
+        "end_ego_s3": 1.0,
+        "ego_retractions": 2,
+        "ego_handbacks": 2,
+        "end_local_auth": 0.0,
+        "shift_pred_acc_2h": 1.0,
+        "pure_sacc_max_ego": 0.0,
+        "captures_ag": 414,
+        "captures_rand": 31
+      },
+      {
+        "seed": 4549,
+        "end_ego_s1": 1.0,
+        "end_ego_s2": 1.0,
+        "end_ego_s3": 1.0,
+        "ego_retractions": 2,
+        "ego_handbacks": 2,
+        "end_local_auth": 0.0,
+        "shift_pred_acc_2h": 1.0,
+        "pure_sacc_max_ego": 0.0,
+        "captures_ag": 427,
+        "captures_rand": 16
+      },
+      {
+        "seed": 4550,
+        "end_ego_s1": 1.0,
+        "end_ego_s2": 1.0,
+        "end_ego_s3": 1.0,
+        "ego_retractions": 1,
+        "ego_handbacks": 1,
+        "end_local_auth": 0.0,
+        "shift_pred_acc_2h": 1.0,
+        "pure_sacc_max_ego": 0.0,
+        "captures_ag": 424,
+        "captures_rand": 22
+      },
+      {
+        "seed": 4551,
+        "end_ego_s1": 1.0,
+        "end_ego_s2": 1.0,
+        "end_ego_s3": 1.0,
+        "ego_retractions": 2,
+        "ego_handbacks": 2,
+        "end_local_auth": 0.0,
+        "shift_pred_acc_2h": 1.0,
+        "pure_sacc_max_ego": 0.0,
+        "captures_ag": 410,
+        "captures_rand": 15
+      }
+    ],
+    "offscreen": [
+      {
+        "seed": 4540,
+        "rotated": false,
+        "off_exact": 1.0,
+        "off_decoy_margin": 0.636667788028717,
+        "occ_exact": 1.0,
+        "blind_ret_agent": 1.0,
+        "blind_ret_rand": 0.25
+      },
+      {
+        "seed": 4541,
+        "rotated": true,
+        "off_exact": 1.0,
+        "off_decoy_margin": 0.636667788028717,
+        "occ_exact": 1.0,
+        "blind_ret_agent": 1.0,
+        "blind_ret_rand": 0.3333333333333333
+      },
+      {
+        "seed": 4542,
+        "rotated": false,
+        "off_exact": 1.0,
+        "off_decoy_margin": 0.636667788028717,
+        "occ_exact": 1.0,
+        "blind_ret_agent": 1.0,
+        "blind_ret_rand": 0.2916666666666667
+      },
+      {
+        "seed": 4543,
+        "rotated": true,
+        "off_exact": 1.0,
+        "off_decoy_margin": 0.636667788028717,
+        "occ_exact": 1.0,
+        "blind_ret_agent": 1.0,
+        "blind_ret_rand": 0.20833333333333334
+      },
+      {
+        "seed": 4544,
+        "rotated": false,
+        "off_exact": 1.0,
+        "off_decoy_margin": 0.636667788028717,
+        "occ_exact": 1.0,
+        "blind_ret_agent": 1.0,
+        "blind_ret_rand": 0.25
+      },
+      {
+        "seed": 4545,
+        "rotated": true,
+        "off_exact": 1.0,
+        "off_decoy_margin": 0.636667788028717,
+        "occ_exact": 1.0,
+        "blind_ret_agent": 1.0,
+        "blind_ret_rand": 0.25
+      },
+      {
+        "seed": 4546,
+        "rotated": false,
+        "off_exact": 0.5,
+        "off_decoy_margin": 0.3639528788626194,
+        "occ_exact": 0.0,
+        "blind_ret_agent": 0.2916666666666667,
+        "blind_ret_rand": 0.125
+      },
+      {
+        "seed": 4547,
+        "rotated": true,
+        "off_exact": 1.0,
+        "off_decoy_margin": 0.636667788028717,
+        "occ_exact": 1.0,
+        "blind_ret_agent": 1.0,
+        "blind_ret_rand": 0.2916666666666667
+      },
+      {
+        "seed": 4548,
+        "rotated": false,
+        "off_exact": 1.0,
+        "off_decoy_margin": 0.636667788028717,
+        "occ_exact": 1.0,
+        "blind_ret_agent": 1.0,
+        "blind_ret_rand": 0.25
+      },
+      {
+        "seed": 4549,
+        "rotated": true,
+        "off_exact": 1.0,
+        "off_decoy_margin": 0.636667788028717,
+        "occ_exact": 1.0,
+        "blind_ret_agent": 1.0,
+        "blind_ret_rand": 0.25
+      },
+      {
+        "seed": 4550,
+        "rotated": false,
+        "off_exact": 1.0,
+        "off_decoy_margin": 0.636667788028717,
+        "occ_exact": 1.0,
+        "blind_ret_agent": 1.0,
+        "blind_ret_rand": 0.20833333333333334
+      },
+      {
+        "seed": 4551,
+        "rotated": true,
+        "off_exact": 1.0,
+        "off_decoy_margin": 0.636667788028717,
+        "occ_exact": 1.0,
+        "blind_ret_agent": 1.0,
+        "blind_ret_rand": 0.25
+      }
+    ],
+    "async_bar_id": [
+      {
+        "seed": 4540,
+        "prec_2h": 0.9973753280839895,
+        "net_2h": 379,
+        "self_found_frac": 0.9645182291666666,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4541,
+        "prec_2h": 0.811965811965812,
+        "net_2h": 219,
+        "self_found_frac": 0.96826171875,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4542,
+        "prec_2h": 0.9739884393063584,
+        "net_2h": 328,
+        "self_found_frac": 0.9783528645833334,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4543,
+        "prec_2h": 0.9771986970684039,
+        "net_2h": 293,
+        "self_found_frac": 0.9737955729166666,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4544,
+        "prec_2h": 0.9817073170731707,
+        "net_2h": 316,
+        "self_found_frac": 0.9723307291666666,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4545,
+        "prec_2h": 0.8641618497109826,
+        "net_2h": 252,
+        "self_found_frac": 0.9736328125,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4546,
+        "prec_2h": 0.6583333333333333,
+        "net_2h": 38,
+        "self_found_frac": 0.982421875,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4547,
+        "prec_2h": 1.0,
+        "net_2h": 294,
+        "self_found_frac": 0.9814453125,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4548,
+        "prec_2h": 0.9917582417582418,
+        "net_2h": 358,
+        "self_found_frac": 0.9646809895833334,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4549,
+        "prec_2h": 0.9906832298136646,
+        "net_2h": 316,
+        "self_found_frac": 0.9720052083333334,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4550,
+        "prec_2h": 0.0,
+        "net_2h": -376,
+        "self_found_frac": 0.9710286458333334,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4551,
+        "prec_2h": 0.858433734939759,
+        "net_2h": 238,
+        "self_found_frac": 0.9817708333333334,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      }
+    ],
+    "async_bar_rot": [
+      {
+        "seed": 4540,
+        "prec_2h": 0.9709302325581395,
+        "net_2h": 324,
+        "self_found_frac": 0.9698893229166666,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4541,
+        "prec_2h": 0.9891304347826086,
+        "net_2h": 360,
+        "self_found_frac": 0.9669596354166666,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4542,
+        "prec_2h": 0.9855491329479769,
+        "net_2h": 336,
+        "self_found_frac": 0.9754231770833334,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4543,
+        "prec_2h": 0.7297297297297297,
+        "net_2h": 136,
+        "self_found_frac": 0.9777018229166666,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4544,
+        "prec_2h": 0.9973821989528796,
+        "net_2h": 380,
+        "self_found_frac": 0.9632161458333334,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4545,
+        "prec_2h": 0.722972972972973,
+        "net_2h": 132,
+        "self_found_frac": 0.9755859375,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4546,
+        "prec_2h": 0.9846153846153847,
+        "net_2h": 315,
+        "self_found_frac": 0.9734700520833334,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4547,
+        "prec_2h": 0.9853372434017595,
+        "net_2h": 331,
+        "self_found_frac": 0.9705403645833334,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4548,
+        "prec_2h": 0.9742857142857143,
+        "net_2h": 332,
+        "self_found_frac": 0.97021484375,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4549,
+        "prec_2h": 0.9745762711864406,
+        "net_2h": 336,
+        "self_found_frac": 0.9669596354166666,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4550,
+        "prec_2h": 0.9883381924198251,
+        "net_2h": 335,
+        "self_found_frac": 0.9620768229166666,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4551,
+        "prec_2h": 0.8978978978978979,
+        "net_2h": 265,
+        "self_found_frac": 0.978515625,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      }
+    ],
+    "async_tri_id": [
+      {
+        "seed": 4540,
+        "prec_2h": 0.9888579387186629,
+        "net_2h": 351,
+        "self_found_frac": 0.9646809895833334,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4541,
+        "prec_2h": 0.9725609756097561,
+        "net_2h": 310,
+        "self_found_frac": 0.9617513020833334,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4542,
+        "prec_2h": 0.9717868338557993,
+        "net_2h": 301,
+        "self_found_frac": 0.9703776041666666,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4543,
+        "prec_2h": 0.9888268156424581,
+        "net_2h": 350,
+        "self_found_frac": 0.9591471354166666,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4544,
+        "prec_2h": 0.0,
+        "net_2h": 0,
+        "self_found_frac": 0.9934895833333334,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4545,
+        "prec_2h": 0.9734748010610079,
+        "net_2h": 357,
+        "self_found_frac": 0.95849609375,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4546,
+        "prec_2h": 0.0,
+        "net_2h": -361,
+        "self_found_frac": 0.9599609375,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4547,
+        "prec_2h": 0.9886039886039886,
+        "net_2h": 343,
+        "self_found_frac": 0.9519856770833334,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4548,
+        "prec_2h": 0.9767441860465116,
+        "net_2h": 287,
+        "self_found_frac": 0.9689127604166666,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4549,
+        "prec_2h": 0.9973753280839895,
+        "net_2h": 379,
+        "self_found_frac": 0.9586588541666666,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4550,
+        "prec_2h": 0.8076923076923077,
+        "net_2h": 192,
+        "self_found_frac": 0.96337890625,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4551,
+        "prec_2h": 0.9675675675675676,
+        "net_2h": 346,
+        "self_found_frac": 0.96337890625,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      }
+    ],
+    "async_rev": [
+      {
+        "seed": 4540,
+        "prec_a1": 0.996031746031746,
+        "prec_b": 0.9652173913043478,
+        "prec_a2": 0.973568281938326,
+        "net_a1": 250,
+        "net_b": 214,
+        "net_a2": 215,
+        "respawn_triggers": 0
+      },
+      {
+        "seed": 4541,
+        "prec_a1": 0.963265306122449,
+        "prec_b": 0.995850622406639,
+        "prec_a2": 0.9923371647509579,
+        "net_a1": 227,
+        "net_b": 239,
+        "net_a2": 257,
+        "respawn_triggers": 0
+      },
+      {
+        "seed": 4542,
+        "prec_a1": 0.9827586206896551,
+        "prec_b": 0.9776785714285714,
+        "prec_a2": 0.9621848739495799,
+        "net_a1": 224,
+        "net_b": 214,
+        "net_a2": 220,
+        "respawn_triggers": 0
+      },
+      {
+        "seed": 4543,
+        "prec_a1": 0.9565217391304348,
+        "prec_b": 0.9650655021834061,
+        "prec_a2": 0.9688888888888889,
+        "net_a1": 210,
+        "net_b": 213,
+        "net_a2": 211,
+        "respawn_triggers": 0
+      },
+      {
+        "seed": 4544,
+        "prec_a1": 0.983739837398374,
+        "prec_b": 0.9561752988047809,
+        "prec_a2": 0.996,
+        "net_a1": 238,
+        "net_b": 229,
+        "net_a2": 248,
+        "respawn_triggers": 0
+      },
+      {
+        "seed": 4545,
+        "prec_a1": 0.9831223628691983,
+        "prec_b": 0.9908675799086758,
+        "prec_a2": 0.7227722772277227,
+        "net_a1": 229,
+        "net_b": 215,
+        "net_a2": 90,
+        "respawn_triggers": 0
+      },
+      {
+        "seed": 4546,
+        "prec_a1": 0.6606334841628959,
+        "prec_b": 0.9781659388646288,
+        "prec_a2": 0.9585062240663901,
+        "net_a1": 71,
+        "net_b": 219,
+        "net_a2": 221,
+        "respawn_triggers": 0
+      },
+      {
+        "seed": 4547,
+        "prec_a1": 0.9948717948717949,
+        "prec_b": 0.9873949579831933,
+        "prec_a2": 0.983402489626556,
+        "net_a1": 193,
+        "net_b": 232,
+        "net_a2": 233,
+        "respawn_triggers": 0
+      },
+      {
+        "seed": 4548,
+        "prec_a1": 0.98828125,
+        "prec_b": 0.7592592592592593,
+        "prec_a2": 0.9872340425531915,
+        "net_a1": 250,
+        "net_b": 112,
+        "net_a2": 229,
+        "respawn_triggers": 0
+      },
+      {
+        "seed": 4549,
+        "prec_a1": 1.0,
+        "prec_b": 0.9705882352941176,
+        "prec_a2": 0.987012987012987,
+        "net_a1": 200,
+        "net_b": 224,
+        "net_a2": 225,
+        "respawn_triggers": 0
+      },
+      {
+        "seed": 4550,
+        "prec_a1": 0.10460251046025104,
+        "prec_b": 0.9919354838709677,
+        "prec_a2": 0.9862385321100917,
+        "net_a1": -189,
+        "net_b": 244,
+        "net_a2": 212,
+        "respawn_triggers": 0
+      },
+      {
+        "seed": 4551,
+        "prec_a1": 0.9954954954954955,
+        "prec_b": 0.9771689497716894,
+        "prec_a2": 1.0,
+        "net_a1": 220,
+        "net_b": 209,
+        "net_a2": 235,
+        "respawn_triggers": 0
+      }
+    ],
+    "async_sacc": [
+      {
+        "seed": 4540,
+        "prec_2h": 0.9440993788819876,
+        "net_2h": 286,
+        "self_found_frac": 0.9733072916666666,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4541,
+        "prec_2h": 0.9737609329446064,
+        "net_2h": 325,
+        "self_found_frac": 0.9661458333333334,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4542,
+        "prec_2h": 0.9826589595375722,
+        "net_2h": 334,
+        "self_found_frac": 0.9775390625,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4543,
+        "prec_2h": 0.9724770642201835,
+        "net_2h": 309,
+        "self_found_frac": 0.97021484375,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4544,
+        "prec_2h": 0.9613259668508287,
+        "net_2h": 334,
+        "self_found_frac": 0.9715169270833334,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4545,
+        "prec_2h": 1.0,
+        "net_2h": 390,
+        "self_found_frac": 0.9580078125,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4546,
+        "prec_2h": 0.989159891598916,
+        "net_2h": 361,
+        "self_found_frac": 0.9646809895833334,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4547,
+        "prec_2h": 0.7157190635451505,
+        "net_2h": 129,
+        "self_found_frac": 0.9767252604166666,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4548,
+        "prec_2h": 0.9913544668587896,
+        "net_2h": 341,
+        "self_found_frac": 0.9680989583333334,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4549,
+        "prec_2h": 0.8932584269662921,
+        "net_2h": 280,
+        "self_found_frac": 0.9744466145833334,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4550,
+        "prec_2h": 0.99375,
+        "net_2h": 316,
+        "self_found_frac": 0.9842122395833334,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4551,
+        "prec_2h": 0.9745762711864406,
+        "net_2h": 336,
+        "self_found_frac": 0.9718424479166666,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      }
+    ],
+    "async_sacc_no_mc": [
+      {
+        "seed": 4540,
+        "prec_2h": 0.35185185185185186,
+        "net_2h": -16,
+        "self_found_frac": 0.0048828125,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4541,
+        "prec_2h": 0.4166666666666667,
+        "net_2h": -6,
+        "self_found_frac": 0.0017903645833333333,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4542,
+        "prec_2h": 0.5294117647058824,
+        "net_2h": 2,
+        "self_found_frac": 0.00016276041666666666,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4543,
+        "prec_2h": 0.6,
+        "net_2h": 7,
+        "self_found_frac": 0.013346354166666666,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4544,
+        "prec_2h": 0.8260869565217391,
+        "net_2h": 15,
+        "self_found_frac": 0.001953125,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4545,
+        "prec_2h": 0.5227272727272727,
+        "net_2h": 2,
+        "self_found_frac": 0.006022135416666667,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4546,
+        "prec_2h": 0.3783783783783784,
+        "net_2h": -9,
+        "self_found_frac": 0.0022786458333333335,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4547,
+        "prec_2h": 0.6285714285714286,
+        "net_2h": 9,
+        "self_found_frac": 0.00016276041666666666,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4548,
+        "prec_2h": 0.5294117647058824,
+        "net_2h": 3,
+        "self_found_frac": 0.0026041666666666665,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4549,
+        "prec_2h": 0.6097560975609756,
+        "net_2h": 9,
+        "self_found_frac": 0.0006510416666666666,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4550,
+        "prec_2h": 0.5526315789473685,
+        "net_2h": 4,
+        "self_found_frac": 0.0006510416666666666,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4551,
+        "prec_2h": 0.5526315789473685,
+        "net_2h": 4,
+        "self_found_frac": 0.0006510416666666666,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      }
+    ],
+    "grid_rot": [
+      {
+        "seed": 4540,
+        "differentiated": true,
+        "old_slot_zero_write": true,
+        "seg_a1_net": 93,
+        "seg_b_net": 77,
+        "seg_a2_net": 69,
+        "a2_ct": 1.0,
+        "wrong_slot_jumps": 0
+      },
+      {
+        "seed": 4541,
+        "differentiated": true,
+        "old_slot_zero_write": true,
+        "seg_a1_net": 93,
+        "seg_b_net": 73,
+        "seg_a2_net": 107,
+        "a2_ct": 1.0,
+        "wrong_slot_jumps": 0
+      },
+      {
+        "seed": 4542,
+        "differentiated": true,
+        "old_slot_zero_write": true,
+        "seg_a1_net": 104,
+        "seg_b_net": 91,
+        "seg_a2_net": 88,
+        "a2_ct": 1.0,
+        "wrong_slot_jumps": 0
+      },
+      {
+        "seed": 4543,
+        "differentiated": true,
+        "old_slot_zero_write": true,
+        "seg_a1_net": 95,
+        "seg_b_net": 93,
+        "seg_a2_net": 9,
+        "a2_ct": 1.0,
+        "wrong_slot_jumps": 0
+      },
+      {
+        "seed": 4544,
+        "differentiated": true,
+        "old_slot_zero_write": true,
+        "seg_a1_net": 100,
+        "seg_b_net": 102,
+        "seg_a2_net": 85,
+        "a2_ct": 1.0,
+        "wrong_slot_jumps": 0
+      },
+      {
+        "seed": 4545,
+        "differentiated": true,
+        "old_slot_zero_write": true,
+        "seg_a1_net": 99,
+        "seg_b_net": 99,
+        "seg_a2_net": 85,
+        "a2_ct": 1.0,
+        "wrong_slot_jumps": 0
+      },
+      {
+        "seed": 4546,
+        "differentiated": true,
+        "old_slot_zero_write": true,
+        "seg_a1_net": 91,
+        "seg_b_net": 97,
+        "seg_a2_net": 96,
+        "a2_ct": 1.0,
+        "wrong_slot_jumps": 0
+      },
+      {
+        "seed": 4547,
+        "differentiated": true,
+        "old_slot_zero_write": true,
+        "seg_a1_net": 90,
+        "seg_b_net": 94,
+        "seg_a2_net": 96,
+        "a2_ct": 1.0,
+        "wrong_slot_jumps": 0
+      },
+      {
+        "seed": 4548,
+        "differentiated": true,
+        "old_slot_zero_write": true,
+        "seg_a1_net": 87,
+        "seg_b_net": 58,
+        "seg_a2_net": 99,
+        "a2_ct": 1.0,
+        "wrong_slot_jumps": 0
+      },
+      {
+        "seed": 4549,
+        "differentiated": true,
+        "old_slot_zero_write": true,
+        "seg_a1_net": 85,
+        "seg_b_net": 97,
+        "seg_a2_net": 90,
+        "a2_ct": 1.0,
+        "wrong_slot_jumps": 0
+      },
+      {
+        "seed": 4550,
+        "differentiated": true,
+        "old_slot_zero_write": true,
+        "seg_a1_net": 94,
+        "seg_b_net": 71,
+        "seg_a2_net": 94,
+        "a2_ct": 1.0,
+        "wrong_slot_jumps": 0
+      },
+      {
+        "seed": 4551,
+        "differentiated": true,
+        "old_slot_zero_write": true,
+        "seg_a1_net": 96,
+        "seg_b_net": 87,
+        "seg_a2_net": 85,
+        "a2_ct": 1.0,
+        "wrong_slot_jumps": 0
+      }
+    ],
+    "arcade": {
+      "bricks-bottom": [
+        {
+          "seed": 4540,
+          "court": "bricks-bottom",
+          "rate_1h": 0.5714285714285714,
+          "rate_2h": 0.45161290322580644,
+          "tiles_removed": 37,
+          "self_found_frac": 0.656982421875,
+          "paddle_hit_rate": 0.934375,
+          "ball_fp_rate": 0.0224609375,
+          "end_local_auth": 0.4207693,
+          "max_local_auth": 1.0,
+          "local_wins": 538,
+          "local_losses": 28,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4541,
+          "court": "bricks-bottom",
+          "rate_1h": 0.5925925925925926,
+          "rate_2h": 0.2571428571428571,
+          "tiles_removed": 34,
+          "self_found_frac": 0.6368408203125,
+          "paddle_hit_rate": 0.9034505208333333,
+          "ball_fp_rate": 0.0232421875,
+          "end_local_auth": 0.96787345,
+          "max_local_auth": 1.0,
+          "local_wins": 362,
+          "local_losses": 21,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4542,
+          "court": "bricks-bottom",
+          "rate_1h": 0.6551724137931034,
+          "rate_2h": 0.45454545454545453,
+          "tiles_removed": 27,
+          "self_found_frac": 0.7078857421875,
+          "paddle_hit_rate": 0.9249348958333333,
+          "ball_fp_rate": 0.011979166666666667,
+          "end_local_auth": 1.0,
+          "max_local_auth": 1.0,
+          "local_wins": 398,
+          "local_losses": 21,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4543,
+          "court": "bricks-bottom",
+          "rate_1h": 0.40625,
+          "rate_2h": 0.2857142857142857,
+          "tiles_removed": 33,
+          "self_found_frac": 0.68798828125,
+          "paddle_hit_rate": 0.9593098958333334,
+          "ball_fp_rate": 0.0123046875,
+          "end_local_auth": 0.0,
+          "max_local_auth": 1.0,
+          "local_wins": 320,
+          "local_losses": 26,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4544,
+          "court": "bricks-bottom",
+          "rate_1h": 0.4482758620689655,
+          "rate_2h": 0.5357142857142857,
+          "tiles_removed": 34,
+          "self_found_frac": 0.68560791015625,
+          "paddle_hit_rate": 0.9430338541666666,
+          "ball_fp_rate": 0.014192708333333333,
+          "end_local_auth": 1.0,
+          "max_local_auth": 1.0,
+          "local_wins": 542,
+          "local_losses": 25,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4545,
+          "court": "bricks-bottom",
+          "rate_1h": 0.34285714285714286,
+          "rate_2h": 0.5517241379310345,
+          "tiles_removed": 39,
+          "self_found_frac": 0.5384521484375,
+          "paddle_hit_rate": 0.8912760416666666,
+          "ball_fp_rate": 0.022981770833333335,
+          "end_local_auth": 0.113473415,
+          "max_local_auth": 1.0,
+          "local_wins": 345,
+          "local_losses": 36,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4546,
+          "court": "bricks-bottom",
+          "rate_1h": 0.35135135135135137,
+          "rate_2h": 0.22857142857142856,
+          "tiles_removed": 26,
+          "self_found_frac": 0.44049072265625,
+          "paddle_hit_rate": 0.8430338541666667,
+          "ball_fp_rate": 0.04049479166666667,
+          "end_local_auth": 0.8850689,
+          "max_local_auth": 1.0,
+          "local_wins": 273,
+          "local_losses": 23,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4547,
+          "court": "bricks-bottom",
+          "rate_1h": 0.4838709677419355,
+          "rate_2h": 0.42424242424242425,
+          "tiles_removed": 21,
+          "self_found_frac": 0.79461669921875,
+          "paddle_hit_rate": 0.958203125,
+          "ball_fp_rate": 0.017643229166666666,
+          "end_local_auth": 1.0,
+          "max_local_auth": 1.0,
+          "local_wins": 624,
+          "local_losses": 21,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4548,
+          "court": "bricks-bottom",
+          "rate_1h": 0.41935483870967744,
+          "rate_2h": 0.35294117647058826,
+          "tiles_removed": 24,
+          "self_found_frac": 0.7191162109375,
+          "paddle_hit_rate": 0.9568359375,
+          "ball_fp_rate": 0.0166015625,
+          "end_local_auth": 1.0,
+          "max_local_auth": 1.0,
+          "local_wins": 278,
+          "local_losses": 20,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4549,
+          "court": "bricks-bottom",
+          "rate_1h": 0.4838709677419355,
+          "rate_2h": 0.4230769230769231,
+          "tiles_removed": 23,
+          "self_found_frac": 0.67852783203125,
+          "paddle_hit_rate": 0.9123697916666667,
+          "ball_fp_rate": 0.024674479166666666,
+          "end_local_auth": 0.2637848,
+          "max_local_auth": 1.0,
+          "local_wins": 374,
+          "local_losses": 22,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4550,
+          "court": "bricks-bottom",
+          "rate_1h": 0.4375,
+          "rate_2h": 0.5172413793103449,
+          "tiles_removed": 23,
+          "self_found_frac": 0.64599609375,
+          "paddle_hit_rate": 0.9231770833333334,
+          "ball_fp_rate": 0.023567708333333333,
+          "end_local_auth": 0.0,
+          "max_local_auth": 1.0,
+          "local_wins": 337,
+          "local_losses": 27,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4551,
+          "court": "bricks-bottom",
+          "rate_1h": 0.3793103448275862,
+          "rate_2h": 0.3333333333333333,
+          "tiles_removed": 20,
+          "self_found_frac": 0.6103515625,
+          "paddle_hit_rate": 0.9284505208333333,
+          "ball_fp_rate": 0.019270833333333334,
+          "end_local_auth": 1.0,
+          "max_local_auth": 1.0,
+          "local_wins": 310,
+          "local_losses": 27,
+          "ro_ckpt_ok": true
+        }
+      ],
+      "bricks-side": [
+        {
+          "seed": 4540,
+          "court": "bricks-side",
+          "rate_1h": 0.40625,
+          "rate_2h": 0.3548387096774194,
+          "tiles_removed": 35,
+          "self_found_frac": 0.33221435546875,
+          "paddle_hit_rate": 0.822265625,
+          "ball_fp_rate": 0.022916666666666665,
+          "end_local_auth": 0.8698252,
+          "max_local_auth": 1.0,
+          "local_wins": 256,
+          "local_losses": 31,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4541,
+          "court": "bricks-side",
+          "rate_1h": 0.20512820512820512,
+          "rate_2h": 0.45161290322580644,
+          "tiles_removed": 16,
+          "self_found_frac": 0.4385986328125,
+          "paddle_hit_rate": 0.8485677083333333,
+          "ball_fp_rate": 0.0185546875,
+          "end_local_auth": 1.0,
+          "max_local_auth": 1.0,
+          "local_wins": 188,
+          "local_losses": 22,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4542,
+          "court": "bricks-side",
+          "rate_1h": 0.2857142857142857,
+          "rate_2h": 0.3333333333333333,
+          "tiles_removed": 23,
+          "self_found_frac": 0.56536865234375,
+          "paddle_hit_rate": 0.9024739583333333,
+          "ball_fp_rate": 0.015690104166666666,
+          "end_local_auth": 0.6026906,
+          "max_local_auth": 1.0,
+          "local_wins": 270,
+          "local_losses": 19,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4543,
+          "court": "bricks-side",
+          "rate_1h": 0.2857142857142857,
+          "rate_2h": 0.13513513513513514,
+          "tiles_removed": 11,
+          "self_found_frac": 0.526611328125,
+          "paddle_hit_rate": 0.9190755208333333,
+          "ball_fp_rate": 0.013606770833333334,
+          "end_local_auth": 0.0,
+          "max_local_auth": 1.0,
+          "local_wins": 212,
+          "local_losses": 32,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4544,
+          "court": "bricks-side",
+          "rate_1h": 0.4482758620689655,
+          "rate_2h": 0.07894736842105263,
+          "tiles_removed": 23,
+          "self_found_frac": 0.5477294921875,
+          "paddle_hit_rate": 0.9294270833333333,
+          "ball_fp_rate": 0.0077473958333333336,
+          "end_local_auth": 0.3531525,
+          "max_local_auth": 1.0,
+          "local_wins": 176,
+          "local_losses": 23,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4545,
+          "court": "bricks-side",
+          "rate_1h": 0.38235294117647056,
+          "rate_2h": 0.3793103448275862,
+          "tiles_removed": 23,
+          "self_found_frac": 0.5767822265625,
+          "paddle_hit_rate": 0.930078125,
+          "ball_fp_rate": 0.007096354166666667,
+          "end_local_auth": 0.9849722,
+          "max_local_auth": 1.0,
+          "local_wins": 335,
+          "local_losses": 22,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4546,
+          "court": "bricks-side",
+          "rate_1h": 0.19444444444444445,
+          "rate_2h": 0.34375,
+          "tiles_removed": 14,
+          "self_found_frac": 0.46038818359375,
+          "paddle_hit_rate": 0.8875,
+          "ball_fp_rate": 0.015559895833333334,
+          "end_local_auth": 0.44223547,
+          "max_local_auth": 1.0,
+          "local_wins": 183,
+          "local_losses": 26,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4547,
+          "court": "bricks-side",
+          "rate_1h": 0.35294117647058826,
+          "rate_2h": 0.30303030303030304,
+          "tiles_removed": 25,
+          "self_found_frac": 0.6104736328125,
+          "paddle_hit_rate": 0.9775390625,
+          "ball_fp_rate": 0.004427083333333333,
+          "end_local_auth": 0.6047511,
+          "max_local_auth": 1.0,
+          "local_wins": 184,
+          "local_losses": 27,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4548,
+          "court": "bricks-side",
+          "rate_1h": 0.4838709677419355,
+          "rate_2h": 0.4482758620689655,
+          "tiles_removed": 22,
+          "self_found_frac": 0.60968017578125,
+          "paddle_hit_rate": 0.9383463541666667,
+          "ball_fp_rate": 0.012109375,
+          "end_local_auth": 1.0,
+          "max_local_auth": 1.0,
+          "local_wins": 309,
+          "local_losses": 21,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4549,
+          "court": "bricks-side",
+          "rate_1h": 0.24242424242424243,
+          "rate_2h": 0.19444444444444445,
+          "tiles_removed": 19,
+          "self_found_frac": 0.56329345703125,
+          "paddle_hit_rate": 0.9542317708333333,
+          "ball_fp_rate": 0.0046875,
+          "end_local_auth": 1.0,
+          "max_local_auth": 1.0,
+          "local_wins": 187,
+          "local_losses": 25,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4550,
+          "court": "bricks-side",
+          "rate_1h": 0.2,
+          "rate_2h": 0.40625,
+          "tiles_removed": 23,
+          "self_found_frac": 0.346923828125,
+          "paddle_hit_rate": 0.845703125,
+          "ball_fp_rate": 0.012369791666666666,
+          "end_local_auth": 0.5592162,
+          "max_local_auth": 1.0,
+          "local_wins": 219,
+          "local_losses": 28,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4551,
+          "court": "bricks-side",
+          "rate_1h": 0.2727272727272727,
+          "rate_2h": 0.2571428571428571,
+          "tiles_removed": 23,
+          "self_found_frac": 0.34490966796875,
+          "paddle_hit_rate": 0.8442057291666667,
+          "ball_fp_rate": 0.03522135416666667,
+          "end_local_auth": 1.0,
+          "max_local_auth": 1.0,
+          "local_wins": 230,
+          "local_losses": 46,
+          "ro_ckpt_ok": true
+        }
+      ],
+      "wall-bottom": [
+        {
+          "seed": 4540,
+          "court": "wall-bottom",
+          "rate_1h": 0.37037037037037035,
+          "rate_2h": 0.72,
+          "tiles_removed": 0,
+          "self_found_frac": 0.5797119140625,
+          "paddle_hit_rate": 0.9421875,
+          "ball_fp_rate": 0.007486979166666667,
+          "end_local_auth": 1.0,
+          "max_local_auth": 1.0,
+          "local_wins": 386,
+          "local_losses": 25,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4541,
+          "court": "wall-bottom",
+          "rate_1h": 0.4827586206896552,
+          "rate_2h": 0.41935483870967744,
+          "tiles_removed": 0,
+          "self_found_frac": 0.6258544921875,
+          "paddle_hit_rate": 0.923046875,
+          "ball_fp_rate": 0.021614583333333333,
+          "end_local_auth": 1.0,
+          "max_local_auth": 1.0,
+          "local_wins": 472,
+          "local_losses": 19,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4542,
+          "court": "wall-bottom",
+          "rate_1h": 0.5,
+          "rate_2h": 0.5517241379310345,
+          "tiles_removed": 0,
+          "self_found_frac": 0.77801513671875,
+          "paddle_hit_rate": 0.96484375,
+          "ball_fp_rate": 0.014322916666666666,
+          "end_local_auth": 0.5998003,
+          "max_local_auth": 1.0,
+          "local_wins": 415,
+          "local_losses": 19,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4543,
+          "court": "wall-bottom",
+          "rate_1h": 0.3,
+          "rate_2h": 0.6153846153846154,
+          "tiles_removed": 0,
+          "self_found_frac": 0.6513671875,
+          "paddle_hit_rate": 0.9138020833333333,
+          "ball_fp_rate": 0.026822916666666665,
+          "end_local_auth": 0.092804864,
+          "max_local_auth": 1.0,
+          "local_wins": 488,
+          "local_losses": 28,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4544,
+          "court": "wall-bottom",
+          "rate_1h": 0.24242424242424243,
+          "rate_2h": 0.4482758620689655,
+          "tiles_removed": 0,
+          "self_found_frac": 0.59112548828125,
+          "paddle_hit_rate": 0.8928385416666667,
+          "ball_fp_rate": 0.034830729166666664,
+          "end_local_auth": 1.0,
+          "max_local_auth": 1.0,
+          "local_wins": 286,
+          "local_losses": 25,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4545,
+          "court": "wall-bottom",
+          "rate_1h": 0.3,
+          "rate_2h": 0.42857142857142855,
+          "tiles_removed": 0,
+          "self_found_frac": 0.6533203125,
+          "paddle_hit_rate": 0.912890625,
+          "ball_fp_rate": 0.0224609375,
+          "end_local_auth": 1.0,
+          "max_local_auth": 1.0,
+          "local_wins": 409,
+          "local_losses": 25,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4546,
+          "court": "wall-bottom",
+          "rate_1h": 0.48,
+          "rate_2h": 0.36666666666666664,
+          "tiles_removed": 0,
+          "self_found_frac": 0.7459716796875,
+          "paddle_hit_rate": 0.9455729166666667,
+          "ball_fp_rate": 0.01796875,
+          "end_local_auth": 0.85102284,
+          "max_local_auth": 1.0,
+          "local_wins": 321,
+          "local_losses": 15,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4547,
+          "court": "wall-bottom",
+          "rate_1h": 0.28125,
+          "rate_2h": 0.5,
+          "tiles_removed": 0,
+          "self_found_frac": 0.70068359375,
+          "paddle_hit_rate": 0.9155598958333333,
+          "ball_fp_rate": 0.0166015625,
+          "end_local_auth": 1.0,
+          "max_local_auth": 1.0,
+          "local_wins": 306,
+          "local_losses": 16,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4548,
+          "court": "wall-bottom",
+          "rate_1h": 0.3235294117647059,
+          "rate_2h": 0.3333333333333333,
+          "tiles_removed": 0,
+          "self_found_frac": 0.69317626953125,
+          "paddle_hit_rate": 0.9338541666666667,
+          "ball_fp_rate": 0.0162109375,
+          "end_local_auth": 0.7614706,
+          "max_local_auth": 1.0,
+          "local_wins": 383,
+          "local_losses": 18,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4549,
+          "court": "wall-bottom",
+          "rate_1h": 0.56,
+          "rate_2h": 0.6071428571428571,
+          "tiles_removed": 0,
+          "self_found_frac": 0.75030517578125,
+          "paddle_hit_rate": 0.9250651041666667,
+          "ball_fp_rate": 0.03828125,
+          "end_local_auth": 0.0,
+          "max_local_auth": 1.0,
+          "local_wins": 349,
+          "local_losses": 25,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4550,
+          "court": "wall-bottom",
+          "rate_1h": 0.36666666666666664,
+          "rate_2h": 0.25,
+          "tiles_removed": 0,
+          "self_found_frac": 0.67352294921875,
+          "paddle_hit_rate": 0.9583333333333334,
+          "ball_fp_rate": 0.0072265625,
+          "end_local_auth": 1.0,
+          "max_local_auth": 1.0,
+          "local_wins": 283,
+          "local_losses": 28,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4551,
+          "court": "wall-bottom",
+          "rate_1h": 0.4642857142857143,
+          "rate_2h": 0.34375,
+          "tiles_removed": 0,
+          "self_found_frac": 0.6968994140625,
+          "paddle_hit_rate": 0.9513020833333333,
+          "ball_fp_rate": 0.022591145833333333,
+          "end_local_auth": 0.7640728,
+          "max_local_auth": 1.0,
+          "local_wins": 335,
+          "local_losses": 29,
+          "ro_ckpt_ok": true
+        }
+      ],
+      "wall-side": [
+        {
+          "seed": 4540,
+          "court": "wall-side",
+          "rate_1h": 0.3333333333333333,
+          "rate_2h": 0.23529411764705882,
+          "tiles_removed": 0,
+          "self_found_frac": 0.4239501953125,
+          "paddle_hit_rate": 0.9367838541666667,
+          "ball_fp_rate": 0.004296875,
+          "end_local_auth": 1.0,
+          "max_local_auth": 1.0,
+          "local_wins": 264,
+          "local_losses": 30,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4541,
+          "court": "wall-side",
+          "rate_1h": 0.3225806451612903,
+          "rate_2h": 0.45161290322580644,
+          "tiles_removed": 0,
+          "self_found_frac": 0.62451171875,
+          "paddle_hit_rate": 0.9123046875,
+          "ball_fp_rate": 0.012369791666666666,
+          "end_local_auth": 0.38860145,
+          "max_local_auth": 1.0,
+          "local_wins": 289,
+          "local_losses": 17,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4542,
+          "court": "wall-side",
+          "rate_1h": 0.26666666666666666,
+          "rate_2h": 0.3448275862068966,
+          "tiles_removed": 0,
+          "self_found_frac": 0.50018310546875,
+          "paddle_hit_rate": 0.8831380208333334,
+          "ball_fp_rate": 0.01875,
+          "end_local_auth": 0.52998084,
+          "max_local_auth": 1.0,
+          "local_wins": 200,
+          "local_losses": 28,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4543,
+          "court": "wall-side",
+          "rate_1h": 0.20588235294117646,
+          "rate_2h": 0.6521739130434783,
+          "tiles_removed": 0,
+          "self_found_frac": 0.45989990234375,
+          "paddle_hit_rate": 0.8404947916666666,
+          "ball_fp_rate": 0.019205729166666668,
+          "end_local_auth": 0.0,
+          "max_local_auth": 1.0,
+          "local_wins": 230,
+          "local_losses": 28,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4544,
+          "court": "wall-side",
+          "rate_1h": 0.24242424242424243,
+          "rate_2h": 0.19444444444444445,
+          "tiles_removed": 0,
+          "self_found_frac": 0.6629638671875,
+          "paddle_hit_rate": 0.9658854166666667,
+          "ball_fp_rate": 0.0016276041666666667,
+          "end_local_auth": 0.49374208,
+          "max_local_auth": 1.0,
+          "local_wins": 186,
+          "local_losses": 17,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4545,
+          "court": "wall-side",
+          "rate_1h": 0.24242424242424243,
+          "rate_2h": 0.39285714285714285,
+          "tiles_removed": 0,
+          "self_found_frac": 0.7716064453125,
+          "paddle_hit_rate": 0.9778645833333334,
+          "ball_fp_rate": 0.008919270833333333,
+          "end_local_auth": 1.0,
+          "max_local_auth": 1.0,
+          "local_wins": 240,
+          "local_losses": 18,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4546,
+          "court": "wall-side",
+          "rate_1h": 0.6551724137931034,
+          "rate_2h": 0.21875,
+          "tiles_removed": 0,
+          "self_found_frac": 0.60760498046875,
+          "paddle_hit_rate": 0.8901041666666667,
+          "ball_fp_rate": 0.018294270833333334,
+          "end_local_auth": 1.0,
+          "max_local_auth": 1.0,
+          "local_wins": 278,
+          "local_losses": 22,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4547,
+          "court": "wall-side",
+          "rate_1h": 0.13513513513513514,
+          "rate_2h": 0.38461538461538464,
+          "tiles_removed": 0,
+          "self_found_frac": 0.38629150390625,
+          "paddle_hit_rate": 0.8817708333333333,
+          "ball_fp_rate": 0.009505208333333333,
+          "end_local_auth": 1.0,
+          "max_local_auth": 1.0,
+          "local_wins": 153,
+          "local_losses": 25,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4548,
+          "court": "wall-side",
+          "rate_1h": 0.4074074074074074,
+          "rate_2h": 0.23529411764705882,
+          "tiles_removed": 0,
+          "self_found_frac": 0.48321533203125,
+          "paddle_hit_rate": 0.8973958333333333,
+          "ball_fp_rate": 0.01640625,
+          "end_local_auth": 0.8011004,
+          "max_local_auth": 1.0,
+          "local_wins": 277,
+          "local_losses": 28,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4549,
+          "court": "wall-side",
+          "rate_1h": 0.25,
+          "rate_2h": 0.5384615384615384,
+          "tiles_removed": 0,
+          "self_found_frac": 0.44769287109375,
+          "paddle_hit_rate": 0.904296875,
+          "ball_fp_rate": 0.010221354166666667,
+          "end_local_auth": 0.0,
+          "max_local_auth": 1.0,
+          "local_wins": 200,
+          "local_losses": 32,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4550,
+          "court": "wall-side",
+          "rate_1h": 0.36666666666666664,
+          "rate_2h": 0.5357142857142857,
+          "tiles_removed": 0,
+          "self_found_frac": 0.7161865234375,
+          "paddle_hit_rate": 0.9625651041666666,
+          "ball_fp_rate": 0.002734375,
+          "end_local_auth": 0.8805464,
+          "max_local_auth": 1.0,
+          "local_wins": 226,
+          "local_losses": 18,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4551,
+          "court": "wall-side",
+          "rate_1h": 0.3,
+          "rate_2h": 0.19444444444444445,
+          "tiles_removed": 0,
+          "self_found_frac": 0.58441162109375,
+          "paddle_hit_rate": 0.8987630208333334,
+          "ball_fp_rate": 0.018815104166666666,
+          "end_local_auth": 0.36397418,
+          "max_local_auth": 1.0,
+          "local_wins": 219,
+          "local_losses": 21,
+          "ro_ckpt_ok": true
+        }
+      ]
+    }
+  },
+  "sparse_scalar_ref": {
+    "mode": "SparseScalar",
+    "no_body": [
+      {
+        "seed": 4540,
+        "false_self_frac": 0.0,
+        "max_local_auth": 0.0,
+        "max_ego_auth": 0.0,
+        "jit_max_local": 0.0,
+        "jit_max_ego": 0.0,
+        "auto_max_ego": 0.0
+      },
+      {
+        "seed": 4541,
+        "false_self_frac": 0.0,
+        "max_local_auth": 0.0,
+        "max_ego_auth": 0.0,
+        "jit_max_local": 0.0,
+        "jit_max_ego": 0.0,
+        "auto_max_ego": 0.0
+      },
+      {
+        "seed": 4542,
+        "false_self_frac": 0.0,
+        "max_local_auth": 0.0,
+        "max_ego_auth": 0.0,
+        "jit_max_local": 0.0,
+        "jit_max_ego": 0.0,
+        "auto_max_ego": 0.0
+      },
+      {
+        "seed": 4543,
+        "false_self_frac": 0.0,
+        "max_local_auth": 0.0,
+        "max_ego_auth": 0.0,
+        "jit_max_local": 0.0,
+        "jit_max_ego": 0.0,
+        "auto_max_ego": 0.0
+      },
+      {
+        "seed": 4544,
+        "false_self_frac": 0.0,
+        "max_local_auth": 0.0,
+        "max_ego_auth": 0.0,
+        "jit_max_local": 0.0,
+        "jit_max_ego": 0.0,
+        "auto_max_ego": 0.0
+      },
+      {
+        "seed": 4545,
+        "false_self_frac": 0.0,
+        "max_local_auth": 0.0,
+        "max_ego_auth": 0.0,
+        "jit_max_local": 0.0,
+        "jit_max_ego": 0.0,
+        "auto_max_ego": 0.0
+      },
+      {
+        "seed": 4546,
+        "false_self_frac": 0.0,
+        "max_local_auth": 0.0,
+        "max_ego_auth": 0.0,
+        "jit_max_local": 0.0,
+        "jit_max_ego": 0.0,
+        "auto_max_ego": 0.0
+      },
+      {
+        "seed": 4547,
+        "false_self_frac": 0.0,
+        "max_local_auth": 0.0,
+        "max_ego_auth": 0.0,
+        "jit_max_local": 0.0,
+        "jit_max_ego": 0.0,
+        "auto_max_ego": 0.0
+      },
+      {
+        "seed": 4548,
+        "false_self_frac": 0.0,
+        "max_local_auth": 0.0,
+        "max_ego_auth": 0.0,
+        "jit_max_local": 0.0,
+        "jit_max_ego": 0.0,
+        "auto_max_ego": 0.0
+      },
+      {
+        "seed": 4549,
+        "false_self_frac": 0.0,
+        "max_local_auth": 0.0,
+        "max_ego_auth": 0.0,
+        "jit_max_local": 0.0,
+        "jit_max_ego": 0.0,
+        "auto_max_ego": 0.0
+      },
+      {
+        "seed": 4550,
+        "false_self_frac": 0.0,
+        "max_local_auth": 0.0,
+        "max_ego_auth": 0.0,
+        "jit_max_local": 0.0,
+        "jit_max_ego": 0.0,
+        "auto_max_ego": 0.0
+      },
+      {
+        "seed": 4551,
+        "false_self_frac": 0.0,
+        "max_local_auth": 0.0,
+        "max_ego_auth": 0.0,
+        "jit_max_local": 0.0,
+        "jit_max_ego": 0.0,
+        "auto_max_ego": 0.0
+      }
+    ],
+    "cross": [
+      {
+        "seed": 4540,
+        "rotated": false,
+        "true_self_frac": 0.9005208333333333,
+        "wrong_on_dist": 0.005729166666666666,
+        "end_local_auth": 1.0,
+        "cross_events": 100,
+        "post_cross_acc": 0.9074074074074074,
+        "two_hands_acc": 0.7064732142857143
+      },
+      {
+        "seed": 4541,
+        "rotated": true,
+        "true_self_frac": 0.840625,
+        "wrong_on_dist": 0.016145833333333335,
+        "end_local_auth": 1.0,
+        "cross_events": 72,
+        "post_cross_acc": 0.8648648648648649,
+        "two_hands_acc": 0.8392857142857143
+      },
+      {
+        "seed": 4542,
+        "rotated": false,
+        "true_self_frac": 0.8276041666666667,
+        "wrong_on_dist": 0.021875,
+        "end_local_auth": 1.0,
+        "cross_events": 70,
+        "post_cross_acc": 0.9117647058823529,
+        "two_hands_acc": 0.8270089285714286
+      },
+      {
+        "seed": 4543,
+        "rotated": true,
+        "true_self_frac": 0.8046875,
+        "wrong_on_dist": 0.0234375,
+        "end_local_auth": 0.3653701,
+        "cross_events": 94,
+        "post_cross_acc": 0.8064516129032258,
+        "two_hands_acc": 0.8571428571428571
+      },
+      {
+        "seed": 4544,
+        "rotated": false,
+        "true_self_frac": 0.8604166666666667,
+        "wrong_on_dist": 0.013541666666666667,
+        "end_local_auth": 1.0,
+        "cross_events": 113,
+        "post_cross_acc": 0.9310344827586207,
+        "two_hands_acc": 0.8337053571428571
+      },
+      {
+        "seed": 4545,
+        "rotated": true,
+        "true_self_frac": 0.8526041666666667,
+        "wrong_on_dist": 0.009375,
+        "end_local_auth": 1.0,
+        "cross_events": 67,
+        "post_cross_acc": 0.9473684210526315,
+        "two_hands_acc": 0.7544642857142857
+      },
+      {
+        "seed": 4546,
+        "rotated": false,
+        "true_self_frac": 0.8989583333333333,
+        "wrong_on_dist": 0.0078125,
+        "end_local_auth": 1.0,
+        "cross_events": 127,
+        "post_cross_acc": 0.9649122807017544,
+        "two_hands_acc": 0.7522321428571429
+      },
+      {
+        "seed": 4547,
+        "rotated": true,
+        "true_self_frac": 0.8822916666666667,
+        "wrong_on_dist": 0.017708333333333333,
+        "end_local_auth": 1.0,
+        "cross_events": 60,
+        "post_cross_acc": 0.8928571428571429,
+        "two_hands_acc": 0.6160714285714286
+      },
+      {
+        "seed": 4548,
+        "rotated": false,
+        "true_self_frac": 0.8744791666666667,
+        "wrong_on_dist": 0.0046875,
+        "end_local_auth": 1.0,
+        "cross_events": 93,
+        "post_cross_acc": 0.9047619047619048,
+        "two_hands_acc": 0.7857142857142857
+      },
+      {
+        "seed": 4549,
+        "rotated": true,
+        "true_self_frac": 0.8510416666666667,
+        "wrong_on_dist": 0.009375,
+        "end_local_auth": 1.0,
+        "cross_events": 93,
+        "post_cross_acc": 0.9195402298850575,
+        "two_hands_acc": 0.8504464285714286
+      },
+      {
+        "seed": 4550,
+        "rotated": false,
+        "true_self_frac": 0.875,
+        "wrong_on_dist": 0.0125,
+        "end_local_auth": 1.0,
+        "cross_events": 103,
+        "post_cross_acc": 0.9166666666666666,
+        "two_hands_acc": 0.8035714285714286
+      },
+      {
+        "seed": 4551,
+        "rotated": true,
+        "true_self_frac": 0.8916666666666667,
+        "wrong_on_dist": 0.013020833333333334,
+        "end_local_auth": 0.5525212,
+        "cross_events": 67,
+        "post_cross_acc": 0.9,
+        "two_hands_acc": 0.8147321428571429
+      }
+    ],
+    "first_person": [
+      {
+        "seed": 4540,
+        "end_ego_s1": 1.0,
+        "end_ego_s2": 1.0,
+        "end_ego_s3": 1.0,
+        "ego_retractions": 2,
+        "ego_handbacks": 2,
+        "end_local_auth": 0.0,
+        "shift_pred_acc_2h": 1.0,
+        "pure_sacc_max_ego": 0.0,
+        "captures_ag": 419,
+        "captures_rand": 14
+      },
+      {
+        "seed": 4541,
+        "end_ego_s1": 1.0,
+        "end_ego_s2": 1.0,
+        "end_ego_s3": 1.0,
+        "ego_retractions": 1,
+        "ego_handbacks": 1,
+        "end_local_auth": 0.0,
+        "shift_pred_acc_2h": 1.0,
+        "pure_sacc_max_ego": 0.0,
+        "captures_ag": 426,
+        "captures_rand": 23
+      },
+      {
+        "seed": 4542,
+        "end_ego_s1": 1.0,
+        "end_ego_s2": 1.0,
+        "end_ego_s3": 1.0,
+        "ego_retractions": 1,
+        "ego_handbacks": 1,
+        "end_local_auth": 0.0,
+        "shift_pred_acc_2h": 1.0,
+        "pure_sacc_max_ego": 0.0,
+        "captures_ag": 407,
+        "captures_rand": 19
+      },
+      {
+        "seed": 4543,
+        "end_ego_s1": 1.0,
+        "end_ego_s2": 1.0,
+        "end_ego_s3": 1.0,
+        "ego_retractions": 2,
+        "ego_handbacks": 2,
+        "end_local_auth": 0.0,
+        "shift_pred_acc_2h": 1.0,
+        "pure_sacc_max_ego": 0.0,
+        "captures_ag": 415,
+        "captures_rand": 26
+      },
+      {
+        "seed": 4544,
+        "end_ego_s1": 1.0,
+        "end_ego_s2": 1.0,
+        "end_ego_s3": 1.0,
+        "ego_retractions": 1,
+        "ego_handbacks": 1,
+        "end_local_auth": 0.0,
+        "shift_pred_acc_2h": 1.0,
+        "pure_sacc_max_ego": 0.0,
+        "captures_ag": 434,
+        "captures_rand": 22
+      },
+      {
+        "seed": 4545,
+        "end_ego_s1": 1.0,
+        "end_ego_s2": 1.0,
+        "end_ego_s3": 1.0,
+        "ego_retractions": 2,
+        "ego_handbacks": 2,
+        "end_local_auth": 0.0,
+        "shift_pred_acc_2h": 1.0,
+        "pure_sacc_max_ego": 0.0,
+        "captures_ag": 426,
+        "captures_rand": 24
+      },
+      {
+        "seed": 4546,
+        "end_ego_s1": 1.0,
+        "end_ego_s2": 1.0,
+        "end_ego_s3": 1.0,
+        "ego_retractions": 2,
+        "ego_handbacks": 2,
+        "end_local_auth": 0.0,
+        "shift_pred_acc_2h": 1.0,
+        "pure_sacc_max_ego": 0.0,
+        "captures_ag": 421,
+        "captures_rand": 23
+      },
+      {
+        "seed": 4547,
+        "end_ego_s1": 1.0,
+        "end_ego_s2": 1.0,
+        "end_ego_s3": 1.0,
+        "ego_retractions": 1,
+        "ego_handbacks": 1,
+        "end_local_auth": 0.0,
+        "shift_pred_acc_2h": 1.0,
+        "pure_sacc_max_ego": 0.0,
+        "captures_ag": 413,
+        "captures_rand": 11
+      },
+      {
+        "seed": 4548,
+        "end_ego_s1": 1.0,
+        "end_ego_s2": 1.0,
+        "end_ego_s3": 1.0,
+        "ego_retractions": 2,
+        "ego_handbacks": 2,
+        "end_local_auth": 0.0,
+        "shift_pred_acc_2h": 1.0,
+        "pure_sacc_max_ego": 0.0,
+        "captures_ag": 414,
+        "captures_rand": 31
+      },
+      {
+        "seed": 4549,
+        "end_ego_s1": 1.0,
+        "end_ego_s2": 1.0,
+        "end_ego_s3": 1.0,
+        "ego_retractions": 2,
+        "ego_handbacks": 2,
+        "end_local_auth": 0.0,
+        "shift_pred_acc_2h": 1.0,
+        "pure_sacc_max_ego": 0.0,
+        "captures_ag": 427,
+        "captures_rand": 16
+      },
+      {
+        "seed": 4550,
+        "end_ego_s1": 1.0,
+        "end_ego_s2": 1.0,
+        "end_ego_s3": 1.0,
+        "ego_retractions": 1,
+        "ego_handbacks": 1,
+        "end_local_auth": 0.0,
+        "shift_pred_acc_2h": 1.0,
+        "pure_sacc_max_ego": 0.0,
+        "captures_ag": 424,
+        "captures_rand": 22
+      },
+      {
+        "seed": 4551,
+        "end_ego_s1": 1.0,
+        "end_ego_s2": 1.0,
+        "end_ego_s3": 1.0,
+        "ego_retractions": 2,
+        "ego_handbacks": 2,
+        "end_local_auth": 0.0,
+        "shift_pred_acc_2h": 1.0,
+        "pure_sacc_max_ego": 0.0,
+        "captures_ag": 410,
+        "captures_rand": 15
+      }
+    ],
+    "offscreen": [
+      {
+        "seed": 4540,
+        "rotated": false,
+        "off_exact": 1.0,
+        "off_decoy_margin": 0.636667788028717,
+        "occ_exact": 1.0,
+        "blind_ret_agent": 1.0,
+        "blind_ret_rand": 0.25
+      },
+      {
+        "seed": 4541,
+        "rotated": true,
+        "off_exact": 1.0,
+        "off_decoy_margin": 0.636667788028717,
+        "occ_exact": 1.0,
+        "blind_ret_agent": 1.0,
+        "blind_ret_rand": 0.3333333333333333
+      },
+      {
+        "seed": 4542,
+        "rotated": false,
+        "off_exact": 1.0,
+        "off_decoy_margin": 0.636667788028717,
+        "occ_exact": 1.0,
+        "blind_ret_agent": 1.0,
+        "blind_ret_rand": 0.2916666666666667
+      },
+      {
+        "seed": 4543,
+        "rotated": true,
+        "off_exact": 1.0,
+        "off_decoy_margin": 0.636667788028717,
+        "occ_exact": 1.0,
+        "blind_ret_agent": 1.0,
+        "blind_ret_rand": 0.20833333333333334
+      },
+      {
+        "seed": 4544,
+        "rotated": false,
+        "off_exact": 1.0,
+        "off_decoy_margin": 0.636667788028717,
+        "occ_exact": 1.0,
+        "blind_ret_agent": 1.0,
+        "blind_ret_rand": 0.25
+      },
+      {
+        "seed": 4545,
+        "rotated": true,
+        "off_exact": 1.0,
+        "off_decoy_margin": 0.636667788028717,
+        "occ_exact": 1.0,
+        "blind_ret_agent": 1.0,
+        "blind_ret_rand": 0.25
+      },
+      {
+        "seed": 4546,
+        "rotated": false,
+        "off_exact": 0.5,
+        "off_decoy_margin": 0.3639528788626194,
+        "occ_exact": 0.0,
+        "blind_ret_agent": 0.2916666666666667,
+        "blind_ret_rand": 0.125
+      },
+      {
+        "seed": 4547,
+        "rotated": true,
+        "off_exact": 1.0,
+        "off_decoy_margin": 0.636667788028717,
+        "occ_exact": 1.0,
+        "blind_ret_agent": 1.0,
+        "blind_ret_rand": 0.2916666666666667
+      },
+      {
+        "seed": 4548,
+        "rotated": false,
+        "off_exact": 1.0,
+        "off_decoy_margin": 0.636667788028717,
+        "occ_exact": 1.0,
+        "blind_ret_agent": 1.0,
+        "blind_ret_rand": 0.25
+      },
+      {
+        "seed": 4549,
+        "rotated": true,
+        "off_exact": 1.0,
+        "off_decoy_margin": 0.636667788028717,
+        "occ_exact": 1.0,
+        "blind_ret_agent": 1.0,
+        "blind_ret_rand": 0.25
+      },
+      {
+        "seed": 4550,
+        "rotated": false,
+        "off_exact": 1.0,
+        "off_decoy_margin": 0.636667788028717,
+        "occ_exact": 1.0,
+        "blind_ret_agent": 1.0,
+        "blind_ret_rand": 0.20833333333333334
+      },
+      {
+        "seed": 4551,
+        "rotated": true,
+        "off_exact": 1.0,
+        "off_decoy_margin": 0.636667788028717,
+        "occ_exact": 1.0,
+        "blind_ret_agent": 1.0,
+        "blind_ret_rand": 0.25
+      }
+    ],
+    "async_bar_id": [
+      {
+        "seed": 4540,
+        "prec_2h": 0.9971671388101983,
+        "net_2h": 351,
+        "self_found_frac": 0.96826171875,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4541,
+        "prec_2h": 0.9009009009009009,
+        "net_2h": 267,
+        "self_found_frac": 0.9679361979166666,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4542,
+        "prec_2h": 0.9974293059125964,
+        "net_2h": 387,
+        "self_found_frac": 0.96826171875,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4543,
+        "prec_2h": 0.9796511627906976,
+        "net_2h": 330,
+        "self_found_frac": 0.9777018229166666,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4544,
+        "prec_2h": 0.9635258358662614,
+        "net_2h": 305,
+        "self_found_frac": 0.9718424479166666,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4545,
+        "prec_2h": 0.9886039886039886,
+        "net_2h": 343,
+        "self_found_frac": 0.97265625,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4546,
+        "prec_2h": 0.9860724233983287,
+        "net_2h": 349,
+        "self_found_frac": 0.9666341145833334,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4547,
+        "prec_2h": 1.0,
+        "net_2h": 290,
+        "self_found_frac": 0.9814453125,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4548,
+        "prec_2h": 0.9912790697674418,
+        "net_2h": 338,
+        "self_found_frac": 0.97119140625,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4549,
+        "prec_2h": 0.9907407407407407,
+        "net_2h": 318,
+        "self_found_frac": 0.9733072916666666,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4550,
+        "prec_2h": 0.9629629629629629,
+        "net_2h": 325,
+        "self_found_frac": 0.97607421875,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4551,
+        "prec_2h": 0.858433734939759,
+        "net_2h": 238,
+        "self_found_frac": 0.9817708333333334,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      }
+    ],
+    "async_bar_rot": [
+      {
+        "seed": 4540,
+        "prec_2h": 0.0,
+        "net_2h": 0,
+        "self_found_frac": 0.9890950520833334,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4541,
+        "prec_2h": 0.9865951742627346,
+        "net_2h": 363,
+        "self_found_frac": 0.9729817708333334,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4542,
+        "prec_2h": 0.9848942598187311,
+        "net_2h": 321,
+        "self_found_frac": 0.9720052083333334,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4543,
+        "prec_2h": 0.9879154078549849,
+        "net_2h": 323,
+        "self_found_frac": 0.9747721354166666,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4544,
+        "prec_2h": 0.9891891891891892,
+        "net_2h": 362,
+        "self_found_frac": 0.9710286458333334,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4545,
+        "prec_2h": 0.9100817438692098,
+        "net_2h": 301,
+        "self_found_frac": 0.9723307291666666,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4546,
+        "prec_2h": 0.9782608695652174,
+        "net_2h": 352,
+        "self_found_frac": 0.9694010416666666,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4547,
+        "prec_2h": 0.9876160990712074,
+        "net_2h": 315,
+        "self_found_frac": 0.9742838541666666,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4548,
+        "prec_2h": 0.9692737430167597,
+        "net_2h": 336,
+        "self_found_frac": 0.9715169270833334,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4549,
+        "prec_2h": 0.9333333333333333,
+        "net_2h": 299,
+        "self_found_frac": 0.9716796875,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4550,
+        "prec_2h": 0.9859154929577465,
+        "net_2h": 345,
+        "self_found_frac": 0.9666341145833334,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4551,
+        "prec_2h": 0.6616766467065869,
+        "net_2h": 108,
+        "self_found_frac": 0.97802734375,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      }
+    ],
+    "async_tri_id": [
+      {
+        "seed": 4540,
+        "prec_2h": 0.9830508474576272,
+        "net_2h": 342,
+        "self_found_frac": 0.9641927083333334,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4541,
+        "prec_2h": 0.9585635359116023,
+        "net_2h": 332,
+        "self_found_frac": 0.9601236979166666,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4542,
+        "prec_2h": 0.9823321554770318,
+        "net_2h": 273,
+        "self_found_frac": 0.9705403645833334,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4543,
+        "prec_2h": 0.983739837398374,
+        "net_2h": 357,
+        "self_found_frac": 0.9638671875,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4544,
+        "prec_2h": 0.0,
+        "net_2h": 0,
+        "self_found_frac": 0.9934895833333334,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4545,
+        "prec_2h": 0.9973958333333334,
+        "net_2h": 382,
+        "self_found_frac": 0.9599609375,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4546,
+        "prec_2h": 0.8378378378378378,
+        "net_2h": 225,
+        "self_found_frac": 0.96630859375,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4547,
+        "prec_2h": 0.9892183288409704,
+        "net_2h": 363,
+        "self_found_frac": 0.9651692708333334,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4548,
+        "prec_2h": 0.0,
+        "net_2h": 0,
+        "self_found_frac": 0.99072265625,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4549,
+        "prec_2h": 0.9971671388101983,
+        "net_2h": 351,
+        "self_found_frac": 0.9625651041666666,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4550,
+        "prec_2h": 0.9914040114613181,
+        "net_2h": 343,
+        "self_found_frac": 0.9578450520833334,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4551,
+        "prec_2h": 0.8771428571428571,
+        "net_2h": 264,
+        "self_found_frac": 0.9563802083333334,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      }
+    ],
+    "async_rev": [
+      {
+        "seed": 4540,
+        "prec_a1": 0.9957264957264957,
+        "prec_b": 0.9867256637168141,
+        "prec_a2": 0.9170506912442397,
+        "net_a1": 232,
+        "net_b": 220,
+        "net_a2": 181,
+        "respawn_triggers": 0
+      },
+      {
+        "seed": 4541,
+        "prec_a1": 0.9594594594594594,
+        "prec_b": 1.0,
+        "prec_a2": 0.9732142857142857,
+        "net_a1": 204,
+        "net_b": 254,
+        "net_a2": 212,
+        "respawn_triggers": 0
+      },
+      {
+        "seed": 4542,
+        "prec_a1": 0.992,
+        "prec_b": 0.9781659388646288,
+        "prec_a2": 0.9914893617021276,
+        "net_a1": 246,
+        "net_b": 219,
+        "net_a2": 231,
+        "respawn_triggers": 0
+      },
+      {
+        "seed": 4543,
+        "prec_a1": 0.9826086956521739,
+        "prec_b": 1.0,
+        "prec_a2": 0.8701923076923077,
+        "net_a1": 222,
+        "net_b": 242,
+        "net_a2": 154,
+        "respawn_triggers": 0
+      },
+      {
+        "seed": 4544,
+        "prec_a1": 0.9695652173913043,
+        "prec_b": 0.9681818181818181,
+        "prec_a2": 0.8232758620689655,
+        "net_a1": 216,
+        "net_b": 206,
+        "net_a2": 150,
+        "respawn_triggers": 0
+      },
+      {
+        "seed": 4545,
+        "prec_a1": 0.9869565217391304,
+        "prec_b": 1.0,
+        "prec_a2": 1.0,
+        "net_a1": 224,
+        "net_b": 235,
+        "net_a2": 256,
+        "respawn_triggers": 0
+      },
+      {
+        "seed": 4546,
+        "prec_a1": 0.9920318725099602,
+        "prec_b": 1.0,
+        "prec_a2": 0.9953703703703703,
+        "net_a1": 247,
+        "net_b": 251,
+        "net_a2": 214,
+        "respawn_triggers": 0
+      },
+      {
+        "seed": 4547,
+        "prec_a1": 0.9948717948717949,
+        "prec_b": 1.0,
+        "prec_a2": 0.9759615384615384,
+        "net_a1": 193,
+        "net_b": 254,
+        "net_a2": 198,
+        "respawn_triggers": 0
+      },
+      {
+        "seed": 4548,
+        "prec_a1": 0.9918367346938776,
+        "prec_b": 0.9923076923076923,
+        "prec_a2": 0.9823788546255506,
+        "net_a1": 241,
+        "net_b": 256,
+        "net_a2": 219,
+        "respawn_triggers": 0
+      },
+      {
+        "seed": 4549,
+        "prec_a1": 1.0,
+        "prec_b": 0.9919028340080972,
+        "prec_a2": 0.9879518072289156,
+        "net_a1": 208,
+        "net_b": 243,
+        "net_a2": 243,
+        "respawn_triggers": 0
+      },
+      {
+        "seed": 4550,
+        "prec_a1": 0.9690265486725663,
+        "prec_b": 0.9853658536585366,
+        "prec_a2": 0.9737991266375546,
+        "net_a1": 212,
+        "net_b": 199,
+        "net_a2": 217,
+        "respawn_triggers": 0
+      },
+      {
+        "seed": 4551,
+        "prec_a1": 0.9954954954954955,
+        "prec_b": 0.9778761061946902,
+        "prec_a2": 0.9576271186440678,
+        "net_a1": 220,
+        "net_b": 216,
+        "net_a2": 216,
+        "respawn_triggers": 0
+      }
+    ],
+    "async_sacc": [
+      {
+        "seed": 4540,
+        "prec_2h": 0.7909967845659164,
+        "net_2h": 181,
+        "self_found_frac": 0.9724934895833334,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4541,
+        "prec_2h": 0.9854651162790697,
+        "net_2h": 334,
+        "self_found_frac": 0.9716796875,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4542,
+        "prec_2h": 0.0,
+        "net_2h": 0,
+        "self_found_frac": 0.99267578125,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4543,
+        "prec_2h": 0.9776536312849162,
+        "net_2h": 342,
+        "self_found_frac": 0.9757486979166666,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4544,
+        "prec_2h": 0.9747899159663865,
+        "net_2h": 339,
+        "self_found_frac": 0.9689127604166666,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4545,
+        "prec_2h": 1.0,
+        "net_2h": 391,
+        "self_found_frac": 0.9573567708333334,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4546,
+        "prec_2h": 0.9626168224299065,
+        "net_2h": 297,
+        "self_found_frac": 0.9788411458333334,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4547,
+        "prec_2h": 0.9874213836477987,
+        "net_2h": 310,
+        "self_found_frac": 0.97509765625,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4548,
+        "prec_2h": 0.6634920634920635,
+        "net_2h": 103,
+        "self_found_frac": 0.97216796875,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4549,
+        "prec_2h": 0.85,
+        "net_2h": 238,
+        "self_found_frac": 0.9737955729166666,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4550,
+        "prec_2h": 0.9774647887323944,
+        "net_2h": 339,
+        "self_found_frac": 0.97119140625,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4551,
+        "prec_2h": 0.8975903614457831,
+        "net_2h": 264,
+        "self_found_frac": 0.9783528645833334,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      }
+    ],
+    "async_sacc_no_mc": [
+      {
+        "seed": 4540,
+        "prec_2h": 0.35185185185185186,
+        "net_2h": -16,
+        "self_found_frac": 0.0048828125,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4541,
+        "prec_2h": 0.4166666666666667,
+        "net_2h": -6,
+        "self_found_frac": 0.0017903645833333333,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4542,
+        "prec_2h": 0.5294117647058824,
+        "net_2h": 2,
+        "self_found_frac": 0.00016276041666666666,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4543,
+        "prec_2h": 0.6,
+        "net_2h": 7,
+        "self_found_frac": 0.013346354166666666,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4544,
+        "prec_2h": 0.8260869565217391,
+        "net_2h": 15,
+        "self_found_frac": 0.001953125,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4545,
+        "prec_2h": 0.5227272727272727,
+        "net_2h": 2,
+        "self_found_frac": 0.006022135416666667,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4546,
+        "prec_2h": 0.3783783783783784,
+        "net_2h": -9,
+        "self_found_frac": 0.0022786458333333335,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4547,
+        "prec_2h": 0.38235294117647056,
+        "net_2h": -8,
+        "self_found_frac": 0.0006510416666666666,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4548,
+        "prec_2h": 0.5294117647058824,
+        "net_2h": 3,
+        "self_found_frac": 0.0026041666666666665,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4549,
+        "prec_2h": 0.6097560975609756,
+        "net_2h": 9,
+        "self_found_frac": 0.0006510416666666666,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4550,
+        "prec_2h": 0.5526315789473685,
+        "net_2h": 4,
+        "self_found_frac": 0.0006510416666666666,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      },
+      {
+        "seed": 4551,
+        "prec_2h": 0.5526315789473685,
+        "net_2h": 4,
+        "self_found_frac": 0.0006510416666666666,
+        "respawn_triggers": 0,
+        "ro_ckpt_ok": true
+      }
+    ],
+    "grid_rot": [
+      {
+        "seed": 4540,
+        "differentiated": true,
+        "old_slot_zero_write": true,
+        "seg_a1_net": 96,
+        "seg_b_net": 70,
+        "seg_a2_net": 77,
+        "a2_ct": 1.0,
+        "wrong_slot_jumps": 0
+      },
+      {
+        "seed": 4541,
+        "differentiated": true,
+        "old_slot_zero_write": true,
+        "seg_a1_net": 95,
+        "seg_b_net": 101,
+        "seg_a2_net": 102,
+        "a2_ct": 1.0,
+        "wrong_slot_jumps": 0
+      },
+      {
+        "seed": 4542,
+        "differentiated": true,
+        "old_slot_zero_write": true,
+        "seg_a1_net": 97,
+        "seg_b_net": 93,
+        "seg_a2_net": 90,
+        "a2_ct": 1.0,
+        "wrong_slot_jumps": 0
+      },
+      {
+        "seed": 4543,
+        "differentiated": true,
+        "old_slot_zero_write": true,
+        "seg_a1_net": 87,
+        "seg_b_net": -6,
+        "seg_a2_net": 98,
+        "a2_ct": 1.0,
+        "wrong_slot_jumps": 0
+      },
+      {
+        "seed": 4544,
+        "differentiated": true,
+        "old_slot_zero_write": true,
+        "seg_a1_net": 100,
+        "seg_b_net": 102,
+        "seg_a2_net": -17,
+        "a2_ct": 1.0,
+        "wrong_slot_jumps": 0
+      },
+      {
+        "seed": 4545,
+        "differentiated": true,
+        "old_slot_zero_write": true,
+        "seg_a1_net": 97,
+        "seg_b_net": 92,
+        "seg_a2_net": 83,
+        "a2_ct": 1.0,
+        "wrong_slot_jumps": 0
+      },
+      {
+        "seed": 4546,
+        "differentiated": true,
+        "old_slot_zero_write": true,
+        "seg_a1_net": 89,
+        "seg_b_net": 96,
+        "seg_a2_net": 69,
+        "a2_ct": 1.0,
+        "wrong_slot_jumps": 0
+      },
+      {
+        "seed": 4547,
+        "differentiated": true,
+        "old_slot_zero_write": true,
+        "seg_a1_net": 88,
+        "seg_b_net": 98,
+        "seg_a2_net": 8,
+        "a2_ct": 1.0,
+        "wrong_slot_jumps": 0
+      },
+      {
+        "seed": 4548,
+        "differentiated": true,
+        "old_slot_zero_write": true,
+        "seg_a1_net": 97,
+        "seg_b_net": 86,
+        "seg_a2_net": 97,
+        "a2_ct": 1.0,
+        "wrong_slot_jumps": 0
+      },
+      {
+        "seed": 4549,
+        "differentiated": true,
+        "old_slot_zero_write": true,
+        "seg_a1_net": 102,
+        "seg_b_net": 81,
+        "seg_a2_net": 81,
+        "a2_ct": 1.0,
+        "wrong_slot_jumps": 0
+      },
+      {
+        "seed": 4550,
+        "differentiated": true,
+        "old_slot_zero_write": true,
+        "seg_a1_net": 82,
+        "seg_b_net": 77,
+        "seg_a2_net": 92,
+        "a2_ct": 1.0,
+        "wrong_slot_jumps": 0
+      },
+      {
+        "seed": 4551,
+        "differentiated": true,
+        "old_slot_zero_write": true,
+        "seg_a1_net": 96,
+        "seg_b_net": 89,
+        "seg_a2_net": 93,
+        "a2_ct": 1.0,
+        "wrong_slot_jumps": 0
+      }
+    ],
+    "arcade": {
+      "bricks-bottom": [
+        {
+          "seed": 4540,
+          "court": "bricks-bottom",
+          "rate_1h": 0.5714285714285714,
+          "rate_2h": 0.45161290322580644,
+          "tiles_removed": 37,
+          "self_found_frac": 0.656982421875,
+          "paddle_hit_rate": 0.934375,
+          "ball_fp_rate": 0.0224609375,
+          "end_local_auth": 0.42098492,
+          "max_local_auth": 1.0,
+          "local_wins": 540,
+          "local_losses": 28,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4541,
+          "court": "bricks-bottom",
+          "rate_1h": 0.40625,
+          "rate_2h": 0.22857142857142856,
+          "tiles_removed": 19,
+          "self_found_frac": 0.62896728515625,
+          "paddle_hit_rate": 0.9303385416666666,
+          "ball_fp_rate": 0.012109375,
+          "end_local_auth": 0.85104895,
+          "max_local_auth": 1.0,
+          "local_wins": 386,
+          "local_losses": 27,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4542,
+          "court": "bricks-bottom",
+          "rate_1h": 0.6551724137931034,
+          "rate_2h": 0.3870967741935484,
+          "tiles_removed": 24,
+          "self_found_frac": 0.67962646484375,
+          "paddle_hit_rate": 0.9246744791666667,
+          "ball_fp_rate": 0.028190104166666667,
+          "end_local_auth": 0.0,
+          "max_local_auth": 1.0,
+          "local_wins": 462,
+          "local_losses": 34,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4543,
+          "court": "bricks-bottom",
+          "rate_1h": 0.40625,
+          "rate_2h": 0.4230769230769231,
+          "tiles_removed": 26,
+          "self_found_frac": 0.7467041015625,
+          "paddle_hit_rate": 0.9744791666666667,
+          "ball_fp_rate": 0.010286458333333333,
+          "end_local_auth": 1.0,
+          "max_local_auth": 1.0,
+          "local_wins": 493,
+          "local_losses": 23,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4544,
+          "court": "bricks-bottom",
+          "rate_1h": 0.34375,
+          "rate_2h": 0.3870967741935484,
+          "tiles_removed": 26,
+          "self_found_frac": 0.6397705078125,
+          "paddle_hit_rate": 0.901953125,
+          "ball_fp_rate": 0.014322916666666666,
+          "end_local_auth": 0.36471972,
+          "max_local_auth": 1.0,
+          "local_wins": 293,
+          "local_losses": 12,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4545,
+          "court": "bricks-bottom",
+          "rate_1h": 0.2857142857142857,
+          "rate_2h": 0.1282051282051282,
+          "tiles_removed": 14,
+          "self_found_frac": 0.4588623046875,
+          "paddle_hit_rate": 0.830078125,
+          "ball_fp_rate": 0.054296875,
+          "end_local_auth": 0.0,
+          "max_local_auth": 1.0,
+          "local_wins": 359,
+          "local_losses": 45,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4546,
+          "court": "bricks-bottom",
+          "rate_1h": 0.35135135135135137,
+          "rate_2h": 0.3142857142857143,
+          "tiles_removed": 27,
+          "self_found_frac": 0.426025390625,
+          "paddle_hit_rate": 0.8485026041666667,
+          "ball_fp_rate": 0.023046875,
+          "end_local_auth": 0.0,
+          "max_local_auth": 1.0,
+          "local_wins": 297,
+          "local_losses": 25,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4547,
+          "court": "bricks-bottom",
+          "rate_1h": 0.35294117647058826,
+          "rate_2h": 0.30303030303030304,
+          "tiles_removed": 22,
+          "self_found_frac": 0.572021484375,
+          "paddle_hit_rate": 0.926953125,
+          "ball_fp_rate": 0.017057291666666665,
+          "end_local_auth": 0.9281084,
+          "max_local_auth": 1.0,
+          "local_wins": 372,
+          "local_losses": 24,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4548,
+          "court": "bricks-bottom",
+          "rate_1h": 0.23529411764705882,
+          "rate_2h": 0.21052631578947367,
+          "tiles_removed": 18,
+          "self_found_frac": 0.57861328125,
+          "paddle_hit_rate": 0.9095703125,
+          "ball_fp_rate": 0.022786458333333332,
+          "end_local_auth": 1.0,
+          "max_local_auth": 1.0,
+          "local_wins": 251,
+          "local_losses": 24,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4549,
+          "court": "bricks-bottom",
+          "rate_1h": 0.4838709677419355,
+          "rate_2h": 0.3333333333333333,
+          "tiles_removed": 15,
+          "self_found_frac": 0.643310546875,
+          "paddle_hit_rate": 0.9149739583333333,
+          "ball_fp_rate": 0.012955729166666667,
+          "end_local_auth": 1.0,
+          "max_local_auth": 1.0,
+          "local_wins": 429,
+          "local_losses": 22,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4550,
+          "court": "bricks-bottom",
+          "rate_1h": 0.41935483870967744,
+          "rate_2h": 0.34375,
+          "tiles_removed": 24,
+          "self_found_frac": 0.6173095703125,
+          "paddle_hit_rate": 0.9250651041666667,
+          "ball_fp_rate": 0.021809895833333332,
+          "end_local_auth": 0.18964005,
+          "max_local_auth": 1.0,
+          "local_wins": 421,
+          "local_losses": 34,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4551,
+          "court": "bricks-bottom",
+          "rate_1h": 0.3793103448275862,
+          "rate_2h": 0.3333333333333333,
+          "tiles_removed": 20,
+          "self_found_frac": 0.6103515625,
+          "paddle_hit_rate": 0.9284505208333333,
+          "ball_fp_rate": 0.019270833333333334,
+          "end_local_auth": 1.0,
+          "max_local_auth": 1.0,
+          "local_wins": 310,
+          "local_losses": 27,
+          "ro_ckpt_ok": true
+        }
+      ],
+      "bricks-side": [
+        {
+          "seed": 4540,
+          "court": "bricks-side",
+          "rate_1h": 0.40625,
+          "rate_2h": 0.3333333333333333,
+          "tiles_removed": 29,
+          "self_found_frac": 0.3720703125,
+          "paddle_hit_rate": 0.8244791666666667,
+          "ball_fp_rate": 0.021223958333333334,
+          "end_local_auth": 0.0,
+          "max_local_auth": 1.0,
+          "local_wins": 249,
+          "local_losses": 18,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4541,
+          "court": "bricks-side",
+          "rate_1h": 0.2564102564102564,
+          "rate_2h": 0.1891891891891892,
+          "tiles_removed": 19,
+          "self_found_frac": 0.423828125,
+          "paddle_hit_rate": 0.8662109375,
+          "ball_fp_rate": 0.024153645833333334,
+          "end_local_auth": 0.4967123,
+          "max_local_auth": 1.0,
+          "local_wins": 257,
+          "local_losses": 33,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4542,
+          "court": "bricks-side",
+          "rate_1h": 0.2222222222222222,
+          "rate_2h": 0.3333333333333333,
+          "tiles_removed": 23,
+          "self_found_frac": 0.67315673828125,
+          "paddle_hit_rate": 0.9466796875,
+          "ball_fp_rate": 0.014973958333333334,
+          "end_local_auth": 0.5560972,
+          "max_local_auth": 1.0,
+          "local_wins": 252,
+          "local_losses": 23,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4543,
+          "court": "bricks-side",
+          "rate_1h": 0.23529411764705882,
+          "rate_2h": 0.3548387096774194,
+          "tiles_removed": 15,
+          "self_found_frac": 0.4583740234375,
+          "paddle_hit_rate": 0.8819010416666667,
+          "ball_fp_rate": 0.017838541666666666,
+          "end_local_auth": 0.0,
+          "max_local_auth": 1.0,
+          "local_wins": 285,
+          "local_losses": 26,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4544,
+          "court": "bricks-side",
+          "rate_1h": 0.28125,
+          "rate_2h": 0.30303030303030304,
+          "tiles_removed": 23,
+          "self_found_frac": 0.46307373046875,
+          "paddle_hit_rate": 0.9266276041666667,
+          "ball_fp_rate": 0.007291666666666667,
+          "end_local_auth": 0.40099487,
+          "max_local_auth": 1.0,
+          "local_wins": 230,
+          "local_losses": 22,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4545,
+          "court": "bricks-side",
+          "rate_1h": 0.38235294117647056,
+          "rate_2h": 0.3793103448275862,
+          "tiles_removed": 23,
+          "self_found_frac": 0.57928466796875,
+          "paddle_hit_rate": 0.930078125,
+          "ball_fp_rate": 0.007096354166666667,
+          "end_local_auth": 0.9761838,
+          "max_local_auth": 1.0,
+          "local_wins": 337,
+          "local_losses": 22,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4546,
+          "court": "bricks-side",
+          "rate_1h": 0.42424242424242425,
+          "rate_2h": 0.5666666666666667,
+          "tiles_removed": 29,
+          "self_found_frac": 0.6466064453125,
+          "paddle_hit_rate": 0.9423828125,
+          "ball_fp_rate": 0.0076171875,
+          "end_local_auth": 0.7650288,
+          "max_local_auth": 1.0,
+          "local_wins": 201,
+          "local_losses": 20,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4547,
+          "court": "bricks-side",
+          "rate_1h": 0.35294117647058826,
+          "rate_2h": 0.30303030303030304,
+          "tiles_removed": 25,
+          "self_found_frac": 0.6104736328125,
+          "paddle_hit_rate": 0.9775390625,
+          "ball_fp_rate": 0.004427083333333333,
+          "end_local_auth": 0.6052785,
+          "max_local_auth": 1.0,
+          "local_wins": 184,
+          "local_losses": 27,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4548,
+          "court": "bricks-side",
+          "rate_1h": 0.45161290322580644,
+          "rate_2h": 0.21621621621621623,
+          "tiles_removed": 24,
+          "self_found_frac": 0.555908203125,
+          "paddle_hit_rate": 0.8717447916666666,
+          "ball_fp_rate": 0.012109375,
+          "end_local_auth": 0.0,
+          "max_local_auth": 1.0,
+          "local_wins": 208,
+          "local_losses": 22,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4549,
+          "court": "bricks-side",
+          "rate_1h": 0.24242424242424243,
+          "rate_2h": 0.19444444444444445,
+          "tiles_removed": 19,
+          "self_found_frac": 0.56329345703125,
+          "paddle_hit_rate": 0.9542317708333333,
+          "ball_fp_rate": 0.0046875,
+          "end_local_auth": 1.0,
+          "max_local_auth": 1.0,
+          "local_wins": 187,
+          "local_losses": 25,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4550,
+          "court": "bricks-side",
+          "rate_1h": 0.2,
+          "rate_2h": 0.40625,
+          "tiles_removed": 23,
+          "self_found_frac": 0.346923828125,
+          "paddle_hit_rate": 0.845703125,
+          "ball_fp_rate": 0.012369791666666666,
+          "end_local_auth": 0.5599747,
+          "max_local_auth": 1.0,
+          "local_wins": 220,
+          "local_losses": 30,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4551,
+          "court": "bricks-side",
+          "rate_1h": 0.2727272727272727,
+          "rate_2h": 0.2571428571428571,
+          "tiles_removed": 23,
+          "self_found_frac": 0.34490966796875,
+          "paddle_hit_rate": 0.8613932291666667,
+          "ball_fp_rate": 0.029752604166666665,
+          "end_local_auth": 1.0,
+          "max_local_auth": 1.0,
+          "local_wins": 224,
+          "local_losses": 43,
+          "ro_ckpt_ok": true
+        }
+      ],
+      "wall-bottom": [
+        {
+          "seed": 4540,
+          "court": "wall-bottom",
+          "rate_1h": 0.37037037037037035,
+          "rate_2h": 0.6153846153846154,
+          "tiles_removed": 0,
+          "self_found_frac": 0.6033935546875,
+          "paddle_hit_rate": 0.9290364583333334,
+          "ball_fp_rate": 0.014713541666666666,
+          "end_local_auth": 0.0,
+          "max_local_auth": 1.0,
+          "local_wins": 271,
+          "local_losses": 24,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4541,
+          "court": "wall-bottom",
+          "rate_1h": 0.4827586206896552,
+          "rate_2h": 0.4,
+          "tiles_removed": 0,
+          "self_found_frac": 0.50006103515625,
+          "paddle_hit_rate": 0.8885416666666667,
+          "ball_fp_rate": 0.03958333333333333,
+          "end_local_auth": 0.0,
+          "max_local_auth": 1.0,
+          "local_wins": 488,
+          "local_losses": 39,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4542,
+          "court": "wall-bottom",
+          "rate_1h": 0.4838709677419355,
+          "rate_2h": 0.3333333333333333,
+          "tiles_removed": 0,
+          "self_found_frac": 0.63818359375,
+          "paddle_hit_rate": 0.903125,
+          "ball_fp_rate": 0.03235677083333333,
+          "end_local_auth": 0.6136247,
+          "max_local_auth": 1.0,
+          "local_wins": 331,
+          "local_losses": 21,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4543,
+          "court": "wall-bottom",
+          "rate_1h": 0.3,
+          "rate_2h": 0.3870967741935484,
+          "tiles_removed": 0,
+          "self_found_frac": 0.6728515625,
+          "paddle_hit_rate": 0.9165364583333333,
+          "ball_fp_rate": 0.024153645833333334,
+          "end_local_auth": 0.75976956,
+          "max_local_auth": 1.0,
+          "local_wins": 229,
+          "local_losses": 17,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4544,
+          "court": "wall-bottom",
+          "rate_1h": 0.3793103448275862,
+          "rate_2h": 0.7407407407407407,
+          "tiles_removed": 0,
+          "self_found_frac": 0.7095947265625,
+          "paddle_hit_rate": 0.952734375,
+          "ball_fp_rate": 0.0060546875,
+          "end_local_auth": 0.41198787,
+          "max_local_auth": 1.0,
+          "local_wins": 403,
+          "local_losses": 17,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4545,
+          "court": "wall-bottom",
+          "rate_1h": 0.3,
+          "rate_2h": 0.5161290322580645,
+          "tiles_removed": 0,
+          "self_found_frac": 0.70965576171875,
+          "paddle_hit_rate": 0.9382161458333333,
+          "ball_fp_rate": 0.009440104166666666,
+          "end_local_auth": 0.0,
+          "max_local_auth": 1.0,
+          "local_wins": 406,
+          "local_losses": 21,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4546,
+          "court": "wall-bottom",
+          "rate_1h": 0.3,
+          "rate_2h": 0.22580645161290322,
+          "tiles_removed": 0,
+          "self_found_frac": 0.48431396484375,
+          "paddle_hit_rate": 0.9158203125,
+          "ball_fp_rate": 0.0150390625,
+          "end_local_auth": 0.7320697,
+          "max_local_auth": 1.0,
+          "local_wins": 369,
+          "local_losses": 37,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4547,
+          "court": "wall-bottom",
+          "rate_1h": 0.5185185185185185,
+          "rate_2h": 0.4482758620689655,
+          "tiles_removed": 0,
+          "self_found_frac": 0.6875,
+          "paddle_hit_rate": 0.9481770833333333,
+          "ball_fp_rate": 0.017447916666666667,
+          "end_local_auth": 1.0,
+          "max_local_auth": 1.0,
+          "local_wins": 411,
+          "local_losses": 32,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4548,
+          "court": "wall-bottom",
+          "rate_1h": 0.3235294117647059,
+          "rate_2h": 0.41379310344827586,
+          "tiles_removed": 0,
+          "self_found_frac": 0.6363525390625,
+          "paddle_hit_rate": 0.9299479166666667,
+          "ball_fp_rate": 0.019401041666666667,
+          "end_local_auth": 0.05053339,
+          "max_local_auth": 1.0,
+          "local_wins": 287,
+          "local_losses": 30,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4549,
+          "court": "wall-bottom",
+          "rate_1h": 0.6071428571428571,
+          "rate_2h": 0.4,
+          "tiles_removed": 0,
+          "self_found_frac": 0.6942138671875,
+          "paddle_hit_rate": 0.953125,
+          "ball_fp_rate": 0.016341145833333334,
+          "end_local_auth": 1.0,
+          "max_local_auth": 1.0,
+          "local_wins": 489,
+          "local_losses": 30,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4550,
+          "court": "wall-bottom",
+          "rate_1h": 0.36666666666666664,
+          "rate_2h": 0.25,
+          "tiles_removed": 0,
+          "self_found_frac": 0.67352294921875,
+          "paddle_hit_rate": 0.9583333333333334,
+          "ball_fp_rate": 0.0072265625,
+          "end_local_auth": 1.0,
+          "max_local_auth": 1.0,
+          "local_wins": 284,
+          "local_losses": 28,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4551,
+          "court": "wall-bottom",
+          "rate_1h": 0.4642857142857143,
+          "rate_2h": 0.6153846153846154,
+          "tiles_removed": 0,
+          "self_found_frac": 0.7115478515625,
+          "paddle_hit_rate": 0.961328125,
+          "ball_fp_rate": 0.0130859375,
+          "end_local_auth": 0.6709493,
+          "max_local_auth": 1.0,
+          "local_wins": 369,
+          "local_losses": 23,
+          "ro_ckpt_ok": true
+        }
+      ],
+      "wall-side": [
+        {
+          "seed": 4540,
+          "court": "wall-side",
+          "rate_1h": 0.5,
+          "rate_2h": 0.5384615384615384,
+          "tiles_removed": 0,
+          "self_found_frac": 0.69244384765625,
+          "paddle_hit_rate": 0.962109375,
+          "ball_fp_rate": 0.00546875,
+          "end_local_auth": 1.0,
+          "max_local_auth": 1.0,
+          "local_wins": 220,
+          "local_losses": 18,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4541,
+          "court": "wall-side",
+          "rate_1h": 0.3225806451612903,
+          "rate_2h": 0.45161290322580644,
+          "tiles_removed": 0,
+          "self_found_frac": 0.62451171875,
+          "paddle_hit_rate": 0.9123046875,
+          "ball_fp_rate": 0.012369791666666666,
+          "end_local_auth": 0.38931292,
+          "max_local_auth": 1.0,
+          "local_wins": 286,
+          "local_losses": 17,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4542,
+          "court": "wall-side",
+          "rate_1h": 0.18181818181818182,
+          "rate_2h": 0.72,
+          "tiles_removed": 0,
+          "self_found_frac": 0.58599853515625,
+          "paddle_hit_rate": 0.9436848958333334,
+          "ball_fp_rate": 0.009049479166666667,
+          "end_local_auth": 1.0,
+          "max_local_auth": 1.0,
+          "local_wins": 286,
+          "local_losses": 25,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4543,
+          "court": "wall-side",
+          "rate_1h": 0.20588235294117646,
+          "rate_2h": 0.48148148148148145,
+          "tiles_removed": 0,
+          "self_found_frac": 0.4412841796875,
+          "paddle_hit_rate": 0.8369140625,
+          "ball_fp_rate": 0.0166015625,
+          "end_local_auth": 0.5683953,
+          "max_local_auth": 1.0,
+          "local_wins": 221,
+          "local_losses": 22,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4544,
+          "court": "wall-side",
+          "rate_1h": 0.24242424242424243,
+          "rate_2h": 0.19444444444444445,
+          "tiles_removed": 0,
+          "self_found_frac": 0.6629638671875,
+          "paddle_hit_rate": 0.9599609375,
+          "ball_fp_rate": 0.0016276041666666667,
+          "end_local_auth": 0.4937129,
+          "max_local_auth": 1.0,
+          "local_wins": 186,
+          "local_losses": 16,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4545,
+          "court": "wall-side",
+          "rate_1h": 0.24242424242424243,
+          "rate_2h": 0.39285714285714285,
+          "tiles_removed": 0,
+          "self_found_frac": 0.7716064453125,
+          "paddle_hit_rate": 0.9778645833333334,
+          "ball_fp_rate": 0.008919270833333333,
+          "end_local_auth": 1.0,
+          "max_local_auth": 1.0,
+          "local_wins": 240,
+          "local_losses": 18,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4546,
+          "court": "wall-side",
+          "rate_1h": 0.6551724137931034,
+          "rate_2h": 0.21875,
+          "tiles_removed": 0,
+          "self_found_frac": 0.60760498046875,
+          "paddle_hit_rate": 0.8901041666666667,
+          "ball_fp_rate": 0.018294270833333334,
+          "end_local_auth": 1.0,
+          "max_local_auth": 1.0,
+          "local_wins": 278,
+          "local_losses": 22,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4547,
+          "court": "wall-side",
+          "rate_1h": 0.07692307692307693,
+          "rate_2h": 0.2903225806451613,
+          "tiles_removed": 0,
+          "self_found_frac": 0.57366943359375,
+          "paddle_hit_rate": 0.9431640625,
+          "ball_fp_rate": 0.019075520833333335,
+          "end_local_auth": 1.0,
+          "max_local_auth": 1.0,
+          "local_wins": 247,
+          "local_losses": 34,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4548,
+          "court": "wall-side",
+          "rate_1h": 0.4074074074074074,
+          "rate_2h": 0.3333333333333333,
+          "tiles_removed": 0,
+          "self_found_frac": 0.49493408203125,
+          "paddle_hit_rate": 0.9016276041666667,
+          "ball_fp_rate": 0.018684895833333333,
+          "end_local_auth": 0.0,
+          "max_local_auth": 1.0,
+          "local_wins": 275,
+          "local_losses": 26,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4549,
+          "court": "wall-side",
+          "rate_1h": 0.23529411764705882,
+          "rate_2h": 0.17647058823529413,
+          "tiles_removed": 0,
+          "self_found_frac": 0.5341796875,
+          "paddle_hit_rate": 0.9587890625,
+          "ball_fp_rate": 0.0076171875,
+          "end_local_auth": 0.3704307,
+          "max_local_auth": 1.0,
+          "local_wins": 174,
+          "local_losses": 35,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4550,
+          "court": "wall-side",
+          "rate_1h": 0.36666666666666664,
+          "rate_2h": 0.4074074074074074,
+          "tiles_removed": 0,
+          "self_found_frac": 0.70404052734375,
+          "paddle_hit_rate": 0.9526692708333333,
+          "ball_fp_rate": 0.0064453125,
+          "end_local_auth": 0.89599496,
+          "max_local_auth": 1.0,
+          "local_wins": 212,
+          "local_losses": 12,
+          "ro_ckpt_ok": true
+        },
+        {
+          "seed": 4551,
+          "court": "wall-side",
+          "rate_1h": 0.41379310344827586,
+          "rate_2h": 0.25806451612903225,
+          "tiles_removed": 0,
+          "self_found_frac": 0.470947265625,
+          "paddle_hit_rate": 0.8665364583333334,
+          "ball_fp_rate": 0.025,
+          "end_local_auth": 0.0,
+          "max_local_auth": 1.0,
+          "local_wins": 187,
+          "local_losses": 32,
+          "ro_ckpt_ok": true
+        }
+      ]
+    }
+  },
+  "throughput_single_core": [
+    {
+      "mode": "SpikingBinary",
+      "task": "async_saccade",
+      "ticks": 16384,
+      "ticks_per_sec": 9438.095196899032,
+      "us_per_tick": 105.95358270263672
+    },
+    {
+      "mode": "SpikingBinary",
+      "task": "arcade_wall_bot",
+      "ticks": 16384,
+      "ticks_per_sec": 22927.38326913025,
+      "us_per_tick": 43.615967346191404
+    },
+    {
+      "mode": "SparseScalar",
+      "task": "async_saccade",
+      "ticks": 16384,
+      "ticks_per_sec": 9953.703389955983,
+      "us_per_tick": 100.46511944580078
+    },
+    {
+      "mode": "SparseScalar",
+      "task": "arcade_wall_bot",
+      "ticks": 16384,
+      "ticks_per_sec": 22759.60973748232,
+      "us_per_tick": 43.937484497070315
+    }
+  ],
+  "gates_spiking_binary": [
+    {
+      "id": "S36_agent_no_body",
+      "pass": true,
+      "detail": "12/12 (need 12/12); false_self=0.0000 max_loc=0.000 max_ego=0.000 jit=(0.000,0.000) auto=0.000"
+    },
+    {
+      "id": "S36_agent_cross",
+      "pass": false,
+      "detail": "1/12 (need >=11); true=0.8447 wrong=0.0121 la=0.857 cross=83.3 post=0.8731 (2hands=0.7884)"
+    },
+    {
+      "id": "S36_agent_first_person",
+      "pass": true,
+      "detail": "12/12 (need >=11); ego=[1.00,1.00,1.00] ret=1.6 hb=1.6 loc=0.000 pred=1.0000 pure<=0.000 nav=419.7 vs 20.5"
+    },
+    {
+      "id": "S36_agent_offscreen",
+      "pass": true,
+      "detail": "11/12 (need >=11); off=0.9583(decoy=+0.614) occ=0.9167 blind_ret=0.9410 vs rand=0.2465"
+    },
+    {
+      "id": "S36_agent_async",
+      "pass": false,
+      "detail": "id=9/12(0.842,net+221) rot=10/12(0.933) tri=9/12(0.803) rev=8/12(0.884/0.960/0.960) sacc=11/12(0.949 vs 0.542) sf=0.974 rsp=0"
+    },
+    {
+      "id": "S36_agent_grid_rot",
+      "pass": true,
+      "detail": "diff=12/12 zw=12/12 a2_ct=1.000 net=[+93.9,+86.6,+83.6] jumps<=0"
+    },
+    {
+      "id": "S36_agent_arcade",
+      "pass": false,
+      "detail": "wb=0.4654(pad=0.932,bfp=0.021,sf=0.678,a=0.76) | ws=0.3649(pad=0.913,sf=0.556) | bs=0.3072(pad=0.900) | bb=0.4013(pad=0.923)"
+    },
+    {
+      "id": "S36_ro_ckpt",
+      "pass": true,
+      "detail": "async=12/12 arcade=12/12"
+    }
+  ],
+  "gates_sparse_scalar_ref": [
+    {
+      "id": "S36_agent_no_body",
+      "pass": true,
+      "detail": "12/12 (need 12/12); false_self=0.0000 max_loc=0.000 max_ego=0.000 jit=(0.000,0.000) auto=0.000"
+    },
+    {
+      "id": "S36_agent_cross",
+      "pass": false,
+      "detail": "1/12 (need >=11); true=0.8633 wrong=0.0129 la=0.910 cross=88.2 post=0.9056 (2hands=0.7867)"
+    },
+    {
+      "id": "S36_agent_first_person",
+      "pass": true,
+      "detail": "12/12 (need >=11); ego=[1.00,1.00,1.00] ret=1.6 hb=1.6 loc=0.000 pred=1.0000 pure<=0.000 nav=419.7 vs 20.5"
+    },
+    {
+      "id": "S36_agent_offscreen",
+      "pass": true,
+      "detail": "11/12 (need >=11); off=0.9583(decoy=+0.614) occ=0.9167 blind_ret=0.9410 vs rand=0.2465"
+    },
+    {
+      "id": "S36_agent_async",
+      "pass": false,
+      "detail": "id=12/12(0.968,net+320) rot=10/12(0.865) tri=9/12(0.800) rev=12/12(0.986/0.990/0.954) sacc=9/12(0.839 vs 0.521) sf=0.973 rsp=0"
+    },
+    {
+      "id": "S36_agent_grid_rot",
+      "pass": true,
+      "detail": "diff=12/12 zw=12/12 a2_ct=1.000 net=[+93.8,+81.6,+72.8] jumps<=0"
+    },
+    {
+      "id": "S36_agent_arcade",
+      "pass": false,
+      "detail": "wb=0.4455(pad=0.933,bfp=0.018,sf=0.643,a=0.52) | ws=0.3719(pad=0.925,sf=0.597) | bs=0.3197(pad=0.902) | bb=0.3203(pad=0.912)"
+    },
+    {
+      "id": "S36_ro_ckpt",
+      "pass": true,
+      "detail": "async=12/12 arcade=12/12"
+    }
+  ]
+}

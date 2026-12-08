@@ -196,7 +196,7 @@ impl ReafferenceField {
             Some(a) => { self.last_act = Some(a); self.key_streak = 1; }
             None => { self.last_act = None; self.key_streak = 0; }
         }
-        let clean_a = if self.cfg.base_hold <= 1 || self.key_streak >= 4 { prev_action } else { None };
+        let clean_a = if self.cfg.base_hold <= 1 || self.key_streak >= 3 { prev_action } else { None };
         let mut pred_ego = (0i8, 0i8);
 
         // 1. Global shift dual pathway (first-person off-screen ego-motion vs jitter / auto-scroll).
@@ -230,8 +230,8 @@ impl ReafferenceField {
         // 2. Read-only action kernel K(a) & pre-observation belief transport (off-screen / occluded).
         let (ps_vec, k_dir, ps_conf) = if let Some(a) = clean_a {
             let mut aoh = vec![0u8; usize::from(self.cfg.num_actions)]; aoh[usize::from(a)] = 1;
-            let p = self.self_local.predict(&aoh); let d = argmax(&p);
-            (Some((aoh, p)), if p[d] >= 0.40 && d != STAY { DIRS[d] } else { (0, 0) }, top2_conf(&p))
+            let p = self.self_local.predict(&aoh); let (d, pc) = (argmax(&p), top2_conf(&p));
+            (Some((aoh, p)), if p[d] >= 0.40 && pc >= 0.35 && d != STAY { DIRS[d] } else { (0, 0) }, pc)
         } else { (None, (0, 0), 0.0) };
         let prior_peak = self.belief_peak();
         let has_recent_on = (0..w * h).any(|i| self.on_age[i] <= EDGE_WIN);
@@ -280,7 +280,7 @@ impl ReafferenceField {
                 let is_inert = inert == Some(d) || self.slow_inert_match(pi, d);
                 let ew = (if argmax(&pw) == d && pw[d] >= 0.35 { 0.0f32 } else { 1.0 }).min(if is_inert { 0.0 } else { 1.0 });
                 if let Some((_, ref ps)) = ps_vec {
-                    let es = if argmax(ps) == d && ps[d] >= 0.40 { 0.0 } else { 1.0 };
+                    let es = if argmax(ps) == d && ps[d] >= 0.40 && ps_conf >= 0.35 { 0.0 } else { 1.0 };
                     let (delta, ni, bi) = (ew - es, ny as usize * w + nx as usize, (ny as usize + BELIEF_MARGIN) * self.pw + (nx as usize + BELIEF_MARGIN));
                     self.delta_map[ni] = self.delta_map[ni].max(delta);
                     if delta > 0.25 {
@@ -306,7 +306,9 @@ impl ReafferenceField {
                 if learn {
                     let is_inert = inert == Some(d) || self.slow_inert_match(pi, d);
                     let ew_surp = (1.0 - pw[d]).min(if is_inert { 0.0 } else { 1.0 });
-                    if let Some((ref aoh, _)) = ps_vec && ew_surp > 0.45 { self.self_local.update(aoh, d, 0.35 * ew_surp); self.action_updates += 1; }
+                    let blr = if self.cfg.base_hold > 1 { 0.14 } else { 0.35 };
+                    let dw = if self.vis_conf >= 0.50 && !self.occluded && !prior_peak.is_some_and(|(px, py, _)| (px - x).abs() + (py - y).abs() <= 2) { 0.20 } else { 1.0 };
+                    if let Some((ref aoh, _)) = ps_vec && ew_surp > 0.45 { self.self_local.update(aoh, d, blr * dw * ew_surp); self.action_updates += 1; }
                     self.world_local.update(&wf, d, 0.55);
                 }
             }
@@ -324,14 +326,15 @@ impl ReafferenceField {
                         let slow_m = self.slow_inert_match(b_idx, d);
                         let ew = if slow_m { 0.0f32 } else { 1.0 };
                         if let Some((ref aoh, ref ps)) = ps_vec {
-                            let es = if argmax(ps) == d && ps[d] >= 0.40 { 0.0 } else { 1.0 };
+                            let es = if argmax(ps) == d && ps[d] >= 0.40 && ps_conf >= 0.35 { 0.0 } else { 1.0 };
                             let near = prior_peak.filter(|&(px, py, _)| (px - bx).abs() + (py - by).abs() <= 2);
                             if es < 0.5 {
                                 if ew > 0.5 { self.agency_map[i] = (self.agency_map[i] * 0.4 + 0.6).min(1.0); if seed_cand.is_none_or(|(_, _, bs)| ps[d] > bs) { seed_cand = Some((x, y, ps[d])); } }
                                 if near.is_some() { self.belief[(y as usize + BELIEF_MARGIN) * self.pw + (x as usize + BELIEF_MARGIN)] += 0.60; any_pos_vis = true; }
                             }
                             if !(k_dir == (0, 0) && ew < 0.5) && let Some((_, _, pv)) = near && gate_sample.is_none_or(|(bp,_,_,_)| pv > bp) { gate_sample = Some((pv, es, ew, ps_conf)); }
-                            if learn && ew > 0.5 { self.self_local.update(aoh, d, 0.25); self.action_updates += 1; }
+                            let llr = (if self.cfg.base_hold > 1 { 0.10 } else { 0.25 }) * if self.vis_conf >= 0.50 && !self.occluded && near.is_none() { 0.20 } else { 1.0 };
+                            if learn && ew > 0.5 { self.self_local.update(aoh, d, llr); self.action_updates += 1; }
                         }
                         let (nvx, nvy) = (if ox != 0 { ox as i8 } else { self.vel_x[b_idx] }, if oy != 0 { oy as i8 } else { self.vel_y[b_idx] });
                         vel_writes.push((i, nvx, nvy));
@@ -344,9 +347,11 @@ impl ReafferenceField {
 
         // 4. Suppress visibly empty interior cells ONLY (preserve off-screen margin & opaque occluders!).
         for y in 0..h { let r = (y + BELIEF_MARGIN) * self.pw + BELIEF_MARGIN; for x in 0..w { if curr[y * w + x] == 0 { self.belief[r + x] = 0.0; } } }
-        if any_pos_vis { self.stale_peak = 0; } else if !self.occluded && k_dir != (0, 0) { self.stale_peak = self.stale_peak.saturating_add(1); }
+        let at_border = self.belief_peak().is_some_and(|(mut cx, mut cy, _)| { for _ in 0..4 { cx += k_dir.0; cy += k_dir.1; if cx < 0 || cy < 0 || cx >= w as i32 || cy >= h as i32 { return true; } if curr[cy as usize * w + cx as usize] == 0 { return false; } } false });
+        if any_pos_vis { self.stale_peak = 0; } else if !self.occluded && k_dir != (0, 0) && !at_border { self.stale_peak = self.stale_peak.saturating_add(1); }
         let bmax = self.belief.iter().copied().fold(0.0f32, f32::max);
-        let allow_reanchor = bmax < 0.08 || (self.occluded && self.vis_conf < 0.35) || (!self.occluded && self.stale_peak >= 16);
+        let stale_lim = 16u16 * u16::from(self.cfg.base_hold.min(4));
+        let allow_reanchor = bmax < 0.08 || (self.occluded && self.vis_conf < 0.35) || (!self.occluded && self.stale_peak >= stale_lim);
         if allow_reanchor && let Some((sx, sy, sc)) = seed_cand && sc >= if bmax < 0.08 { 0.45 } else { 0.65 } {
             self.belief.fill(0.0); self.belief[(sy as usize + BELIEF_MARGIN) * self.pw + (sx as usize + BELIEF_MARGIN)] = 1.0;
             self.occluded = false; self.vis_conf = 0.5; self.stale_peak = 0;
