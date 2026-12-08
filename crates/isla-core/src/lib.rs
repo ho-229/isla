@@ -15,6 +15,7 @@ pub mod vision;
 pub mod zone;
 pub mod sensory_2d { pub use crate::events::*; pub use crate::percept::*; pub use crate::vision::*; }
 
+use agency::{AgencyConfig, AgencyMode, ReafferenceField};
 use events::{EventLayer, EventView};
 use graph::{GraphAblations, GraphConfig, Mode, SparseGraph};
 use percept::{SelfMonitor, rollout_external_target};
@@ -78,7 +79,7 @@ pub struct StepStats {
     pub edge_shift: [i32; 2], pub edge_visits: u32, pub context: ContextState,
     pub upper_authority: f32, pub authority: AuthoritySource, pub local_action: u16, pub chosen_action: u16,
     pub shift: (i8, i8), pub contact_pre_pred: Option<f32>, pub high_conf_error: bool,
-    pub body_auth: f32, pub valence_auth: f32, pub ext_auth: f32,
+    pub body_auth: f32, pub ego_auth: f32, pub valence_auth: f32, pub ext_auth: f32,
 }
 
 fn default_true() -> bool { true }
@@ -121,7 +122,7 @@ impl CoreConfig {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Agent {
     config: CoreConfig, tick: u64, rng: u64,
-    events: EventLayer, vision: VisualFrontend, graph: SparseGraph, ext_graph: SparseGraph,
+    events: EventLayer, agency: ReafferenceField, vision: VisualFrontend, graph: SparseGraph, ext_graph: SparseGraph,
     monitor: SelfMonitor,
     graph_ready: bool, graph_events: u64, context: ContextState,
     ext_track_id: Option<u32>, ext_sx: i8, ext_sy: i8, ext_ready: bool,
@@ -137,9 +138,12 @@ impl Agent {
     pub fn new(config: CoreConfig) -> Result<Self, CoreError> {
         config.validate()?;
         let events = EventLayer::new(config.width, config.height)?;
+        let mut acfg = AgencyConfig::new(config.width, config.height, config.num_actions, config.seed, config.graph_mode);
+        acfg.base_hold = config.base_hold; acfg.use_motion_comp = config.use_motion_comp;
+        let agency = ReafferenceField::new(acfg)?;
         let vision = VisualFrontend::new(
-            config.width, config.height, config.num_actions, config.seed, config.graph_mode,
-            config.valence_respawn, config.use_motion_comp, config.use_appearance, config.use_value_wave, config.td_trace_only,
+            config.width, config.height, config.seed, config.graph_mode,
+            config.valence_respawn, config.use_appearance, config.use_value_wave, config.td_trace_only,
         )?;
         let graph = SparseGraph::new(GraphConfig::new(VISUAL_FEAT_DIM, config.num_actions, config.seed, config.graph_mode)
             .with_ablations(GraphAblations { single_slot: config.single_slot, ..Default::default() }))?;
@@ -147,7 +151,7 @@ impl Agent {
             .with_ablations(GraphAblations { single_slot: true, single_fast_trace: true, ..Default::default() }))?;
         Ok(Self {
             config, tick: 0, rng: config.seed.wrapping_add(0x9e37_79b9_7f4a_7c15),
-            events, vision, graph, ext_graph, monitor: SelfMonitor::default(),
+            events, agency, vision, graph, ext_graph, monitor: SelfMonitor::default(),
             graph_ready: false, graph_events: 0, context: ContextState::ProvisionalInitial,
             ext_track_id: None, ext_sx: 1, ext_sy: 1, ext_ready: false,
             held_action: 0, hold_left: 0, explore_left: 0, explore_random_each: false,
@@ -167,11 +171,20 @@ impl Agent {
     #[inline] pub fn action_transitions(&self) -> u64 { self.action_transitions }
     #[inline] pub fn missing_ticks(&self) -> u64 { self.missing_ticks }
     #[inline] pub fn reconnect_count(&self) -> u64 { self.reconnect_count }
+    #[inline] pub fn agency(&self) -> &ReafferenceField { &self.agency }
+    #[inline] pub fn agency_mode(&self) -> AgencyMode { self.agency.mode() }
     #[inline] pub fn graph(&self) -> &SparseGraph { &self.graph }
     #[inline] pub fn ext_graph(&self) -> &SparseGraph { &self.ext_graph }
     #[inline] pub fn monitor(&self) -> &SelfMonitor { &self.monitor }
-    #[inline] pub fn self_found(&self) -> bool { self.vision.self_found() }
-    #[inline] pub fn self_center_2x(&self) -> Option<(i16, i16)> { self.vision.self_center_2x() }
+    #[inline] pub fn self_found(&self) -> bool { self.agency.local_gate.authority() >= 0.30 && self.agency.belief_peak().is_some() }
+    #[inline] pub fn self_center_2x(&self) -> Option<(i16, i16)> { (self.agency.local_gate.authority() >= 0.30).then(|| self.agency.belief_peak().map(|(x, y, _)| ((x * 2) as i16, (y * 2) as i16))).flatten() }
+    /// Strictly read-only first-person action selection querying `agency.query_ego(a)` (zero avatar needed).
+    pub fn choose_ego_action(&self, target_dx: i32, target_dy: i32) -> u16 {
+        (0..self.config.num_actions).min_by_key(|&a| {
+            let (_, (gx, gy), _) = self.agency.query_ego(a).expect("valid action");
+            (target_dx + i32::from(gx)).abs() + (target_dy + i32::from(gy)).abs()
+        }).unwrap_or(0)
+    }
     #[inline] pub fn graph_events(&self) -> u64 { self.graph_events }
     #[inline] pub fn respawn_triggers(&self) -> u64 { self.vision.respawn_triggers }
 
@@ -184,6 +197,7 @@ impl Agent {
 
     pub fn reconnect(&mut self, opening: SensoryInput<'_>) -> Result<(), CoreError> {
         self.events.reconnect(opening)?;
+        self.agency.reconnect(opening)?;
         self.vision.reconnect(opening)?;
         self.graph.reconnect(&[0u8; VISUAL_FEAT_DIM])?;
         self.ext_graph.missing();
@@ -195,7 +209,7 @@ impl Agent {
     }
 
     pub fn missing(&mut self) {
-        self.events.clear_continuity(); self.vision.clear_continuity();
+        self.events.clear_continuity(); self.agency.missing(); self.vision.clear_continuity();
         self.graph.missing(); self.ext_graph.missing();
         self.graph_ready = false; self.clear_transient(); self.missing_ticks += 1;
     }
@@ -231,9 +245,12 @@ impl Agent {
                 let clean_pa = if eff_clean { input.prev_action } else { None };
                 let mut sf = false;
                 if use_graph {
+                    let ast = self.agency.step(Some(frame), input.prev_action, learn)?;
+                    shift = ast.global_shift;
+                    let self_hint = if ast.local_auth >= 0.30 && !ast.occluded { ast.peak_pos } else { None };
                     let uncertain = self.context == ContextState::Unknown || self.graph.is_paused();
-                    let vs = self.vision.observe(frame, clean_pa, input.utility, learn, uncertain)?;
-                    shift = vs.shift; sf = vs.self_found;
+                    let vs = self.vision.observe(frame, shift, self_hint, ast.local_auth, input.utility, learn, uncertain)?;
+                    sf = vs.self_found;
                     if let Some((pre, pconf, err)) = vs.contact_pre {
                         contact_pre_pred = Some(pre); hce = err;
                         if learn && input.utility != 0.0 && self.config.use_appearance && !self.config.valence_respawn {
@@ -242,7 +259,6 @@ impl Agent {
                             self.monitor.valence.observe(self.tick, (prob - y).abs(), 0.5, pconf.max(pre.abs()), err, Some(f64::from((prob - y).powi(2))));
                         }
                     }
-                    if !sf { self.monitor.body.decay_absent(0.85); }
                     let move_dir = (vs.bits[1] as i8 - vs.bits[0] as i8, vs.bits[3] as i8 - vs.bits[2] as i8);
                     if vs.self_moved {
                         self.stall_ticks = 0; self.since_self_move = 0;
@@ -267,15 +283,6 @@ impl Agent {
                         if let Some(a) = pa {
                             self.graph_events += 1;
                             self.action_obs[usize::from(a)] = self.action_obs[usize::from(a)].saturating_add(1);
-                            if learn && vs.clean_self_move {
-                                let (px, py) = (gout.predicted_probs[1] - gout.predicted_probs[0], gout.predicted_probs[3] - gout.predicted_probs[2]);
-                                let (ax, ay) = (f32::from(move_dir.0), f32::from(move_dir.1));
-                                let merr = 0.5 * ((px - ax).abs() + (py - ay).abs()).min(2.0);
-                                let aerr = 0.5 * (ax.abs() + ay.abs());
-                                let conf = (px.abs() + py.abs()).clamp(0.0, 1.0);
-                                let wrong = px * ax + py * ay < -0.25;
-                                self.monitor.body.observe(self.tick, merr, aerr, conf, wrong, Some(f64::from((merr * 0.5).powi(2))));
-                            }
                         }
                     }
                     // Event-driven external autonomous object bounce prediction + L3 gated read-only rollout.
@@ -289,8 +296,23 @@ impl Agent {
         let warm_cap = self.config.num_actions.saturating_mul(u16::from(self.config.base_hold)).saturating_mul(10);
         let needs_warmup = input.frame.is_some() && use_graph && sf && self.action_obs.iter().any(|&c| c < warm_need) && self.warmup_ticks < warm_cap;
         let local_action = if needs_warmup { self.warmup_ticks = self.warmup_ticks.saturating_add(1); self.next_round_robin_action() } else { self.next_exploration_action() };
+        let offscreen_pk = self.agency.belief_peak().filter(|&(px, py, _)| {
+            self.agency.local_gate.authority() >= 0.30 && self.agency.is_occluded()
+                && (px < 0 || py < 0 || px >= i32::from(self.config.width) || py >= i32::from(self.config.height))
+        });
         let (chosen_action, authority, upper_authority) = if input.frame.is_none() {
             self.vision.set_last_pred_dir(None); (local_action, AuthoritySource::UnknownFallback, 0.0)
+        } else if use_graph && let Some((px, py, _)) = offscreen_pk {
+            self.vision.set_last_pred_dir(None);
+            let (wi, hi) = (i32::from(self.config.width), i32::from(self.config.height));
+            let act = (0..self.config.num_actions).min_by_key(|&a| {
+                let (_, (dx, dy), _) = self.agency.query_local(a).expect("valid action");
+                let (nx, ny) = (px + dx, py + dy);
+                let ox = if nx < 0 { -nx } else if nx >= wi { nx - (wi - 1) } else { 0 };
+                let oy = if ny < 0 { -ny } else if ny >= hi { ny - (hi - 1) } else { 0 };
+                ox + oy
+            }).unwrap_or(local_action);
+            (act, AuthoritySource::UpperProposal, self.agency.local_gate.authority())
         } else if !use_graph || !sf || needs_warmup {
             self.vision.set_last_pred_dir(None);
             if use_graph && sf && needs_warmup { self.monitor.verify_ticks += 1; }
@@ -303,7 +325,8 @@ impl Agent {
             edge_visits: os + fs + graph_visits, context: self.context,
             upper_authority, authority, local_action, chosen_action,
             shift, contact_pre_pred, high_conf_error: hce,
-            body_auth: self.monitor.body.authority(), valence_auth: self.monitor.valence.authority(), ext_auth: self.monitor.ext.authority(),
+            body_auth: self.agency.local_gate.authority(), ego_auth: self.agency.ego_gate.authority(),
+            valence_auth: self.monitor.valence.authority(), ext_auth: self.monitor.ext.authority(),
         }))
     }
 
@@ -390,7 +413,7 @@ impl Agent {
         }
         let qd = quantize_step(motions[usize::from(best_a)].0, motions[usize::from(best_a)].1);
         self.vision.set_last_pred_dir((qd != (0, 0)).then_some(qd));
-        let auth = if self.config.use_l3_gate { self.monitor.body.authority().max(max_mag.min(1.0) * 0.5) } else { max_mag.min(1.0) };
+        let auth = if self.config.use_l3_gate { self.agency.local_gate.authority().max(max_mag.min(1.0) * 0.5) } else { max_mag.min(1.0) };
         (best_a, AuthoritySource::UpperProposal, auth)
     }
 
@@ -398,7 +421,7 @@ impl Agent {
         if candidate >= self.config.num_actions { return Err(CoreError::InvalidAction { action: candidate, num_actions: self.config.num_actions }); }
         let q = self.graph.query_depth(candidate, 1)?;
         let (dx, dy) = (q.step1_probs[1] - q.step1_probs[0], q.step1_probs[3] - q.step1_probs[2]);
-        Ok(QueryOut { candidate, predicted_spikes: q.step1_probs.iter().filter(|&&p| p >= 0.5).count() as u32, predicted_utility: q.predicted_utility, confidence: (dx.abs() + dy.abs()).min(1.0), controllability: self.vision.controllability(), context: self.context })
+        Ok(QueryOut { candidate, predicted_spikes: q.step1_probs.iter().filter(|&&p| p >= 0.5).count() as u32, predicted_utility: q.predicted_utility, confidence: (dx.abs() + dy.abs()).min(1.0), controllability: self.vision.self_ctrl(), context: self.context })
     }
     pub fn save_bytes(&self) -> Result<Vec<u8>, CoreError> { serde_json::to_vec(self).map_err(|e| CoreError::Serialization(e.to_string())) }
     pub fn load_bytes(bytes: &[u8]) -> Result<Self, CoreError> {

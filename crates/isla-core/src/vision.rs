@@ -2,16 +2,16 @@
 //!
 //! Eliminates all duplicate per-stage trackers; owned exclusively by [`crate::Agent`].
 //! Combines:
-//! 1. [`MotionCompLayer`]: global `[-1, 1]^2` shift compensation (physical multi-pixel gate).
+//! 1. Receives global shift & `self_hint` strictly from [`crate::agency::ReafferenceField`]
+//!    (ZERO hand-coded `Track::controllability`, ZERO duplicate `MotionCompLayer`!).
 //! 2. Pixel-owner 4-connected contour extraction (`extract_blobs`, single implementation!) + `4x4` patch crop.
-//! 3. Controllability-based `self` identification (distractor-resistant sample/spread thresholds).
-//! 4. Learned obstacle memory (`blocked_cells`) + [`AppearanceValenceNet`] (default ON; `valence_respawn` legacy opt-in).
-//! 5. Persistent multi-goal local 4-neighbor value-wave relaxation (`val_field`) + `visit_adapt`
+//! 3. Learned obstacle memory (`blocked_cells`) + [`AppearanceValenceNet`] (default ON; `valence_respawn` legacy opt-in).
+//! 4. Persistent multi-goal local 4-neighbor value-wave relaxation (`val_field`) + `visit_adapt`
 //!    (plus ablatable `wavefront_dir` BFS and `td_trace_only` modes).
-//! 6. Event-driven autonomous external-object observation (`ExtMoveEvent`) for `ext_graph` bounce rollout.
+//! 5. Event-driven autonomous external-object observation (`ExtObs`) for `ext_graph` bounce rollout.
 
 use crate::graph::Mode;
-use crate::percept::{AppearanceValenceNet, MotionCompLayer, PATCH_DIM};
+use crate::percept::{AppearanceValenceNet, PATCH_DIM};
 use crate::{CoreError, SensoryInput};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -19,7 +19,6 @@ use std::collections::VecDeque;
 pub const VISUAL_FEAT_DIM: usize = 6;
 const MAX_TRACKS: usize = 32;
 const MATCH_MAX_L1_2X: i32 = 6;
-const CTRL_DECAY: f32 = 0.95;
 const VEL_LEAD_TICKS: f32 = 6.0;
 const WAVE_GAMMA: f32 = 0.88;
 const WAVE_SWEEPS: usize = 14;
@@ -33,29 +32,10 @@ pub struct Track {
     pub patch: [u8; PATCH_DIM], pub cells: Vec<u16>,
     pub vx2: i16, pub vy2: i16, pub vx_ema: f32, pub vy_ema: f32,
     pub motion_ema: f32, pub total_moves: u32, pub age: u32,
-    pub act_dx: Vec<f32>, pub act_dy: Vec<f32>, pub act_cnt: Vec<f32>,
-    pub last_act: Option<u16>, pub last_dir: (i8, i8),
-    pub diff_chg: f32, pub diff_tot: f32, pub same_chg: f32, pub same_tot: f32,
     pub valence: f32, pub blocked_hits: u16,
 }
 
 impl Track {
-    fn controllability(&self) -> f32 {
-        let total: f32 = self.act_cnt.iter().sum();
-        if total < 5.0 || self.diff_tot < 4.0 { return 0.0; }
-        let means: Vec<(f32, f32)> = (0..self.act_cnt.len()).filter(|&a| self.act_cnt[a] >= 1.25)
-            .map(|a| (self.act_dx[a] / self.act_cnt[a], self.act_dy[a] / self.act_cnt[a])).collect();
-        if means.len() < 2 { return 0.0; }
-        let mut spread = 0.0f32;
-        for i in 0..means.len() {
-            for j in (i + 1)..means.len() {
-                spread = spread.max((means[i].0 - means[j].0).abs() + (means[i].1 - means[j].1).abs());
-            }
-        }
-        let p_diff = self.diff_chg / self.diff_tot;
-        let p_same = if self.same_tot >= 0.5 { self.same_chg / self.same_tot } else { 0.0 };
-        spread * (total / (total + 4.0)) * (p_diff - p_same).clamp(0.0, 1.0)
-    }
     fn box_l1(&self, other: &Self) -> i32 {
         let dx = if self.max_x < other.min_x { i32::from(other.min_x - self.max_x) } else if other.max_x < self.min_x { i32::from(self.min_x - other.max_x) } else { 0 };
         let dy = if self.max_y < other.min_y { i32::from(other.min_y - self.max_y) } else if other.max_y < self.min_y { i32::from(self.min_y - other.max_y) } else { 0 };
@@ -75,23 +55,19 @@ pub struct ExtObs {
 #[derive(Clone, Debug)]
 pub struct VisionStep {
     pub bits: [u8; VISUAL_FEAT_DIM],
-    pub shift: (i8, i8),
-    pub raw_changes: u32,
-    pub residual_changes: u32,
     pub self_moved: bool,
     pub clean_self_move: bool,
     pub unobstructed_stay: bool,
     pub self_found: bool,
-    pub controllability: f32,
-    pub contact_pre: Option<(f32, f32, bool)>, // (pre_pred, pre_conf, high_conf_err)
+    pub contact_pre: Option<(f32, f32, bool)>,
     pub ext: Option<ExtObs>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct VisualFrontend {
-    width: u16, height: u16, num_actions: u16,
-    valence_respawn: bool, use_motion_comp: bool, use_appearance: bool, use_value_wave: bool, td_trace_only: bool,
-    mc: MotionCompLayer, val_net: AppearanceValenceNet,
+    width: u16, height: u16,
+    valence_respawn: bool, use_appearance: bool, use_value_wave: bool, td_trace_only: bool,
+    val_net: AppearanceValenceNet,
     has_prev: bool, next_id: u32,
     on_streak: Vec<u16>, prev_owner: Vec<u32>, blocked_cells: Vec<u8>,
     val_field: Vec<f32>, haz_mask: Vec<bool>, visit_adapt: Vec<f32>, td_val: Vec<f32>, td_elig: Vec<f32>,
@@ -108,12 +84,13 @@ pub struct VisualFrontend {
 
 impl VisualFrontend {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(width: u16, height: u16, num_actions: u16, seed: u64, mode: Mode,
-               valence_respawn: bool, use_motion_comp: bool, use_appearance: bool, use_value_wave: bool, td_trace_only: bool) -> Result<Self, CoreError> {
-        let (mc, n) = (MotionCompLayer::new(width, height)?, usize::from(width) * usize::from(height));
+    pub fn new(width: u16, height: u16, seed: u64, mode: Mode,
+               valence_respawn: bool, use_appearance: bool, use_value_wave: bool, td_trace_only: bool) -> Result<Self, CoreError> {
+        let n = usize::from(width) * usize::from(height);
+        if n == 0 || n > usize::from(u16::MAX) { return Err(CoreError::InvalidDimensions { width, height }); }
         Ok(Self {
-            width, height, num_actions, valence_respawn, use_motion_comp, use_appearance, use_value_wave, td_trace_only,
-            mc, val_net: AppearanceValenceNet::new(seed, mode), has_prev: false, next_id: 1,
+            width, height, valence_respawn, use_appearance, use_value_wave, td_trace_only,
+            val_net: AppearanceValenceNet::new(seed, mode), has_prev: false, next_id: 1,
             on_streak: vec![0; n], prev_owner: vec![0; n], blocked_cells: vec![0; n],
             val_field: vec![0.0; n], haz_mask: vec![false; n], visit_adapt: vec![0.0; n], td_val: vec![0.0; n], td_elig: vec![0.0; n],
             last_static: vec![0; n], tracks: Vec::new(), self_id: None, self_ctrl: 0.0,
@@ -123,9 +100,8 @@ impl VisualFrontend {
     }
 
     pub fn self_found(&self) -> bool { self.self_id.is_some() }
-    pub fn self_center_2x(&self) -> Option<(i16, i16)> { self.self_track().map(|s| (s.cx2, s.cy2)) }
     pub fn has_focus(&self) -> bool { self.focus_cell.is_some() || self.tracks.iter().any(|t| Some(t.id) != self.self_id && t.blocked_hits == 0) }
-    pub fn controllability(&self) -> f32 { self.self_ctrl }
+    pub fn self_ctrl(&self) -> f32 { self.self_ctrl }
     pub fn trying_to_move(&self) -> bool { self.last_pred_dir.is_some() }
     pub fn set_last_pred_dir(&mut self, dir: Option<(i32, i32)>) { self.last_pred_dir = dir; }
     pub fn set_ext_override(&mut self, tgt: Option<(f32, f32)>) { self.ext_override_f32 = tgt; }
@@ -136,7 +112,7 @@ impl VisualFrontend {
     pub fn clear_blocked(&mut self) { self.blocked_cells.fill(0); for tr in &mut self.tracks { tr.blocked_hits = 0; } }
 
     pub fn clear_continuity(&mut self) {
-        self.mc.clear_continuity(); self.has_prev = false;
+        self.has_prev = false;
         self.on_streak.fill(0); self.prev_owner.fill(0); self.blocked_cells.fill(0);
         self.val_field.fill(0.0); self.haz_mask.fill(false); self.visit_adapt.fill(0.0); self.td_elig.fill(0.0);
         self.last_static.fill(0); self.tracks.clear(); self.self_id = None; self.self_ctrl = 0.0;
@@ -145,7 +121,6 @@ impl VisualFrontend {
     }
 
     pub fn reconnect(&mut self, opening: SensoryInput<'_>) -> Result<(), CoreError> {
-        self.mc.reconnect(opening)?;
         self.has_prev = false;
         self.on_streak.fill(0); self.prev_owner.fill(0); self.blocked_cells.fill(0);
         self.val_field.fill(0.0); self.haz_mask.fill(false); self.visit_adapt.fill(0.0); self.td_elig.fill(0.0);
@@ -203,9 +178,9 @@ impl VisualFrontend {
         if self.ever_moved_x && !self.ever_moved_y { ok_x } else if self.ever_moved_y && !self.ever_moved_x { ok_y } else { tx.abs() < 1.0 && ty.abs() < 1.0 }
     }
 
-    pub fn observe(&mut self, frame: SensoryInput<'_>, prev_action: Option<u16>, utility: f32, learn: bool, graph_uncertain: bool) -> Result<VisionStep, CoreError> {
-        let mco = self.mc.observe(frame, self.use_motion_comp)?;
-        self.warp(mco.shift.0, mco.shift.1);
+    #[allow(clippy::too_many_arguments)]
+    pub fn observe(&mut self, frame: SensoryInput<'_>, shift: (i8, i8), self_hint: Option<(i32, i32)>, self_ctrl: f32, utility: f32, learn: bool, graph_uncertain: bool) -> Result<VisionStep, CoreError> {
+        self.warp(shift.0, shift.1);
         let (w, h) = (usize::from(self.width), usize::from(self.height));
         for i in 0..(w * h) {
             if frame.cells[i] == 1 { self.on_streak[i] = self.on_streak[i].saturating_add(1); } else { self.on_streak[i] = 0; self.blocked_cells[i] = 0; }
@@ -213,7 +188,7 @@ impl VisualFrontend {
         let blobs = self.extract_blobs(frame.cells);
         if !self.has_prev {
             self.seed_from_blobs(&blobs);
-            return Ok(VisionStep { bits: self.encode_bits(0, 0), shift: mco.shift, raw_changes: mco.raw_interior_changes, residual_changes: mco.residual_changes, self_moved: false, clean_self_move: false, unobstructed_stay: false, self_found: false, controllability: 0.0, contact_pre: None, ext: None });
+            return Ok(VisionStep { bits: self.encode_bits(0, 0), self_moved: false, clean_self_move: false, unobstructed_stay: false, self_found: false, contact_pre: None, ext: None });
         }
 
         let mut pairs = Vec::new();
@@ -253,21 +228,6 @@ impl VisualFrontend {
             } else { tr.vx_ema *= 0.90; tr.vy_ema *= 0.90; }
             tr.motion_ema = tr.motion_ema * 0.90 + if moved { 0.10 } else { 0.0 };
             tr.age = tr.age.saturating_add(1);
-            if learn && let Some(a) = prev_action {
-                if moved && da < 2 {
-                    for k in 0..tr.act_cnt.len() { tr.act_dx[k] *= CTRL_DECAY; tr.act_dy[k] *= CTRL_DECAY; tr.act_cnt[k] *= CTRL_DECAY; }
-                    let (sx, sy) = (dx2.signum() as i8, dy2.signum() as i8);
-                    if let Some(la) = tr.last_act {
-                        let chg = if (sx, sy) != tr.last_dir { 1.0 } else { 0.0 };
-                        if a != la { tr.diff_chg = tr.diff_chg * 0.94 + chg; tr.diff_tot = tr.diff_tot * 0.94 + 1.0; }
-                        else { tr.same_chg = tr.same_chg * 0.94 + chg; tr.same_tot = tr.same_tot * 0.94 + 1.0; }
-                    }
-                    tr.last_act = Some(a); tr.last_dir = (sx, sy);
-                    let ai = usize::from(a); tr.act_dx[ai] += f32::from(sx); tr.act_dy[ai] += f32::from(sy); tr.act_cnt[ai] += 1.0;
-                } else if !moved {
-                    for k in 0..tr.act_cnt.len() { tr.act_dx[k] *= 0.999; tr.act_dy[k] *= 0.999; tr.act_cnt[k] *= 0.999; }
-                }
-            }
             for &idx in &bl.cells { next_own[usize::from(idx)] = tr.id; }
             next_tr.push(tr);
         }
@@ -282,20 +242,16 @@ impl VisualFrontend {
         }
         self.tracks = next_tr; self.prev_owner = next_own;
 
-        let prev_self = self.self_id;
-        if prev_self.is_some_and(|id| !self.tracks.iter().any(|t| t.id == id)) { self.self_id = None; self.self_ctrl = 0.0; }
-        let best = self.tracks.iter().map(|t| (t.id, t.controllability() * if Some(t.id) == self.self_id { 1.25 } else { 1.0 }))
-            .filter(|&(_, sc)| sc >= 0.65).max_by(|a, b| a.1.total_cmp(&b.1));
-        if let Some((bid, bsc)) = best && (self.self_id.is_none() || self.self_id == Some(bid) || bsc >= 1.05) {
-            self.self_id = Some(bid);
-            self.self_ctrl = self.tracks.iter().find(|t| t.id == bid).map_or(0.0, Track::controllability);
-        } else if self.self_id.is_some() && self.self_track().is_none_or(|t| t.controllability() < 0.30) {
-            self.self_id = None; self.self_ctrl = 0.0;
-        }
-        if self.self_id != prev_self {
-            self.ever_moved_x = self.self_track().is_some_and(|s| s.act_dx.iter().any(|&v| v.abs() >= 0.5));
-            self.ever_moved_y = self.self_track().is_some_and(|s| s.act_dy.iter().any(|&v| v.abs() >= 0.5));
-        }
+        // Self binding strictly supplied by `ReafferenceField` (`ZERO` hand-coded controllability heuristic).
+        self.self_id = self_hint.and_then(|(hx, hy)| {
+            if hx < 0 || hy < 0 || hx >= w as i32 || hy >= h as i32 { return None; }
+            let hi = (hy as usize * w + hx as usize) as u16;
+            self.tracks.iter().find(|t| t.cells.contains(&hi))
+                .or_else(|| self.tracks.iter().filter(|t| (i32::from(t.cx2) - hx * 2).abs() + (i32::from(t.cy2) - hy * 2).abs() <= 2)
+                    .min_by_key(|t| (i32::from(t.cx2) - hx * 2).abs() + (i32::from(t.cy2) - hy * 2).abs()))
+                .map(|t| t.id)
+        });
+        self.self_ctrl = if self.self_id.is_some() { self_ctrl } else { 0.0 };
 
         for a in &mut self.visit_adapt { *a *= 0.80; }
         for e in &mut self.td_elig { *e *= 0.85; }
@@ -348,7 +304,7 @@ impl VisualFrontend {
                 && !(self.ever_moved_x && (self.is_blocked_dir(st, -1, 0) || self.is_blocked_dir(st, 1, 0)))
                 && !(self.ever_moved_y && (self.is_blocked_dir(st, 0, -1) || self.is_blocked_dir(st, 0, 1)))
         });
-        Ok(VisionStep { bits: self.encode_bits(sdx2, sdy2), shift: mco.shift, raw_changes: mco.raw_interior_changes, residual_changes: mco.residual_changes, self_moved, clean_self_move, unobstructed_stay, self_found: self.self_id.is_some(), controllability: self.self_ctrl, contact_pre, ext })
+        Ok(VisionStep { bits: self.encode_bits(sdx2, sdy2), self_moved, clean_self_move, unobstructed_stay, self_found: self.self_id.is_some(), contact_pre, ext })
     }
 
     fn extract_ext(&mut self, cells: &[u8]) -> Option<ExtObs> {
@@ -534,9 +490,9 @@ impl VisualFrontend {
         b
     }
     fn make_track(&mut self, b: &Blob) -> Track {
-        let (id, a) = (self.next_id, usize::from(self.num_actions));
+        let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1).max(1);
-        Track { id, cx2: b.cx2, cy2: b.cy2, min_x: b.min_x, max_x: b.max_x, min_y: b.min_y, max_y: b.max_y, area: b.area, patch: b.patch, cells: b.cells.clone(), vx2: 0, vy2: 0, vx_ema: 0.0, vy_ema: 0.0, motion_ema: 0.0, total_moves: 0, age: 1, act_dx: vec![0.0; a], act_dy: vec![0.0; a], act_cnt: vec![0.0; a], last_act: None, last_dir: (0, 0), diff_chg: 0.0, diff_tot: 0.0, same_chg: 0.0, same_tot: 0.0, valence: 0.0, blocked_hits: 0 }
+        Track { id, cx2: b.cx2, cy2: b.cy2, min_x: b.min_x, max_x: b.max_x, min_y: b.min_y, max_y: b.max_y, area: b.area, patch: b.patch, cells: b.cells.clone(), vx2: 0, vy2: 0, vx_ema: 0.0, vy_ema: 0.0, motion_ema: 0.0, total_moves: 0, age: 1, valence: 0.0, blocked_hits: 0 }
     }
 
     /// Single canonical pixel-owner 4-connected contour extractor across the entire crate.
