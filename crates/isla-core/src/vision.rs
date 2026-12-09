@@ -70,8 +70,9 @@ pub struct VisionStep {
 pub struct VisualFrontend {
     width: u16, height: u16,
     valence_respawn: bool, use_appearance: bool, use_value_wave: bool, td_trace_only: bool,
-    #[serde(default)] use_episodic: bool, #[serde(default)] use_cost_gate: bool, #[serde(default)] use_wm_zone: bool,
-    val_net: AppearanceValenceNet, epi_mem: EpisodicMemory, wm_zone: ContextMemoryZone,
+    #[serde(default)] use_episodic: bool, #[serde(default)] use_cost_gate: bool, #[serde(default)] use_wm_zone: bool, #[serde(default)] wm_relevance_gated: bool,
+    val_net: AppearanceValenceNet, epi_mem: EpisodicMemory, ctx_rel: EpisodicMemory, wm_zone: ContextMemoryZone,
+    #[serde(default)] wm_cand: [u8; 32], #[serde(default)] wm_cand_active: bool, #[serde(default)] wm_rejected: u64, #[serde(default)] wm_promotions: u64,
     #[serde(default)] mem_auth: f32, #[serde(default)] mem_distrust: bool,
     has_prev: bool, next_id: u32,
     on_streak: Vec<u16>, prev_owner: Vec<u32>, blocked_cells: Vec<u8>,
@@ -91,13 +92,15 @@ impl VisualFrontend {
     #[allow(clippy::too_many_arguments)]
     pub fn new(width: u16, height: u16, seed: u64, mode: Mode,
                valence_respawn: bool, use_appearance: bool, use_value_wave: bool, td_trace_only: bool,
-               use_episodic: bool, use_dg_sep: bool, use_cost_gate: bool, use_wm_zone: bool, wm_event_gated: bool) -> Result<Self, CoreError> {
+               use_episodic: bool, use_dg_sep: bool, use_cost_gate: bool, use_wm_zone: bool, wm_event_gated: bool, wm_relevance_gated: bool) -> Result<Self, CoreError> {
         let n = usize::from(width) * usize::from(height);
         if n == 0 || n > usize::from(u16::MAX) { return Err(CoreError::InvalidDimensions { width, height }); }
         Ok(Self {
-            width, height, valence_respawn, use_appearance, use_value_wave, td_trace_only, use_episodic, use_cost_gate, use_wm_zone,
+            width, height, valence_respawn, use_appearance, use_value_wave, td_trace_only, use_episodic, use_cost_gate, use_wm_zone, wm_relevance_gated,
             val_net: AppearanceValenceNet::new(seed, mode), epi_mem: EpisodicMemory::new(EPI_KEY_DIM, 2, seed ^ 0x41e0_a5a5, mode, use_dg_sep),
+            ctx_rel: EpisodicMemory::new(32, 2, seed ^ 0x41e0_c7e1, mode, use_dg_sep),
             wm_zone: ContextMemoryZone::new(32, 0.975, 0.25, mode).with_event_gate(wm_event_gated),
+            wm_cand: [0u8; 32], wm_cand_active: false, wm_rejected: 0, wm_promotions: 0,
             mem_auth: 0.0, mem_distrust: false, has_prev: false, next_id: 1,
             on_streak: vec![0; n], prev_owner: vec![0; n], blocked_cells: vec![0; n],
             val_field: vec![0.0; n], cell_effort: vec![0.0; n], haz_mask: vec![false; n], visit_adapt: vec![0.0; n], td_val: vec![0.0; n], td_elig: vec![0.0; n],
@@ -116,6 +119,10 @@ impl VisualFrontend {
     pub fn set_memory_gate(&mut self, auth: f32, distrust: bool) { self.mem_auth = auth; self.mem_distrust = distrust; }
     pub fn episodic(&self) -> &EpisodicMemory { &self.epi_mem }
     pub fn wm_zone(&self) -> &ContextMemoryZone { &self.wm_zone }
+    pub fn wm_rejected_writes(&self) -> u64 { self.wm_rejected }
+    pub fn wm_promotions(&self) -> u64 { self.wm_promotions }
+    pub fn wm_cue_relevance(&self, ctx32: &[u8]) -> f32 { if ctx32.len() == 32 { self.ctx_rel.query_signed(ctx32).1 } else { 0.0 } }
+    pub fn self_adjacent_object(&self) -> bool { self.self_track().is_some_and(|s| s.area > 1 || self.tracks.iter().any(|t| t.id != s.id && t.box_l1(s) <= 1)) }
     pub fn query_episode(&self, key: &[u8]) -> (f32, f32) { self.epi_mem.query_signed(key) }
     pub fn cell_effort_at(&self, x: usize, y: usize) -> f32 { let (w, h) = (usize::from(self.width), usize::from(self.height)); if x < w && y < h { self.cell_effort[y * w + x] } else { 0.0 } }
     fn raw_scene_context_32(&self) -> [u8; 32] {
@@ -139,13 +146,20 @@ impl VisualFrontend {
     }
     pub fn clear_blocked(&mut self) { self.blocked_cells.fill(0); for tr in &mut self.tracks { tr.blocked_hits = 0; } }
 
+    fn step_wm_gated(&mut self, c: &[u8; 32]) {
+        if c.iter().all(|&b| b == 0) { self.wm_zone.step(c); return; }
+        let cur = self.wm_zone.active_bits();
+        if !self.wm_relevance_gated || !self.wm_zone.is_active() || cur.as_slice() == c { self.wm_zone.step(c); return; }
+        if self.ctx_rel.query_signed(&cur).1 < 0.25 || self.ctx_rel.query_signed(c).1 >= 0.25 { self.wm_zone.step(c); self.wm_cand.fill(0); self.wm_cand_active = false; }
+        else { self.wm_zone.step(&[0u8; 32]); self.wm_cand.copy_from_slice(c); self.wm_cand_active = true; self.wm_rejected = self.wm_rejected.saturating_add(1); }
+    }
     pub fn clear_continuity(&mut self) {
         self.has_prev = false;
         self.on_streak.fill(0); self.prev_owner.fill(0); self.blocked_cells.fill(0);
         self.val_field.fill(0.0); self.haz_mask.fill(false); self.visit_adapt.fill(0.0); self.td_elig.fill(0.0);
         self.last_static.fill(0); self.tracks.clear(); self.self_id = None; self.self_ctrl = 0.0;
         self.ever_moved_x = false; self.ever_moved_y = false; self.focus_id = None; self.focus_cell = None;
-        self.ext_override_f32 = None; self.last_pred_dir = None; self.last_ext = None; self.wm_zone.clear();
+        self.ext_override_f32 = None; self.last_pred_dir = None; self.last_ext = None; self.wm_zone.clear(); self.wm_cand.fill(0); self.wm_cand_active = false;
     }
 
     pub fn reconnect(&mut self, opening: SensoryInput<'_>) -> Result<(), CoreError> {
@@ -154,11 +168,11 @@ impl VisualFrontend {
         self.val_field.fill(0.0); self.haz_mask.fill(false); self.visit_adapt.fill(0.0); self.td_elig.fill(0.0);
         self.last_static.fill(0); self.tracks.clear(); self.self_id = None; self.self_ctrl = 0.0;
         self.ever_moved_x = false; self.ever_moved_y = false; self.focus_id = None; self.focus_cell = None;
-        self.ext_override_f32 = None; self.last_pred_dir = None; self.last_ext = None; self.wm_zone.clear();
+        self.ext_override_f32 = None; self.last_pred_dir = None; self.last_ext = None; self.wm_zone.clear(); self.wm_cand.fill(0); self.wm_cand_active = false;
         for (i, &c) in opening.cells.iter().enumerate() { self.on_streak[i] = u16::from(c); }
         let blobs = self.extract_blobs(opening.cells);
         self.seed_from_blobs(&blobs);
-        if self.use_wm_zone { let c = self.raw_scene_context_32(); self.wm_zone.step(&c); }
+        if self.use_wm_zone { let c = self.raw_scene_context_32(); self.step_wm_gated(&c); }
         Ok(())
     }
 
@@ -281,7 +295,7 @@ impl VisualFrontend {
                 .map(|t| t.id)
         });
         self.self_ctrl = if self.self_id.is_some() { self_ctrl } else { 0.0 };
-        if self.use_wm_zone { let c = self.raw_scene_context_32(); self.wm_zone.step(&c); }
+        if self.use_wm_zone { let c = self.raw_scene_context_32(); self.step_wm_gated(&c); }
 
         for a in &mut self.visit_adapt { *a *= 0.80; }
         for e in &mut self.td_elig { *e *= 0.85; }
@@ -315,7 +329,19 @@ impl VisualFrontend {
                         let sem_pre = self.val_net.predict(&vt.patch).0;
                         if self.use_episodic {
                             let key = self.epi_key_for_patch(&vt.patch);
-                            let (ev, ec, eh) = if learn { self.epi_mem.write_signed(&key, utility) } else { let (v, c) = self.epi_mem.query_signed(&key); (v, c, c >= 0.45 && v.abs() >= 0.25 && v * utility < 0.0) };
+                            let (pv, pc) = self.epi_mem.query_signed(&key);
+                            let cand_surp = learn && self.use_wm_zone && self.wm_relevance_gated && self.wm_cand_active && pc >= 0.45 && pv.abs() >= 0.25 && pv * utility < 0.0;
+                            let (ev, ec, eh) = if cand_surp {
+                                self.ctx_rel.write_signed(&self.wm_cand, 1.0);
+                                let mut ck = [0u8; EPI_KEY_DIM]; ck[..32].copy_from_slice(&self.wm_cand); ck[32..48].copy_from_slice(&vt.patch);
+                                self.epi_mem.write_signed(&ck, utility);
+                                self.wm_promotions = self.wm_promotions.saturating_add(1);
+                                (pv, pc, true)
+                            } else if learn {
+                                let out = self.epi_mem.write_signed(&key, utility);
+                                if self.use_wm_zone && self.wm_relevance_gated && self.wm_zone.is_active() { let wb = self.wm_zone.active_bits(); self.ctx_rel.write_signed(&wb, 1.0); }
+                                out
+                            } else { (pv, pc, pc >= 0.45 && pv.abs() >= 0.25 && pv * utility < 0.0) };
                             contact_epi = Some((ev, ec, eh, sem_pre));
                         }
                         contact_pre = Some(if learn { self.val_net.update(&vt.patch, utility) } else { let (p, c, _) = self.val_net.predict(&vt.patch); (p, c, p.abs() >= 0.5 && p * utility < 0.0) });
