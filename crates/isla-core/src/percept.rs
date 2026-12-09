@@ -37,7 +37,8 @@ impl MotionCompLayer {
     pub fn clear_continuity(&mut self) { self.has_prev = false; self.last_shift = (0, 0); self.residual_onset.clear(); self.residual_offset.clear(); }
     pub fn reconnect(&mut self, opening: SensoryInput<'_>) -> Result<(), CoreError> { self.validate(opening)?; self.prev.copy_from_slice(opening.cells); self.clear_continuity(); self.has_prev = true; Ok(()) }
 
-    pub fn observe(&mut self, frame: SensoryInput<'_>, enabled: bool) -> Result<MotionCompOut, CoreError> {
+    pub fn observe(&mut self, frame: SensoryInput<'_>, enabled: bool) -> Result<MotionCompOut, CoreError> { self.observe_ed(frame, enabled, false) }
+    pub fn observe_ed(&mut self, frame: SensoryInput<'_>, enabled: bool, ed: bool) -> Result<MotionCompOut, CoreError> {
         self.validate(frame)?;
         self.residual_onset.clear(); self.residual_offset.clear();
         let (w, h) = (usize::from(self.width), usize::from(self.height));
@@ -46,6 +47,7 @@ impl MotionCompLayer {
             return Ok(MotionCompOut { transition_valid: false, shift: (0, 0), raw_interior_changes: 0, residual_changes: 0 });
         }
         let (prev, curr) = (&self.prev, frame.cells);
+        if ed && prev.as_slice() == curr { self.last_shift = (0, 0); return Ok(MotionCompOut { transition_valid: true, shift: (0, 0), raw_interior_changes: 0, residual_changes: 0 }); }
         let eval_shift = |gx: i8, gy: i8| -> (u32, u32) {
             let (mut mis, mut matched_on) = (0u32, 0u32);
             for y in 1..(h - 1) {
@@ -86,37 +88,40 @@ impl MotionCompLayer {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AppearanceValenceNet {
     mode: Mode, w_in: Vec<f32>, w_out: Vec<f32>, vis: Vec<f32>, last_hit: Vec<u64>, hits: u64,
+    #[serde(default)] use_event_driven: bool, #[serde(default)] replay_hits: u64,
 }
 
 impl AppearanceValenceNet {
     pub fn new(seed: u64, mode: Mode) -> Self {
         let mut s = seed.wrapping_add(0x517c_c1b7_2722_0a95);
-        Self { mode, w_in: (0..VAL_HIDDEN * PATCH_DIM).map(|_| 2.0 * sm_unit(&mut s) - 1.0).collect(), w_out: vec![0.0; VAL_HIDDEN], vis: vec![0.0; VAL_HIDDEN], last_hit: vec![0; VAL_HIDDEN], hits: 0 }
+        Self { mode, w_in: (0..VAL_HIDDEN * PATCH_DIM).map(|_| 2.0 * sm_unit(&mut s) - 1.0).collect(), w_out: vec![0.0; VAL_HIDDEN], vis: vec![0.0; VAL_HIDDEN], last_hit: vec![0; VAL_HIDDEN], hits: 0, use_event_driven: false, replay_hits: 0 }
     }
-    fn encode(&self, patch: &[u8; PATCH_DIM]) -> Vec<(usize, f32)> {
-        sparse_topk(&self.w_in, patch, VAL_HIDDEN, PATCH_DIM, VAL_K, self.mode)
-    }
+    pub fn with_event_driven(mut self, ed: bool) -> Self { self.use_event_driven = ed; self }
+    fn encode(&self, patch: &[u8; PATCH_DIM]) -> Vec<(usize, f32)> { sparse_topk_inner(&self.w_in, patch, VAL_HIDDEN, PATCH_DIM, VAL_K, self.mode, false, self.use_event_driven) }
     /// Read-only `(expected_utility in [-1, 1], confidence in [0, 1], staleness)`.
     pub fn predict(&self, patch: &[u8; PATCH_DIM]) -> (f32, f32, f32) {
+        if self.use_event_driven && self.hits == 0 && self.replay_hits == 0 { return (0.0, 0.0, 0.0); }
         let act = self.encode(patch);
         if act.is_empty() { return (0.0, 0.0, 0.0); }
         let (mut sum, mut conf, mut stale, n) = (0.0f32, 0.0f32, 0.0f32, act.len() as f32);
         for &(j, v) in &act { sum += self.w_out[j] * v; conf += self.vis[j] / (self.vis[j] + 1.5); stale += self.hits.saturating_sub(self.last_hit[j]).min(24) as f32; }
         (sum.clamp(-1.0, 1.0), conf / n, stale / n)
     }
-    /// Update strictly on realized contact `utility != 0`. Returns `(pre_pred, pre_conf, high_conf_error)`.
-    pub fn update(&mut self, patch: &[u8; PATCH_DIM], utility: f32) -> (f32, f32, bool) {
-        let ((pred, conf, _), act) = (self.predict(patch), self.encode(patch));
-        if act.is_empty() { return (pred, conf, false); }
-        let target = utility.clamp(-1.0, 1.0);
-        let hce = pred.abs() >= 0.5 && pred * target < 0.0;
-        self.hits = self.hits.saturating_add(1);
-        let step = (ETA_VAL / act.iter().map(|&(_, v)| v * v).sum::<f32>().max(1.0)) * (target - pred);
+    pub fn update(&mut self, patch: &[u8; PATCH_DIM], utility: f32) -> (f32, f32, bool) { self.update_with_lr(patch, utility, ETA_VAL, false) }
+    pub fn update_replay(&mut self, patch: &[u8; PATCH_DIM], utility: f32, lr: f32) { let _ = self.update_with_lr(patch, utility, lr, true); }
+    fn update_with_lr(&mut self, patch: &[u8; PATCH_DIM], utility: f32, lr: f32, is_replay: bool) -> (f32, f32, bool) {
+        let act = self.encode(patch); if act.is_empty() { return (0.0, 0.0, false); }
+        let (mut sum, mut conf, n) = (0.0f32, 0.0f32, act.len() as f32);
+        for &(j, v) in &act { sum += self.w_out[j] * v; conf += self.vis[j] / (self.vis[j] + 1.5); }
+        let (pred, conf, target) = (sum.clamp(-1.0, 1.0), conf / n, utility.clamp(-1.0, 1.0));
+        let hce = !is_replay && pred.abs() >= 0.5 && pred * target < 0.0;
+        if is_replay { self.replay_hits = self.replay_hits.saturating_add(1); } else { self.hits = self.hits.saturating_add(1); }
+        let step = (lr / act.iter().map(|&(_, v)| v * v).sum::<f32>().max(1.0)) * (target - pred);
         for &(j, v) in &act {
             if hce { self.vis[j] *= 0.25; }
             self.w_out[j] = (self.w_out[j] + step * v).clamp(-1.0, 1.0);
-            self.vis[j] = (self.vis[j] + 1.0).min(100.0);
-            self.last_hit[j] = self.hits;
+            self.vis[j] = (self.vis[j] + if is_replay { 0.35 } else { 1.0 }).min(100.0);
+            if !is_replay { self.last_hit[j] = self.hits; }
         }
         (pred, conf, hce)
     }
@@ -127,6 +132,9 @@ impl AppearanceValenceNet {
 pub struct EpisodicMemory {
     key_dim: usize, out_dim: usize, feat_dim: usize, use_dg_sep: bool, mode: Mode,
     w_in: Vec<f32>, w_mem: Vec<f32>, fam: Vec<f32>, conflict: Vec<f32>,
+    #[serde(default)] writes: u64, #[serde(default)] use_event_driven: bool, #[serde(default)] enable_replay: bool,
+    #[serde(default)] w_rec: Vec<f32>, #[serde(default)] replay_cd: Vec<u16>, #[serde(default)] replay_rng: u64,
+    #[serde(default)] pub replay_pulses: u64, #[serde(default)] pub replay_accepted: u64, #[serde(default)] pub replay_rejected: u64,
     #[serde(default)] pub high_conf_errors: u64,
 }
 
@@ -135,57 +143,69 @@ impl EpisodicMemory {
         let feat_dim = if use_dg_sep { H_DG } else { key_dim };
         let mut s = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let w_in = if use_dg_sep { (0..H_DG * key_dim).map(|_| 2.0 * sm_unit(&mut s) - 1.0).collect() } else { Vec::new() };
-        Self { key_dim, out_dim, feat_dim, use_dg_sep, mode, w_in, w_mem: vec![0.0; out_dim * feat_dim], fam: vec![0.0; feat_dim], conflict: vec![0.0; feat_dim], high_conf_errors: 0 }
+        Self { key_dim, out_dim, feat_dim, use_dg_sep, mode, w_in, w_mem: vec![0.0; out_dim * feat_dim], fam: vec![0.0; feat_dim], conflict: vec![0.0; feat_dim], writes: 0, use_event_driven: false, enable_replay: false, w_rec: Vec::new(), replay_cd: Vec::new(), replay_rng: seed ^ 0x2e01_a5a5, replay_pulses: 0, replay_accepted: 0, replay_rejected: 0, high_conf_errors: 0 }
     }
+    pub fn with_event_driven(mut self, ed: bool) -> Self { self.use_event_driven = ed; self }
+    pub fn with_replay(mut self, enabled: bool) -> Self { if enabled && self.use_dg_sep { self.enable_replay = true; self.w_rec = vec![0.0; self.feat_dim * self.key_dim]; self.replay_cd = vec![0; self.feat_dim]; } self }
     fn encode(&self, key: &[u8]) -> Vec<(usize, f32)> {
-        if self.use_dg_sep { sparse_topk_inner(&self.w_in, key, H_DG, self.key_dim, K_DG, self.mode, true) }
+        if self.use_dg_sep { sparse_topk_inner(&self.w_in, key, H_DG, self.key_dim, K_DG, self.mode, true, self.use_event_driven) }
         else { key.iter().enumerate().filter(|&(_, &b)| b != 0).map(|(i, _)| (i, 1.0)).collect() }
     }
-    pub fn query(&self, key: &[u8]) -> (Vec<f32>, f32) {
-        let act = self.encode(key);
-        let mut scores = vec![0.0f32; self.out_dim];
-        if act.is_empty() { return (scores, 0.0); }
+    fn query_from(&self, act: &[(usize, f32)]) -> (Vec<f32>, f32) {
+        let mut scores = vec![0.0f32; self.out_dim]; if act.is_empty() { return (scores, 0.0); }
         let mut cf = 0.0f32;
-        for &(j, v) in &act {
+        for &(j, v) in act {
             for (o, dst) in scores.iter_mut().enumerate() { *dst += self.w_mem[o * self.feat_dim + j] * v; }
-            let fj = self.fam[j] / (self.fam[j] + 0.25 + 2.0 * self.conflict[j]);
-            cf += (fj + 0.02).ln();
+            cf += (self.fam[j] / (self.fam[j] + 0.25 + 2.0 * self.conflict[j]) + 0.02).ln();
         }
-        let m = ((cf / act.len() as f32).exp() - 0.02).max(0.0);
-        (scores, m * m)
+        let m = ((cf / act.len() as f32).exp() - 0.02).max(0.0); (scores, m * m)
     }
+    pub fn query(&self, key: &[u8]) -> (Vec<f32>, f32) { if self.use_event_driven && self.writes == 0 { (vec![0.0; self.out_dim], 0.0) } else { let act = self.encode(key); self.query_from(&act) } }
     pub fn write(&mut self, key: &[u8], target: usize) -> (usize, f32, bool) {
-        let ((scores, pre_conf), act) = (self.query(key), self.encode(key));
-        let pre_arg = argmax(&scores);
-        let hce = pre_conf >= 0.45 && pre_arg != target;
+        let act = self.encode(key); let (scores, pre_conf) = self.query_from(&act);
+        let (pre_arg, hce) = (argmax(&scores), pre_conf >= 0.45 && argmax(&scores) != target);
         if act.is_empty() { return (pre_arg, pre_conf, false); }
+        self.writes = self.writes.saturating_add(1);
         let norm = act.iter().map(|&(_, v)| v * v).sum::<f32>().max(1.0);
-        for (o, &sc) in scores.iter().enumerate() {
-            let step = (if o == target { 1.0 } else { 0.0 } - sc) / norm;
-            let row = o * self.feat_dim;
-            for &(j, v) in &act { self.w_mem[row + j] = (self.w_mem[row + j] + step * v).clamp(-2.0, 2.0); }
-        }
-        for &(j, _) in &act {
-            if hce { self.conflict[j] += 1.0; self.fam[j] *= 0.5; } else { self.conflict[j] *= 0.7; }
-            self.fam[j] = (self.fam[j] + 1.0).min(100.0);
-        }
-        if hce { self.high_conf_errors += 1; }
-        (pre_arg, pre_conf, hce)
+        for (o, &sc) in scores.iter().enumerate() { let (step, row) = ((if o == target { 1.0 } else { 0.0 } - sc) / norm, o * self.feat_dim); for &(j, v) in &act { self.w_mem[row + j] = (self.w_mem[row + j] + step * v).clamp(-2.0, 2.0); } }
+        for &(j, _) in &act { if hce { self.conflict[j] += 1.0; self.fam[j] *= 0.5; } else { self.conflict[j] *= 0.7; } self.fam[j] = (self.fam[j] + 1.0).min(100.0); }
+        if hce { self.high_conf_errors += 1; } (pre_arg, pre_conf, hce)
     }
-    /// Read-only signed utility `(val in [-1, 1], conf in [0, 1])` for 2-channel `(neg, pos)` memories.
-    pub fn query_signed(&self, key: &[u8]) -> (f32, f32) { if self.out_dim < 2 || key.len() != self.key_dim { (0.0, 0.0) } else { let (sc, cf) = self.query(key); ((sc[1] - sc[0]).clamp(-1.0, 1.0), cf) } }
-    /// 1-shot signed scalar write preserving magnitude (conflict on sign flip or jump `>= 0.55`).
+    pub fn query_signed(&self, key: &[u8]) -> (f32, f32) { if self.out_dim < 2 || key.len() != self.key_dim || (self.use_event_driven && self.writes == 0) { (0.0, 0.0) } else { let (sc, cf) = self.query(key); ((sc[1] - sc[0]).clamp(-1.0, 1.0), cf) } }
     pub fn write_signed(&mut self, key: &[u8], value: f32) -> (f32, f32, bool) {
         if self.out_dim < 2 || key.len() != self.key_dim { return (0.0, 0.0, false); }
-        let ((sc, pc), act, val) = (self.query(key), self.encode(key), value.clamp(-1.0, 1.0));
+        let act = self.encode(key); let ((sc, pc), val) = (self.query_from(&act), value.clamp(-1.0, 1.0));
         let pv = (sc[1] - sc[0]).clamp(-1.0, 1.0);
         let hce = pc >= 0.45 && pv.abs() >= 0.25 && pv * val < 0.0;
         let ch = hce || (pc >= 0.45 && (pv - val).abs() >= 0.55);
         if act.is_empty() { return (pv, pc, false); }
+        self.writes = self.writes.saturating_add(1);
         let (norm, tgts) = (act.iter().map(|&(_, v)| v * v).sum::<f32>().max(1e-6), [(-val).max(0.0), val.max(0.0)]);
         for (o, &tgt) in tgts.iter().enumerate() { let (step, row) = ((tgt - sc[o]) / norm, o * self.feat_dim); for &(j, v) in &act { self.w_mem[row + j] = (self.w_mem[row + j] + step * v).clamp(-2.0, 2.0); } }
-        for &(j, _) in &act { if ch { self.conflict[j] += 1.0; self.fam[j] *= 0.5; } else { self.conflict[j] *= 0.7; } self.fam[j] = (self.fam[j] + 1.0).min(100.0); }
+        for &(j, _) in &act {
+            if ch { self.conflict[j] += 1.0; self.fam[j] *= 0.5; if self.enable_replay { self.replay_cd[j] = 1000; } }
+            else { self.conflict[j] *= 0.7; if self.enable_replay { let base = j * self.key_dim; for (i, &b) in key.iter().enumerate() { self.w_rec[base + i] += 0.65 * (f32::from(b) - self.w_rec[base + i]); } } }
+            self.fam[j] = (self.fam[j] + 1.0).min(100.0);
+        }
         if hce { self.high_conf_errors += 1; } (pv, pc, hce)
+    }
+    /// Strictly graph-native spontaneous hippocampal reactivation (`j* -> w_rec -> key_hat -> DG self-consistency`).
+    pub fn reactivate_one(&mut self) -> Option<(Vec<u8>, f32, f32)> {
+        if !self.enable_replay || !self.use_dg_sep || self.out_dim < 2 || self.writes == 0 { return None; }
+        for cd in &mut self.replay_cd { *cd = cd.saturating_sub(1); }
+        let mut best: Option<(usize, f32)> = None;
+        for j in 0..self.feat_dim {
+            if self.fam[j] < 0.80 || self.conflict[j] >= 0.40 || self.replay_cd[j] > 0 { continue; }
+            let mag = (self.w_mem[self.feat_dim + j] - self.w_mem[j]).abs(); if mag < 0.04 { continue; }
+            let sc = (self.fam[j] / (1.0 + 3.0 * self.conflict[j])) * mag + 0.25 * sm_unit(&mut self.replay_rng);
+            if best.is_none_or(|(_, bs)| sc > bs) { best = Some((j, sc)); }
+        }
+        let (j_star, _) = best?; self.replay_pulses = self.replay_pulses.saturating_add(1); self.replay_cd[j_star] = 14;
+        let key_hat: Vec<u8> = (0..self.key_dim).map(|i| u8::from(self.w_rec[j_star * self.key_dim + i] >= 0.35)).collect();
+        let act_hat = self.encode(&key_hat); let (sc, conf) = self.query_from(&act_hat); let val = (sc[1] - sc[0]).clamp(-1.0, 1.0);
+        if act_hat.is_empty() || !act_hat.iter().any(|&(k, _)| k == j_star) || conf < 0.35 || val.abs() < 0.25 { self.replay_rejected = self.replay_rejected.saturating_add(1); return None; }
+        for &(k, _) in &act_hat { self.replay_cd[k] = self.replay_cd[k].max(12); }
+        self.replay_accepted = self.replay_accepted.saturating_add(1); Some((key_hat, val, conf))
     }
     pub fn save_bytes(&self) -> Result<Vec<u8>, CoreError> { serde_json::to_vec(self).map_err(|e| CoreError::Serialization(e.to_string())) }
     pub fn load_bytes(bytes: &[u8]) -> Result<Self, CoreError> { serde_json::from_slice(bytes).map_err(|e| CoreError::Serialization(e.to_string())) }
@@ -365,17 +385,17 @@ pub fn rollout_external_landing(
     (fx.round() as i32, st)
 }
 
-pub(crate) fn sparse_topk(w_in: &[f32], x: &[u8], h: usize, d: usize, k: usize, mode: Mode) -> Vec<(usize, f32)> {
-    sparse_topk_inner(w_in, x, h, d, k, mode, false)
-}
-fn sparse_topk_inner(w_in: &[f32], x: &[u8], h: usize, d: usize, k: usize, mode: Mode, ei_balanced: bool) -> Vec<(usize, f32)> {
-    let ones: u32 = x.iter().map(|&b| u32::from(b)).sum();
+pub(crate) fn sparse_topk(w_in: &[f32], x: &[u8], h: usize, d: usize, k: usize, mode: Mode) -> Vec<(usize, f32)> { sparse_topk_inner(w_in, x, h, d, k, mode, false, false) }
+pub(crate) fn sparse_topk_ed(w_in: &[f32], x: &[u8], h: usize, d: usize, k: usize, mode: Mode, ed: bool) -> Vec<(usize, f32)> { sparse_topk_inner(w_in, x, h, d, k, mode, false, ed) }
+fn sparse_topk_inner(w_in: &[f32], x: &[u8], h: usize, d: usize, k: usize, mode: Mode, ei_balanced: bool, ed: bool) -> Vec<(usize, f32)> {
+    let (mut act_idx, mut n_act, mut extra) = ([0usize; 64], 0usize, Vec::new());
+    let ones = if ed { for (i, &b) in x.iter().enumerate() { if b != 0 { if n_act < 64 { act_idx[n_act] = i; n_act += 1; } else { extra.push(i); } } } n_act + extra.len() } else { x.iter().map(|&b| usize::from(b != 0)).sum() };
     if ones == 0 { return Vec::new(); }
     let (inv, mut best) = (1.0 / (ones as f32).sqrt(), Vec::with_capacity(k));
     let better = |a: (usize, f32), b: (usize, f32)| a.1 > b.1 || (a.1 == b.1 && a.0 < b.0);
     for j in 0..h {
         let row = j * d;
-        let acc: f32 = x.iter().enumerate().filter(|&(_, &b)| b != 0).map(|(i, _)| w_in[row + i]).sum();
+        let acc: f32 = if ed { let mut a = 0.0f32; for &i in &act_idx[..n_act] { a += w_in[row + i]; } for &i in &extra { a += w_in[row + i]; } a } else { x.iter().enumerate().filter(|&(_, &b)| b != 0).map(|(i, _)| w_in[row + i]).sum() };
         let c = (j, if ei_balanced { 1.0 - (acc * inv).abs() } else { acc * inv });
         if best.len() < k { best.push(c); } else if better(c, best[k - 1]) { best[k - 1] = c; } else { continue; }
         let mut p = best.len() - 1;
@@ -471,6 +491,22 @@ mod tests {
             let (mut el, mut kl) = (EpisodicMemory::new(16, 2, 4042, mode, true), vb); kl[1] = 1;
             el.write_signed(&vb, 0.30); el.write_signed(&kl, -0.85);
             assert!(el.query_signed(&vb).0 >= 0.20 && el.query_signed(&[0; 16]) == (0.0, 0.0));
+        }
+    }
+    #[test] fn episodic_replay_blank_retracted_and_self_consistency_both_modes() {
+        let (mut k1, mut k2) = ([0u8; 16], [0u8; 16]); k1[0]=1; k1[1]=1; k1[2]=1; k1[4]=1; k2[0]=1; k2[4]=1; k2[8]=1; k2[9]=1;
+        for mode in [Mode::SpikingBinary, Mode::SparseScalar] {
+            let mut em = EpisodicMemory::new(16, 2, 7440, mode, true).with_event_driven(true).with_replay(true);
+            assert!(em.reactivate_one().is_none() && em.replay_accepted == 0);
+            em.write_signed(&k1, 1.0); em.write_signed(&k2, -1.0);
+            let (mut saw1, mut saw2) = (false, false);
+            for _ in 0..32 { if let Some((kh, v, _)) = em.reactivate_one() { if kh == k1 && v > 0.5 { saw1 = true; } if kh == k2 && v < -0.5 { saw2 = true; } } }
+            assert!(saw1 && saw2 && em.replay_accepted >= 2);
+            // Contradicted/retracted memory suppressed from replay.
+            let mut er = EpisodicMemory::new(16, 2, 7441, mode, true).with_replay(true);
+            er.write_signed(&k1, 1.0); er.write_signed(&k1, -1.0);
+            for _ in 0..20 { assert!(er.reactivate_one().is_none()); }
+            assert_eq!(er.replay_accepted, 0);
         }
     }
 }

@@ -75,15 +75,16 @@ impl RecruitUnit {
 
 /// Residual-driven bounded-slot sparse 3-way coincidence zone (`O(C + max_slots)` per unexplained channel).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ResidualRecruitZone { channels: u16, num_actions: u16, max_a_lag: u8, max_slots: u16, mode: Mode, tick: u64, obs_ticks: u64, action_updates: u64, has_prev: bool, prev_obs: Vec<u8>, act_hist: Vec<Option<u16>>, units: Vec<RecruitUnit> }
+pub struct ResidualRecruitZone { channels: u16, num_actions: u16, max_a_lag: u8, max_slots: u16, mode: Mode, tick: u64, obs_ticks: u64, action_updates: u64, has_prev: bool, prev_obs: Vec<u8>, act_hist: Vec<Option<u16>>, units: Vec<RecruitUnit>, #[serde(default)] use_event_driven: bool }
 impl ResidualRecruitZone {
     pub fn new(channels: u16, num_actions: u16, max_a_lag: u8, max_slots: u16, seed: u64, mode: Mode) -> Result<Self, CoreError> {
         if channels < 2 { return Err(CoreError::LengthMismatch { expected: 2, got: usize::from(channels) }); }
         if num_actions < 2 { return Err(CoreError::InvalidActionCount { actions: num_actions }); }
         if !(1..=8).contains(&max_a_lag) || max_slots == 0 { return Err(CoreError::InvalidHoldLength); }
         let (nc, na, mal) = (usize::from(channels), usize::from(num_actions), usize::from(max_a_lag));
-        Ok(Self { channels, num_actions, max_a_lag, max_slots, mode, tick: 0, obs_ticks: 0, action_updates: 0, has_prev: false, prev_obs: vec![0; nc], act_hist: vec![None; mal], units: (0..nc).map(|c| RecruitUnit::new(nc, na, mal, seed.wrapping_add((c as u64 + 1).wrapping_mul(0x517c_c1b7)), mode)).collect() })
+        Ok(Self { channels, num_actions, max_a_lag, max_slots, mode, tick: 0, obs_ticks: 0, action_updates: 0, has_prev: false, prev_obs: vec![0; nc], act_hist: vec![None; mal], units: (0..nc).map(|c| RecruitUnit::new(nc, na, mal, seed.wrapping_add((c as u64 + 1).wrapping_mul(0x517c_c1b7)), mode)).collect(), use_event_driven: false })
     }
+    pub fn with_event_driven(mut self, ed: bool) -> Self { self.use_event_driven = ed; self }
     pub fn clear_continuity(&mut self) { self.has_prev = false; self.act_hist.fill(None); for u in &mut self.units { u.hist = 0; } }
     pub fn reconnect(&mut self, opening: &[u8]) -> Result<(), CoreError> { val_bin_obs(opening, self.units.len())?; self.clear_continuity(); self.prev_obs.copy_from_slice(opening); for (u, &b) in self.units.iter_mut().zip(opening) { u.hist = b; } self.has_prev = true; Ok(()) }
     pub fn step(&mut self, obs: Option<&[u8]>, prev_action: Option<u16>, learn: bool) -> Result<(), CoreError> { self.step_with_solved(obs, prev_action, None, learn) }
@@ -97,21 +98,28 @@ impl ResidualRecruitZone {
         let (nc, na, mal, ms, mode, has_act) = (self.units.len(), usize::from(self.num_actions), usize::from(self.max_a_lag), usize::from(self.max_slots), self.mode, prev_action.is_some());
         if learn { self.obs_ticks = self.obs_ticks.saturating_add(1); if has_act { self.action_updates = self.action_updates.saturating_add(1); } }
         let (bps, act): (Vec<f32>, Vec<bool>) = (self.units.iter().map(|u| u.base_p).collect(), self.units.iter().map(|u| u.flips > 0).collect());
+        let act_srcs: Vec<usize> = if self.use_event_driven { (0..nc).filter(|&s| act[s] || self.prev_obs[s] != 0).collect() } else { Vec::new() };
         let do_m = learn && has_act && self.obs_ticks >= 220 && self.obs_ticks % 20 == 0;
         for (ch, (u, &b)) in self.units.iter_mut().zip(o).enumerate() {
             if b != self.prev_obs[ch] { u.flips = u.flips.saturating_add(1); }
+            if self.use_event_driven && u.flips == 0 && b == 0 {
+                if learn { u.base_p *= 0.96; u.ew_base = 0.96 * u.ew_base + 0.04 * u.base_p * u.base_p; u.ew_hist = u.ew_base; }
+                u.hist = (u.hist << 1) & 0x3F; continue;
+            }
             if learn {
                 let (y, (pw, we, ph, aw)) = (f32::from(b), world_pred(&u.w_in, &u.w_out, u.hist, u.ew_hist, u.ew_base, u.base_p, mode));
                 let (mut be1, mut bp1) = (we, pw);
                 for l in 0..mal { if let Some(al) = self.act_hist[l] && u.a_eb[l] < be1 { be1 = u.a_eb[l]; bp1 = u.a_p[l * na + usize::from(al)]; } }
-                for s in 0..nc { if s != ch && u.s_eb[s] < be1 { be1 = u.s_eb[s]; bp1 = u.s_p[s * 2 + usize::from(self.prev_obs[s])]; } }
-                if b == 1 { u.pos_cnt = u.pos_cnt.saturating_add(1); let ca = 1.0 / (u.pos_cnt as f32).min(40.0); if self.obs_ticks >= 120 { u.pos_err = 0.85 * u.pos_err + 0.15 * (1.0 - bp1).powi(2); } for s in 0..nc { if s != ch { u.co_on[s] += ca * (f32::from(self.prev_obs[s]) - u.co_on[s]); } } }
+                if self.use_event_driven { for &s in &act_srcs { if s != ch && u.s_eb[s] < be1 { be1 = u.s_eb[s]; bp1 = u.s_p[s * 2 + usize::from(self.prev_obs[s])]; } } }
+                else { for s in 0..nc { if s != ch && u.s_eb[s] < be1 { be1 = u.s_eb[s]; bp1 = u.s_p[s * 2 + usize::from(self.prev_obs[s])]; } } }
+                if b == 1 { u.pos_cnt = u.pos_cnt.saturating_add(1); let ca = 1.0 / (u.pos_cnt as f32).min(40.0); if self.obs_ticks >= 120 { u.pos_err = 0.85 * u.pos_err + 0.15 * (1.0 - bp1).powi(2); } if self.use_event_driven { for &s in &act_srcs { if s != ch { u.co_on[s] += ca * (f32::from(self.prev_obs[s]) - u.co_on[s]); } } } else { for s in 0..nc { if s != ch { u.co_on[s] += ca * (f32::from(self.prev_obs[s]) - u.co_on[s]); } } } }
                 let (mut sol, mut ret) = (false, false);
                 if has_act {
                     for sl in &mut u.slots { let pr = sl.gate.retractions; sl.step(self.tick, &self.prev_obs, &self.act_hist, na, b, be1, bp1); if sl.gate.retractions > pr { ret = true; } if sl.gate.authority() >= 0.70 && sl.gate.brier_ema() < 0.04 { sol = true; } }
                     for l in 0..mal { if let Some(al) = self.act_hist[l] { let i = l * na + usize::from(al); let pa = u.a_p[i]; u.a_eb[l] = 0.96 * u.a_eb[l] + 0.04 * (pa - y).powi(2); u.a_p[i] = (pa + CONJ_LR_S * (y - pa)).clamp(0.0, 1.0); } }
                 }
-                for s in 0..nc { if s != ch { let i = s * 2 + usize::from(self.prev_obs[s]); let ps = u.s_p[i]; u.s_eb[s] = 0.96 * u.s_eb[s] + 0.04 * (ps - y).powi(2); u.s_p[i] = (ps + 0.12 * (y - ps)).clamp(0.0, 1.0); } }
+                if self.use_event_driven { for &s in &act_srcs { if s != ch { let i = s * 2 + usize::from(self.prev_obs[s]); let ps = u.s_p[i]; u.s_eb[s] = 0.96 * u.s_eb[s] + 0.04 * (ps - y).powi(2); u.s_p[i] = (ps + 0.12 * (y - ps)).clamp(0.0, 1.0); } } }
+                else { for s in 0..nc { if s != ch { let i = s * 2 + usize::from(self.prev_obs[s]); let ps = u.s_p[i]; u.s_eb[s] = 0.96 * u.s_eb[s] + 0.04 * (ps - y).powi(2); u.s_p[i] = (ps + 0.12 * (y - ps)).clamp(0.0, 1.0); } } }
                 u.ew_hist = 0.96 * u.ew_hist + 0.04 * (ph - y).powi(2); u.ew_base = 0.96 * u.ew_base + 0.04 * (u.base_p - y).powi(2); u.base_p = 0.96 * u.base_p + 0.04 * y;
                 let sw = (CONJ_LR_W / aw.iter().map(|&(_, v)| v * v).sum::<f32>().max(1e-6)) * (y - ph);
                 for &(j, v) in &aw { u.w_out[j] = (u.w_out[j] + sw * v).clamp(-0.5, 1.5); }

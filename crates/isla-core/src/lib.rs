@@ -134,6 +134,10 @@ pub struct CoreConfig {
     #[serde(default)] pub use_2d_planner: bool,
     /// Opt-in multi-slot body map archive/recall (`ReafferenceField`) & agency-vs-graph handback (default `false`).
     #[serde(default)] pub use_body_slots: bool,
+    /// Opt-in on-demand event-driven scheduling (spike-index fan-out, quiet-frame/dark-channel skip, epoch-cached 2D credit; default `false`).
+    #[serde(default)] pub use_event_driven: bool,
+    /// Opt-in graph-native neural replay (DG `w_rec` spontaneous reactivation consolidating into cortical `val_net`; default `false`).
+    #[serde(default)] pub use_neural_replay: bool,
     #[serde(default = "default_plan_depth")] pub stream_plan_depth: u8,
     /// Opt-in internal 4-bit 2D self-state bridge appended onto abstract stream zones (`right_half, bottom_half, self_moved, adjacent_obj`).
     #[serde(default)] pub bridge_2d_to_stream: bool,
@@ -148,7 +152,7 @@ impl CoreConfig {
             td_trace_only: false, use_ext_rollout: true, use_l3_gate: true, first_order_gate: false,
             verify_mode: VerifyMode::Disagreement, random_action_hash: false,
             use_episodic: true, episodic_no_dg: false, use_cost_gate: true, use_wm_zone: true, wm_event_gated: true, wm_relevance_gated: true, use_tool_zone: true,
-            stream_channels: 0, stream_max_lag: 6, use_stream_conj: true, use_stream_cross: false, use_stream_recruit: false, use_stream_planner: false, use_2d_planner: false, use_body_slots: false, stream_plan_depth: 3, bridge_2d_to_stream: false,
+            stream_channels: 0, stream_max_lag: 6, use_stream_conj: true, use_stream_cross: false, use_stream_recruit: false, use_stream_planner: false, use_2d_planner: false, use_body_slots: false, use_event_driven: false, use_neural_replay: false, stream_plan_depth: 3, bridge_2d_to_stream: false,
         }
     }
     pub fn validate(&self) -> Result<(), CoreError> {
@@ -186,7 +190,7 @@ impl Agent {
         config.validate()?;
         let events = EventLayer::new(config.width, config.height)?;
         let mut acfg = AgencyConfig::new(config.width, config.height, config.num_actions, config.seed, config.graph_mode);
-        acfg.base_hold = config.base_hold; acfg.use_motion_comp = config.use_motion_comp; acfg.first_order_gate = config.first_order_gate; acfg.random_action_hash = config.random_action_hash; acfg.use_body_slots = config.use_body_slots;
+        acfg.base_hold = config.base_hold; acfg.use_motion_comp = config.use_motion_comp; acfg.first_order_gate = config.first_order_gate; acfg.random_action_hash = config.random_action_hash; acfg.use_body_slots = config.use_body_slots; acfg.use_event_driven = config.use_event_driven;
         let agency = ReafferenceField::new(acfg)?;
         let tool = stream::ContactToolTracker::new(config.width, config.height, config.num_actions, config.seed, config.graph_mode)?;
         let use_epi = config.use_episodic && matches!(config.ablation, Ablation::WithMemory | Ablation::Full);
@@ -194,17 +198,17 @@ impl Agent {
             config.width, config.height, config.seed, config.graph_mode,
             config.valence_respawn, config.use_appearance, config.use_value_wave, config.td_trace_only,
             use_epi, !config.episodic_no_dg, config.use_cost_gate, config.use_wm_zone, config.wm_event_gated, config.wm_relevance_gated,
-        )?;
+        )?.with_stage64(config.use_event_driven, config.use_neural_replay);
         let graph = SparseGraph::new(GraphConfig::new(VISUAL_FEAT_DIM, config.num_actions, config.seed, config.graph_mode)
             .with_ablations(GraphAblations { single_slot: config.single_slot, ..Default::default() }))?;
         let ext_graph = SparseGraph::new(GraphConfig::new(12, 2, config.seed.wrapping_add(0x5a5a), config.graph_mode)
             .with_ablations(GraphAblations { single_slot: true, single_fast_trace: true, ..Default::default() }))?;
         let s_tot = if config.stream_channels > 0 { config.stream_channels.saturating_add(if config.bridge_2d_to_stream { BRIDGE_2D_BITS as u16 } else { 0 }) } else { 0 };
-        let stream = if s_tot > 0 { Some(stream::ChannelAgency::new(stream::StreamConfig::new(s_tot, config.num_actions, config.stream_max_lag, config.seed ^ 0x57ea_0001, config.graph_mode))?) } else { None };
+        let stream = if s_tot > 0 { let mut sc = stream::StreamConfig::new(s_tot, config.num_actions, config.stream_max_lag, config.seed ^ 0x57ea_0001, config.graph_mode); sc.use_event_driven = config.use_event_driven; Some(stream::ChannelAgency::new(sc)?) } else { None };
         let stream_conj = if s_tot > 0 && config.use_stream_conj && config.stream_max_lag >= 2 { Some(zone::ConjunctiveDelayZone::new(s_tot, config.num_actions, config.stream_max_lag, config.seed ^ 0x57ea_0002, config.graph_mode)?) } else { None };
         let stream_cross = if s_tot >= 2 && config.use_stream_cross { Some(zone::CrossChannelConjZone::new(s_tot, config.num_actions, 2, config.stream_max_lag.min(4), config.seed ^ 0x57ea_0003, config.graph_mode)?) } else { None };
-        let stream_recruit = if s_tot >= 2 && config.use_stream_recruit { Some(recruit::ResidualRecruitZone::new(s_tot, config.num_actions, config.stream_max_lag.min(6), recruit::DEFAULT_RECRUIT_SLOTS as u16, config.seed ^ 0x57ea_0004, config.graph_mode)?) } else { None };
-        let planner2d = config.use_2d_planner.then(|| planner2d::Planner2D::new(config.width, config.height, config.seed ^ 0x632d_0001, config.graph_mode));
+        let stream_recruit = if s_tot >= 2 && config.use_stream_recruit { Some(recruit::ResidualRecruitZone::new(s_tot, config.num_actions, config.stream_max_lag.min(6), recruit::DEFAULT_RECRUIT_SLOTS as u16, config.seed ^ 0x57ea_0004, config.graph_mode)?.with_event_driven(config.use_event_driven)) } else { None };
+        let planner2d = config.use_2d_planner.then(|| planner2d::Planner2D::new(config.width, config.height, config.seed ^ 0x632d_0001, config.graph_mode).with_event_driven(config.use_event_driven));
         let stream_goal = if s_tot > 0 && config.use_stream_planner { Some(zone::StreamGoalZone::new(s_tot, config.num_actions, config.graph_mode)?) } else { None };
         Ok(Self {
             config, tick: 0, rng: config.seed.wrapping_add(0x9e37_79b9_7f4a_7c15),
@@ -250,6 +254,10 @@ impl Agent {
     #[inline] pub fn ext_graph(&self) -> &SparseGraph { &self.ext_graph }
     #[inline] pub fn monitor(&self) -> &SelfMonitor { &self.monitor }
     #[inline] pub fn episodic(&self) -> &percept::EpisodicMemory { self.vision.episodic() }
+    #[inline] pub fn query_cortical_val(&self, patch: &[u8; percept::PATCH_DIM]) -> (f32, f32, f32) { self.vision.val_net_predict(patch) }
+    #[inline] pub fn set_use_episodic(&mut self, enabled: bool) { self.vision.set_use_episodic(enabled); }
+    #[inline] pub fn replay_consolidate(&mut self, pulses: usize) -> u64 { self.vision.replay_consolidate(pulses, false) }
+    #[inline] pub fn replay_consolidate_sham(&mut self, pulses: usize) -> u64 { self.vision.replay_consolidate(pulses, true) }
     #[inline] pub fn wm_zone(&self) -> &zone::ContextMemoryZone { self.vision.wm_zone() }
     #[inline] pub fn wm_rejected_writes(&self) -> u64 { self.vision.wm_rejected_writes() }
     #[inline] pub fn wm_promotions(&self) -> u64 { self.vision.wm_promotions() }
@@ -395,6 +403,7 @@ impl Agent {
                     }
                     // Event-driven external autonomous object bounce prediction + L3 gated read-only rollout.
                     self.update_external(&vs.ext, learn)?;
+                    if learn && self.config.use_neural_replay && tv && os == 0 && fs == 0 && input.utility == 0.0 { self.vision.replay_consolidate(1, false); }
                     if was_verify && input.prev_action.is_some() {
                         self.monitor.verify_effort += f64::from(input.effort); self.monitor.verify_utility += f64::from(input.utility);
                         self.episode_verify_effort += input.effort.max(0.0);
@@ -797,6 +806,25 @@ mod tests {
             let sb = ab.save_bytes().unwrap();
             assert!(ab.step_multimodal(StepInput { frame: None, prev_action: None, utility: 0.0, effort: 0.0 }, Some(&[0; 8]), true).is_err() && ab.save_bytes().unwrap() == sb);
             assert_eq!((ab.wm_rejected_writes(), ab.wm_promotions(), ab.wm_cue_relevance(&[0; 32])), (0, 0, 0.0));
+        }
+    }
+
+    #[test] fn event_driven_exact_parity_and_replay_invariants_both_modes() {
+        for mode in [Mode::SpikingBinary, Mode::SparseScalar] {
+            let mut c0 = CoreConfig::new(10, 6, 4, 7440); c0.base_hold = 1; c0.graph_mode = mode; c0.use_2d_planner = true;
+            let mut c1 = c0; c1.use_event_driven = true;
+            let (mut a0, mut a1, mut b, mut pa) = (Agent::new(c0).unwrap(), Agent::new(c1).unwrap(), vec![0u8; 60], None);
+            for t in 0..80usize {
+                b.fill(0); b[2 * 10 + 7] = 1; b[3 * 10 + 7] = 1; b[(1 + (t / 6) % 4) * 10 + (1 + t % 5)] = 1;
+                let fr = SensoryInput::new(10, 6, &b); if t == 0 { a0.reconnect(fr).unwrap(); a1.reconnect(fr).unwrap(); }
+                let (act0, _) = a0.step(StepInput { frame: Some(fr), prev_action: pa, utility: 0.0, effort: 0.0 }, true).unwrap();
+                let (act1, _) = a1.step(StepInput { frame: Some(fr), prev_action: pa, utility: 0.0, effort: 0.0 }, true).unwrap();
+                assert_eq!(act0, act1); pa = Some(act0);
+            }
+            let mut cr = c1; cr.use_neural_replay = true;
+            let mut ar = Agent::new(cr).unwrap(); ar.reconnect(SensoryInput::new(10, 6, &b)).unwrap();
+            for _ in 0..12 { let _ = ar.step(StepInput { frame: Some(SensoryInput::new(10, 6, &b)), prev_action: None, utility: 0.0, effort: 0.0 }, false).unwrap(); }
+            assert_eq!((ar.episodic().replay_pulses, ar.episodic().replay_accepted, ar.agency().action_updates, ar.graph_events()), (0, 0, 0, 0));
         }
     }
 }

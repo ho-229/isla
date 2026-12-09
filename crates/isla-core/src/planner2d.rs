@@ -56,9 +56,13 @@ fn mark_adj(cells: &[u16], w: usize, wi: i32, hi: i32, out: &mut [bool], skip: O
 
 /// Engineering task-agnostic 2D local reachability / single-box joint BFS & patch-credit planner.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Planner2D { width: u16, height: u16, tool_val: EpisodicMemory, unlock_val: EpisodicMemory, prev_static: Vec<u8>, prev_tracks: Vec<TrackSnap>, prev_self: Option<(i32, i32)>, prev_tool: Option<(i32, i32)>, bump_cd: Vec<u8>, last_try_dir: Option<(i32, i32)>, tool_stuck: u16, cur_step: u32, tool_updates: u64, unlock_updates: u64, #[serde(default)] prior_enabler_fail: bool, #[serde(default)] failed_patches: Vec<[u8; PATCH_DIM]> }
+pub struct Planner2D { width: u16, height: u16, tool_val: EpisodicMemory, unlock_val: EpisodicMemory, prev_static: Vec<u8>, prev_tracks: Vec<TrackSnap>, prev_self: Option<(i32, i32)>, prev_tool: Option<(i32, i32)>, bump_cd: Vec<u8>, last_try_dir: Option<(i32, i32)>, tool_stuck: u16, cur_step: u32, tool_updates: u64, unlock_updates: u64, #[serde(default)] prior_enabler_fail: bool, #[serde(default)] failed_patches: Vec<[u8; PATCH_DIM]>, #[serde(default)] use_event_driven: bool, #[serde(default)] cache_tv_ver: u64, #[serde(default)] cache_uv_ver: u64, #[serde(default)] tv_cache: Vec<(u16, (f32, f32))>, #[serde(default)] uv_cache: Vec<(u16, (f32, f32))> }
 impl Planner2D {
-    pub fn new(width: u16, height: u16, seed: u64, mode: Mode) -> Self { let n = usize::from(width) * usize::from(height); Self { width, height, tool_val: EpisodicMemory::new(PATCH_DIM, 2, seed ^ 0x7001_5a5a, mode, true), unlock_val: EpisodicMemory::new(PATCH_DIM, 2, seed ^ 0x0910_c3c3, mode, true), prev_static: vec![0; n], prev_tracks: Vec::new(), prev_self: None, prev_tool: None, bump_cd: vec![0; n], last_try_dir: None, tool_stuck: 0, cur_step: 0, tool_updates: 0, unlock_updates: 0, prior_enabler_fail: false, failed_patches: Vec::new() } }
+    pub fn new(width: u16, height: u16, seed: u64, mode: Mode) -> Self { let n = usize::from(width) * usize::from(height); Self { width, height, tool_val: EpisodicMemory::new(PATCH_DIM, 2, seed ^ 0x7001_5a5a, mode, true), unlock_val: EpisodicMemory::new(PATCH_DIM, 2, seed ^ 0x0910_c3c3, mode, true), prev_static: vec![0; n], prev_tracks: Vec::new(), prev_self: None, prev_tool: None, bump_cd: vec![0; n], last_try_dir: None, tool_stuck: 0, cur_step: 0, tool_updates: 0, unlock_updates: 0, prior_enabler_fail: false, failed_patches: Vec::new(), use_event_driven: false, cache_tv_ver: u64::MAX, cache_uv_ver: u64::MAX, tv_cache: Vec::new(), uv_cache: Vec::new() } }
+    pub fn with_event_driven(mut self, ed: bool) -> Self { self.use_event_driven = ed; self.tool_val = self.tool_val.with_event_driven(ed); self.unlock_val = self.unlock_val.with_event_driven(ed); self }
+    #[inline] fn pmask(p: &[u8; PATCH_DIM]) -> u16 { let mut m = 0u16; for (i, &b) in p.iter().enumerate() { if b != 0 { m |= 1u16 << i; } } m }
+    #[inline] fn lookup_tv(&self, p: &[u8; PATCH_DIM]) -> (f32, f32) { if self.use_event_driven && self.cache_tv_ver == self.tool_updates && let Some(&(_, v)) = self.tv_cache.iter().find(|&&(k, _)| k == Self::pmask(p)) { return v; } self.tool_val.query_signed(p) }
+    #[inline] fn lookup_uv(&self, p: &[u8; PATCH_DIM]) -> (f32, f32) { if self.use_event_driven && self.cache_uv_ver == self.unlock_updates && let Some(&(_, v)) = self.uv_cache.iter().find(|&&(k, _)| k == Self::pmask(p)) { return v; } self.unlock_val.query_signed(p) }
     pub fn clear_continuity(&mut self) { self.prev_static.fill(0); self.prev_tracks.clear(); self.prev_self = None; self.prev_tool = None; self.bump_cd.fill(0); self.last_try_dir = None; self.tool_stuck = 0; self.prior_enabler_fail = false; }
     #[inline] pub fn set_last_try_dir(&mut self, d: Option<(i32, i32)>) { self.last_try_dir = d; } #[inline] pub fn tool_updates(&self) -> u64 { self.tool_updates } #[inline] pub fn unlock_updates(&self) -> u64 { self.unlock_updates }
     #[inline] pub fn query_tool_val(&self, patch: &[u8; PATCH_DIM]) -> (f32, f32) { self.tool_val.query_signed(patch) } #[inline] pub fn query_unlock_val(&self, patch: &[u8; PATCH_DIM]) -> (f32, f32) { self.unlock_val.query_signed(patch) }
@@ -95,6 +99,16 @@ impl Planner2D {
         for i in 0..(w * h) { self.prev_static[i] = u8::from(frame[i] == 1 && streak[i] >= 2); }
         self.prev_tracks = vis.tracks().iter().filter(|t| Some(t.id) != sid).map(TrackSnap::from_track).collect();
         self.prev_self = sp; self.prev_tool = tp;
+        if self.use_event_driven {
+            if self.cache_tv_ver != self.tool_updates { self.tv_cache.clear(); self.cache_tv_ver = self.tool_updates; }
+            if self.cache_uv_ver != self.unlock_updates { self.uv_cache.clear(); self.cache_uv_ver = self.unlock_updates; }
+            for tr in vis.tracks() {
+                if Some(tr.id) == sid { continue; }
+                let mk = Self::pmask(&tr.patch);
+                if !self.tv_cache.iter().any(|&(k, _)| k == mk) { self.tv_cache.push((mk, self.tool_val.query_signed(&tr.patch))); }
+                if !self.uv_cache.iter().any(|&(k, _)| k == mk) { self.uv_cache.push((mk, self.unlock_val.query_signed(&tr.patch))); }
+            }
+        }
     }
     pub fn plan_action(&self, frame: &[u8], ag: &ReafferenceField, tool: &ContactToolTracker, vis: &VisualFrontend, use_tool: bool, use_cost: bool, na: u16) -> Option<(u16, (i32, i32))> {
         let (w, h, wi, hi) = (usize::from(self.width), usize::from(self.height), i32::from(self.width), i32::from(self.height));
@@ -102,12 +116,12 @@ impl Planner2D {
         if s_auth < 0.45 || ag.is_occluded() || sp.0 < 0 || sp.1 < 0 || sp.0 >= wi || sp.1 >= hi || frame.len() != w * h { return None; }
         let (si, sid, t_auth, tp) = (sp.1 as usize * w + sp.0 as usize, vis.self_id(), if use_tool { tool.gate.authority() } else { 0.0 }, if use_tool { tool.tool_peak().map(|(x, y, _)| (x, y)) } else { None });
         let mut bad_adj = vec![false; w * h];
-        for tr in vis.tracks() { if Some(tr.id) != sid && tr.motion_ema < 0.25 && self.tool_val.query_signed(&tr.patch).0 < -0.35 { mark_adj(&tr.cells, w, wi, hi, &mut bad_adj, None); } }
+        for tr in vis.tracks() { if Some(tr.id) != sid && tr.motion_ema < 0.25 && self.lookup_tv(&tr.patch).0 < -0.35 { mark_adj(&tr.cells, w, wi, hi, &mut bad_adj, None); } }
         if t_auth >= 0.30 && let Some(bp) = tp && bp.0 >= 0 && bp.1 >= 0 && bp.0 < wi && bp.1 < hi && bp != sp {
             let (bi, cur_occ) = (bp.1 as usize * w + bp.0 as usize, (0..(w * h)).map(|i| frame[i] == 1 && i != si).collect::<Vec<_>>());
             let mut stat_occ = cur_occ.clone(); stat_occ[bi] = false;
             for tr in vis.tracks() { if Some(tr.id) != sid && tr.motion_ema >= 0.25 { for &c in &tr.cells { stat_occ[usize::from(c)] = false; } } }
-            let mut cands: Vec<(f32, &Track)> = vis.tracks().iter().filter_map(|tr| { if Some(tr.id) == sid || tr.motion_ema >= 0.25 || tr.cells.contains(&(bi as u16)) { return None; } let (tv, tc) = self.tool_val.query_signed(&tr.patch); (tv >= -0.35 && (tr.area >= 2 || tv > 0.15)).then_some((2.5 * tv + 0.55 * (1.0 - tc), tr)) }).collect();
+            let mut cands: Vec<(f32, &Track)> = vis.tracks().iter().filter_map(|tr| { if Some(tr.id) == sid || tr.motion_ema >= 0.25 || tr.cells.contains(&(bi as u16)) { return None; } let (tv, tc) = self.lookup_tv(&tr.patch); (tv >= -0.35 && (tr.area >= 2 || tv > 0.15)).then_some((2.5 * tv + 0.55 * (1.0 - tc), tr)) }).collect();
             cands.sort_by(|a, b| b.0.total_cmp(&a.0));
             for (_, tr) in cands {
                 let mut goal = vec![false; w * h]; mark_adj(&tr.cells, w, wi, hi, &mut goal, Some(&stat_occ));
@@ -133,7 +147,7 @@ impl Planner2D {
         for tr in vis.tracks() {
             if Some(tr.id) == sid || tr.motion_ema >= 0.25 || tr.blocked_hits > 0 || tr.cells.iter().any(|&c| self.bump_cd[usize::from(c)] > 0) { continue; }
             let vv = vis.track_valence(tr).0; if vv < -0.15 { continue; }
-            let (uv, uc) = self.unlock_val.query_signed(&tr.patch);
+            let (uv, uc) = self.lookup_uv(&tr.patch);
             if uv < -0.35 { for &c in &tr.cells { nav_solid[usize::from(c)] = true; } }
             if !tr.cells.iter().any(|&c| reach[usize::from(c)]) { has_unreach = true; continue; }
             let d = tr.cells.iter().map(|&c| ((usize::from(c) % w) as i32 - sp.0).abs() + ((usize::from(c) / w) as i32 - sp.1).abs()).min().unwrap_or(20) as f32;
@@ -146,7 +160,7 @@ impl Planner2D {
         if (has_unreach || keys.first().is_some_and(|&(sc, _)| sc > 0.75)) && pos_goals.is_empty() && !keys.is_empty() { for (_, tr) in &keys { let mut g = vec![false; w * h]; for &c in &tr.cells { g[usize::from(c)] = true; } if let Some(fd) = bfs_first(w, h, sp, &g, &nav_solid, eff) && let Some(a) = act_for_dir(ag, None, fd, na) { return Some((a, fd)); } } }
         if use_tool && s_auth >= 0.50 && (t_auth < 0.30 || tp.is_none()) && (pos_goals.is_empty() || t_auth >= 0.45) {
             let occ: Vec<bool> = (0..(w * h)).map(|i| frame[i] == 1 && i != si).collect();
-            let mut objs: Vec<(i32, i32)> = vis.tracks().iter().filter(|tr| Some(tr.id) != sid && tr.area == 1 && tr.motion_ema < 0.25 && tr.blocked_hits == 0 && { let ci = usize::from(tr.cells[0]); self.bump_cd[ci] == 0 && !hm[ci] && vis.track_valence(tr).0 >= -0.15 && self.unlock_val.query_signed(&tr.patch).0 >= -0.35 }).map(|tr| { let ci = usize::from(tr.cells[0]); ((ci % w) as i32, (ci / w) as i32) }).collect();
+            let mut objs: Vec<(i32, i32)> = vis.tracks().iter().filter(|tr| Some(tr.id) != sid && tr.area == 1 && tr.motion_ema < 0.25 && tr.blocked_hits == 0 && { let ci = usize::from(tr.cells[0]); self.bump_cd[ci] == 0 && !hm[ci] && vis.track_valence(tr).0 >= -0.15 && self.lookup_uv(&tr.patch).0 >= -0.35 }).map(|tr| { let ci = usize::from(tr.cells[0]); ((ci % w) as i32, (ci / w) as i32) }).collect();
             objs.sort_unstable();
             if let Some(&(ox, oy)) = tp.filter(|p| objs.contains(p)).as_ref().or_else(|| (!objs.is_empty()).then(|| &objs[(self.cur_step as usize / 28) % objs.len()])) {
                 let (mx, my, r0, mut best) = (wi / 2, hi / 2, reach_mask(w, h, sp, &occ), None::<(i32, (i32, i32), (i32, i32))>);

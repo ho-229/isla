@@ -8,7 +8,7 @@
 //! transported by the online-learned action kernel `K(a)`.
 
 use crate::graph::Mode;
-use crate::percept::{AuthorityGate, MotionCompLayer, argmax, sm_unit, sparse_topk};
+use crate::percept::{AuthorityGate, MotionCompLayer, argmax, sm_unit, sparse_topk_ed};
 use crate::{CoreError, SensoryInput};
 use serde::{Deserialize, Serialize};
 
@@ -36,11 +36,12 @@ pub struct AgencyConfig {
     #[serde(default)] pub first_order_gate: bool,
     #[serde(default)] pub random_action_hash: bool,
     #[serde(default)] pub use_body_slots: bool,
+    #[serde(default)] pub use_event_driven: bool,
 }
 
 impl AgencyConfig {
     pub fn new(width: u16, height: u16, num_actions: u16, seed: u64, mode: Mode) -> Self {
-        Self { width, height, num_actions, seed, mode, base_hold: 1, use_motion_comp: true, use_transport: true, first_order_gate: false, random_action_hash: false, use_body_slots: false }
+        Self { width, height, num_actions, seed, mode, base_hold: 1, use_motion_comp: true, use_transport: true, first_order_gate: false, random_action_hash: false, use_body_slots: false, use_event_driven: false }
     }
     pub fn validate(&self) -> Result<(), CoreError> {
         let n = usize::from(self.width) * usize::from(self.height);
@@ -59,12 +60,12 @@ pub struct AgencyStep {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-struct SparseMap { in_dim: usize, h: usize, k: usize, mode: Mode, w_in: Vec<f32>, w_out: Vec<f32> }
+struct SparseMap { in_dim: usize, h: usize, k: usize, mode: Mode, w_in: Vec<f32>, w_out: Vec<f32>, #[serde(default)] ed: bool }
 
 impl SparseMap {
     fn new(in_dim: usize, h: usize, k: usize, seed: u64, mode: Mode) -> Self {
         let mut s = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        Self { in_dim, h, k, mode, w_in: (0..h * in_dim).map(|_| 2.0 * sm_unit(&mut s) - 1.0).collect(), w_out: vec![0.0; 9 * h] }
+        Self { in_dim, h, k, mode, w_in: (0..h * in_dim).map(|_| 2.0 * sm_unit(&mut s) - 1.0).collect(), w_out: vec![0.0; 9 * h], ed: false }
     }
     fn new_disjoint(in_dim: usize, k: usize, seed: u64, mode: Mode) -> Self {
         let (mut s, h) = (seed.wrapping_add(0x9e37_79b9_7f4a_7c15), (in_dim * k).min(256).max(k));
@@ -72,8 +73,9 @@ impl SparseMap {
         for i in (1..h).rev() { perm.swap(i, (sm_unit(&mut s) * (i + 1) as f32) as usize % (i + 1)); }
         let mut w_in = vec![0.0f32; h * in_dim];
         for c in 0..in_dim { for t in 0..k { w_in[perm[(c * k + t) % h] * in_dim + c] = 0.8 + 0.4 * sm_unit(&mut s); } }
-        Self { in_dim, h, k, mode, w_in, w_out: vec![0.0; 9 * h] }
+        Self { in_dim, h, k, mode, w_in, w_out: vec![0.0; 9 * h], ed: false }
     }
+    fn with_ed(mut self, ed: bool) -> Self { self.ed = ed; self }
     fn predict_from(&self, act: &[(usize, f32)]) -> [f32; 9] {
         let mut out = [0.0f32; 9];
         for (o, dst) in out.iter_mut().enumerate() {
@@ -83,11 +85,11 @@ impl SparseMap {
         out
     }
     fn predict(&self, x: &[u8]) -> [f32; 9] {
-        let act = sparse_topk(&self.w_in, x, self.h, self.in_dim, self.k, self.mode);
+        let act = sparse_topk_ed(&self.w_in, x, self.h, self.in_dim, self.k, self.mode, self.ed);
         if act.is_empty() { [0.0; 9] } else { self.predict_from(&act) }
     }
     fn update(&mut self, x: &[u8], target: usize, lr: f32) {
-        let act = sparse_topk(&self.w_in, x, self.h, self.in_dim, self.k, self.mode);
+        let act = sparse_topk_ed(&self.w_in, x, self.h, self.in_dim, self.k, self.mode, self.ed);
         if act.is_empty() { return; }
         let (norm, pred) = (act.iter().map(|&(_, v)| v * v).sum::<f32>().max(1.0), self.predict_from(&act));
         for (o, &po) in pred.iter().enumerate() {
@@ -112,6 +114,7 @@ pub struct ReafferenceField {
     #[serde(default)] slot_gates: Vec<AuthorityGate>,
     #[serde(default)] cur_err_ema: f32,
     #[serde(default)] slots_armed: bool,
+    #[serde(default)] prev_onsets: Vec<usize>,
     pub action_updates: u64, pub missing_ticks: u64,
 }
 
@@ -124,8 +127,8 @@ impl ReafferenceField {
             cfg, tick: 0, mc: MotionCompLayer::new(cfg.width, cfg.height)?,
             ego_world: if cfg.random_action_hash { SparseMap::new(9, 64, 8, s.wrapping_add(0x101), cfg.mode) } else { SparseMap::new_disjoint(9, 8, s.wrapping_add(0x101), cfg.mode) },
             ego_self: if cfg.random_action_hash { SparseMap::new(na, 64, 8, s.wrapping_add(0x202), cfg.mode) } else { SparseMap::new_disjoint(na, 8, s.wrapping_add(0x202), cfg.mode) },
-            world_local: SparseMap::new(17, 256, 8, s.wrapping_add(0x303), cfg.mode),
-            self_local: if cfg.random_action_hash { SparseMap::new(na, 256, 8, s.wrapping_add(0x404), cfg.mode) } else { SparseMap::new_disjoint(na, 8, s.wrapping_add(0x404), cfg.mode) },
+            world_local: SparseMap::new(17, 256, 8, s.wrapping_add(0x303), cfg.mode).with_ed(cfg.use_event_driven),
+            self_local: (if cfg.random_action_hash { SparseMap::new(na, 256, 8, s.wrapping_add(0x404), cfg.mode) } else { SparseMap::new_disjoint(na, 8, s.wrapping_add(0x404), cfg.mode) }).with_ed(cfg.use_event_driven),
             ego_gate: if cfg.first_order_gate { AuthorityGate::new_first_order(4) } else { AuthorityGate::new(4) },
             local_gate: if cfg.first_order_gate { AuthorityGate::new_first_order(4) } else { AuthorityGate::new(4) },
             has_prev1: false, has_prev2: false, prev1: vec![0; n], prev2: vec![0; n],
@@ -133,7 +136,7 @@ impl ReafferenceField {
             prev_shift_dir: STAY, last_act: None, key_streak: 0, stale_peak: 0,
             pw, ph, belief: vec![0.0; pw * ph], pre_belief: vec![0.0; pw * ph],
             agency_map: vec![0.0; n], delta_map: vec![0.0; n],
-            vis_conf: 0.0, occluded: false, last_anchor: None, body_slots: Vec::new(), slot_gates: Vec::new(), cur_err_ema: 0.0, slots_armed: false, action_updates: 0, missing_ticks: 0,
+            vis_conf: 0.0, occluded: false, last_anchor: None, body_slots: Vec::new(), slot_gates: Vec::new(), cur_err_ema: 0.0, slots_armed: false, prev_onsets: Vec::new(), action_updates: 0, missing_ticks: 0,
         })
     }
 
@@ -198,7 +201,7 @@ impl ReafferenceField {
         self.has_prev1 = false; self.has_prev2 = false; self.prev_shift_dir = STAY;
         self.last_act = None; self.key_streak = 0; self.stale_peak = 0; self.vis_conf = 0.0; self.occluded = false; self.last_anchor = None;
         self.vel_x.fill(0); self.vel_y.fill(0); self.vel_age.fill(255); self.on_age.fill(255); self.off_age.fill(255);
-        self.belief.fill(0.0); self.pre_belief.fill(0.0); self.agency_map.fill(0.0); self.delta_map.fill(0.0);
+        self.prev_onsets.clear(); self.belief.fill(0.0); self.pre_belief.fill(0.0); self.agency_map.fill(0.0); self.delta_map.fill(0.0);
     }
     pub fn missing(&mut self) { self.mc.clear_continuity(); self.clear_transient(); self.missing_ticks += 1; }
     pub fn reconnect(&mut self, opening: SensoryInput<'_>) -> Result<(), CoreError> {
@@ -225,7 +228,7 @@ impl ReafferenceField {
         if let Some(a) = prev_action && a >= self.cfg.num_actions { return Err(CoreError::InvalidAction { action: a, num_actions: self.cfg.num_actions }); }
         self.tick += 1;
         let Some(frame) = frame else { self.missing(); return Ok(self.receipt((0, 0), (0, 0), 0.0)); };
-        let mco = self.mc.observe(frame, self.cfg.use_motion_comp)?;
+        let mco = self.mc.observe_ed(frame, self.cfg.use_motion_comp, self.cfg.use_event_driven)?;
         let (w, h, (gx, gy)) = (usize::from(self.cfg.width), usize::from(self.cfg.height), mco.shift);
         self.delta_map.fill(0.0);
         match prev_action {
@@ -258,11 +261,20 @@ impl ReafferenceField {
         if !self.has_prev1 { self.prev1.copy_from_slice(frame.cells); self.has_prev1 = true; return Ok(self.receipt((gx, gy), pred_ego, 0.0)); }
         if gx != 0 || gy != 0 { self.warp(gx, gy); }
         let curr = frame.cells;
-        for i in 0..w * h {
-            self.on_age[i] = if curr[i] == 1 && self.prev1[i] == 0 { 0 } else { self.on_age[i].saturating_add(1) };
-            self.off_age[i] = if curr[i] == 0 && self.prev1[i] == 1 { 0 } else { self.off_age[i].saturating_add(1) };
+        let (mut cur_onsets, mut cur_offsets) = (Vec::new(), Vec::new());
+        if self.cfg.use_event_driven {
+            for i in 0..w * h {
+                let (c, p) = (curr[i], self.prev1[i]);
+                if c == 1 && p == 0 { self.on_age[i] = 0; cur_onsets.push(i); } else { self.on_age[i] = self.on_age[i].saturating_add(1); }
+                if c == 0 && p == 1 { self.off_age[i] = 0; cur_offsets.push(i); } else { self.off_age[i] = self.off_age[i].saturating_add(1); }
+            }
+        } else {
+            for i in 0..w * h {
+                self.on_age[i] = if curr[i] == 1 && self.prev1[i] == 0 { 0 } else { self.on_age[i].saturating_add(1) };
+                self.off_age[i] = if curr[i] == 0 && self.prev1[i] == 1 { 0 } else { self.off_age[i].saturating_add(1) };
+            }
         }
-        if !self.has_prev2 { self.prev2.copy_from_slice(&self.prev1); self.prev1.copy_from_slice(curr); self.has_prev2 = true; return Ok(self.receipt((gx, gy), pred_ego, 0.0)); }
+        if !self.has_prev2 { self.prev2.copy_from_slice(&self.prev1); self.prev1.copy_from_slice(curr); if self.cfg.use_event_driven { self.prev_onsets = cur_onsets; } self.has_prev2 = true; return Ok(self.receipt((gx, gy), pred_ego, 0.0)); }
 
         // 2. Read-only action kernel K(a) & pre-observation belief transport (uniform across all `base_hold`).
         let (hold_scale, attn_damp) = (1.0 / f32::from(self.cfg.base_hold).sqrt(), 1.0 - 0.80 * self.local_gate.authority() * self.vis_conf);
@@ -294,13 +306,22 @@ impl ReafferenceField {
 
         // 3. Shared-weight local 3x3 dual pathway (`world_local` vs `self_local`) + slow local velocity trace.
         let mut pre_at_onset = 0.0f32;
-        for i in 0..w * h { if curr[i] == 1 && self.prev1[i] == 0 { pre_at_onset = pre_at_onset.max(self.pre_belief_at((i % w) as i32, (i / w) as i32)); } }
+        if self.cfg.use_event_driven { for &i in &cur_onsets { pre_at_onset = pre_at_onset.max(self.pre_belief_at((i % w) as i32, (i / w) as i32)); } }
+        else { for i in 0..w * h { if curr[i] == 1 && self.prev1[i] == 0 { pre_at_onset = pre_at_onset.max(self.pre_belief_at((i % w) as i32, (i / w) as i32)); } } }
         let (mut gate_sample, mut seed_cand, mut any_pos_vis) = (None::<(f32, f32, f32, f32)>, None::<(i32, i32, f32)>, false);
         let (mut surp_cnt, mut surp_obs) = (0u32, None::<(usize, i32, i32)>);
         let mut vel_writes: Vec<(usize, i8, i8)> = Vec::new();
-
-        for y in 0..h as i32 { for x in 0..w as i32 {
-            let pi = y as usize * w + x as usize;
+        let dense_pass = !self.cfg.use_event_driven || (learn && (self.tick <= 256 || self.tick.is_multiple_of(16)));
+        let active_ev: Vec<usize> = if dense_pass { Vec::new() } else {
+            let mut v = cur_offsets.clone();
+            if learn && gx == 0 && gy == 0 { v.extend_from_slice(&self.prev_onsets); }
+            else if learn { for i in 0..w * h { if self.prev1[i] == 1 && curr[i] == 1 && self.prev2[i] == 0 { v.push(i); } } }
+            v.sort_unstable(); v.dedup(); v
+        };
+        let iter_n = if dense_pass { w * h } else { active_ev.len() };
+        for idx_k in 0..iter_n {
+            let pi = if dense_pass { idx_k } else { active_ev[idx_k] };
+            let (x, y) = ((pi % w) as i32, (pi / w) as i32);
             if self.prev1[pi] == 0 { continue; }
             if curr[pi] == 1 {
                 if learn && (self.prev2[pi] == 0 || self.tick <= 256 || self.tick.is_multiple_of(16)) {
@@ -362,11 +383,13 @@ impl ReafferenceField {
                     self.world_local.update(&wf, d, 0.55);
                 }
             }
-        } }
+        }
         // Multi-pixel rigid body leading edge (verified by aligned recent trailing offset <= EDGE_WIN).
-        for y in 0..h as i32 { for x in 0..w as i32 {
-            let i = y as usize * w + x as usize;
-            if curr[i] != 1 || self.prev1[i] != 0 { continue; }
+        let lead_n = if self.cfg.use_event_driven { cur_onsets.len() } else { w * h };
+        for idx_k in 0..lead_n {
+            let i = if self.cfg.use_event_driven { cur_onsets[idx_k] } else { idx_k };
+            if !self.cfg.use_event_driven && (curr[i] != 1 || self.prev1[i] != 0) { continue; }
+            let (x, y) = ((i % w) as i32, (i / w) as i32);
             for &(ox, oy) in &CARD4 {
                 let (bx, by) = (x - ox, y - oy);
                 if bx >= 0 && by >= 0 && bx < w as i32 && by < h as i32 {
@@ -391,7 +414,7 @@ impl ReafferenceField {
                     }
                 }
             }
-        } }
+        }
         for i in 0..w * h { if curr[i] == 1 { self.vel_age[i] = self.vel_age[i].saturating_add(1); } else { self.vel_x[i] = 0; self.vel_y[i] = 0; self.vel_age[i] = 255; } }
         for (idx, vx, vy) in vel_writes { if curr[idx] == 1 { self.vel_x[idx] = vx; self.vel_y[idx] = vy; self.vel_age[idx] = 0; } }
 
@@ -450,7 +473,7 @@ impl ReafferenceField {
                 if self.local_gate.authority() >= 0.80 && self.cur_err_ema < 0.06 && any_pos_vis { self.archive_body_slot(); }
             }
         }
-        self.prev2.copy_from_slice(&self.prev1); self.prev1.copy_from_slice(curr);
+        self.prev2.copy_from_slice(&self.prev1); self.prev1.copy_from_slice(curr); if self.cfg.use_event_driven { self.prev_onsets = cur_onsets; }
         Ok(self.receipt((gx, gy), pred_ego, pre_at_onset))
     }
 

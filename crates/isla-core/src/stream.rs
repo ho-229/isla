@@ -24,9 +24,9 @@ pub enum CausalRole { #[default] UnknownOrStatic, ExternalWorld, DirectSelf, Del
 
 /// Configuration for [`ChannelAgency`] (1D unordered binary stream, zero 2D fields).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StreamConfig { pub channels: u16, pub num_actions: u16, pub max_lag: u8, pub seed: u64, pub mode: Mode }
+pub struct StreamConfig { pub channels: u16, pub num_actions: u16, pub max_lag: u8, pub seed: u64, pub mode: Mode, #[serde(default)] pub use_event_driven: bool }
 impl StreamConfig {
-    pub fn new(channels: u16, num_actions: u16, max_lag: u8, seed: u64, mode: Mode) -> Self { Self { channels, num_actions, max_lag, seed, mode } }
+    pub fn new(channels: u16, num_actions: u16, max_lag: u8, seed: u64, mode: Mode) -> Self { Self { channels, num_actions, max_lag, seed, mode, use_event_driven: false } }
     pub fn validate(&self) -> Result<(), CoreError> { if self.channels == 0 { Err(CoreError::LengthMismatch { expected: 1, got: 0 }) } else if self.num_actions < 2 { Err(CoreError::InvalidActionCount { actions: self.num_actions }) } else if self.max_lag == 0 || self.max_lag > 16 { Err(CoreError::InvalidHoldLength) } else { Ok(()) } }
 }
 
@@ -108,6 +108,11 @@ impl ChannelAgency {
         if learn && has_act { self.action_updates = self.action_updates.saturating_add(1); }
         for (u, &b) in self.units.iter_mut().zip(o) {
             if b != u.prev { u.flips = u.flips.saturating_add(1); }
+            if self.config.use_event_driven && u.flips == 0 && b == 0 {
+                if learn { u.base_p *= 1.0 - BASE_ALPHA; u.ew_base = (1.0 - ERR_ALPHA) * u.ew_base + ERR_ALPHA * u.base_p * u.base_p; u.ew_hist = u.ew_base; }
+                u.prev = 0; u.hist = (u.hist << 1) & ((1u8 << HIST_BITS) - 1);
+                continue;
+            }
             if learn {
                 let (y, (pw, ph, act_w)) = (f32::from(b), u.predict_world(mode));
                 let ew = brier_scaled(pw, y);

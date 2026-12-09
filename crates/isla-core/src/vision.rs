@@ -74,6 +74,8 @@ pub struct VisualFrontend {
     val_net: AppearanceValenceNet, epi_mem: EpisodicMemory, ctx_rel: EpisodicMemory, wm_zone: ContextMemoryZone,
     #[serde(default)] wm_cand: [u8; 32], #[serde(default)] wm_cand_active: bool, #[serde(default)] wm_rejected: u64, #[serde(default)] wm_promotions: u64,
     #[serde(default)] mem_auth: f32, #[serde(default)] mem_distrust: bool,
+    #[serde(default)] use_event_driven: bool, #[serde(default)] use_neural_replay: bool,
+    #[serde(default)] prev_frame: Vec<u8>, #[serde(default)] prev_self_hint: Option<(i32, i32)>, #[serde(default)] quiet_val_ticks: u8, #[serde(default)] sham_rng: u64,
     has_prev: bool, next_id: u32,
     on_streak: Vec<u16>, prev_owner: Vec<u32>, blocked_cells: Vec<u8>,
     val_field: Vec<f32>, #[serde(default)] cell_effort: Vec<f32>, haz_mask: Vec<bool>, visit_adapt: Vec<f32>, td_val: Vec<f32>, td_elig: Vec<f32>,
@@ -101,7 +103,7 @@ impl VisualFrontend {
             ctx_rel: EpisodicMemory::new(32, 2, seed ^ 0x41e0_c7e1, mode, use_dg_sep),
             wm_zone: ContextMemoryZone::new(32, 0.975, 0.25, mode).with_event_gate(wm_event_gated),
             wm_cand: [0u8; 32], wm_cand_active: false, wm_rejected: 0, wm_promotions: 0,
-            mem_auth: 0.0, mem_distrust: false, has_prev: false, next_id: 1,
+            mem_auth: 0.0, mem_distrust: false, use_event_driven: false, use_neural_replay: false, prev_frame: vec![0; n], prev_self_hint: None, quiet_val_ticks: 0, sham_rng: seed ^ 0x54a0_1234, has_prev: false, next_id: 1,
             on_streak: vec![0; n], prev_owner: vec![0; n], blocked_cells: vec![0; n],
             val_field: vec![0.0; n], cell_effort: vec![0.0; n], haz_mask: vec![false; n], visit_adapt: vec![0.0; n], td_val: vec![0.0; n], td_elig: vec![0.0; n],
             last_static: vec![0; n], tracks: Vec::new(), self_id: None, self_ctrl: 0.0,
@@ -124,7 +126,24 @@ impl VisualFrontend {
     pub fn set_last_pred_dir(&mut self, dir: Option<(i32, i32)>) { self.last_pred_dir = dir; }
     pub fn set_ext_override(&mut self, tgt: Option<(f32, f32)>) { self.ext_override_f32 = tgt; }
     pub fn set_memory_gate(&mut self, auth: f32, distrust: bool) { self.mem_auth = auth; self.mem_distrust = distrust; }
+    pub fn with_stage64(mut self, event_driven: bool, neural_replay: bool) -> Self { self.use_event_driven = event_driven; self.use_neural_replay = neural_replay; self.val_net = self.val_net.with_event_driven(event_driven); self.epi_mem = self.epi_mem.with_event_driven(event_driven).with_replay(neural_replay); self.ctx_rel = self.ctx_rel.with_event_driven(event_driven); self }
     pub fn episodic(&self) -> &EpisodicMemory { &self.epi_mem }
+    pub fn val_net_predict(&self, patch: &[u8; PATCH_DIM]) -> (f32, f32, f32) { self.val_net.predict(patch) }
+    pub fn set_use_episodic(&mut self, enabled: bool) { self.use_episodic = enabled; }
+    pub fn replay_consolidate(&mut self, pulses: usize, sham_random: bool) -> u64 {
+        if !self.use_neural_replay && !sham_random { return 0; }
+        let mut accepted = 0u64;
+        for _ in 0..pulses {
+            if sham_random {
+                let mut ph = [0u8; PATCH_DIM];
+                for b in &mut ph { self.sham_rng = self.sham_rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1); *b = u8::from((self.sham_rng >> 62) == 0); }
+                self.val_net.update_replay(&ph, if (self.sham_rng >> 61) & 1 == 0 { 1.0 } else { -1.0 }, 0.30); accepted += 1;
+            } else if let Some((kh, vh, _)) = self.epi_mem.reactivate_one() {
+                let mut ph = [0u8; PATCH_DIM]; ph.copy_from_slice(&kh[32..48]); self.val_net.update_replay(&ph, vh, 0.30); accepted += 1;
+            }
+        }
+        accepted
+    }
     pub fn wm_zone(&self) -> &ContextMemoryZone { &self.wm_zone }
     pub fn wm_rejected_writes(&self) -> u64 { self.wm_rejected }
     pub fn wm_promotions(&self) -> u64 { self.wm_promotions }
@@ -164,7 +183,7 @@ impl VisualFrontend {
         self.has_prev = false;
         self.on_streak.fill(0); self.prev_owner.fill(0); self.blocked_cells.fill(0);
         self.val_field.fill(0.0); self.haz_mask.fill(false); self.visit_adapt.fill(0.0); self.td_elig.fill(0.0);
-        self.last_static.fill(0); self.tracks.clear(); self.self_id = None; self.self_ctrl = 0.0;
+        self.last_static.fill(0); self.prev_frame.fill(0); self.prev_self_hint = None; self.quiet_val_ticks = 0; self.tracks.clear(); self.self_id = None; self.self_ctrl = 0.0;
         self.ever_moved_x = false; self.ever_moved_y = false; self.focus_id = None; self.focus_cell = None;
         self.ext_override_f32 = None; self.last_pred_dir = None; self.last_ext = None; self.wm_zone.clear(); self.wm_cand.fill(0); self.wm_cand_active = false;
     }
@@ -173,12 +192,12 @@ impl VisualFrontend {
         self.has_prev = false;
         self.on_streak.fill(0); self.prev_owner.fill(0); self.blocked_cells.fill(0);
         self.val_field.fill(0.0); self.haz_mask.fill(false); self.visit_adapt.fill(0.0); self.td_elig.fill(0.0);
-        self.last_static.fill(0); self.tracks.clear(); self.self_id = None; self.self_ctrl = 0.0;
+        self.last_static.fill(0); self.prev_frame.fill(0); self.prev_self_hint = None; self.quiet_val_ticks = 0; self.tracks.clear(); self.self_id = None; self.self_ctrl = 0.0;
         self.ever_moved_x = false; self.ever_moved_y = false; self.focus_id = None; self.focus_cell = None;
         self.ext_override_f32 = None; self.last_pred_dir = None; self.last_ext = None; self.wm_zone.clear(); self.wm_cand.fill(0); self.wm_cand_active = false;
         for (i, &c) in opening.cells.iter().enumerate() { self.on_streak[i] = u16::from(c); }
         let blobs = self.extract_blobs(opening.cells);
-        self.seed_from_blobs(&blobs);
+        self.seed_from_blobs(&blobs); self.prev_frame.copy_from_slice(opening.cells);
         if self.use_wm_zone { let c = self.raw_scene_context_32(); self.step_wm_gated(&c); }
         Ok(())
     }
@@ -235,11 +254,23 @@ impl VisualFrontend {
         for i in 0..(w * h) {
             if frame.cells[i] == 1 { self.on_streak[i] = self.on_streak[i].saturating_add(1); } else { self.on_streak[i] = 0; self.blocked_cells[i] = 0; }
         }
+        if self.use_event_driven && self.has_prev && shift == (0, 0) && utility == 0.0 && effort == 0.0 && frame.cells == self.prev_frame.as_slice() && self_hint == self.prev_self_hint && self.last_pred_dir.is_none() && self.quiet_val_ticks >= 2 {
+            if self.use_wm_zone { let c = self.raw_scene_context_32(); self.step_wm_gated(&c); }
+            for tr in &mut self.tracks { tr.vx2 = 0; tr.vy2 = 0; tr.vx_ema *= 0.90; tr.vy_ema *= 0.90; tr.motion_ema *= 0.90; tr.age = tr.age.saturating_add(1); }
+            for a in &mut self.visit_adapt { *a *= 0.80; }
+            for e in &mut self.td_elig { *e *= 0.85; }
+            if learn && self.use_cost_gate { for ce in &mut self.cell_effort { if *ce > 0.0 { *ce *= 0.9996; if *ce < 1e-5 { *ce = 0.0; } } } }
+            if let Some(st) = self.self_track().cloned() { let si = usize::from(st.min_y) * w + usize::from(st.min_x); self.visit_adapt[si] = (self.visit_adapt[si] + 0.30).min(2.0); self.td_elig[si] = 1.0; }
+            let unobstructed_stay = self.self_track().is_some_and(|st| (self.ever_moved_x || self.ever_moved_y) && !(self.ever_moved_x && (self.is_blocked_dir(st, -1, 0) || self.is_blocked_dir(st, 1, 0))) && !(self.ever_moved_y && (self.is_blocked_dir(st, 0, -1) || self.is_blocked_dir(st, 0, 1))));
+            return Ok(VisionStep { bits: self.encode_bits(0, 0), self_moved: false, clean_self_move: false, unobstructed_stay, self_found: self.self_id.is_some(), contact_pre: None, contact_epi: None, ext: None });
+        }
+        self.quiet_val_ticks = if self.has_prev && shift == (0, 0) && utility == 0.0 && effort == 0.0 && frame.cells == self.prev_frame.as_slice() && self_hint == self.prev_self_hint { self.quiet_val_ticks.saturating_add(1) } else { 0 };
         let blobs = self.extract_blobs(frame.cells);
         if !self.has_prev {
-            self.seed_from_blobs(&blobs);
+            self.seed_from_blobs(&blobs); self.prev_frame.copy_from_slice(frame.cells); self.prev_self_hint = self_hint;
             return Ok(VisionStep { bits: self.encode_bits(0, 0), self_moved: false, clean_self_move: false, unobstructed_stay: false, self_found: false, contact_pre: None, contact_epi: None, ext: None });
         }
+        self.prev_frame.copy_from_slice(frame.cells); self.prev_self_hint = self_hint;
 
         let mut pairs = Vec::new();
         for (ti, tr) in self.tracks.iter().enumerate() {
