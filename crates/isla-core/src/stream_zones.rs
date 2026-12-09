@@ -205,6 +205,13 @@ impl CrossChannelConjZone {
         for si in 0..(nc - 1) { let src = if si < ch { si } else { si + 1 }; for ls in 0..msl { let g = &u.gates[(si * msl + ls) * mal]; let a = g.authority(); if a >= min_auth { let be = g.brier_ema(); let sc = be + 0.001 * (ls + 1) as f32; if best.is_none_or(|b| sc < b.0 || ((sc - b.0).abs() <= 1e-6 && a > b.3)) { best = Some((sc, src, ls + 1, a, be)); } } } }
         best.map(|(_, s, ls, a, be)| (s, ls, a, be))
     }
+    /// All mature `la == 1` proximal parents `(src, ls, auth, brier_ema)` sorted by lowest Brier for AND/OR subgoal planning.
+    pub fn mature_plan_edges(&self, ch: usize, min_auth: f32) -> Vec<(usize, usize, f32, f32)> {
+        let Some(u) = self.units.get(ch) else { return Vec::new(); };
+        let (nc, msl, mal, mut out) = (self.units.len(), usize::from(self.max_s_lag), usize::from(self.max_a_lag), Vec::new());
+        for si in 0..(nc - 1) { let src = if si < ch { si } else { si + 1 }; for ls in 0..msl { let g = &u.gates[(si * msl + ls) * mal]; let a = g.authority(); if a >= min_auth { out.push((src, ls + 1, a, g.brier_ema())); } } }
+        out.sort_by(|a, b| (a.3 + 0.001 * a.1 as f32).total_cmp(&(b.3 + 0.001 * b.1 as f32)).then_with(|| b.2.total_cmp(&a.2))); out
+    }
     /// Read-only pure passive cross-channel relay `(src, p_when_0, p_when_1)` when markedly below self/world error.
     pub fn best_state_relay(&self, ch: usize, ls: usize) -> Option<(usize, f32, f32)> {
         let (u, nc, msl) = (self.units.get(ch)?, self.units.len(), usize::from(self.max_s_lag));
@@ -315,7 +322,7 @@ impl StreamStack {
         let conj = if cfg.use_stream_conj && cfg.stream_max_lag >= 2 { Some(ConjunctiveDelayZone::new(total_channels, cfg.num_actions, cfg.stream_max_lag, cfg.seed ^ 0x57ea_0002, cfg.graph_mode)?) } else { None };
         let cross = if total_channels >= 2 && cfg.use_stream_cross { Some(CrossChannelConjZone::new(total_channels, cfg.num_actions, 2, cfg.stream_max_lag.min(4), cfg.seed ^ 0x57ea_0003, cfg.graph_mode)?) } else { None };
         let recruit = if total_channels >= 2 && cfg.use_stream_recruit { Some(ResidualRecruitZone::new(total_channels, cfg.num_actions, cfg.stream_max_lag.min(6), DEFAULT_RECRUIT_SLOTS as u16, cfg.seed ^ 0x57ea_0004, cfg.graph_mode)?.with_event_driven(cfg.use_event_driven)) } else { None };
-        let goal = if cfg.use_stream_planner { Some(StreamGoalZone::new(total_channels, cfg.num_actions, cfg.graph_mode)?) } else { None };
+        let goal = if cfg.use_stream_planner || cfg.use_subgoal_planner { Some(StreamGoalZone::new(total_channels, cfg.num_actions, cfg.graph_mode)?) } else { None };
         Ok(Self { agency, conj, cross, recruit, goal })
     }
     pub fn clear_continuity(&mut self) {
@@ -364,6 +371,9 @@ impl StreamStack {
     }
     pub fn query_plan(&self, depth: u8, use_cost: bool) -> Option<(u16, f32, f32, Vec<f32>)> {
         plan_stream_action(&self.agency, self.cross.as_ref(), self.recruit.as_ref(), self.goal.as_ref()?, depth, use_cost)
+    }
+    pub fn query_subgoal_plan(&self, use_cost: bool) -> Option<crate::subgoal::SubgoalPlan> {
+        crate::subgoal::plan_subgoal_action(&self.agency, self.cross.as_ref(), self.recruit.as_ref(), self.goal.as_ref()?, use_cost)
     }
     pub fn needs_verify(&self, raw_channels: u16, max_lag: u8, use_planner: bool) -> bool {
         (0..usize::from(raw_channels)).any(|c| {

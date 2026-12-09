@@ -16,6 +16,7 @@ pub mod planner2d;
 pub mod recruit;
 pub mod stream;
 pub mod stream_zones;
+pub mod subgoal;
 pub mod vision;
 pub mod zone;
 pub mod sensory_2d { pub use crate::events::*; pub use crate::percept::*; pub use crate::vision::*; }
@@ -148,6 +149,8 @@ pub struct CoreConfig {
     #[serde(default)] pub cortex_no_homeo: bool,
     /// Causal ablation disabling 3rd-factor opposite-valence repulsion inside plastic cortex (default `false`).
     #[serde(default)] pub cortex_no_third_factor: bool,
+    /// Opt-in Stage 7 read-only hierarchical AND/OR causal subgoal planner over `StreamStack` (default `false`).
+    #[serde(default)] pub use_subgoal_planner: bool,
     #[serde(default = "default_plan_depth")] pub stream_plan_depth: u8,
     /// Opt-in internal 4-bit 2D self-state bridge appended onto abstract stream zones (`right_half, bottom_half, self_moved, adjacent_obj`).
     #[serde(default)] pub bridge_2d_to_stream: bool,
@@ -162,7 +165,7 @@ impl CoreConfig {
             td_trace_only: false, use_ext_rollout: true, use_l3_gate: true, first_order_gate: false,
             verify_mode: VerifyMode::Disagreement, random_action_hash: false,
             use_episodic: true, episodic_no_dg: false, use_cost_gate: true, use_wm_zone: true, wm_event_gated: true, wm_relevance_gated: true, use_tool_zone: true,
-            stream_channels: 0, stream_max_lag: 6, use_stream_conj: true, use_stream_cross: false, use_stream_recruit: false, use_stream_planner: false, use_2d_planner: false, use_body_slots: false, use_event_driven: false, use_neural_replay: false, use_plastic_cortex: false, cortex_no_homeo: false, cortex_no_third_factor: false, stream_plan_depth: 3, bridge_2d_to_stream: false,
+            stream_channels: 0, stream_max_lag: 6, use_stream_conj: true, use_stream_cross: false, use_stream_recruit: false, use_stream_planner: false, use_2d_planner: false, use_body_slots: false, use_event_driven: false, use_neural_replay: false, use_plastic_cortex: false, cortex_no_homeo: false, cortex_no_third_factor: false, use_subgoal_planner: false, stream_plan_depth: 3, bridge_2d_to_stream: false,
         }
     }
     /// Preset enabling the mature full-player stack (`body_slots`, `planner2d`,
@@ -268,6 +271,7 @@ impl Agent {
     #[inline] pub fn set_stream_plan_depth(&mut self, depth: u8) -> Result<(), CoreError> { if !(1..=5).contains(&depth) { Err(CoreError::InvalidHoldLength) } else { self.config.stream_plan_depth = depth; Ok(()) } }
     pub fn query_plan_stream(&self, depth: u8) -> Result<Option<(u16, f32, f32)>, CoreError> { if !(1..=5).contains(&depth) { return Err(CoreError::InvalidHoldLength); } Ok(self.stream.as_ref().and_then(|s| s.query_plan(depth, self.config.use_cost_gate)).map(|(a, q, ga, _)| (a, q, ga))) }
     pub fn query_plan_stream_scores(&self, depth: u8) -> Result<Option<Vec<f32>>, CoreError> { if !(1..=5).contains(&depth) { return Err(CoreError::InvalidHoldLength); } Ok(self.stream.as_ref().and_then(|s| s.query_plan(depth, self.config.use_cost_gate)).map(|(_, _, _, qs)| qs)) }
+    pub fn query_subgoal_plan(&self) -> Option<subgoal::SubgoalPlan> { self.stream.as_ref().and_then(|s| s.query_subgoal_plan(self.config.use_cost_gate)) }
     pub fn query_stream_disagreement(&self, c: u16) -> Result<f32, CoreError> { if c >= self.config.num_actions { Err(CoreError::InvalidAction { action: c, num_actions: self.config.num_actions }) } else { self.stream.as_ref().map_or(Ok(0.0), |s| s.agency.query_disagreement(c)) } }
     pub fn stream_max_auth(&self) -> f32 { self.stream.as_ref().map_or(0.0, |s| s.max_auth(self.config.stream_channels)) }
     #[inline] pub fn agency_mode(&self) -> AgencyMode { self.agency.mode() }
@@ -521,13 +525,20 @@ impl Agent {
         let (chosen, auth, uauth) = if frame.is_none() {
             self.vision.set_last_pred_dir(None);
             if has_stream_obs && let Some(st) = self.stream.as_ref() {
-                let s_need = st.needs_verify(self.config.stream_channels, self.config.stream_max_lag, self.config.use_stream_planner);
+                let use_pl = self.config.use_stream_planner || self.config.use_subgoal_planner;
+                let s_need = st.needs_verify(self.config.stream_channels, self.config.stream_max_lag, use_pl);
                 let bok = !(self.config.use_cost_gate && self.episode_verify_effort >= 1.5);
                 if self.config.verify_mode == VerifyMode::Always || (s_need && bok && self.config.verify_mode == VerifyMode::Disagreement) { let sc: Vec<f32> = (0..self.config.num_actions).map(|a| self.query_stream_disagreement(a).unwrap_or(0.0)).collect(); (self.issue_verify_probe_from(&sc), AuthoritySource::Verification, 0.0) }
                 else if s_need && self.config.verify_mode == VerifyMode::RandomOnly { self.monitor.verify_ticks += 1; self.verify_used_probe = true; (local_action, AuthoritySource::Verification, 0.0) }
-                else if self.config.use_stream_planner && ((self.next_u32() & 0xffff) as f32 / 65536.0) >= 0.08 && let Some((pa, _, ga)) = self.query_plan_stream(self.config.stream_plan_depth).ok().flatten() { (pa, AuthoritySource::UpperProposal, ga) }
-                else { (local_action, AuthoritySource::Exploration, self.stream_max_auth()) }
+                else if use_pl && ((self.next_u32() & 0xffff) as f32 / 65536.0) >= 0.08 {
+                    if self.config.use_subgoal_planner && let Some(sp) = self.query_subgoal_plan() { (sp.first_action, AuthoritySource::UpperProposal, sp.goal_auth) }
+                    else if self.config.use_stream_planner && let Some((pa, _, ga)) = self.query_plan_stream(self.config.stream_plan_depth).ok().flatten() { (pa, AuthoritySource::UpperProposal, ga) }
+                    else { (local_action, AuthoritySource::Exploration, self.stream_max_auth()) }
+                } else { (local_action, AuthoritySource::Exploration, self.stream_max_auth()) }
             } else { (local_action, AuthoritySource::UnknownFallback, 0.0) }
+        } else if self.config.use_subgoal_planner && has_stream_obs && !needs_warmup && !(self.verifying && (self.context == ContextState::Unknown || self.graph.is_paused())) && ((self.next_u32() & 0xffff) as f32 / 65536.0) >= 0.08 && let Some(sp) = self.query_subgoal_plan() {
+            self.vision.set_last_pred_dir(None);
+            (sp.first_action, AuthoritySource::UpperProposal, sp.goal_auth)
         } else if use_graph && let Some((px, py, _)) = offscreen_pk {
             self.vision.set_last_pred_dir(None);
             let (wi, hi) = (i32::from(self.config.width), i32::from(self.config.height));
