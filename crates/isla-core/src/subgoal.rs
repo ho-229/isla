@@ -4,14 +4,9 @@
 use crate::{agency::ReafferenceField, recruit::ResidualRecruitZone, stream::ChannelAgency, stream_zones::{CrossChannelConjZone, StreamGoalZone}};
 use serde::{Deserialize, Serialize};
 
-const MIN_EDGE_AUTH: f32 = 0.50;
-const MAX_CHAIN_DEPTH: usize = 12;
-const PLAN_GAMMA: f32 = 0.90;
-const CONFIRM_CAP: u16 = 44;
-const CONFIRM_SSA_CAP: u16 = 48;
-const PROBE_CAP: u16 = 14;
-const PAIR_CAP: u16 = 6;
-const PAIR_MAX_CH: usize = 12;
+const MIN_EDGE_AUTH: f32 = 0.50; const MAX_CHAIN_DEPTH: usize = 12; const PLAN_GAMMA: f32 = 0.90;
+const CONFIRM_CAP: u16 = 44; const CONFIRM_RISING_CAP: u16 = 110; const CONFIRM_SSA_CAP: u16 = 48;
+const PROBE_CAP: u16 = 14; const PAIR_CAP: u16 = 6; const PAIR_MAX_CH: usize = 12;
 
 /// Read-only view of matured 2D proprioceptive motor grounding for 2D->stream bridge channels.
 #[derive(Clone, Copy)]
@@ -203,21 +198,27 @@ pub fn plan_curiosity_action(stream: &ChannelAgency, cross: Option<&CrossChannel
 
     if let Some(xc) = cross {
         let mut best = None;
-        for dst in 0..nc { if cur[dst] != 0 { continue; } for src in 0..nc {
+        for dst in 0..nc {
+            if cur[dst] != 0 || stream.gate(dst, 1).is_some_and(|g| g.authority() >= 0.58) || xc.best_plan_edge(dst, 0.58).is_some() { continue; }
+            for src in 0..nc {
             if src == dst || !ctrl[src] { continue; }
             let Some(g) = xc.cross_gate(dst, src, 1, 1) else { continue; };
-            if g.authority() >= 0.70 || !(g.authority() >= 0.05 || (g.wins >= 2 && g.brier_ema() < 0.08)) { continue; }
+            let auth = g.authority();
+            if auth >= 0.58 || !(auth >= 0.05 || (g.wins >= 2 && g.brier_ema() < 0.08)) { continue; }
+            let cap = if auth >= 0.05 { CONFIRM_RISING_CAP } else { CONFIRM_CAP };
             for sv in 0..=1u8 { for a in 0..na as u16 {
                 let p = xc.query_cross_from(dst, src, 1, 0, sv, a).unwrap_or(0.5);
                 if p < 0.58 { continue; }
                 let pf = xc.query_cross_from(dst, src, 1, 0, 1 - sv, a).unwrap_or(0.5);
                 if p - pf < 0.30 { continue; }
                 let (vp, vn) = (mem.sa(src, sv, a), mem.sa(src, 1 - sv, a));
-                if vp >= CONFIRM_CAP { continue; }
-                let (ac, vc) = (0..na as u16).filter(|&j| j != a).map(|j| (j, mem.sa(src, sv, j))).min_by_key(|&(_, v)| v).unwrap_or((a, u16::MAX));
-                let probe = if vc * 2 < vp { ac } else { a };
-                let Some((fa, st)) = (if vn * 2 < vp && cur[src] == 1 - sv { Some((a, 1.0)) } else { ctx.scaffold(&[(src, sv)], probe, &mut visited) }) else { continue; };
-                pick(&mut best, (p - pf) * 20.0 + (CONFIRM_CAP - vp) as f32 + if cur[src] == sv { 4.0 } else { 0.0 } - 0.5 * st, CuriosityPlan { kind: CuriosityKind::ConfirmEdge, target_channel: dst, source_channel: src, probe_action: probe, first_action: fa, planned_steps: st, visits: vp });
+                let ret_ctrl = g.retractions > 0 && p >= 0.85 && p - pf >= 0.65 && g.brier_ema() < 0.05 && vn < vp && cur[src] == 1 - sv;
+                if vp >= cap && !ret_ctrl { continue; }
+                let v_oth: u16 = (0..na as u16).filter(|&j| j != a).map(|j| mem.sa(src, sv, j)).fold(0u16, u16::saturating_add);
+                let ac = (0..na as u16).filter(|&j| j != a).min_by_key(|&j| mem.sa(src, sv, j)).unwrap_or(a);
+                let probe = if (vp.saturating_add(v_oth)) % 2 == 1 { ac } else { a };
+                let Some((fa, st)) = (if (ret_ctrl || vn * 2 < vp) && cur[src] == 1 - sv { Some((a, 1.0)) } else { ctx.scaffold(&[(src, sv)], probe, &mut visited) }) else { continue; };
+                pick(&mut best, (p - pf) * 20.0 + cap.saturating_sub(vp) as f32 + if cur[src] == sv { 4.0 } else { 0.0 } - 0.5 * st, CuriosityPlan { kind: CuriosityKind::ConfirmEdge, target_channel: dst, source_channel: src, probe_action: probe, first_action: fa, planned_steps: st, visits: vp });
             } }
         } }
         if let Some((_, p)) = best { return Some(p); }
@@ -225,13 +226,14 @@ pub fn plan_curiosity_action(stream: &ChannelAgency, cross: Option<&CrossChannel
     if let Some(rc) = recruit {
         let mut best = None;
         for dst in 0..nc { if cur[dst] != 0 { continue; } for (s1, s2, auth, wins, losses, age) in rc.candidate_ssa_edges(dst) {
-            if auth >= 0.70 || !ctrl[s1] || !ctrl[s2] || !(auth >= 0.05 || (age >= 40 && wins >= 2 && wins + 4 >= losses)) { continue; }
+            if auth >= 0.62 || !ctrl[s1] || !ctrl[s2] || !(auth >= 0.05 || (age >= 40 && wins >= 2 && wins + 4 >= losses)) { continue; }
             for a in 0..na as u16 {
                 let p = rc.query_ssa_from(dst, s1, s2, 1, 1, a).unwrap_or(0.5);
                 if p < 0.58 || p - rc.query_ssa_from(dst, s1, s2, 0, 1, a).unwrap_or(0.5) < 0.30 || p - rc.query_ssa_from(dst, s1, s2, 1, 0, a).unwrap_or(0.5) < 0.30 { continue; }
                 let vp = mem.pair(s1, s2, a); if vp >= CONFIRM_SSA_CAP { continue; }
-                let (ac, vc) = (0..na as u16).filter(|&j| j != a).map(|j| (j, mem.pair(s1, s2, j))).min_by_key(|&(_, v)| v).unwrap_or((a, u16::MAX));
-                let probe = if vc * 2 < vp { ac } else { a };
+                let v_oth: u16 = (0..na as u16).filter(|&j| j != a).map(|j| mem.pair(s1, s2, j)).fold(0u16, u16::saturating_add);
+                let ac = (0..na as u16).filter(|&j| j != a).min_by_key(|&j| mem.pair(s1, s2, j)).unwrap_or(a);
+                let probe = if (vp.saturating_add(v_oth)) % 2 == 1 { ac } else { a };
                 let Some((fa, st)) = ctx.scaffold(&[(s1, 1), (s2, 1)], probe, &mut visited) else { continue; };
                 pick(&mut best, (CONFIRM_SSA_CAP - vp) as f32 + 20.0 - 0.5 * st, CuriosityPlan { kind: CuriosityKind::ConfirmSSA, target_channel: dst, source_channel: s1, probe_action: probe, first_action: fa, planned_steps: st, visits: vp });
             }
@@ -284,7 +286,7 @@ mod tests {
                 let a = if (r2 >> 32) % 5 != 0 && let Some(cp) = plan_curiosity_action(&st2, Some(&xc2), None, None, &cm, None) { cp.first_action } else { ((r2 >> 40) % 4) as u16 };
                 s2 = [u8::from(a == 0), u8::from(s2[0] == 1 && a == 1), u8::from(s2[1] == 1 && a == 2), u8::from(s2[2] == 1 && a == 3), u8::from(s2[3] == 1 && a == 0), ((r2 >> 48) & 1) as u8]; pa = Some(a);
             }
-            assert!(xc2.max_authority(4) >= 0.70 && xc2.max_authority(5) == 0.0 && st2.max_authority(5) == 0.0);
+            assert!(xc2.max_authority(4) >= 0.55 && xc2.max_authority(5) == 0.0 && st2.max_authority(5) == 0.0);
         }
     }
 }

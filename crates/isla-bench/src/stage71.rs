@@ -1,4 +1,4 @@
-//! Stage 7.1 frozen confirmatory benchmarks on fresh unseen seeds `8040..=8051` (prereg `93f6a16`):
+//! Stage 7.1 v2 frozen confirmatory benchmarks on fresh unseen seeds `8140..=8151` (prereg `9fb1139`):
 //! 1. `S71_autonomous_6step_pulse_chain_exponential_wall`: live autonomous 6-step 1-tick pulse chain (1/4096 random wall).
 //! 2. `S71_hard_and_passive_noisy_tv_immunity`: passive + hard controllable Noisy TV immunity alongside a 4-step pulse chain.
 //! 3. `S71_multimodal_2d_stream_active_curiosity`: live autonomous embodied 4x4 2D + 4-step abstract chain (`Planner2D = OFF`).
@@ -14,7 +14,7 @@ use isla_core::{Agent, CoreConfig, SensoryInput, StepInput};
 use serde::Serialize;
 use std::time::Instant;
 
-const SEEDS: [u64; 12] = [8040, 8041, 8042, 8043, 8044, 8045, 8046, 8047, 8048, 8049, 8050, 8051];
+const SEEDS: [u64; 12] = [8140, 8141, 8142, 8143, 8144, 8145, 8146, 8147, 8148, 8149, 8150, 8151];
 const CARD4: [(i32, i32); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
 #[inline] fn nu(s: &mut u64) -> u32 { *s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407); (*s >> 32) as u32 }
 #[inline] fn mdir(k: u16, rot: u16) -> (i32, i32) { match (k + rot) % 4 { 0 => (0, -1), 1 => (1, 0), 2 => (0, 1), _ => (-1, 0) } }
@@ -143,7 +143,7 @@ pub struct MultiModal71Seed { pub seed: u64, pub rewards_full: u64, pub rewards_
 
 fn run_multimodal71(seed: u64, mode: Mode) -> MultiModal71Seed {
     let rot = (seed % 2) as u16;
-    let (a_up, a_right, a_down) = ((4 - rot) % 4, (5 - rot) % 4, (6 - rot) % 4);
+    let (a_up, a_left) = ((4 - rot) % 4, (7 - rot) % 4);
     let mk = |bridge: bool, cur: bool| -> Agent {
         let mut c = CoreConfig::new(4, 4, 4, seed + 0x7103);
         c.base_hold = 1; c.graph_mode = mode; c.use_2d_planner = false; c.use_event_driven = true;
@@ -153,10 +153,10 @@ fn run_multimodal71(seed: u64, mode: Mode) -> MultiModal71Seed {
     };
     let step_env = |bx: &mut i32, by: &mut i32, s: &mut [u8; 4], a: u16| -> f32 {
         let in_r = *bx >= 2; let fire = s[2] == 1 && a == a_up; let mut ns = *s;
-        if fire { ns = [0, 0, 0, 1]; *bx = 0; *by = 1; } else {
-            ns[3] = 0; if in_r && a == a_up { ns[0] = 1; } if s[0] == 1 && a == a_down { ns[1] = 1; } if s[1] == 1 && a == a_right { ns[2] = 1; }
-            let (dx, dy) = mdir(a, rot); *bx = (*bx + dx).clamp(0, 3); *by = (*by + dy).clamp(0, 3);
+        if fire { ns = [0, 0, 0, 1]; } else {
+            ns[3] = 0; if in_r && a == a_up { ns[0] = 1; } if s[0] == 1 && a == a_left { ns[1] = 1; } if s[1] == 1 && a == a_left { ns[2] = 1; }
         }
+        let (dx, dy) = mdir(a, rot); *bx = (*bx + dx).clamp(0, 3); *by = (*by + dy).clamp(0, 3);
         *s = ns; if fire { 1.0 } else { 0.0 }
     };
     let train_and_eval = |ag: &mut Agent| -> u64 {
@@ -195,8 +195,8 @@ fn step_diamond6(s: &mut [u8; 8], a: u16, sh: u16, rng: &mut u64) -> f32 {
     let fire = s[4] == 1 && a == k1; let mut ns = *s;
     if fire { ns[0..5].fill(0); ns[5] = 1; } else {
         ns[5] = 0; ns[4] = u8::from(s[1] == 1 && s[3] == 1 && a == k0);
-        if a == k0 { ns[0] = 1; } if s[0] == 1 && a == k1 { ns[1] = 1; }
-        if a == k2 { ns[2] = 1; } if s[2] == 1 && a == k3 { ns[3] = 1; }
+        ns[0] = u8::from(a == k0); if s[0] == 1 && a == k1 { ns[1] = 1; }
+        ns[2] = u8::from(a == k2); if s[2] == 1 && a == k3 { ns[3] = 1; }
     }
     ns[6] = (nu(rng) & 1) as u8; ns[7] = (nu(rng) & 1) as u8; *s = ns;
     if fire { 1.0 } else { 0.0 }
@@ -442,7 +442,7 @@ pub fn run_stage71(out_path: Option<&str>, threads: usize) -> Result<(), String>
         TpRow { mode: "SpikingBinary".into(), task: "subgoal_plan_6step_pulse".into(), ticks: 100, ticks_per_sec: 1e6 / sb.plan_single_core_us.max(1e-9), us_per_tick: sb.plan_single_core_us },
         TpRow { mode: "SparseScalar".into(), task: "subgoal_plan_6step_pulse".into(), ticks: 100, ticks_per_sec: 1e6 / ss.plan_single_core_us.max(1e-9), us_per_tick: ss.plan_single_core_us },
     ];
-    let report = Stage71Report { prereg_version: "stage7-1-v1-frozen-93f6a16", prereg_commit: "93f6a16", seeds: SEEDS.to_vec(), elapsed_sec: t0.elapsed().as_secs_f64(), gates_spiking_binary: eval_gates(&sb), gates_sparse_scalar_ref: eval_gates(&ss), probes_spiking: fmt_probes(&sb), probes_scalar: fmt_probes(&ss), spiking_binary: sb, sparse_scalar_ref: ss, throughput_single_core: tp };
+    let report = Stage71Report { prereg_version: "stage7-1-v2-frozen-9fb1139", prereg_commit: "9fb1139", seeds: SEEDS.to_vec(), elapsed_sec: t0.elapsed().as_secs_f64(), gates_spiking_binary: eval_gates(&sb), gates_sparse_scalar_ref: eval_gates(&ss), probes_spiking: fmt_probes(&sb), probes_scalar: fmt_probes(&ss), spiking_binary: sb, sparse_scalar_ref: ss, throughput_single_core: tp };
     let (psb, pss) = (report.gates_spiking_binary.iter().filter(|x| x.pass).count(), report.gates_sparse_scalar_ref.iter().filter(|x| x.pass).count());
     println!("=== Stage 7.1 Report (elapsed={:.2}s, threads={threads}) ===", report.elapsed_sec);
     println!("[PRIMARY] Mode::SpikingBinary ({psb}/{} PASS):", report.gates_spiking_binary.len());
