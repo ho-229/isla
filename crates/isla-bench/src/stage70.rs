@@ -1,4 +1,4 @@
-//! Stage 7 frozen confirmatory benchmarks on fresh unseen seeds `7840..=7851` (prereg `5456368`):
+//! Stage 7 v2 frozen confirmatory benchmarks on fresh unseen seeds `7940..=7951` (prereg `04dc36a`):
 //! 1. `S70_deep_6step_causal_chain_vs_flat_wall`: 6-step latch chain (`SUBGOAL` vs `FLAT_D3` vs `NO_PLANNER`).
 //! 2. `S70_conjunctive_and_diamond_strategy_composition`: 6-step 2-branch AND-diamond via 3-way `RecruitSSA` (`SUBGOAL` vs `FLAT_D3` vs `NO_RECRUIT`).
 //! 3. `S70_zeroshot_goal_transfer_reroute_and_cost`: utility-flip transfer, mid-chain CUSUM break re-routing (2->5 steps), and cost-sensitive route choice.
@@ -14,7 +14,7 @@ use isla_core::{Agent, CoreConfig, SensoryInput, StepInput};
 use serde::Serialize;
 use std::time::Instant;
 
-const SEEDS: [u64; 12] = [7840, 7841, 7842, 7843, 7844, 7845, 7846, 7847, 7848, 7849, 7850, 7851];
+const SEEDS: [u64; 12] = [7940, 7941, 7942, 7943, 7944, 7945, 7946, 7947, 7948, 7949, 7950, 7951];
 const CARD4: [(i32, i32); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
 #[inline] fn nu(s: &mut u64) -> u32 { *s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407); (*s >> 32) as u32 }
 #[inline] fn mdir(k: u16, rot: u16) -> (i32, i32) { match (k + rot) % 4 { 0 => (0, -1), 1 => (1, 0), 2 => (0, 1), _ => (-1, 0) } }
@@ -171,12 +171,12 @@ pub struct Adapt3Seed {
 fn run_adapt3(seed: u64, mode: Mode) -> Adapt3Seed {
     let sh = (seed % 4) as u16;
     let (k0, k1, k2, k3) = (sh, (sh + 1) % 4, (sh + 2) % 4, (sh + 3) % 4);
-    // Part A: Zero-shot goal transfer (latent Route B learned under utility=0, then goal flips c2->-1, c5->+1).
+    // Part A: Zero-shot goal transfer (disjoint action keys: Route A k0->k1->k0, latent Route B k2->k3->k2; then flip c2->-1, c5->+1).
     let step_ab = |s: &mut [u8; 6], a: u16, flipped: bool| -> f32 {
-        let (fa, fb) = (s[1] == 1 && a == k2, s[4] == 1 && a == k1);
+        let (fa, fb) = (s[1] == 1 && a == k0, s[4] == 1 && a == k2);
         let mut ns = *s;
         if fa { ns[0] = 0; ns[1] = 0; ns[2] = 1; } else { ns[2] = 0; if a == k0 { ns[0] = 1; } if s[0] == 1 && a == k1 { ns[1] = 1; } }
-        if fb { ns[3] = 0; ns[4] = 0; ns[5] = 1; } else { ns[5] = 0; if a == k3 { ns[3] = 1; } if s[3] == 1 && a == k2 { ns[4] = 1; } }
+        if fb { ns[3] = 0; ns[4] = 0; ns[5] = 1; } else { ns[5] = 0; if a == k2 { ns[3] = 1; } if s[3] == 1 && a == k3 { ns[4] = 1; } }
         *s = ns;
         if !flipped { if fa { 1.0 } else { 0.0 } } else { (if fb { 1.0 } else { 0.0 }) + (if fa { -1.0 } else { 0.0 }) }
     };
@@ -197,33 +197,33 @@ fn run_adapt3(seed: u64, mode: Mode) -> Adapt3Seed {
         u = step_ab(&mut s6, a, true); if s6[5] == 1 { tx_sub += 1; } if s6[2] == 1 { tx_haz += 1; } pa = Some(a);
     }
 
-    // Part B: Live mid-chain break re-route (2-step main c0->c1 vs 5-step backup c2..c6).
-    let step_rr = |s: &mut [u8; 7], a: u16, broken: bool| -> f32 {
-        let (fa, fb) = (!broken && s[0] == 1 && a == k1, s[5] == 1 && a == k2);
+    // Part B: Live mid-chain break re-route (2-step main c0->c1 vs 6-step backup c2..c7).
+    let step_rr = |s: &mut [u8; 8], a: u16, broken: bool| -> f32 {
+        let (fa, fb) = (!broken && s[0] == 1 && a == k1, s[6] == 1 && a == k2);
         let mut ns = *s;
         if fa { ns[0] = 0; ns[1] = 1; } else { ns[1] = 0; if a == k0 { ns[0] = 1; } }
-        if fb { ns[2] = 0; ns[3] = 0; ns[4] = 0; ns[5] = 0; ns[6] = 1; }
-        else { ns[6] = 0; if a == k2 { ns[2] = 1; } if s[2] == 1 && a == k3 { ns[3] = 1; } if s[3] == 1 && a == k2 { ns[4] = 1; } if s[4] == 1 && a == k3 { ns[5] = 1; } }
+        if fb { ns[2] = 0; ns[3] = 0; ns[4] = 0; ns[5] = 0; ns[6] = 0; ns[7] = 1; }
+        else { ns[7] = 0; if a == k2 { ns[2] = 1; } if s[2] == 1 && a == k3 { ns[3] = 1; } if s[3] == 1 && a == k0 { ns[4] = 1; } if s[4] == 1 && a == k2 { ns[5] = 1; } if s[5] == 1 && a == k3 { ns[6] = 1; } }
         *s = ns;
         if fa || fb { 1.0 } else { 0.0 }
     };
-    let (mut ag_rs, mut ag_rf) = (mk_stream_agent(7, seed + 0x7032, mode, false, true, true, true, true), mk_stream_agent(7, seed + 0x7032, mode, false, false, true, true, true));
-    let (mut s7, mut pa, mut u) = ([0u8; 7], None, 0.0f32);
-    ag_rs.reconnect_multimodal(None, Some(&s7)).unwrap(); ag_rf.reconnect_multimodal(None, Some(&s7)).unwrap();
-    for _ in 0..2_200usize {
+    let (mut ag_rs, mut ag_rf) = (mk_stream_agent(8, seed + 0x7032, mode, false, true, true, true, true), mk_stream_agent(8, seed + 0x7032, mode, false, false, true, true, true));
+    let (mut s8, mut pa, mut u) = ([0u8; 8], None, 0.0f32);
+    ag_rs.reconnect_multimodal(None, Some(&s8)).unwrap(); ag_rf.reconnect_multimodal(None, Some(&s8)).unwrap();
+    for _ in 0..2_400usize {
         let inp = StepInput { frame: None, prev_action: pa, utility: u, effort: 0.01 };
-        let _ = ag_rs.step_multimodal(inp, Some(&s7), true).unwrap(); let _ = ag_rf.step_multimodal(inp, Some(&s7), true).unwrap();
-        let a = (nu(&mut r) % 4) as u16; u = step_rr(&mut s7, a, false); pa = Some(a);
+        let _ = ag_rs.step_multimodal(inp, Some(&s8), true).unwrap(); let _ = ag_rf.step_multimodal(inp, Some(&s8), true).unwrap();
+        let a = (nu(&mut r) % 4) as u16; u = step_rr(&mut s8, a, false); pa = Some(a);
     }
-    let (mut m1, mut b1) = (0u64, 0u64); s7 = [0; 7]; ag_rs.reconnect_multimodal(None, Some(&s7)).unwrap(); pa = None; u = 0.0;
-    for _ in 0..80usize { let a = ag_rs.step_multimodal(StepInput { frame: None, prev_action: pa, utility: u, effort: 0.01 }, Some(&s7), false).unwrap().0; u = step_rr(&mut s7, a, false); if s7[1] == 1 { m1 += 1; } if s7[6] == 1 { b1 += 1; } pa = Some(a); }
+    let (mut m1, mut b1) = (0u64, 0u64); s8 = [0; 8]; ag_rs.reconnect_multimodal(None, Some(&s8)).unwrap(); pa = None; u = 0.0;
+    for _ in 0..80usize { let a = ag_rs.step_multimodal(StepInput { frame: None, prev_action: pa, utility: u, effort: 0.01 }, Some(&s8), false).unwrap().0; u = step_rr(&mut s8, a, false); if s8[1] == 1 { m1 += 1; } if s8[7] == 1 { b1 += 1; } pa = Some(a); }
     let p1_main_frac = if m1 + b1 == 0 { 0.0 } else { m1 as f64 / (m1 + b1) as f64 };
     // Break main Route A online and let both agents experience live failure (CUSUM retraction).
     let run_break = |ag: &mut Agent| -> u64 {
-        let (mut s, mut pa, mut u) = ([0u8; 7], None, 0.0f32); ag.reconnect_multimodal(None, Some(&s)).unwrap();
+        let (mut s, mut pa, mut u) = ([0u8; 8], None, 0.0f32); ag.reconnect_multimodal(None, Some(&s)).unwrap();
         for _ in 0..240usize { let a = ag.step_multimodal(StepInput { frame: None, prev_action: pa, utility: u, effort: 0.01 }, Some(&s), true).unwrap().0; u = step_rr(&mut s, a, true); pa = Some(a); }
-        let mut rew = 0u64; s = [0; 7]; ag.reconnect_multimodal(None, Some(&s)).unwrap(); pa = None; u = 0.0;
-        for _ in 0..180usize { let a = ag.step_multimodal(StepInput { frame: None, prev_action: pa, utility: u, effort: 0.01 }, Some(&s), false).unwrap().0; u = step_rr(&mut s, a, true); if s[6] == 1 { rew += 1; } pa = Some(a); }
+        let mut rew = 0u64; s = [0; 8]; ag.reconnect_multimodal(None, Some(&s)).unwrap(); pa = None; u = 0.0;
+        for _ in 0..180usize { let a = ag.step_multimodal(StepInput { frame: None, prev_action: pa, utility: u, effort: 0.01 }, Some(&s), false).unwrap().0; u = step_rr(&mut s, a, true); if s[7] == 1 { rew += 1; } pa = Some(a); }
         rew
     };
     let (p2_backup_sub, p2_backup_flat) = (run_break(&mut ag_rs), run_break(&mut ag_rf));
@@ -491,7 +491,7 @@ pub fn run_stage70(out_path: Option<&str>, threads: usize) -> Result<(), String>
         TpRow { mode: "SpikingBinary".into(), task: "subgoal_plan_6step_query".into(), ticks: 100, ticks_per_sec: 1e6 / sb.plan_single_core_us.max(1e-9), us_per_tick: sb.plan_single_core_us },
         TpRow { mode: "SparseScalar".into(), task: "subgoal_plan_6step_query".into(), ticks: 100, ticks_per_sec: 1e6 / ss.plan_single_core_us.max(1e-9), us_per_tick: ss.plan_single_core_us },
     ];
-    let report = Stage70Report { prereg_version: "stage7-0-v1-frozen-5456368", prereg_commit: "5456368", seeds: SEEDS.to_vec(), elapsed_sec: t0.elapsed().as_secs_f64(), gates_spiking_binary: eval_gates(&sb), gates_sparse_scalar_ref: eval_gates(&ss), probes_spiking: fmt_probes(&sb), probes_scalar: fmt_probes(&ss), spiking_binary: sb, sparse_scalar_ref: ss, throughput_single_core: tp };
+    let report = Stage70Report { prereg_version: "stage7-0-v2-frozen-04dc36a", prereg_commit: "04dc36a", seeds: SEEDS.to_vec(), elapsed_sec: t0.elapsed().as_secs_f64(), gates_spiking_binary: eval_gates(&sb), gates_sparse_scalar_ref: eval_gates(&ss), probes_spiking: fmt_probes(&sb), probes_scalar: fmt_probes(&ss), spiking_binary: sb, sparse_scalar_ref: ss, throughput_single_core: tp };
     let (psb, pss) = (report.gates_spiking_binary.iter().filter(|x| x.pass).count(), report.gates_sparse_scalar_ref.iter().filter(|x| x.pass).count());
     println!("=== Stage 7 Report (elapsed={:.2}s, threads={threads}) ===", report.elapsed_sec);
     println!("[PRIMARY] Mode::SpikingBinary ({psb}/{} PASS):", report.gates_spiking_binary.len());

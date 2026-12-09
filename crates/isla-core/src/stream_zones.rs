@@ -347,8 +347,8 @@ impl StreamStack {
         if self.recruit.is_some() {
             let s_len = obs.map_or(0, <[u8]>::len);
             let solved: Vec<bool> = (0..s_len).map(|c| {
-                (1..=usize::from(max_lag)).any(|l| self.agency.gate(c, l).is_some_and(|g| g.authority() >= 0.70 && g.brier_ema() < 0.02 && g.expected_err() < 0.08))
-                    || self.cross.as_ref().is_some_and(|xc| xc.best_plan_edge(c, 0.70).is_some_and(|(s, ls, _, be)| be < 0.02 && xc.cross_gate(c, s, ls, 1).is_some_and(|g| g.expected_err() < 0.08)))
+                (1..=usize::from(max_lag)).any(|l| self.agency.gate(c, l).is_some_and(|g| g.authority() >= 0.70 && g.brier_ema() < 0.005 && g.expected_err() < 0.025))
+                    || self.cross.as_ref().is_some_and(|xc| xc.best_plan_edge(c, 0.70).is_some_and(|(s, ls, _, be)| be < 0.005 && xc.cross_gate(c, s, ls, 1).is_some_and(|g| g.expected_err() < 0.025)))
             }).collect();
             if let Some(rc) = self.recruit.as_mut() { rc.step_with_solved(obs, prev_action, obs.map(|_| &solved[..]), learn)?; }
         }
@@ -372,8 +372,8 @@ impl StreamStack {
     pub fn query_plan(&self, depth: u8, use_cost: bool) -> Option<(u16, f32, f32, Vec<f32>)> {
         plan_stream_action(&self.agency, self.cross.as_ref(), self.recruit.as_ref(), self.goal.as_ref()?, depth, use_cost)
     }
-    pub fn query_subgoal_plan(&self, use_cost: bool) -> Option<crate::subgoal::SubgoalPlan> {
-        crate::subgoal::plan_subgoal_action(&self.agency, self.cross.as_ref(), self.recruit.as_ref(), self.goal.as_ref()?, use_cost)
+    pub fn query_subgoal_plan(&self, use_cost: bool, bridge: Option<crate::subgoal::BridgeMotor<'_>>) -> Option<crate::subgoal::SubgoalPlan> {
+        crate::subgoal::plan_subgoal_action(&self.agency, self.cross.as_ref(), self.recruit.as_ref(), self.goal.as_ref()?, use_cost, bridge)
     }
     pub fn needs_verify(&self, raw_channels: u16, max_lag: u8, use_planner: bool) -> bool {
         (0..usize::from(raw_channels)).any(|c| {
