@@ -3,6 +3,8 @@
 //! No duplicate player structs live here; the single closed-loop [`crate::Agent`] composes these.
 
 use crate::graph::{Mode, SparseGraph};
+pub use crate::ops::argmax;
+use crate::ops::{sm_unit, sparse_topk_inner};
 use crate::{CoreError, SensoryInput};
 use serde::{Deserialize, Serialize};
 
@@ -383,35 +385,6 @@ pub fn rollout_external_landing(
 ) -> (i32, usize) {
     let (fx, _, st) = rollout_external_target(graph, static_frame, width, height, start_x as f32, start_y as f32, init_dx as f32, init_dy as f32, None, Some(land_y as f32), max_steps);
     (fx.round() as i32, st)
-}
-
-pub(crate) fn sparse_topk(w_in: &[f32], x: &[u8], h: usize, d: usize, k: usize, mode: Mode) -> Vec<(usize, f32)> { sparse_topk_inner(w_in, x, h, d, k, mode, false, false) }
-pub(crate) fn sparse_topk_ed(w_in: &[f32], x: &[u8], h: usize, d: usize, k: usize, mode: Mode, ed: bool) -> Vec<(usize, f32)> { sparse_topk_inner(w_in, x, h, d, k, mode, false, ed) }
-fn sparse_topk_inner(w_in: &[f32], x: &[u8], h: usize, d: usize, k: usize, mode: Mode, ei_balanced: bool, ed: bool) -> Vec<(usize, f32)> {
-    let (mut act_idx, mut n_act, mut extra) = ([0usize; 64], 0usize, Vec::new());
-    let ones = if ed { for (i, &b) in x.iter().enumerate() { if b != 0 { if n_act < 64 { act_idx[n_act] = i; n_act += 1; } else { extra.push(i); } } } n_act + extra.len() } else { x.iter().map(|&b| usize::from(b != 0)).sum() };
-    if ones == 0 { return Vec::new(); }
-    let (inv, mut best) = (1.0 / (ones as f32).sqrt(), Vec::with_capacity(k));
-    let better = |a: (usize, f32), b: (usize, f32)| a.1 > b.1 || (a.1 == b.1 && a.0 < b.0);
-    for j in 0..h {
-        let row = j * d;
-        let acc: f32 = if ed { let mut a = 0.0f32; for &i in &act_idx[..n_act] { a += w_in[row + i]; } for &i in &extra { a += w_in[row + i]; } a } else { x.iter().enumerate().filter(|&(_, &b)| b != 0).map(|(i, _)| w_in[row + i]).sum() };
-        let c = (j, if ei_balanced { 1.0 - (acc * inv).abs() } else { acc * inv });
-        if best.len() < k { best.push(c); } else if better(c, best[k - 1]) { best[k - 1] = c; } else { continue; }
-        let mut p = best.len() - 1;
-        while p > 0 && better(best[p], best[p - 1]) { best.swap(p, p - 1); p -= 1; }
-    }
-    for &mut (_, ref mut v) in &mut best { *v = if mode == Mode::SpikingBinary { 1.0 } else { sigmoid(*v) }; }
-    best
-}
-
-pub fn argmax(v: &[f32]) -> usize { v.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1).then_with(|| b.0.cmp(&a.0))).map_or(0, |(i, _)| i) }
-#[inline] fn sigmoid(x: f32) -> f32 { if x >= 0.0 { 1.0 / (1.0 + (-x).exp()) } else { let e = x.exp(); e / (1.0 + e) } }
-pub(crate) fn sm_unit(s: &mut u64) -> f32 {
-    *s = s.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    let z = (*s ^ (*s >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    let z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    (((z ^ (z >> 31)) >> 40) as f32) * (1.0 / 16_777_216.0)
 }
 
 #[cfg(test)]

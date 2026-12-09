@@ -8,7 +8,8 @@
 //! transported by the online-learned action kernel `K(a)`.
 
 use crate::graph::Mode;
-use crate::percept::{AuthorityGate, MotionCompLayer, argmax, sm_unit, sparse_topk_ed};
+use crate::ops::{argmax, sm_unit, sparse_topk_ed};
+use crate::percept::{AuthorityGate, MotionCompLayer};
 use crate::{CoreError, SensoryInput};
 use serde::{Deserialize, Serialize};
 

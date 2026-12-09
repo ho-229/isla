@@ -4,19 +4,15 @@
 //! reuses the unmodified 2nd-order [`AuthorityGate`] from [`crate::percept`].
 
 use crate::graph::Mode;
-use crate::percept::{AuthorityGate, sm_unit, sparse_topk};
+use crate::ops::{DisjointReadout, HistoryWorldPred, brier_scaled, check_bin, val_act_id, val_bin_obs};
+use crate::percept::AuthorityGate;
 use crate::{CoreError, SensoryInput};
 use serde::{Deserialize, Serialize};
 
-const HIST_BITS: usize = 6; const HIST_DIM: usize = HIST_BITS * 2;
-const H_WORLD: usize = 64; const K_WORLD: usize = 8; const K_SELF: usize = 4;
-const LR_WORLD: f32 = 0.28; const LR_SELF: f32 = 0.05; const BASE_ALPHA: f32 = 0.15; const ERR_ALPHA: f32 = 0.04;
+const LR_SELF: f32 = 0.05; const BASE_ALPHA: f32 = 0.15;
 const CARD4: [(i32, i32); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
 
-#[inline] fn sigmoid(x: f32) -> f32 { if x >= 0.0 { 1.0 / (1.0 + (-x).exp()) } else { let e = x.exp(); e / (1.0 + e) } }
-#[inline] fn brier_scaled(p: f32, y: f32) -> f32 { (2.0 * (p - y).powi(2)).min(1.0) }
 #[inline] fn dir_to_5(dx: i32, dy: i32) -> usize { match (dx, dy) { (-1, 0) => 0, (1, 0) => 1, (0, -1) => 2, (0, 1) => 3, _ => 4 } }
-#[inline] fn check_bin(cells: &[u8]) -> Result<(), CoreError> { cells.iter().enumerate().find(|&(_, &v)| v > 1).map_or(Ok(()), |(index, &value)| Err(CoreError::NonBinaryCell { index, value })) }
 
 /// Online-inferred causal role of an anonymous sensory channel.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,56 +26,16 @@ impl StreamConfig {
     pub fn validate(&self) -> Result<(), CoreError> { if self.channels == 0 { Err(CoreError::LengthMismatch { expected: 1, got: 0 }) } else if self.num_actions < 2 { Err(CoreError::InvalidActionCount { actions: self.num_actions }) } else if self.max_lag == 0 || self.max_lag > 16 { Err(CoreError::InvalidHoldLength) } else { Ok(()) } }
 }
 
-/// Disjoint labeled-line sparse spiking readout (`K_SELF` non-overlapping neurons per class; zero action crosstalk).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-struct DisjointReadout { mode: Mode, slots: Vec<usize>, w_in: Vec<f32>, w_out: Vec<f32> }
-impl DisjointReadout {
-    fn new(classes: usize, out_dim: usize, init_p: f32, seed: u64, mode: Mode) -> Self {
-        let (mut s, h) = (seed.wrapping_add(0x9e37_79b9_7f4a_7c15), classes * K_SELF);
-        let mut slots: Vec<usize> = (0..h).collect();
-        for i in (1..h).rev() { slots.swap(i, (sm_unit(&mut s) * (i + 1) as f32) as usize % (i + 1)); }
-        let (w_in, mut w_out): (Vec<f32>, Vec<f32>) = ((0..h).map(|_| 0.8 + 0.4 * sm_unit(&mut s)).collect(), vec![0.0; out_dim * h]);
-        if init_p != 0.0 {
-            for c in 0..classes {
-                let sl = &slots[c * K_SELF..(c + 1) * K_SELF];
-                let w0 = init_p / sl.iter().map(|&j| Self::av(mode, w_in[j])).sum::<f32>().max(1e-6);
-                for o in 0..out_dim { for &j in sl { w_out[o * h + j] = w0; } }
-            }
-        }
-        Self { mode, slots, w_in, w_out }
-    }
-    #[inline] fn av(mode: Mode, w: f32) -> f32 { if mode == Mode::SpikingBinary { 1.0 } else { sigmoid(w) } }
-    fn predict(&self, class: usize, out: usize) -> f32 {
-        let (row, sl) = (out * self.w_in.len(), &self.slots[class * K_SELF..(class + 1) * K_SELF]);
-        sl.iter().map(|&j| self.w_out[row + j] * Self::av(self.mode, self.w_in[j])).sum::<f32>().clamp(0.0, 1.0)
-    }
-    fn update(&mut self, class: usize, out: usize, target: f32, lr: f32) {
-        let (pred, h, base) = (self.predict(class, out), self.w_in.len(), class * K_SELF);
-        let norm: f32 = (0..K_SELF).map(|t| Self::av(self.mode, self.w_in[self.slots[base + t]]).powi(2)).sum();
-        let (step, row) = ((lr / norm.max(1e-6)) * (target - pred), out * h);
-        for t in 0..K_SELF { let j = self.slots[base + t]; self.w_out[row + j] = (self.w_out[row + j] + step * Self::av(self.mode, self.w_in[j])).clamp(-0.5, 1.5); }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct ChannelUnit {
-    w_in: Vec<f32>, w_out: Vec<f32>, base_p: f32, ew_hist: f32, ew_base: f32,
-    self_maps: Vec<DisjointReadout>, gates: Vec<AuthorityGate>, hist: u8, prev: u8, flips: u64,
+    world: HistoryWorldPred,
+    self_maps: Vec<DisjointReadout>, gates: Vec<AuthorityGate>, prev: u8, flips: u64,
 }
 impl ChannelUnit {
     fn new(na: usize, max_lag: usize, seed: u64, mode: Mode) -> Self {
-        let mut s = seed.wrapping_add(0x517c_c1b7_2722_0a95);
-        let w_in = (0..H_WORLD * HIST_DIM).map(|_| 2.0 * sm_unit(&mut s) - 1.0).collect();
-        let w0 = 0.5 / (K_WORLD as f32 * if mode == Mode::SpikingBinary { 1.0 } else { 0.75 });
-        let self_maps = (0..max_lag).map(|l| DisjointReadout::new(2 * na, 1, 0.5, seed.wrapping_mul(131).wrapping_add(l as u64 + 17), mode)).collect();
-        Self { w_in, w_out: vec![w0; H_WORLD], base_p: 0.5, ew_hist: 0.25, ew_base: 0.25, self_maps, gates: (0..max_lag).map(|_| AuthorityGate::new(2)).collect(), hist: 0, prev: 0, flips: 0 }
-    }
-    fn predict_world(&self, mode: Mode) -> (f32, f32, Vec<(usize, f32)>) {
-        let mut x = [0u8; HIST_DIM];
-        for b in 0..HIST_BITS { x[b * 2 + usize::from((self.hist >> b) & 1)] = 1; }
-        let act = sparse_topk(&self.w_in, &x, H_WORLD, HIST_DIM, K_WORLD, mode);
-        let ph = act.iter().map(|&(j, v)| self.w_out[j] * v).sum::<f32>().clamp(0.0, 1.0);
-        (if self.ew_hist <= self.ew_base { ph } else { self.base_p }, ph, act)
+        let world = HistoryWorldPred::new(seed, 0x517c_c1b7_2722_0a95, mode);
+        let self_maps = (0..max_lag).map(|l| DisjointReadout::new_scalar(2 * na, 0.5, seed.wrapping_mul(131).wrapping_add(l as u64 + 17), mode)).collect();
+        Self { world, self_maps, gates: (0..max_lag).map(|_| AuthorityGate::new(2)).collect(), prev: 0, flips: 0 }
     }
 }
 
@@ -93,45 +49,39 @@ impl ChannelAgency {
         let units = (0..usize::from(config.channels)).map(|i| ChannelUnit::new(na, ml, config.seed.wrapping_add((i as u64 + 1).wrapping_mul(0x9e37_79b9)), config.mode)).collect();
         Ok(Self { config, tick: 0, action_updates: 0, has_prev: false, act_hist: vec![None; ml], units })
     }
-    fn val_obs(&self, obs: &[u8]) -> Result<(), CoreError> { if obs.len() != self.units.len() { Err(CoreError::LengthMismatch { expected: self.units.len(), got: obs.len() }) } else { check_bin(obs) } }
-    fn val_act(&self, a: u16) -> Result<(), CoreError> { if a >= self.config.num_actions { Err(CoreError::InvalidAction { action: a, num_actions: self.config.num_actions }) } else { Ok(()) } }
-    pub fn clear_continuity(&mut self) { self.has_prev = false; self.act_hist.fill(None); for u in &mut self.units { u.hist = 0; u.prev = 0; } }
-    pub fn reconnect(&mut self, opening: &[u8]) -> Result<(), CoreError> { self.val_obs(opening)?; self.clear_continuity(); for (u, &b) in self.units.iter_mut().zip(opening) { u.prev = b; u.hist = b; } self.has_prev = true; Ok(()) }
+    pub fn clear_continuity(&mut self) { self.has_prev = false; self.act_hist.fill(None); for u in &mut self.units { u.world.clear_hist(); u.prev = 0; } }
+    pub fn reconnect(&mut self, opening: &[u8]) -> Result<(), CoreError> { val_bin_obs(opening, self.units.len())?; self.clear_continuity(); for (u, &b) in self.units.iter_mut().zip(opening) { u.prev = b; u.world.hist = b; } self.has_prev = true; Ok(()) }
     pub fn step(&mut self, obs: Option<&[u8]>, prev_action: Option<u16>, learn: bool) -> Result<(), CoreError> {
-        if let Some(a) = prev_action { self.val_act(a)?; }
-        if let Some(o) = obs { self.val_obs(o)?; }
+        if let Some(a) = prev_action { val_act_id(a, self.config.num_actions)?; }
+        if let Some(o) = obs { val_bin_obs(o, self.units.len())?; }
         self.tick = self.tick.saturating_add(1);
         let Some(o) = obs else { self.clear_continuity(); return Ok(()); };
-        if !self.has_prev { for (u, &b) in self.units.iter_mut().zip(o) { u.prev = b; u.hist = b; } self.has_prev = true; return Ok(()); }
+        if !self.has_prev { for (u, &b) in self.units.iter_mut().zip(o) { u.prev = b; u.world.hist = b; } self.has_prev = true; return Ok(()); }
         self.act_hist.rotate_right(1); self.act_hist[0] = prev_action;
         let (mode, na, ml, has_act) = (self.config.mode, usize::from(self.config.num_actions), self.act_hist.len(), prev_action.is_some());
         if learn && has_act { self.action_updates = self.action_updates.saturating_add(1); }
         for (u, &b) in self.units.iter_mut().zip(o) {
             if b != u.prev { u.flips = u.flips.saturating_add(1); }
             if self.config.use_event_driven && u.flips == 0 && b == 0 {
-                if learn { u.base_p *= 1.0 - BASE_ALPHA; u.ew_base = (1.0 - ERR_ALPHA) * u.ew_base + ERR_ALPHA * u.base_p * u.base_p; u.ew_hist = u.ew_base; }
-                u.prev = 0; u.hist = (u.hist << 1) & ((1u8 << HIST_BITS) - 1);
+                if learn { u.world.update_dark(BASE_ALPHA); }
+                u.prev = 0; u.world.push_bit(0);
                 continue;
             }
             if learn {
-                let (y, (pw, ph, act_w)) = (f32::from(b), u.predict_world(mode));
+                let (y, (pw, _, ph, act_w)) = (f32::from(b), u.world.predict(mode));
                 let ew = brier_scaled(pw, y);
                 if has_act {
                     for l in 0..ml {
                         let Some(al) = self.act_hist[l] else { continue; };
                         let idx = usize::from(u.prev) * na + usize::from(al);
-                        let ps = u.self_maps[l].predict(idx, 0);
+                        let ps = u.self_maps[l].predict1(idx);
                         u.gates[l].observe(self.tick, brier_scaled(ps, y), ew, (2.0 * ps - 1.0).abs(), (ps >= 0.5) != (b == 1), Some(f64::from((ps - y).powi(2))));
-                        u.self_maps[l].update(idx, 0, y, LR_SELF);
+                        u.self_maps[l].update1(idx, y, LR_SELF);
                     }
                 }
-                u.ew_hist = (1.0 - ERR_ALPHA) * u.ew_hist + ERR_ALPHA * (ph - y).powi(2);
-                u.ew_base = (1.0 - ERR_ALPHA) * u.ew_base + ERR_ALPHA * (u.base_p - y).powi(2);
-                u.base_p = (1.0 - BASE_ALPHA) * u.base_p + BASE_ALPHA * y;
-                let sw = (LR_WORLD / act_w.iter().map(|&(_, v)| v * v).sum::<f32>().max(1e-6)) * (y - ph);
-                for &(j, v) in &act_w { u.w_out[j] = (u.w_out[j] + sw * v).clamp(-0.5, 1.5); }
+                u.world.update(y, ph, &act_w, BASE_ALPHA);
             }
-            u.prev = b; u.hist = ((u.hist << 1) | b) & ((1u8 << HIST_BITS) - 1);
+            u.prev = b; u.world.push_bit(b);
         }
         Ok(())
     }
@@ -146,22 +96,22 @@ impl ChannelAgency {
         if let Some((lag, auth)) = self.best_lag(ch) && auth >= 0.50 { return if lag == 1 || u.gates[0].authority() >= 0.30 { CausalRole::DirectSelf } else { CausalRole::DelayedOrIndirect }; }
         if u.flips >= 4 { CausalRole::ExternalWorld } else { CausalRole::UnknownOrStatic }
     }
-    pub fn query_world(&self, ch: usize) -> Result<f32, CoreError> { Ok(self.units.get(ch).ok_or(CoreError::LengthMismatch { expected: self.units.len(), got: ch + 1 })?.predict_world(self.config.mode).0) }
+    pub fn query_world(&self, ch: usize) -> Result<f32, CoreError> { Ok(self.units.get(ch).ok_or(CoreError::LengthMismatch { expected: self.units.len(), got: ch + 1 })?.world.predict(self.config.mode).0) }
     #[inline] pub fn prev_bit(&self, ch: usize) -> u8 { self.units.get(ch).map_or(0, |u| u.prev) }
     pub fn query_channel(&self, ch: usize, lag_1based: usize, action: u16) -> Result<f32, CoreError> {
         let pv = self.units.get(ch).ok_or(CoreError::LengthMismatch { expected: self.units.len(), got: ch + 1 })?.prev;
         self.query_channel_from(ch, lag_1based, pv, action)
     }
     pub fn query_channel_from(&self, ch: usize, lag_1based: usize, prev_bit: u8, action: u16) -> Result<f32, CoreError> {
-        self.val_act(action)?; if prev_bit > 1 { return Err(CoreError::NonBinaryCell { index: ch, value: prev_bit }); }
+        val_act_id(action, self.config.num_actions)?; if prev_bit > 1 { return Err(CoreError::NonBinaryCell { index: ch, value: prev_bit }); }
         let u = self.units.get(ch).ok_or(CoreError::LengthMismatch { expected: self.units.len(), got: ch + 1 })?;
         if lag_1based == 0 || lag_1based > u.self_maps.len() { return Err(CoreError::InvalidHoldLength); }
-        Ok(u.self_maps[lag_1based - 1].predict(usize::from(prev_bit) * usize::from(self.config.num_actions) + usize::from(action), 0))
+        Ok(u.self_maps[lag_1based - 1].predict1(usize::from(prev_bit) * usize::from(self.config.num_actions) + usize::from(action)))
     }
     /// Strictly read-only hypothesis-disagreement score (`|P_self - P_world|`) weighted by uncertainty/volatility.
     pub fn query_disagreement(&self, action: u16) -> Result<f32, CoreError> {
-        self.val_act(action)?; let (na, mode, mut sum) = (usize::from(self.config.num_actions), self.config.mode, 0.0f32);
-        for u in &self.units { let (pw, idx) = (u.predict_world(mode).0, usize::from(u.prev) * na + usize::from(action)); for (l, g) in u.gates.iter().enumerate() { if l == 0 || g.authority() >= 0.30 || g.volatility() > 0.05 { sum += (u.self_maps[l].predict(idx, 0) - pw).abs() * (0.25 + g.volatility() + g.epistemic_se()); } } }
+        val_act_id(action, self.config.num_actions)?; let (na, mode, mut sum) = (usize::from(self.config.num_actions), self.config.mode, 0.0f32);
+        for u in &self.units { let (pw, idx) = (u.world.predict(mode).0, usize::from(u.prev) * na + usize::from(action)); for (l, g) in u.gates.iter().enumerate() { if l == 0 || g.authority() >= 0.30 || g.volatility() > 0.05 { sum += (u.self_maps[l].predict1(idx) - pw).abs() * (0.25 + g.volatility() + g.epistemic_se()); } } }
         Ok(sum)
     }
     pub fn save_bytes(&self) -> Result<Vec<u8>, CoreError> { serde_json::to_vec(self).map_err(|e| CoreError::Serialization(e.to_string())) }

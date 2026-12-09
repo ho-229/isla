@@ -2,17 +2,18 @@
 //! Recruits candidate 3-way [`CoincMap`] slots (`SStateAct(s1, s2, la=0)` or `ActActAct(l1, l2, l3)`)
 //! ONLY on channels with persistent unexplained residual error, with internal pairwise sub-tables `(p12, p13, p23)` for 2-way Occam silence.
 
-use crate::{CoreError, graph::Mode, percept::{AuthorityGate, sm_unit}, zone::{CONJ_HW, CONJ_KW, CONJ_LR_S, CONJ_LR_W, CoincMap, val_act_id, val_bin_obs, world_pred}};
+use crate::{CoreError, graph::Mode, ops::{DisjointReadout, HistoryWorldPred, brier_scaled, sm_unit, val_act_id, val_bin_obs}, percept::AuthorityGate};
 use serde::{Deserialize, Serialize};
 pub const DEFAULT_RECRUIT_SLOTS: usize = 24;
+const LR_ACT: f32 = 0.08;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)] pub enum RecruitKind { SStateAct, ActActAct }
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)] struct RecruitSlot { kind: RecruitKind, i: u16, j: u16, k: u16, age: u32, last_be: f32, map: CoincMap, p12: Vec<f32>, p13: Vec<f32>, p23: Vec<f32>, eb: [f32; 3], gate: AuthorityGate }
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)] struct RecruitSlot { kind: RecruitKind, i: u16, j: u16, k: u16, age: u32, last_be: f32, map: DisjointReadout, p12: Vec<f32>, p13: Vec<f32>, p23: Vec<f32>, eb: [f32; 3], gate: AuthorityGate }
 impl RecruitSlot {
     fn new(kind: RecruitKind, i: u16, j: u16, k: u16, na: usize, bp0: f32, seed: u64, mode: Mode) -> Self {
         let ssa = kind == RecruitKind::SStateAct;
         let (eb0, nc, n12, n13) = (0.01f32.max(bp0 * (1.0 - bp0)), if ssa { 4 * na } else { na * na * na }, if ssa { 4 } else { na * na }, if ssa { 2 * na } else { na * na });
         let mut gate = AuthorityGate::new(3); gate.observe(0, eb0, eb0, 0.0, false, Some(f64::from(eb0)));
-        Self { kind, i, j, k, age: 0, last_be: 0.25, map: CoincMap::new_init(nc, bp0, seed, mode), p12: vec![bp0; n12], p13: vec![bp0; n13], p23: vec![bp0; n13], eb: [eb0; 3], gate }
+        Self { kind, i, j, k, age: 0, last_be: 0.25, map: DisjointReadout::new_scalar(nc, bp0, seed, mode), p12: vec![bp0; n12], p13: vec![bp0; n13], p23: vec![bp0; n13], eb: [eb0; 3], gate }
     }
     #[inline] fn key(&self) -> (RecruitKind, u16, u16, u16) { (self.kind, self.i, self.j, self.k) }
     #[inline] fn prune_age(&self) -> u32 { if self.kind == RecruitKind::SStateAct { 160 } else { 420 } }
@@ -25,23 +26,23 @@ impl RecruitSlot {
         let (y, pr, mut be, mut bp) = (f32::from(b), [self.p12[i12], self.p13[i13], self.p23[i23]], be1, bp1);
         for m in 0..3 { if self.eb[m] < be { be = self.eb[m]; bp = pr[m]; } }
         self.last_be = be;
-        let pc = self.map.predict(cls); let br = (pc - y).powi(2);
-        if self.age > warm { self.gate.observe(tick, (2.0 * br).min(1.0), (2.0 * (bp - y).powi(2)).min(1.0), (2.0 * pc - 1.0).abs(), (pc >= 0.5) != (b == 1), Some(f64::from(br))); } else { self.gate.observe(tick, 0.0, 0.0, 0.0, false, Some(f64::from(br))); }
-        self.map.update(cls, y, lr);
+        let pc = self.map.predict1(cls); let br = (pc - y).powi(2);
+        if self.age > warm { self.gate.observe(tick, brier_scaled(pc, y), brier_scaled(bp, y), (2.0 * pc - 1.0).abs(), (pc >= 0.5) != (b == 1), Some(f64::from(br))); } else { self.gate.observe(tick, 0.0, 0.0, 0.0, false, Some(f64::from(br))); }
+        self.map.update1(cls, y, lr);
         for (m, (t, idx)) in [(&mut self.p12, i12), (&mut self.p13, i13), (&mut self.p23, i23)].into_iter().enumerate() { self.eb[m] = 0.96 * self.eb[m] + 0.04 * (pr[m] - y).powi(2); t[idx] = (pr[m] + lr2 * (y - pr[m])).clamp(0.0, 1.0); }
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct RecruitUnit {
-    w_in: Vec<f32>, w_out: Vec<f32>, base_p: f32, ew_hist: f32, ew_base: f32, hist: u8, flips: u64,
+    world: HistoryWorldPred, flips: u64,
     a_p: Vec<f32>, a_eb: Vec<f32>, s_p: Vec<f32>, s_eb: Vec<f32>, pos_err: f32, pos_cnt: u64, co_on: Vec<f32>, co_stage: u8,
     slots: Vec<RecruitSlot>, queue: Option<Vec<(RecruitKind, u16, u16, u16)>>, qpos: usize, recruits: u64, pruned: u64, retractions_acc: u64, rng: u64,
 }
 impl RecruitUnit {
     fn new(nc: usize, na: usize, mal: usize, seed: u64, mode: Mode) -> Self {
-        let (mut s, w0) = (seed.wrapping_add(0x6a09_e667_f3bc_c908), 0.5 / (CONJ_KW as f32 * if mode == Mode::SpikingBinary { 1.0 } else { 0.75 }));
-        Self { w_in: (0..CONJ_HW * 12).map(|_| 2.0 * sm_unit(&mut s) - 1.0).collect(), w_out: vec![w0; CONJ_HW], base_p: 0.5, ew_hist: 0.25, ew_base: 0.25, hist: 0, flips: 0, a_p: vec![0.5; mal * na], a_eb: vec![0.25; mal], s_p: vec![0.5; nc * 2], s_eb: vec![0.25; nc], pos_err: 0.0, pos_cnt: 0, co_on: vec![0.0; nc], co_stage: 0, slots: Vec::new(), queue: None, qpos: 0, recruits: 0, pruned: 0, retractions_acc: 0, rng: s }
+        let (world, rng) = HistoryWorldPred::new_with_rng(seed, 0x6a09_e667_f3bc_c908, mode);
+        Self { world, flips: 0, a_p: vec![0.5; mal * na], a_eb: vec![0.25; mal], s_p: vec![0.5; nc * 2], s_eb: vec![0.25; nc], pos_err: 0.0, pos_cnt: 0, co_on: vec![0.0; nc], co_stage: 0, slots: Vec::new(), queue: None, qpos: 0, recruits: 0, pruned: 0, retractions_acc: 0, rng }
     }
     fn build_queue(&mut self, ch: usize, nc: usize, na: usize, mal: usize, act: &[bool]) {
         let mut q = Vec::new();
@@ -54,7 +55,7 @@ impl RecruitUnit {
     fn spawn(&mut self, cd: (RecruitKind, u16, u16, u16), na: usize, mode: Mode) {
         if self.slots.iter().any(|s| s.key() == cd) { return; }
         self.recruits = self.recruits.saturating_add(1);
-        self.slots.push(RecruitSlot::new(cd.0, cd.1, cd.2, cd.3, na, self.base_p.clamp(0.02, 0.98), self.rng.wrapping_add(self.recruits.wrapping_mul(0x9e37_79b9)), mode));
+        self.slots.push(RecruitSlot::new(cd.0, cd.1, cd.2, cd.3, na, self.world.base_p.clamp(0.02, 0.98), self.rng.wrapping_add(self.recruits.wrapping_mul(0x9e37_79b9)), mode));
     }
     fn maintain(&mut self, ch: usize, nc: usize, na: usize, mal: usize, ms: usize, mode: Mode, be1: f32, sol: bool, ext_ok: bool, act: &[bool], bps: &[f32]) {
         let mut kept = Vec::with_capacity(self.slots.len());
@@ -85,29 +86,29 @@ impl ResidualRecruitZone {
         Ok(Self { channels, num_actions, max_a_lag, max_slots, mode, tick: 0, obs_ticks: 0, action_updates: 0, has_prev: false, prev_obs: vec![0; nc], act_hist: vec![None; mal], units: (0..nc).map(|c| RecruitUnit::new(nc, na, mal, seed.wrapping_add((c as u64 + 1).wrapping_mul(0x517c_c1b7)), mode)).collect(), use_event_driven: false })
     }
     pub fn with_event_driven(mut self, ed: bool) -> Self { self.use_event_driven = ed; self }
-    pub fn clear_continuity(&mut self) { self.has_prev = false; self.act_hist.fill(None); for u in &mut self.units { u.hist = 0; } }
-    pub fn reconnect(&mut self, opening: &[u8]) -> Result<(), CoreError> { val_bin_obs(opening, self.units.len())?; self.clear_continuity(); self.prev_obs.copy_from_slice(opening); for (u, &b) in self.units.iter_mut().zip(opening) { u.hist = b; } self.has_prev = true; Ok(()) }
+    pub fn clear_continuity(&mut self) { self.has_prev = false; self.act_hist.fill(None); for u in &mut self.units { u.world.clear_hist(); } }
+    pub fn reconnect(&mut self, opening: &[u8]) -> Result<(), CoreError> { val_bin_obs(opening, self.units.len())?; self.clear_continuity(); self.prev_obs.copy_from_slice(opening); for (u, &b) in self.units.iter_mut().zip(opening) { u.world.hist = b; } self.has_prev = true; Ok(()) }
     pub fn step(&mut self, obs: Option<&[u8]>, prev_action: Option<u16>, learn: bool) -> Result<(), CoreError> { self.step_with_solved(obs, prev_action, None, learn) }
     pub fn step_with_solved(&mut self, obs: Option<&[u8]>, prev_action: Option<u16>, ext_solved: Option<&[bool]>, learn: bool) -> Result<(), CoreError> {
         if let Some(a) = prev_action { val_act_id(a, self.num_actions)?; }
         if let Some(o) = obs { val_bin_obs(o, self.units.len())?; }
         self.tick = self.tick.saturating_add(1);
         let Some(o) = obs else { self.clear_continuity(); return Ok(()); };
-        if !self.has_prev { self.prev_obs.copy_from_slice(o); for (u, &b) in self.units.iter_mut().zip(o) { u.hist = b; } self.has_prev = true; return Ok(()); }
+        if !self.has_prev { self.prev_obs.copy_from_slice(o); for (u, &b) in self.units.iter_mut().zip(o) { u.world.hist = b; } self.has_prev = true; return Ok(()); }
         self.act_hist.rotate_right(1); self.act_hist[0] = prev_action;
         let (nc, na, mal, ms, mode, has_act) = (self.units.len(), usize::from(self.num_actions), usize::from(self.max_a_lag), usize::from(self.max_slots), self.mode, prev_action.is_some());
         if learn { self.obs_ticks = self.obs_ticks.saturating_add(1); if has_act { self.action_updates = self.action_updates.saturating_add(1); } }
-        let (bps, act): (Vec<f32>, Vec<bool>) = (self.units.iter().map(|u| u.base_p).collect(), self.units.iter().map(|u| u.flips > 0).collect());
+        let (bps, act): (Vec<f32>, Vec<bool>) = (self.units.iter().map(|u| u.world.base_p).collect(), self.units.iter().map(|u| u.flips > 0).collect());
         let act_srcs: Vec<usize> = if self.use_event_driven { (0..nc).filter(|&s| act[s] || self.prev_obs[s] != 0).collect() } else { Vec::new() };
         let do_m = learn && has_act && self.obs_ticks >= 220 && self.obs_ticks % 20 == 0;
         for (ch, (u, &b)) in self.units.iter_mut().zip(o).enumerate() {
             if b != self.prev_obs[ch] { u.flips = u.flips.saturating_add(1); }
             if self.use_event_driven && u.flips == 0 && b == 0 {
-                if learn { u.base_p *= 0.96; u.ew_base = 0.96 * u.ew_base + 0.04 * u.base_p * u.base_p; u.ew_hist = u.ew_base; }
-                u.hist = (u.hist << 1) & 0x3F; continue;
+                if learn { u.world.update_dark(0.04); }
+                u.world.push_bit(0); continue;
             }
             if learn {
-                let (y, (pw, we, ph, aw)) = (f32::from(b), world_pred(&u.w_in, &u.w_out, u.hist, u.ew_hist, u.ew_base, u.base_p, mode));
+                let (y, (pw, we, ph, aw)) = (f32::from(b), u.world.predict(mode));
                 let (mut be1, mut bp1) = (we, pw);
                 for l in 0..mal { if let Some(al) = self.act_hist[l] && u.a_eb[l] < be1 { be1 = u.a_eb[l]; bp1 = u.a_p[l * na + usize::from(al)]; } }
                 if self.use_event_driven { for &s in &act_srcs { if s != ch && u.s_eb[s] < be1 { be1 = u.s_eb[s]; bp1 = u.s_p[s * 2 + usize::from(self.prev_obs[s])]; } } }
@@ -116,17 +117,15 @@ impl ResidualRecruitZone {
                 let (mut sol, mut ret) = (false, false);
                 if has_act {
                     for sl in &mut u.slots { let pr = sl.gate.retractions; sl.step(self.tick, &self.prev_obs, &self.act_hist, na, b, be1, bp1); if sl.gate.retractions > pr { ret = true; } if sl.gate.authority() >= 0.70 && sl.gate.brier_ema() < 0.04 { sol = true; } }
-                    for l in 0..mal { if let Some(al) = self.act_hist[l] { let i = l * na + usize::from(al); let pa = u.a_p[i]; u.a_eb[l] = 0.96 * u.a_eb[l] + 0.04 * (pa - y).powi(2); u.a_p[i] = (pa + CONJ_LR_S * (y - pa)).clamp(0.0, 1.0); } }
+                    for l in 0..mal { if let Some(al) = self.act_hist[l] { let i = l * na + usize::from(al); let pa = u.a_p[i]; u.a_eb[l] = 0.96 * u.a_eb[l] + 0.04 * (pa - y).powi(2); u.a_p[i] = (pa + LR_ACT * (y - pa)).clamp(0.0, 1.0); } }
                 }
                 if self.use_event_driven { for &s in &act_srcs { if s != ch { let i = s * 2 + usize::from(self.prev_obs[s]); let ps = u.s_p[i]; u.s_eb[s] = 0.96 * u.s_eb[s] + 0.04 * (ps - y).powi(2); u.s_p[i] = (ps + 0.12 * (y - ps)).clamp(0.0, 1.0); } } }
                 else { for s in 0..nc { if s != ch { let i = s * 2 + usize::from(self.prev_obs[s]); let ps = u.s_p[i]; u.s_eb[s] = 0.96 * u.s_eb[s] + 0.04 * (ps - y).powi(2); u.s_p[i] = (ps + 0.12 * (y - ps)).clamp(0.0, 1.0); } } }
-                u.ew_hist = 0.96 * u.ew_hist + 0.04 * (ph - y).powi(2); u.ew_base = 0.96 * u.ew_base + 0.04 * (u.base_p - y).powi(2); u.base_p = 0.96 * u.base_p + 0.04 * y;
-                let sw = (CONJ_LR_W / aw.iter().map(|&(_, v)| v * v).sum::<f32>().max(1e-6)) * (y - ph);
-                for &(j, v) in &aw { u.w_out[j] = (u.w_out[j] + sw * v).clamp(-0.5, 1.5); }
+                u.world.update(y, ph, &aw, 0.04);
                 if ret { u.qpos = 0; u.co_stage = 0; }
                 if do_m { u.maintain(ch, nc, na, mal, ms, mode, be1, sol, ext_solved.and_then(|m| m.get(ch).copied()).unwrap_or(false), &act, &bps); }
             }
-            u.hist = ((u.hist << 1) | b) & 0x3F;
+            u.world.push_bit(b);
         }
         self.prev_obs.copy_from_slice(o); Ok(())
     }
@@ -137,9 +136,9 @@ impl ResidualRecruitZone {
     pub fn max_authority(&self, ch: usize) -> f32 { self.units.get(ch).map_or(0.0, |u| u.slots.iter().map(|s| s.gate.authority()).fold(0.0, f32::max)) }
     pub fn best_slot(&self, ch: usize) -> Option<(RecruitKind, usize, usize, usize, f32)> { let s = self.units.get(ch)?.slots.iter().max_by(|a, b| a.gate.authority().total_cmp(&b.gate.authority()))?; (s.gate.authority() > 0.0).then_some(match s.kind { RecruitKind::SStateAct => (s.kind, usize::from(s.i), usize::from(s.j), usize::from(s.k) + 1, s.gate.authority()), RecruitKind::ActActAct => (s.kind, usize::from(s.i) + 1, usize::from(s.j) + 1, usize::from(s.k) + 1, s.gate.authority()) }) }
     pub fn best_ssa_edge(&self, ch: usize, min_auth: f32) -> Option<(usize, usize, f32, f32, f32)> { let s = self.units.get(ch)?.slots.iter().filter(|s| s.kind == RecruitKind::SStateAct && s.k == 0 && s.gate.authority() >= min_auth).min_by(|a, b| a.gate.brier_ema().total_cmp(&b.gate.brier_ema()))?; Some((usize::from(s.i), usize::from(s.j), s.gate.authority(), s.gate.brier_ema(), s.gate.volatility())) }
-    pub fn query_ssa_from(&self, ch: usize, s1: usize, s2: usize, v1: u8, v2: u8, action: u16) -> Result<f32, CoreError> { val_act_id(action, self.num_actions)?; if v1 > 1 { return Err(CoreError::NonBinaryCell { index: s1, value: v1 }); } if v2 > 1 { return Err(CoreError::NonBinaryCell { index: s2, value: v2 }); } let u = self.units.get(ch).ok_or(CoreError::LengthMismatch { expected: self.units.len(), got: ch + 1 })?; let (lo, hi, b1, b2) = if s1 <= s2 { (s1 as u16, s2 as u16, v1, v2) } else { (s2 as u16, s1 as u16, v2, v1) }; Ok(u.slots.iter().find(|s| s.kind == RecruitKind::SStateAct && s.i == lo && s.j == hi && s.k == 0).map_or(u.base_p, |s| s.map.predict((usize::from(b1) * 2 + usize::from(b2)) * usize::from(self.num_actions) + usize::from(action)))) }
+    pub fn query_ssa_from(&self, ch: usize, s1: usize, s2: usize, v1: u8, v2: u8, action: u16) -> Result<f32, CoreError> { val_act_id(action, self.num_actions)?; if v1 > 1 { return Err(CoreError::NonBinaryCell { index: s1, value: v1 }); } if v2 > 1 { return Err(CoreError::NonBinaryCell { index: s2, value: v2 }); } let u = self.units.get(ch).ok_or(CoreError::LengthMismatch { expected: self.units.len(), got: ch + 1 })?; let (lo, hi, b1, b2) = if s1 <= s2 { (s1 as u16, s2 as u16, v1, v2) } else { (s2 as u16, s1 as u16, v2, v1) }; Ok(u.slots.iter().find(|s| s.kind == RecruitKind::SStateAct && s.i == lo && s.j == hi && s.k == 0).map_or(u.world.base_p, |s| s.map.predict1((usize::from(b1) * 2 + usize::from(b2)) * usize::from(self.num_actions) + usize::from(action)))) }
     pub fn query_ssa(&self, ch: usize, s1: usize, s2: usize, a_now: u16) -> Result<f32, CoreError> { if s1 >= self.units.len() || s2 >= self.units.len() || s1 == s2 || s1 == ch || s2 == ch { return Err(CoreError::InvalidHoldLength); } if !self.has_prev { val_act_id(a_now, self.num_actions)?; Ok(0.5) } else { self.query_ssa_from(ch, s1, s2, self.prev_obs[s1], self.prev_obs[s2], a_now) } }
-    pub fn query_aaa(&self, ch: usize, l1: usize, l2: usize, l3: usize, a_now: u16) -> Result<f32, CoreError> { val_act_id(a_now, self.num_actions)?; let mal = usize::from(self.max_a_lag); if !(1..=mal).contains(&l1) || !(1..=mal).contains(&l2) || !(1..=mal).contains(&l3) || !(l1 < l2 && l2 < l3) { return Err(CoreError::InvalidHoldLength); } let u = self.units.get(ch).ok_or(CoreError::LengthMismatch { expected: self.units.len(), got: ch + 1 })?; let (Some(u1), Some(u2), Some(u3)) = (if l1 == 1 { Some(a_now) } else { self.act_hist[l1 - 2] }, self.act_hist[l2 - 2], self.act_hist[l3 - 2]) else { return Ok(u.base_p); }; let na = usize::from(self.num_actions); Ok(u.slots.iter().find(|s| s.key() == (RecruitKind::ActActAct, (l1 - 1) as u16, (l2 - 1) as u16, (l3 - 1) as u16)).map_or(u.base_p, |s| s.map.predict((usize::from(u1) * na + usize::from(u2)) * na + usize::from(u3)))) }
+    pub fn query_aaa(&self, ch: usize, l1: usize, l2: usize, l3: usize, a_now: u16) -> Result<f32, CoreError> { val_act_id(a_now, self.num_actions)?; let mal = usize::from(self.max_a_lag); if !(1..=mal).contains(&l1) || !(1..=mal).contains(&l2) || !(1..=mal).contains(&l3) || !(l1 < l2 && l2 < l3) { return Err(CoreError::InvalidHoldLength); } let u = self.units.get(ch).ok_or(CoreError::LengthMismatch { expected: self.units.len(), got: ch + 1 })?; let (Some(u1), Some(u2), Some(u3)) = (if l1 == 1 { Some(a_now) } else { self.act_hist[l1 - 2] }, self.act_hist[l2 - 2], self.act_hist[l3 - 2]) else { return Ok(u.world.base_p); }; let na = usize::from(self.num_actions); Ok(u.slots.iter().find(|s| s.key() == (RecruitKind::ActActAct, (l1 - 1) as u16, (l2 - 1) as u16, (l3 - 1) as u16)).map_or(u.world.base_p, |s| s.map.predict1((usize::from(u1) * na + usize::from(u2)) * na + usize::from(u3)))) }
     pub fn save_bytes(&self) -> Result<Vec<u8>, CoreError> { serde_json::to_vec(self).map_err(|e| CoreError::Serialization(e.to_string())) }
     pub fn load_bytes(bytes: &[u8]) -> Result<Self, CoreError> { let s: Self = serde_json::from_slice(bytes).map_err(|e| CoreError::Serialization(e.to_string()))?; if s.channels < 2 || s.units.len() != usize::from(s.channels) { Err(CoreError::LengthMismatch { expected: usize::from(s.channels), got: s.units.len() }) } else { Ok(s) } }
 }
