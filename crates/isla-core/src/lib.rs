@@ -11,6 +11,7 @@ pub mod agency;
 pub mod events;
 pub mod graph;
 pub mod percept;
+pub mod planner2d;
 pub mod recruit;
 pub mod stream;
 pub mod vision;
@@ -129,6 +130,8 @@ pub struct CoreConfig {
     #[serde(default)] pub use_stream_recruit: bool,
     /// Opt-in utility attribution (`StreamGoalZone`) & read-only multi-step causal planner (`depth 1..=5`).
     #[serde(default)] pub use_stream_planner: bool,
+    /// Opt-in built-in read-only 2D multi-step tool/key-door planner (`Planner2D`).
+    #[serde(default)] pub use_2d_planner: bool,
     #[serde(default = "default_plan_depth")] pub stream_plan_depth: u8,
     /// Opt-in internal 4-bit 2D self-state bridge appended onto abstract stream zones (`right_half, bottom_half, self_moved, adjacent_obj`).
     #[serde(default)] pub bridge_2d_to_stream: bool,
@@ -143,7 +146,7 @@ impl CoreConfig {
             td_trace_only: false, use_ext_rollout: true, use_l3_gate: true, first_order_gate: false,
             verify_mode: VerifyMode::Disagreement, random_action_hash: false,
             use_episodic: true, episodic_no_dg: false, use_cost_gate: true, use_wm_zone: true, wm_event_gated: true, wm_relevance_gated: true, use_tool_zone: true,
-            stream_channels: 0, stream_max_lag: 6, use_stream_conj: true, use_stream_cross: false, use_stream_recruit: false, use_stream_planner: false, stream_plan_depth: 3, bridge_2d_to_stream: false,
+            stream_channels: 0, stream_max_lag: 6, use_stream_conj: true, use_stream_cross: false, use_stream_recruit: false, use_stream_planner: false, use_2d_planner: false, stream_plan_depth: 3, bridge_2d_to_stream: false,
         }
     }
     pub fn validate(&self) -> Result<(), CoreError> {
@@ -161,7 +164,7 @@ pub struct Agent {
     config: CoreConfig, tick: u64, rng: u64,
     events: EventLayer, agency: ReafferenceField, tool: stream::ContactToolTracker, vision: VisualFrontend, graph: SparseGraph, ext_graph: SparseGraph,
     #[serde(default)] stream: Option<stream::ChannelAgency>, #[serde(default)] stream_conj: Option<zone::ConjunctiveDelayZone>, #[serde(default)] stream_cross: Option<zone::CrossChannelConjZone>, #[serde(default)] stream_recruit: Option<recruit::ResidualRecruitZone>, #[serde(default)] stream_goal: Option<zone::StreamGoalZone>,
-    monitor: SelfMonitor,
+    #[serde(default)] planner2d: Option<planner2d::Planner2D>, monitor: SelfMonitor,
     graph_ready: bool, graph_events: u64, context: ContextState,
     ext_track_id: Option<u32>, ext_sx: i8, ext_sy: i8, ext_ready: bool,
     held_action: u16, hold_left: u8, explore_left: u8, explore_random_each: bool,
@@ -199,10 +202,11 @@ impl Agent {
         let stream_conj = if s_tot > 0 && config.use_stream_conj && config.stream_max_lag >= 2 { Some(zone::ConjunctiveDelayZone::new(s_tot, config.num_actions, config.stream_max_lag, config.seed ^ 0x57ea_0002, config.graph_mode)?) } else { None };
         let stream_cross = if s_tot >= 2 && config.use_stream_cross { Some(zone::CrossChannelConjZone::new(s_tot, config.num_actions, 2, config.stream_max_lag.min(4), config.seed ^ 0x57ea_0003, config.graph_mode)?) } else { None };
         let stream_recruit = if s_tot >= 2 && config.use_stream_recruit { Some(recruit::ResidualRecruitZone::new(s_tot, config.num_actions, config.stream_max_lag.min(6), recruit::DEFAULT_RECRUIT_SLOTS as u16, config.seed ^ 0x57ea_0004, config.graph_mode)?) } else { None };
+        let planner2d = config.use_2d_planner.then(|| planner2d::Planner2D::new(config.width, config.height, config.seed ^ 0x632d_0001, config.graph_mode));
         let stream_goal = if s_tot > 0 && config.use_stream_planner { Some(zone::StreamGoalZone::new(s_tot, config.num_actions, config.graph_mode)?) } else { None };
         Ok(Self {
             config, tick: 0, rng: config.seed.wrapping_add(0x9e37_79b9_7f4a_7c15),
-            events, agency, tool, vision, graph, ext_graph, stream, stream_conj, stream_cross, stream_recruit, stream_goal, monitor: SelfMonitor::with_first_order(config.first_order_gate),
+            events, agency, tool, vision, graph, ext_graph, stream, stream_conj, stream_cross, stream_recruit, stream_goal, planner2d, monitor: SelfMonitor::with_first_order(config.first_order_gate),
             graph_ready: false, graph_events: 0, context: ContextState::ProvisionalInitial,
             ext_track_id: None, ext_sx: 1, ext_sy: 1, ext_ready: false,
             held_action: 0, hold_left: 0, explore_left: 0, explore_random_each: false,
@@ -231,6 +235,8 @@ impl Agent {
     #[inline] pub fn stream_conj(&self) -> Option<&zone::ConjunctiveDelayZone> { self.stream_conj.as_ref() }
     #[inline] pub fn stream_cross(&self) -> Option<&zone::CrossChannelConjZone> { self.stream_cross.as_ref() }
     #[inline] pub fn stream_recruit(&self) -> Option<&recruit::ResidualRecruitZone> { self.stream_recruit.as_ref() }
+    #[inline] pub fn planner2d(&self) -> Option<&planner2d::Planner2D> { self.planner2d.as_ref() }
+    pub fn query_plan_2d(&self, frame: SensoryInput<'_>) -> Result<Option<u16>, CoreError> { self.events.validate(frame)?; Ok(self.planner2d.as_ref().and_then(|p| p.plan_action(frame.cells, &self.agency, &self.tool, &self.vision, self.config.use_tool_zone, self.config.use_cost_gate, self.config.num_actions).map(|(a, _)| a))) }
     #[inline] pub fn stream_goal(&self) -> Option<&zone::StreamGoalZone> { self.stream_goal.as_ref() }
     #[inline] pub fn set_stream_plan_depth(&mut self, depth: u8) -> Result<(), CoreError> { if !(1..=5).contains(&depth) { Err(CoreError::InvalidHoldLength) } else { self.config.stream_plan_depth = depth; Ok(()) } }
     pub fn query_plan_stream(&self, depth: u8) -> Result<Option<(u16, f32, f32)>, CoreError> { if !(1..=5).contains(&depth) { return Err(CoreError::InvalidHoldLength); } Ok(self.stream.as_ref().zip(self.stream_goal.as_ref()).and_then(|(s, g)| zone::plan_stream_action(s, self.stream_cross.as_ref(), self.stream_recruit.as_ref(), g, depth, self.config.use_cost_gate).map(|(a, q, ga, _)| (a, q, ga)))) }
@@ -270,7 +276,7 @@ impl Agent {
     }
 
     fn validate_stream(&self, s: &[u8]) -> Result<(), CoreError> { let e = usize::from(self.config.stream_channels); if s.len() != e { Err(CoreError::LengthMismatch { expected: e, got: s.len() }) } else { s.iter().enumerate().find(|&(_, &v)| v > 1).map_or(Ok(()), |(index, &value)| Err(CoreError::NonBinaryCell { index, value })) } }
-    fn clear_2d_continuity(&mut self) { self.events.clear_continuity(); self.agency.missing(); self.tool.clear_continuity(); self.vision.clear_continuity(); self.graph.missing(); self.ext_graph.missing(); self.graph_ready = false; }
+    fn clear_2d_continuity(&mut self) { self.events.clear_continuity(); self.agency.missing(); self.tool.clear_continuity(); self.vision.clear_continuity(); if let Some(p) = self.planner2d.as_mut() { p.clear_continuity(); } self.graph.missing(); self.ext_graph.missing(); self.graph_ready = false; }
     pub fn missing_stream(&mut self) { if let Some(s) = self.stream.as_mut() { s.clear_continuity(); } if let Some(z) = self.stream_conj.as_mut() { z.clear_continuity(); } if let Some(x) = self.stream_cross.as_mut() { x.clear_continuity(); } if let Some(r) = self.stream_recruit.as_mut() { r.clear_continuity(); } }
     pub fn reconnect(&mut self, opening: SensoryInput<'_>) -> Result<(), CoreError> { self.reconnect_multimodal(Some(opening), None) }
     fn compose_stream(&self, so: &[u8], self_moved: bool, has_frame: bool) -> Vec<u8> {
@@ -283,7 +289,7 @@ impl Agent {
     pub fn reconnect_multimodal(&mut self, opening: Option<SensoryInput<'_>>, stream_opening: Option<&[u8]>) -> Result<(), CoreError> {
         if let Some(op) = opening { self.events.validate(op)?; }
         if let Some(so) = stream_opening { self.validate_stream(so)?; }
-        if let Some(op) = opening { self.events.reconnect(op)?; self.agency.reconnect(op)?; self.tool.reconnect(op, None)?; self.vision.reconnect(op)?; self.graph.reconnect(&[0u8; VISUAL_FEAT_DIM])?; self.ext_graph.missing(); self.graph_ready = true; self.context = self.graph.context(); } else { self.clear_2d_continuity(); }
+        if let Some(op) = opening { self.events.reconnect(op)?; self.agency.reconnect(op)?; self.tool.reconnect(op, None)?; self.vision.reconnect(op)?; if let Some(p) = self.planner2d.as_mut() { p.clear_continuity(); } self.graph.reconnect(&[0u8; VISUAL_FEAT_DIM])?; self.ext_graph.missing(); self.graph_ready = true; self.context = self.graph.context(); } else { self.clear_2d_continuity(); }
         if let Some(so) = stream_opening {
             let bridged = self.config.bridge_2d_to_stream.then(|| self.compose_stream(so, false, opening.is_some()));
             let se = bridged.as_deref().unwrap_or(so);
@@ -341,6 +347,11 @@ impl Agent {
                     let mem_dis = self.monitor.memory.losses >= 3 && self.monitor.memory.authority() < 0.10 && self.monitor.memory.expected_err() > 0.40;
                     self.vision.set_memory_gate(self.monitor.memory.authority(), mem_dis);
                     let vs = self.vision.observe(frame, shift, self_hint, ast.local_auth, input.utility, input.effort, learn, uncertain)?;
+                    if let Some(p) = self.planner2d.as_mut() {
+                        let tp = self.config.use_tool_zone.then(|| self.tool.tool_peak().map(|(x, y, _)| (x, y))).flatten();
+                        let pd = clean_pa.and_then(|a| self.tool.query_push_dir(a).ok().filter(|x| x.2 >= 0.30 && (x.0 != 0 || x.1 != 0)).map(|x| (x.0, x.1)).or_else(|| self.agency.cardinal_dir(a)));
+                        p.observe(frame.cells, shift, input.prev_action, input.utility, self_hint, tp, if self.config.use_tool_zone { self.tool.gate.authority() } else { 0.0 }, pd, &self.vision, learn);
+                    }
                     sf = vs.self_found; smv = vs.self_moved;
                     if let Some((pre, pconf, err)) = vs.contact_pre {
                         contact_pre_pred = Some(pre); hce = err;
@@ -480,7 +491,11 @@ impl Agent {
                 if matches!(self.config.verify_mode, VerifyMode::Disagreement | VerifyMode::Always) { (self.issue_verify_probe(), AuthoritySource::Verification, 0.0) }
                 else { self.monitor.verify_ticks += 1; self.verify_used_probe = true; (local_action, AuthoritySource::Verification, 0.0) }
             } else { if use_graph && sf && needs_warmup { self.monitor.verify_ticks += 1; } (local_action, AuthoritySource::Exploration, 0.0) }
-        } else { self.select_graph_action(local_action) };
+        } else if self.config.use_2d_planner && !(self.verifying && (self.context == ContextState::Unknown || self.graph.is_paused())) && (self.next_u32() & 0xff) >= 8 && let (Some(fr), Some(pl)) = (input.frame, self.planner2d.as_ref()) && let Some((pa, pd)) = pl.plan_action(fr.cells, &self.agency, &self.tool, &self.vision, self.config.use_tool_zone, self.config.use_cost_gate, self.config.num_actions) {
+            self.vision.set_last_pred_dir(Some(pd));
+            if let Some(pm) = self.planner2d.as_mut() { pm.set_last_try_dir(Some(pd)); }
+            (pa, AuthoritySource::UpperProposal, self.agency.local_gate.authority())
+        } else { let r = self.select_graph_action(local_action); if let Some(pm) = self.planner2d.as_mut() { pm.set_last_try_dir(self.agency.cardinal_dir(r.0)); } r };
         if authority == AuthoritySource::Verification { self.last_was_verify = true; }
 
         Ok((chosen_action, StepStats {

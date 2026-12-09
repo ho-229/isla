@@ -115,7 +115,7 @@ impl ResidualRecruitZone {
                 u.ew_hist = 0.96 * u.ew_hist + 0.04 * (ph - y).powi(2); u.ew_base = 0.96 * u.ew_base + 0.04 * (u.base_p - y).powi(2); u.base_p = 0.96 * u.base_p + 0.04 * y;
                 let sw = (CONJ_LR_W / aw.iter().map(|&(_, v)| v * v).sum::<f32>().max(1e-6)) * (y - ph);
                 for &(j, v) in &aw { u.w_out[j] = (u.w_out[j] + sw * v).clamp(-0.5, 1.5); }
-                if ret && let Some(q) = u.queue.as_ref() && u.qpos >= q.len() { u.qpos = 0; u.co_stage = 0; }
+                if ret { u.qpos = 0; u.co_stage = 0; }
                 if do_m { u.maintain(ch, nc, na, mal, ms, mode, be1, sol, ext_solved.and_then(|m| m.get(ch).copied()).unwrap_or(false), &act, &bps); }
             }
             u.hist = ((u.hist << 1) | b) & 0x3F;

@@ -111,6 +111,13 @@ impl VisualFrontend {
     }
 
     pub fn self_found(&self) -> bool { self.self_id.is_some() }
+    pub fn tracks(&self) -> &[Track] { &self.tracks }
+    pub fn blocked_cells(&self) -> &[u8] { &self.blocked_cells }
+    pub fn on_streak(&self) -> &[u16] { &self.on_streak }
+    pub fn haz_mask(&self) -> &[bool] { &self.haz_mask }
+    pub fn cell_effort(&self) -> &[f32] { &self.cell_effort }
+    pub fn self_id(&self) -> Option<u32> { self.self_id }
+    pub fn track_valence(&self, t: &Track) -> (f32, f32, f32) { self.track_val(t) }
     pub fn has_focus(&self) -> bool { self.focus_cell.is_some() || self.tracks.iter().any(|t| Some(t.id) != self.self_id && t.blocked_hits == 0) }
     pub fn self_ctrl(&self) -> f32 { self.self_ctrl }
     pub fn trying_to_move(&self) -> bool { self.last_pred_dir.is_some() }
