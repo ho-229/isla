@@ -1,9 +1,9 @@
-//! Stage 6.4 frozen confirmatory benchmarks on fresh unseen seeds `7440..=7451` (prereg `fe8926d`):
-//! 1. `S64_event_driven_2d_exact_speedup`: bit-for-bit action parity + real single-core CPU speedup on `planner2d_16x10_tool` & `quiet_2d_90pct`.
+//! Stage 6.4 v2 frozen confirmatory benchmarks on fresh unseen seeds `7540..=7551` (prereg `f85eaa3`, 0 bytes diff in `isla-core`):
+//! 1. `S64_event_driven_2d_exact_speedup`: bit-for-bit action parity + real single-core CPU speedup on `planner2d_16x10_tool` (3 seeds x 4096) & `quiet_2d_90pct`.
 //! 2. `S64_event_driven_sparse_64ch_stream`: 64-channel sparse causal stream accuracy + single-core speedup (`ed=true` vs `ed=false`).
-//! 3. `S64_graph_native_cls_neural_replay`: 12-shape Block-A -> Block-B CLS interference rescue, live 2D choice, and zero-fabrication audits.
-//! 4. `S64_cls_1px_occluded_generalization`: 8-shape 1-pixel occluded generalization (`ON` vs `SHAM` vs `DG_only`).
-//! 5. `S64_ro_ckpt_and_core_regression`: all 11 components + Stage 6.4 flags RO/actionless/ckpt, `no_body`, `cross`, Pong parity, and ExpectedWall probe.
+//! 3. `S64_graph_native_cls_neural_replay`: 12-shape Block-A -> Block-B CLS interference rescue, all-9-pair live 2D choice (18 trials), and zero-fabrication audits.
+//! 4. `S64_cls_1px_occluded_generalization`: 8-shape all-44 1-pixel occluded generalization (`ON` vs `SHAM` vs `DG_only`).
+//! 5. `S64_ro_ckpt_and_core_regression`: all 11 components + Stage 6.4 flags RO/actionless/ckpt, `no_body`, canonical `cross` (`ed=true`), Pong parity, and ExpectedWall probe.
 
 use crate::env::arcade::{ArcadeWorld, CourtKind};
 use crate::env::{Environment, RETINA_LEN};
@@ -14,7 +14,7 @@ use isla_core::{Agent, CoreConfig, SensoryInput, StepInput};
 use serde::Serialize;
 use std::time::Instant;
 
-const SEEDS: [u64; 12] = [7440, 7441, 7442, 7443, 7444, 7445, 7446, 7447, 7448, 7449, 7450, 7451];
+const SEEDS: [u64; 12] = [7540, 7541, 7542, 7543, 7544, 7545, 7546, 7547, 7548, 7549, 7550, 7551];
 const CARD4: [(i32, i32); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
 #[inline] fn nu(s: &mut u64) -> u32 { *s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407); (*s >> 32) as u32 }
 #[inline] fn mdir(k: u16, sh: u16) -> (i32, i32) { match (k + sh) % 4 { 0 => (0, -1), 1 => (1, 0), 2 => (0, 1), _ => (-1, 0) } }
@@ -156,23 +156,25 @@ fn run_cls_replay(seed: u64, mode: Mode) -> ClsReplaySeed {
         }
         ag.set_use_episodic(false);
         let mut live_net = 0.0f64;
-        for pair in 0..3usize {
-            let (pp, np) = (to_patch(&SHAPES[pair * 2].0, SHAPES[pair * 2].1), to_patch(&SHAPES[pair * 2 + 1].0, SHAPES[pair * 2 + 1].1));
-            for swap in [false, true] {
-                let (pos_p, neg_p) = if swap { ((11usize, 1usize), (11usize, 6usize)) } else { ((11, 6), (11, 1)) };
-                let (mut ax, mut ay, mut pa) = (6i32, 4i32, None);
-                for t in 0..45usize {
-                    b.fill(0); b[9 * 16 + 15] = 1; draw_patch(&mut b, &pp, pos_p.0, pos_p.1); draw_patch(&mut b, &np, neg_p.0, neg_p.1); b[(ay * 16 + ax) as usize] = 1;
-                    let fr = SensoryInput::new(16, 10, &b); if t == 0 { ag.reconnect(fr).unwrap(); }
-                    let (a, _) = ag.step(StepInput { frame: Some(fr), prev_action: pa, utility: 0.0, effort: 0.0 }, false).unwrap();
-                    let (dx, dy) = mdir(a, 0); ax = (ax + dx).clamp(0, 15); ay = (ay + dy).clamp(0, 9); pa = Some(a);
-                    let in_p = |ox: usize, oy: usize, pat: &[u8; PATCH_DIM]| ax >= ox as i32 && ax < ox as i32 + 4 && ay >= oy as i32 && ay < oy as i32 + 4 && pat[(ay as usize - oy) * 4 + (ax as usize - ox)] != 0;
-                    if in_p(pos_p.0, pos_p.1, &pp) { live_net += 1.0; break; }
-                    if in_p(neg_p.0, neg_p.1, &np) { live_net -= 1.0; break; }
+        for pos_i in [0usize, 2, 4] {
+            for neg_i in [1usize, 3, 5] {
+                let (pp, np) = (to_patch(&SHAPES[pos_i].0, SHAPES[pos_i].1), to_patch(&SHAPES[neg_i].0, SHAPES[neg_i].1));
+                for swap in [false, true] {
+                    let (pos_p, neg_p) = if swap { ((11usize, 1usize), (11usize, 6usize)) } else { ((11, 6), (11, 1)) };
+                    let (mut ax, mut ay, mut pa) = (6i32, 4i32, None);
+                    for t in 0..45usize {
+                        b.fill(0); b[9 * 16 + 15] = 1; draw_patch(&mut b, &pp, pos_p.0, pos_p.1); draw_patch(&mut b, &np, neg_p.0, neg_p.1); b[(ay * 16 + ax) as usize] = 1;
+                        let fr = SensoryInput::new(16, 10, &b); if t == 0 { ag.reconnect(fr).unwrap(); }
+                        let (a, _) = ag.step(StepInput { frame: Some(fr), prev_action: pa, utility: 0.0, effort: 0.0 }, false).unwrap();
+                        let (dx, dy) = mdir(a, 0); ax = (ax + dx).clamp(0, 15); ay = (ay + dy).clamp(0, 9); pa = Some(a);
+                        let in_p = |ox: usize, oy: usize, pat: &[u8; PATCH_DIM]| ax >= ox as i32 && ax < ox as i32 + 4 && ay >= oy as i32 && ay < oy as i32 + 4 && pat[(ay as usize - oy) * 4 + (ax as usize - ox)] != 0;
+                        if in_p(pos_p.0, pos_p.1, &pp) { live_net += 1.0; break; }
+                        if in_p(neg_p.0, neg_p.1, &np) { live_net -= 1.0; break; }
+                    }
                 }
             }
         }
-        (f64::from(a_ok) / 6.0, f64::from(tot_ok) / 12.0, live_net, blk, au_delta, frz)
+        (f64::from(a_ok) / 6.0, f64::from(tot_ok) / 12.0, live_net / 3.0, blk, au_delta, frz)
     };
     let (block_a_on, all12_on, live_2d_on, blank_accepted, replay_action_updates_delta, frozen_learn_false_replay) = run_arm(1);
     let (block_a_off, all12_off, live_2d_off, ..) = run_arm(0);
@@ -203,14 +205,16 @@ fn run_occ_gen(seed: u64, mode: Mode) -> OccGenSeed {
         let mut b = vec![0u8; 160]; b[9 * 16 + 15] = 1; b[4 * 16 + 6] = 1; ag.reconnect(SensoryInput::new(16, 10, &b)).unwrap();
         for _ in 0..120 { let _ = ag.step(StepInput { frame: Some(SensoryInput::new(16, 10, &b)), prev_action: None, utility: 0.0, effort: 0.0 }, true).unwrap(); }
         if sham { let _ = ag.replay_consolidate_sham(120); }
-        let (mut ok, mut dg) = (0u32, 0u32);
+        let (mut ok, mut dg, mut tot) = (0u32, 0u32, 0u32);
         for &(ref cells, len, u) in &SHAPES {
-            let mut po = to_patch(cells, len); po[cells[len - 1]] = 0;
-            if ag.query_cortical_val(&po).0 * u > 0.15 { ok += 1; }
-            let (ev, ec) = ag.query_episode(&ag.current_episode_key(&po));
-            if ec >= 0.25 && ev * u > 0.15 { dg += 1; }
+            for k in 0..len {
+                let mut po = to_patch(cells, len); po[cells[k]] = 0; tot += 1;
+                if ag.query_cortical_val(&po).0 * u > 0.15 { ok += 1; }
+                let (ev, ec) = ag.query_episode(&ag.current_episode_key(&po));
+                if ec >= 0.25 && ev * u > 0.15 { dg += 1; }
+            }
         }
-        (f64::from(ok) / 8.0, f64::from(dg) / 8.0)
+        (f64::from(ok) / f64::from(tot), f64::from(dg) / f64::from(tot))
     };
     let ((occ_on, dg_occ), (occ_sham, _)) = (run_arm(false), run_arm(true));
     OccGenSeed { seed, occ_on, occ_sham, dg_occ }
@@ -219,7 +223,7 @@ fn run_occ_gen(seed: u64, mode: Mode) -> OccGenSeed {
 // ---------- 5. RO/Ckpt/NoBody/Cross/Pong regression ----------
 #[derive(Clone, Serialize)] pub struct RoCkpt64Seed { pub seed: u64, pub ok: bool, pub detail: String }
 #[derive(Clone, Serialize)] pub struct NoBody64Seed { pub seed: u64, pub max_auth: f32, pub replay_acc: u64 }
-#[derive(Clone, Serialize)] pub struct Cross64Seed { pub seed: u64, pub true_self_frac: f64, pub wrong_on_dist: f64, pub end_local_auth: f32 }
+#[derive(Clone, Serialize)] pub struct Cross64Seed { pub seed: u64, pub true_self_frac: f64, pub wrong_on_dist: f64, pub end_local_auth: f32, pub ed_action_diffs: usize }
 
 fn run_ro_ckpt(seed: u64, mode: Mode) -> RoCkpt64Seed {
     let mut cfg = CoreConfig::new(16, 10, 4, seed + 0x6450);
@@ -270,26 +274,49 @@ fn run_nobody64(seed: u64, mode: Mode) -> NoBody64Seed {
     NoBody64Seed { seed, max_auth: mx, replay_acc: ag.episodic().replay_accepted }
 }
 
-fn run_cross64(seed: u64, mode: Mode) -> Cross64Seed {
-    let mut c = CoreConfig::new(16, 9, 4, seed + 0x6452); c.base_hold = 1; c.graph_mode = mode; c.use_event_driven = true;
+fn step_ball(b: &mut (i32, i32, i32, i32), solid: &impl Fn(i32, i32) -> bool) {
+    let (hx, hy) = (b.2 != 0 && solid(b.0 + b.2, b.1), b.3 != 0 && solid(b.0, b.1 + b.3));
+    if hx { b.2 = -b.2; }
+    if hy { b.3 = -b.3; }
+    if !hx && !hy && solid(b.0 + b.2, b.1 + b.3) { b.2 = -b.2; b.3 = -b.3; }
+    if !solid(b.0 + b.2, b.1 + b.3) { b.0 += b.2; b.1 += b.3; }
+}
+
+fn sim_cross64(seed: u64, mode: Mode, ed: bool) -> (f64, f64, f32, Vec<u16>) {
+    let (w, h, rot) = (16i32, 10i32, (seed % 2) as u16);
+    let wall = |x: i32, y: i32| (x == 5 && (3..=5).contains(&y)) || (x == 11 && (4..=6).contains(&y));
+    let solid = |x: i32, y: i32| x < 0 || y < 0 || x >= w || y >= h || wall(x, y);
+    let mut rng = seed.wrapping_add(0x3602).max(1);
+    let (mut bd, mut bc, mut body) = ((2, 2, 1, 1), (12, 7, -1, 0), (8, 5));
+    let mut c = CoreConfig::new(w as u16, h as u16, 4, seed); c.base_hold = 1; c.graph_mode = mode; c.use_event_driven = ed;
     let mut ag = Agent::new(c).unwrap();
-    let (mut r, mut sx, mut sy, mut dx, mut dy, mut pa, mut buf) = (seed ^ 0x6452, 3i32, 4i32, 12i32, 4i32, None, vec![0u8; 144]);
-    let (mut ok, mut wrong, mut n) = (0u32, 0u32, 0u32);
-    for t in 0..1_200usize {
-        buf.fill(0); buf[(sy * 16 + sx) as usize] = 1; buf[(dy * 16 + dx) as usize] = 1;
-        let fr = SensoryInput::new(16, 9, &buf); if t == 0 { ag.reconnect(fr).unwrap(); }
-        let (act, _) = ag.step(StepInput { frame: Some(fr), prev_action: pa, utility: 0.0, effort: 0.0 }, true).unwrap();
-        if t >= 400 {
-            n += 1;
-            if let Some((px, py, _)) = ag.agency().belief_peak() && ag.agency().local_gate.authority() >= 0.30 {
-                if (px - sx).abs() + (py - sy).abs() <= 1 { ok += 1; } else if (px - dx).abs() + (py - dy).abs() <= 1 { wrong += 1; }
-            }
+    let (mut buf, mut pa, mut ok, mut tot, mut wd, mut acts) = (vec![0u8; (w * h) as usize], None, 0u64, 0u64, 0u64, Vec::with_capacity(2_048));
+    for t in 0..2_048usize {
+        buf.fill(0); for y in 0..h { for x in 0..w { if wall(x, y) { buf[(y * w + x) as usize] = 1; } } }
+        buf[(bd.1 * w + bd.0) as usize] = 1; buf[(bc.1 * w + bc.0) as usize] = 1; buf[(body.1 * w + body.0) as usize] = 1;
+        let fr = SensoryInput::new(w as u16, h as u16, &buf);
+        if t == 0 { ag.reconnect(fr).unwrap(); }
+        let (ag_act, _) = ag.step(StepInput { frame: Some(fr), prev_action: pa, utility: 0.0, effort: 0.0 }, true).unwrap();
+        acts.push(ag_act);
+        if t >= 128 {
+            tot += 1;
+            let sc = ag.self_center_2x();
+            if sc == Some(((body.0 * 2) as i16, (body.1 * 2) as i16)) { ok += 1; }
+            else if sc == Some(((bd.0 * 2) as i16, (bd.1 * 2) as i16)) || sc == Some(((bc.0 * 2) as i16, (bc.1 * 2) as i16)) { wd += 1; }
         }
-        let (mx, my) = mdir(act, 0); sx = (sx + mx).clamp(0, 15); sy = (sy + my).clamp(0, 8);
-        let (dmx, dmy) = mdir((nu(&mut r) % 4) as u16, 0); dx = (dx + dmx).clamp(0, 15); dy = (dy + dmy).clamp(0, 8);
-        pa = Some(act);
+        let act = if nu(&mut rng) % 100 < 20 { (nu(&mut rng) % 4) as u16 } else { ag_act };
+        let (dx, dy) = mdir(act, rot);
+        if !solid(body.0 + dx, body.1 + dy) { body = (body.0 + dx, body.1 + dy); }
+        step_ball(&mut bd, &solid); step_ball(&mut bc, &solid); pa = Some(act);
     }
-    Cross64Seed { seed, true_self_frac: f64::from(ok) / f64::from(n.max(1)), wrong_on_dist: f64::from(wrong) / f64::from(n.max(1)), end_local_auth: ag.agency().local_gate.authority() }
+    (ok as f64 / tot.max(1) as f64, wd as f64 / tot.max(1) as f64, ag.agency().local_gate.authority(), acts)
+}
+
+fn run_cross64(seed: u64, mode: Mode) -> Cross64Seed {
+    let (true_self_frac, wrong_on_dist, end_local_auth, a_on) = sim_cross64(seed, mode, true);
+    let (_, _, _, a_off) = sim_cross64(seed, mode, false);
+    let ed_action_diffs = a_on.iter().zip(&a_off).filter(|(x, y)| x != y).count();
+    Cross64Seed { seed, true_self_frac, wrong_on_dist, end_local_auth, ed_action_diffs }
 }
 
 fn run_arcade_notool(seed: u64, mode: Mode) -> f64 {
@@ -307,13 +334,17 @@ fn run_arcade_notool(seed: u64, mode: Mode) -> f64 {
 }
 
 fn measure_single_core_speedups(mode: Mode) -> SpeedupSummary {
-    let (tool_us_off, a0) = sim_p2d_tool(7440, mode, false, 8_192);
-    let (tool_us_on, a1) = sim_p2d_tool(7440, mode, true, 8_192);
-    let tool_tp_diffs = a0.iter().zip(&a1).filter(|(x, y)| x != y).count();
-    let quiet_us_off = bench_quiet2d(7441, mode, false, 8_192);
-    let quiet_us_on = bench_quiet2d(7441, mode, true, 8_192);
-    let (stream64_us_off, _) = run_sparse64(7442, mode, false);
-    let (stream64_us_on, _) = run_sparse64(7442, mode, true);
+    let (mut tool_us_off, mut tool_us_on, mut tool_tp_diffs) = (0.0f64, 0.0f64, 0usize);
+    for &s in &SEEDS[0..3] {
+        let (u0, a0) = sim_p2d_tool(s, mode, false, 4_096);
+        let (u1, a1) = sim_p2d_tool(s, mode, true, 4_096);
+        tool_us_off += u0 / 3.0; tool_us_on += u1 / 3.0;
+        tool_tp_diffs += a0.iter().zip(&a1).filter(|(x, y)| x != y).count();
+    }
+    let quiet_us_off = bench_quiet2d(SEEDS[1], mode, false, 8_192);
+    let quiet_us_on = bench_quiet2d(SEEDS[1], mode, true, 8_192);
+    let (stream64_us_off, _) = run_sparse64(SEEDS[2], mode, false);
+    let (stream64_us_on, _) = run_sparse64(SEEDS[2], mode, true);
     SpeedupSummary { tool_us_off, tool_us_on, tool_speedup: tool_us_off / tool_us_on.max(1e-9), tool_tp_diffs, quiet_us_off, quiet_us_on, quiet_speedup: quiet_us_off / quiet_us_on.max(1e-9), stream64_us_off, stream64_us_on, stream64_speedup: stream64_us_off / stream64_us_on.max(1e-9) }
 }
 
@@ -352,7 +383,7 @@ fn eval_gates(m: &ModeStage64) -> Vec<GateRow> {
         GateRow { id: "S64_event_driven_sparse_64ch_stream".into(), pass: g2, detail: format!("64ch={s64_ok}/12 (auth={:.2} noise={:.4} dark={:.4}) | {:.1}->{:.1} us/t ({:.2}x)", mean(m.sparse64.iter().map(|x| f64::from(x.target_auth))), mean(m.sparse64.iter().map(|x| f64::from(x.noise_auth))), m.sparse64.iter().map(|x| x.dark_max_auth).fold(0.0f32, f32::max), sp.stream64_us_off, sp.stream64_us_on, sp.stream64_speedup) },
         GateRow { id: "S64_graph_native_cls_neural_replay".into(), pass: g3, detail: format!("cls={cls_ok}/12 (blkA={ma_on:.3} vs off={ma_off:.3} vs sham={ma_sh:.3} | all12={:.3} | live2D={ml_on:+.2} vs off={ml_off:+.2} vs sham={ml_sh:+.2}) | audit={aud_ok}/12", mean(m.cls.iter().map(|x| x.all12_on))) },
         GateRow { id: "S64_cls_1px_occluded_generalization".into(), pass: g4, detail: format!("occ={occ_ok}/12 (on={mo_on:.3} vs sham={mo_sh:.3} vs dg_only={mo_dg:.3})") },
-        GateRow { id: "S64_ro_ckpt_and_core_regression".into(), pass: g5, detail: format!("ro={ro_ok}/12 | no_body_s64={nb_ok}/12 (mx={:.4}) | cross_ed={cr_ok}/12 ({:.4}) | arcade_wb={wbt:.4} vs {wbf:.4} (diff={md:.6})", m.no_body.iter().map(|x| x.max_auth).fold(0.0f32, f32::max), mean(m.cross.iter().map(|x| x.true_self_frac))) },
+        GateRow { id: "S64_ro_ckpt_and_core_regression".into(), pass: g5, detail: format!("ro={ro_ok}/12 | no_body_s64={nb_ok}/12 (mx={:.4}) | cross_ed={cr_ok}/12 ({:.4}, ed_diffs={}) | arcade_wb={wbt:.4} vs {wbf:.4} (diff={md:.6})", m.no_body.iter().map(|x| x.max_auth).fold(0.0f32, f32::max), mean(m.cross.iter().map(|x| x.true_self_frac)), m.cross.iter().map(|x| x.ed_action_diffs).sum::<usize>()) },
     ]
 }
 
@@ -379,12 +410,12 @@ pub fn run_stage64(out_path: Option<&str>, threads: usize) -> Result<(), String>
     let t0 = Instant::now();
     let (sb, ss) = (run_mode(Mode::SpikingBinary, "SpikingBinary", threads), run_mode(Mode::SparseScalar, "SparseScalar", threads));
     let tp = vec![
-        TpRow { mode: "SpikingBinary".into(), task: "planner2d_16x10_tool_ed".into(), ticks: 8_192, ticks_per_sec: 1e6 / sb.speedups.tool_us_on.max(1e-9), us_per_tick: sb.speedups.tool_us_on },
+        TpRow { mode: "SpikingBinary".into(), task: "planner2d_16x10_tool_ed".into(), ticks: 12_288, ticks_per_sec: 1e6 / sb.speedups.tool_us_on.max(1e-9), us_per_tick: sb.speedups.tool_us_on },
         TpRow { mode: "SpikingBinary".into(), task: "quiet_2d_90pct_ed".into(), ticks: 8_192, ticks_per_sec: 1e6 / sb.speedups.quiet_us_on.max(1e-9), us_per_tick: sb.speedups.quiet_us_on },
         TpRow { mode: "SpikingBinary".into(), task: "sparse_64ch_ed".into(), ticks: 3_000, ticks_per_sec: 1e6 / sb.speedups.stream64_us_on.max(1e-9), us_per_tick: sb.speedups.stream64_us_on },
-        TpRow { mode: "SparseScalar".into(), task: "planner2d_16x10_tool_ed".into(), ticks: 8_192, ticks_per_sec: 1e6 / ss.speedups.tool_us_on.max(1e-9), us_per_tick: ss.speedups.tool_us_on },
+        TpRow { mode: "SparseScalar".into(), task: "planner2d_16x10_tool_ed".into(), ticks: 12_288, ticks_per_sec: 1e6 / ss.speedups.tool_us_on.max(1e-9), us_per_tick: ss.speedups.tool_us_on },
     ];
-    let report = Stage64Report { prereg_version: "stage6-4-v1-frozen-fe8926d", prereg_commit: "fe8926d", seeds: SEEDS.to_vec(), elapsed_sec: t0.elapsed().as_secs_f64(), gates_spiking_binary: eval_gates(&sb), gates_sparse_scalar_ref: eval_gates(&ss), probes_spiking: fmt_probes(&sb), probes_scalar: fmt_probes(&ss), spiking_binary: sb, sparse_scalar_ref: ss, throughput_single_core: tp };
+    let report = Stage64Report { prereg_version: "stage6-4-v2-frozen-f85eaa3", prereg_commit: "f85eaa3", seeds: SEEDS.to_vec(), elapsed_sec: t0.elapsed().as_secs_f64(), gates_spiking_binary: eval_gates(&sb), gates_sparse_scalar_ref: eval_gates(&ss), probes_spiking: fmt_probes(&sb), probes_scalar: fmt_probes(&ss), spiking_binary: sb, sparse_scalar_ref: ss, throughput_single_core: tp };
     let (psb, pss) = (report.gates_spiking_binary.iter().filter(|x| x.pass).count(), report.gates_sparse_scalar_ref.iter().filter(|x| x.pass).count());
     println!("=== Stage 6.4 Report (elapsed={:.2}s, threads={threads}) ===", report.elapsed_sec);
     println!("[PRIMARY] Mode::SpikingBinary ({psb}/{} PASS):", report.gates_spiking_binary.len());
