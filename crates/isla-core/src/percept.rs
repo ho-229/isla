@@ -4,7 +4,7 @@
 
 use crate::graph::{Mode, SparseGraph};
 pub use crate::ops::argmax;
-use crate::ops::{sm_unit, sparse_topk_inner};
+use crate::ops::{sm_unit, sparse_topk_inner, sparse_topk_theta};
 use crate::{CoreError, SensoryInput};
 use serde::{Deserialize, Serialize};
 
@@ -87,19 +87,46 @@ impl MotionCompLayer {
 }
 
 /// Online sparse `top-k` appearance-to-utility predictor over generic `4x4` binary contour patches.
+/// Opt-in `plastic` mode enables backprop-free local competitive Hebbian receptive-field alignment,
+/// firing-rate homeostasis (`theta`), and third-factor opposite-valence repulsion.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AppearanceValenceNet {
     mode: Mode, w_in: Vec<f32>, w_out: Vec<f32>, vis: Vec<f32>, last_hit: Vec<u64>, hits: u64,
     #[serde(default)] use_event_driven: bool, #[serde(default)] replay_hits: u64,
+    #[serde(default)] plastic: bool, #[serde(default)] no_homeo: bool, #[serde(default)] no_third: bool,
+    #[serde(default)] theta: Vec<f32>, #[serde(default)] rf_updates: u64,
 }
 
 impl AppearanceValenceNet {
     pub fn new(seed: u64, mode: Mode) -> Self {
         let mut s = seed.wrapping_add(0x517c_c1b7_2722_0a95);
-        Self { mode, w_in: (0..VAL_HIDDEN * PATCH_DIM).map(|_| 2.0 * sm_unit(&mut s) - 1.0).collect(), w_out: vec![0.0; VAL_HIDDEN], vis: vec![0.0; VAL_HIDDEN], last_hit: vec![0; VAL_HIDDEN], hits: 0, use_event_driven: false, replay_hits: 0 }
+        Self { mode, w_in: (0..VAL_HIDDEN * PATCH_DIM).map(|_| 2.0 * sm_unit(&mut s) - 1.0).collect(), w_out: vec![0.0; VAL_HIDDEN], vis: vec![0.0; VAL_HIDDEN], last_hit: vec![0; VAL_HIDDEN], hits: 0, use_event_driven: false, replay_hits: 0, plastic: false, no_homeo: false, no_third: false, theta: Vec::new(), rf_updates: 0 }
     }
     pub fn with_event_driven(mut self, ed: bool) -> Self { self.use_event_driven = ed; self }
-    fn encode(&self, patch: &[u8; PATCH_DIM]) -> Vec<(usize, f32)> { sparse_topk_inner(&self.w_in, patch, VAL_HIDDEN, PATCH_DIM, VAL_K, self.mode, false, self.use_event_driven) }
+    pub fn with_plastic_cortex(mut self, enabled: bool, no_homeo: bool, no_third: bool) -> Self {
+        self.plastic = enabled; self.no_homeo = no_homeo; self.no_third = no_third;
+        if enabled {
+            self.theta = vec![0.0; VAL_HIDDEN];
+            for j in 0..VAL_HIDDEN {
+                let row = &mut self.w_in[j * PATCH_DIM..(j + 1) * PATCH_DIM];
+                let nrm = row.iter().map(|&v| v * v).sum::<f32>().sqrt();
+                if nrm > 1e-6 { for v in row { *v /= nrm; } }
+            }
+        }
+        self
+    }
+    fn encode(&self, patch: &[u8; PATCH_DIM]) -> Vec<(usize, f32)> {
+        if self.plastic && !self.no_homeo && self.theta.len() == VAL_HIDDEN {
+            sparse_topk_theta(&self.w_in, &self.theta, patch, VAL_HIDDEN, PATCH_DIM, VAL_K, self.mode, self.use_event_driven)
+        } else {
+            sparse_topk_inner(&self.w_in, None, patch, VAL_HIDDEN, PATCH_DIM, VAL_K, self.mode, false, self.use_event_driven)
+        }
+    }
+    /// Strictly read-only active cortical unit indices for representation diagnostics.
+    pub fn encode_indices(&self, patch: &[u8; PATCH_DIM]) -> Vec<usize> { self.encode(patch).into_iter().map(|(j, _)| j).collect() }
+    #[inline] pub fn w_in(&self) -> &[f32] { &self.w_in }
+    #[inline] pub fn theta(&self) -> &[f32] { &self.theta }
+    #[inline] pub fn rf_updates(&self) -> u64 { self.rf_updates }
     /// Read-only `(expected_utility in [-1, 1], confidence in [0, 1], staleness)`.
     pub fn predict(&self, patch: &[u8; PATCH_DIM]) -> (f32, f32, f32) {
         if self.use_event_driven && self.hits == 0 && self.replay_hits == 0 { return (0.0, 0.0, 0.0); }
@@ -119,6 +146,32 @@ impl AppearanceValenceNet {
         let hce = !is_replay && pred.abs() >= 0.5 && pred * target < 0.0;
         if is_replay { self.replay_hits = self.replay_hits.saturating_add(1); } else { self.hits = self.hits.saturating_add(1); }
         let step = (lr / act.iter().map(|&(_, v)| v * v).sum::<f32>().max(1.0)) * (target - pred);
+        if self.plastic && target.abs() >= 1e-6 {
+            self.rf_updates = self.rf_updates.saturating_add(1);
+            if !self.no_homeo && self.theta.len() == VAL_HIDDEN {
+                let (eta_th, target_rate) = (if is_replay { 0.015 } else { 0.030 }, VAL_K as f32 / VAL_HIDDEN as f32);
+                let mut fired = [false; VAL_HIDDEN];
+                for &(j, _) in &act { fired[j] = true; }
+                for j in 0..VAL_HIDDEN {
+                    let f = if fired[j] { 1.0 } else { 0.0 };
+                    self.theta[j] = (self.theta[j] + eta_th * (f - target_rate)).clamp(0.0, 0.45);
+                }
+            }
+            let base_eta = if is_replay { 0.14 } else { 0.24 };
+            for &(j, _) in &act {
+                let opp = !self.no_third && !hce && self.vis[j] >= 0.5 && self.w_out[j] * target < -0.02;
+                let row = &mut self.w_in[j * PATCH_DIM..(j + 1) * PATCH_DIM];
+                if opp {
+                    let rep = if is_replay { 0.10 } else { 0.22 };
+                    for (w, &b) in row.iter_mut().zip(patch) { if b != 0 { *w -= rep; } }
+                } else if !hce {
+                    let eta = base_eta / (1.0 + 0.18 * self.vis[j]);
+                    for (w, &b) in row.iter_mut().zip(patch) { let tgt_w = if b != 0 { 1.0 } else { -0.35 }; *w += eta * (tgt_w - *w); }
+                }
+                let nrm = row.iter().map(|&v| v * v).sum::<f32>().sqrt();
+                if nrm > 1e-6 { for w in row { *w /= nrm; } }
+            }
+        }
         for &(j, v) in &act {
             if hce { self.vis[j] *= 0.25; }
             self.w_out[j] = (self.w_out[j] + step * v).clamp(-1.0, 1.0);
@@ -150,7 +203,7 @@ impl EpisodicMemory {
     pub fn with_event_driven(mut self, ed: bool) -> Self { self.use_event_driven = ed; self }
     pub fn with_replay(mut self, enabled: bool) -> Self { if enabled && self.use_dg_sep { self.enable_replay = true; self.w_rec = vec![0.0; self.feat_dim * self.key_dim]; self.replay_cd = vec![0; self.feat_dim]; } self }
     fn encode(&self, key: &[u8]) -> Vec<(usize, f32)> {
-        if self.use_dg_sep { sparse_topk_inner(&self.w_in, key, H_DG, self.key_dim, K_DG, self.mode, true, self.use_event_driven) }
+        if self.use_dg_sep { sparse_topk_inner(&self.w_in, None, key, H_DG, self.key_dim, K_DG, self.mode, true, self.use_event_driven) }
         else { key.iter().enumerate().filter(|&(_, &b)| b != 0).map(|(i, _)| (i, 1.0)).collect() }
     }
     fn query_from(&self, act: &[(usize, f32)]) -> (Vec<f32>, f32) {
@@ -480,6 +533,32 @@ mod tests {
             er.write_signed(&k1, 1.0); er.write_signed(&k1, -1.0);
             for _ in 0..20 { assert!(er.reactivate_one().is_none()); }
             assert_eq!(er.replay_accepted, 0);
+        }
+    }
+    #[test] fn plastic_cortex_parity_homeo_third_and_zero_drift_both_modes() {
+        let (mut p1, mut p2) = ([0u8; PATCH_DIM], [0u8; PATCH_DIM]);
+        for k in [0, 1, 2, 4] { p1[k] = 1; }
+        for k in [0, 1, 2, 5] { p2[k] = 1; }
+        for mode in [Mode::SpikingBinary, Mode::SparseScalar] {
+            let mut a = AppearanceValenceNet::new(9500, mode).with_plastic_cortex(true, false, false);
+            let mut b = AppearanceValenceNet::new(9500, mode).with_event_driven(true).with_plastic_cortex(true, false, false);
+            let (w0, t0) = (a.w_in().to_vec(), a.theta().to_vec());
+            let _ = (a.predict(&p1), a.encode_indices(&p1));
+            assert_eq!((a.w_in(), a.theta(), a.rf_updates()), (w0.as_slice(), t0.as_slice(), 0));
+            a.update(&p1, 0.0); b.update(&p1, 0.0);
+            assert_eq!((a.w_in(), a.theta(), a.rf_updates()), (w0.as_slice(), t0.as_slice(), 0));
+            for _ in 0..8 {
+                a.update(&p1, 1.0); b.update(&p1, 1.0);
+                a.update(&p2, -1.0); b.update(&p2, -1.0);
+            }
+            assert_eq!(a.w_in(), b.w_in());
+            assert_eq!(a.theta(), b.theta());
+            assert_eq!(a.encode_indices(&p1), b.encode_indices(&p1));
+            assert_eq!(a.predict(&p1), b.predict(&p1));
+            assert!(a.predict(&p1).0 > 0.5 && a.predict(&p2).0 < -0.5 && a.rf_updates() == 16);
+            // Reversal must not be locked in by maturity.
+            for _ in 0..4 { a.update(&p1, -1.0); }
+            assert!(a.predict(&p1).0 < -0.2);
         }
     }
 }

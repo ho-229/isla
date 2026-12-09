@@ -142,6 +142,12 @@ pub struct CoreConfig {
     #[serde(default)] pub use_event_driven: bool,
     /// Opt-in graph-native neural replay (DG `w_rec` spontaneous reactivation consolidating into cortical `val_net`; default `false`).
     #[serde(default)] pub use_neural_replay: bool,
+    /// Opt-in Stage 6.5 backprop-free local plastic cortical representation (`w_in` alignment + firing-rate homeostasis + 3rd-factor repulsion; default `false`).
+    #[serde(default)] pub use_plastic_cortex: bool,
+    /// Causal ablation disabling firing-rate homeostasis (`theta`) inside plastic cortex (default `false`).
+    #[serde(default)] pub cortex_no_homeo: bool,
+    /// Causal ablation disabling 3rd-factor opposite-valence repulsion inside plastic cortex (default `false`).
+    #[serde(default)] pub cortex_no_third_factor: bool,
     #[serde(default = "default_plan_depth")] pub stream_plan_depth: u8,
     /// Opt-in internal 4-bit 2D self-state bridge appended onto abstract stream zones (`right_half, bottom_half, self_moved, adjacent_obj`).
     #[serde(default)] pub bridge_2d_to_stream: bool,
@@ -156,14 +162,14 @@ impl CoreConfig {
             td_trace_only: false, use_ext_rollout: true, use_l3_gate: true, first_order_gate: false,
             verify_mode: VerifyMode::Disagreement, random_action_hash: false,
             use_episodic: true, episodic_no_dg: false, use_cost_gate: true, use_wm_zone: true, wm_event_gated: true, wm_relevance_gated: true, use_tool_zone: true,
-            stream_channels: 0, stream_max_lag: 6, use_stream_conj: true, use_stream_cross: false, use_stream_recruit: false, use_stream_planner: false, use_2d_planner: false, use_body_slots: false, use_event_driven: false, use_neural_replay: false, stream_plan_depth: 3, bridge_2d_to_stream: false,
+            stream_channels: 0, stream_max_lag: 6, use_stream_conj: true, use_stream_cross: false, use_stream_recruit: false, use_stream_planner: false, use_2d_planner: false, use_body_slots: false, use_event_driven: false, use_neural_replay: false, use_plastic_cortex: false, cortex_no_homeo: false, cortex_no_third_factor: false, stream_plan_depth: 3, bridge_2d_to_stream: false,
         }
     }
-    /// Preset enabling the mature Stage 6.4 full-player stack (`body_slots`, `planner2d`,
-    /// on-demand `event_driven` scheduling, and graph-native CLS `neural_replay`).
+    /// Preset enabling the mature full-player stack (`body_slots`, `planner2d`,
+    /// on-demand `event_driven` scheduling, graph-native CLS `neural_replay`, and `plastic_cortex`).
     pub fn full_player(width: u16, height: u16, num_actions: u16, seed: u64) -> Self {
         let mut c = Self::new(width, height, num_actions, seed);
-        c.use_body_slots = true; c.use_2d_planner = true; c.use_event_driven = true; c.use_neural_replay = true;
+        c.use_body_slots = true; c.use_2d_planner = true; c.use_event_driven = true; c.use_neural_replay = true; c.use_plastic_cortex = true;
         c
     }
     pub fn validate(&self) -> Result<(), CoreError> {
@@ -216,7 +222,8 @@ impl Agent {
             config.width, config.height, config.seed, config.graph_mode,
             config.valence_respawn, config.use_appearance, config.use_value_wave, config.td_trace_only,
             use_epi, !config.episodic_no_dg, config.use_cost_gate, config.use_wm_zone, config.wm_event_gated, config.wm_relevance_gated,
-        )?.with_stage64(config.use_event_driven, config.use_neural_replay);
+        )?.with_stage64(config.use_event_driven, config.use_neural_replay)
+            .with_stage65(config.use_plastic_cortex, config.cortex_no_homeo, config.cortex_no_third_factor);
         let graph = SparseGraph::new(GraphConfig::new(VISUAL_FEAT_DIM, config.num_actions, config.seed, config.graph_mode)
             .with_ablations(GraphAblations { single_slot: config.single_slot, ..Default::default() }))?;
         let ext_graph = SparseGraph::new(GraphConfig::new(12, 2, config.seed.wrapping_add(0x5a5a), config.graph_mode)
@@ -268,6 +275,7 @@ impl Agent {
     #[inline] pub fn ext_graph(&self) -> &SparseGraph { &self.ext_graph }
     #[inline] pub fn monitor(&self) -> &SelfMonitor { &self.monitor }
     #[inline] pub fn episodic(&self) -> &percept::EpisodicMemory { self.vision.episodic() }
+    #[inline] pub fn val_net(&self) -> &percept::AppearanceValenceNet { self.vision.val_net() }
     #[inline] pub fn query_cortical_val(&self, patch: &[u8; percept::PATCH_DIM]) -> (f32, f32, f32) { self.vision.val_net_predict(patch) }
     #[inline] pub fn set_use_episodic(&mut self, enabled: bool) { self.vision.set_use_episodic(enabled); }
     #[inline] pub fn replay_consolidate(&mut self, pulses: usize) -> u64 { self.vision.replay_consolidate(pulses, false) }

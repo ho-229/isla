@@ -127,7 +127,9 @@ impl VisualFrontend {
     pub fn set_ext_override(&mut self, tgt: Option<(f32, f32)>) { self.ext_override_f32 = tgt; }
     pub fn set_memory_gate(&mut self, auth: f32, distrust: bool) { self.mem_auth = auth; self.mem_distrust = distrust; }
     pub fn with_stage64(mut self, event_driven: bool, neural_replay: bool) -> Self { self.use_event_driven = event_driven; self.use_neural_replay = neural_replay; self.val_net = self.val_net.with_event_driven(event_driven); self.epi_mem = self.epi_mem.with_event_driven(event_driven).with_replay(neural_replay); self.ctx_rel = self.ctx_rel.with_event_driven(event_driven); self }
+    pub fn with_stage65(mut self, plastic: bool, no_homeo: bool, no_third: bool) -> Self { self.val_net = self.val_net.with_plastic_cortex(plastic, no_homeo, no_third); self }
     pub fn episodic(&self) -> &EpisodicMemory { &self.epi_mem }
+    pub fn val_net(&self) -> &AppearanceValenceNet { &self.val_net }
     pub fn val_net_predict(&self, patch: &[u8; PATCH_DIM]) -> (f32, f32, f32) { self.val_net.predict(patch) }
     pub fn set_use_episodic(&mut self, enabled: bool) { self.use_episodic = enabled; }
     pub fn replay_consolidate(&mut self, pulses: usize, sham_random: bool) -> u64 {
@@ -142,6 +144,7 @@ impl VisualFrontend {
                 let mut ph = [0u8; PATCH_DIM]; ph.copy_from_slice(&kh[32..48]); self.val_net.update_replay(&ph, vh, 0.30); accepted += 1;
             }
         }
+        if accepted > 0 { self.quiet_val_ticks = 0; }
         accepted
     }
     pub fn wm_zone(&self) -> &ContextMemoryZone { &self.wm_zone }

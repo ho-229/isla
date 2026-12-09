@@ -28,24 +28,26 @@ impl SplitMix64 { #[inline] pub(crate) fn unit(&mut self) -> f32 { sm_unit(&mut 
 #[inline] pub(crate) fn val_bin_obs(obs: &[u8], expected: usize) -> Result<(), CoreError> { if obs.len() != expected { Err(CoreError::LengthMismatch { expected, got: obs.len() }) } else { check_bin(obs) } }
 #[inline] pub(crate) fn val_act_id(action: u16, num_actions: u16) -> Result<(), CoreError> { if action >= num_actions { Err(CoreError::InvalidAction { action, num_actions }) } else { Ok(()) } }
 
-pub(crate) fn sparse_topk(w_in: &[f32], x: &[u8], h: usize, d: usize, k: usize, mode: Mode) -> Vec<(usize, f32)> { sparse_topk_inner(w_in, x, h, d, k, mode, false, false) }
-pub(crate) fn sparse_topk_ed(w_in: &[f32], x: &[u8], h: usize, d: usize, k: usize, mode: Mode, ed: bool) -> Vec<(usize, f32)> { sparse_topk_inner(w_in, x, h, d, k, mode, false, ed) }
-pub(crate) fn sparse_topk_inner(w_in: &[f32], x: &[u8], h: usize, d: usize, k: usize, mode: Mode, ei_balanced: bool, ed: bool) -> Vec<(usize, f32)> {
+pub(crate) fn sparse_topk(w_in: &[f32], x: &[u8], h: usize, d: usize, k: usize, mode: Mode) -> Vec<(usize, f32)> { sparse_topk_inner(w_in, None, x, h, d, k, mode, false, false) }
+pub(crate) fn sparse_topk_ed(w_in: &[f32], x: &[u8], h: usize, d: usize, k: usize, mode: Mode, ed: bool) -> Vec<(usize, f32)> { sparse_topk_inner(w_in, None, x, h, d, k, mode, false, ed) }
+pub(crate) fn sparse_topk_theta(w_in: &[f32], theta: &[f32], x: &[u8], h: usize, d: usize, k: usize, mode: Mode, ed: bool) -> Vec<(usize, f32)> { sparse_topk_inner(w_in, Some(theta), x, h, d, k, mode, false, ed) }
+pub(crate) fn sparse_topk_inner(w_in: &[f32], theta: Option<&[f32]>, x: &[u8], h: usize, d: usize, k: usize, mode: Mode, ei_balanced: bool, ed: bool) -> Vec<(usize, f32)> {
     let (mut act_idx, mut n_act, mut extra) = ([0usize; 64], 0usize, Vec::new());
     let ones = if ed { for (i, &b) in x.iter().enumerate() { if b != 0 { if n_act < 64 { act_idx[n_act] = i; n_act += 1; } else { extra.push(i); } } } n_act + extra.len() } else { x.iter().map(|&b| usize::from(b != 0)).sum() };
     if ones == 0 { return Vec::new(); }
     let (inv, mut best) = (1.0 / (ones as f32).sqrt(), Vec::with_capacity(k));
-    let better = |a: (usize, f32), b: (usize, f32)| a.1 > b.1 || (a.1 == b.1 && a.0 < b.0);
+    let better = |a: (usize, f32, f32), b: (usize, f32, f32)| a.1 > b.1 || (a.1 == b.1 && a.0 < b.0);
     for j in 0..h {
         let row = j * d;
         let acc: f32 = if ed { let mut a = 0.0f32; for &i in &act_idx[..n_act] { a += w_in[row + i]; } for &i in &extra { a += w_in[row + i]; } a } else { x.iter().enumerate().filter(|&(_, &b)| b != 0).map(|(i, _)| w_in[row + i]).sum() };
-        let c = (j, if ei_balanced { 1.0 - (acc * inv).abs() } else { acc * inv });
+        let raw = if ei_balanced { 1.0 - (acc * inv).abs() } else { acc * inv };
+        let sel = theta.map_or(raw, |th| raw - th[j]);
+        let c = (j, sel, raw);
         if best.len() < k { best.push(c); } else if better(c, best[k - 1]) { best[k - 1] = c; } else { continue; }
         let mut p = best.len() - 1;
         while p > 0 && better(best[p], best[p - 1]) { best.swap(p, p - 1); p -= 1; }
     }
-    for &mut (_, ref mut v) in &mut best { *v = if mode == Mode::SpikingBinary { 1.0 } else { sigmoid(*v) }; }
-    best
+    best.into_iter().map(|(j, _, raw)| (j, if mode == Mode::SpikingBinary { 1.0 } else { sigmoid(raw) })).collect()
 }
 
 /// Disjoint labeled-line sparse spiking readout (`DISJOINT_K` non-overlapping neurons per class; zero crosstalk).
