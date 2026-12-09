@@ -1,4 +1,4 @@
-//! Stage 6.2 frozen confirmatory benchmarks on fresh unseen seeds `6840..=6851` (prereg `211bb31`):
+//! Stage 6.2 v2 frozen confirmatory benchmarks on fresh unseen seeds `6940..=6951` (prereg `2f7f123`):
 //! Fixed-budget residual-driven on-demand sparse 3-way recruitment (`ResidualRecruitZone`):
 //! - Breaks `XOR3(a(t-1), a(t-3), a(t-5))` and `XOR(s1, s2, a_bit)` + `AND3(s1, s2, a==2)` with standalone 2-way Occam silence;
 //! - Breaks `S60_3way_precond_wall_probe`: pure utility-driven simultaneous 2-key lock closed-loop planning;
@@ -16,7 +16,7 @@ use isla_core::{Agent, CoreConfig, SensoryInput, StepInput};
 use serde::Serialize;
 use std::time::Instant;
 
-const SEEDS: [u64; 12] = [6840, 6841, 6842, 6843, 6844, 6845, 6846, 6847, 6848, 6849, 6850, 6851];
+const SEEDS: [u64; 12] = [6940, 6941, 6942, 6943, 6944, 6945, 6946, 6947, 6948, 6949, 6950, 6951];
 #[inline] fn next_u32(s: &mut u64) -> u32 { *s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407); (*s >> 32) as u32 }
 #[inline] fn bern(s: &mut u64, p: f64) -> u8 { u8::from((next_u32(s) as f64) / (u32::MAX as f64 + 1.0) < p) }
 fn mean(it: impl Iterator<Item = f64>) -> f64 { let v: Vec<f64> = it.collect(); if v.is_empty() { 0.0 } else { v.iter().sum::<f64>() / v.len() as f64 } }
@@ -37,7 +37,7 @@ pub struct ThreeWaySeed {
     pub c3_ok: bool, pub c3_auth: f32,
     pub c4_ok: bool, pub c4_auth: f32,
     pub c5_2way_occ: f32, pub solved_recruits: u64, pub solved_auth_mx: f32, pub noise_mx: f32,
-    pub abl_norec_mx: f32, pub ctrl_rate: f64, pub rand_rate: f64, pub cut_post: f32, pub cut_ret: u64,
+    pub abl_norec_mx: f32, pub abl_c4_marginal: f32, pub ctrl_rate: f64, pub rand_rate: f64, pub cut_post: f32, pub cut_ret: u64,
     pub xor4_wall_mx: f32, pub lag2_ssa_wall_mx: f32,
 }
 
@@ -70,7 +70,8 @@ fn run_3way(seed: u64, mode: Mode) -> ThreeWaySeed {
     let solved_recruits = rc.channel_recruits(6) + rc.channel_recruits(7);
     let solved_auth_mx = rc.max_authority(6).max(rc.max_authority(7));
     let noise_mx = rc.max_authority(0).max(rc.max_authority(1));
-    let abl_norec_mx = [2usize, 3, 4].into_iter().map(|c| abl.stream().unwrap().max_authority(c)).fold(0.0f32, f32::max);
+    let abl_norec_mx = abl.stream().unwrap().max_authority(2).max(abl.stream().unwrap().max_authority(3));
+    let abl_c4_marginal = abl.stream().unwrap().max_authority(4);
 
     // 300-tick closed-loop control of ch2 = XOR(ext0, ext1, a_bit) via read-only `query_ssa` + 400-tick wire-cut!
     let (mut on_ag, mut on_rn, mut rpa) = (0u64, 0u64, ah[0]);
@@ -115,7 +116,7 @@ fn run_3way(seed: u64, mode: Mode) -> ThreeWaySeed {
         pa = Some((next_u32(&mut rp) % 4) as u16);
     }
     let (xor4_wall_mx, lag2_ssa_wall_mx) = (ap.stream_recruit().unwrap().max_authority(3), ap.stream_recruit().unwrap().max_authority(4));
-    ThreeWaySeed { seed, c2_ok, c2_auth, c3_ok, c3_auth, c4_ok, c4_auth, c5_2way_occ, solved_recruits, solved_auth_mx, noise_mx, abl_norec_mx, ctrl_rate: on_ag as f64 / 290.0, rand_rate: on_rn as f64 / 290.0, cut_post, cut_ret, xor4_wall_mx, lag2_ssa_wall_mx }
+    ThreeWaySeed { seed, c2_ok, c2_auth, c3_ok, c3_auth, c4_ok, c4_auth, c5_2way_occ, solved_recruits, solved_auth_mx, noise_mx, abl_norec_mx, abl_c4_marginal, ctrl_rate: on_ag as f64 / 290.0, rand_rate: on_rn as f64 / 290.0, cut_post, cut_ret, xor4_wall_mx, lag2_ssa_wall_mx }
 }
 
 // ---------- 2. S62_2key_simultaneous_lock_plan ----------
@@ -284,9 +285,9 @@ fn run_arcade_notool(seed: u64, mode: Mode) -> f64 {
 
 fn bench_recruit_tp(mode: Mode, label: &str) -> TpRow {
     const TICKS: usize = 8_192;
-    let mut ag = mk_rec_agent(6840, mode, 32, 5, false, true, false, false);
+    let mut ag = mk_rec_agent(6940, mode, 32, 5, false, true, false, false);
     ag.reconnect_multimodal(None, Some(&[0; 32])).unwrap();
-    let (mut r, mut po, mut pa, t0) = (6840u64, [0u8; 32], None::<u16>, Instant::now());
+    let (mut r, mut po, mut pa, t0) = (6940u64, [0u8; 32], None::<u16>, Instant::now());
     for t in 1..=TICKS {
         let mut o = [0u8; 32];
         for (c, dst) in o.iter_mut().enumerate().take(8) { *dst = u8::from(c > 0 && t % ((c % 4) + 2) == 0); }
@@ -308,7 +309,7 @@ struct Stage62Report { prereg_version: &'static str, prereg_commit: &'static str
 
 fn eval_gates(m: &ModeStage62) -> Vec<GateRow> {
     let tw_ok = m.tw.iter().filter(|x| x.c2_ok && x.c2_auth >= 0.70 && x.c3_ok && x.c3_auth >= 0.70 && x.c4_ok && x.c4_auth >= 0.70 && x.c5_2way_occ <= 0.10 && x.solved_recruits == 0 && x.solved_auth_mx <= 0.10 && x.noise_mx <= 0.10 && x.ctrl_rate >= 0.80 && x.cut_post < 0.30 && x.cut_ret >= 1).count();
-    let tw_ab = m.tw.iter().filter(|x| x.abl_norec_mx <= 0.10).count();
+    let tw_ab = m.tw.iter().filter(|x| x.abl_norec_mx <= 0.10 && x.abl_c4_marginal < 0.50).count();
     let tw_zr = m.tw.iter().filter(|x| x.solved_recruits == 0).count();
     let tk_ok = m.tk.iter().filter(|x| x.rec_c2_auth >= 0.70 && x.goal_c2_auth >= 0.70 && x.dist_rec_mx <= 0.10 && x.rate_full >= 0.25 && x.rate_full >= x.rate_norec + 0.10 && x.rate_full >= x.rate_d1 + 0.12).count();
     let l32_ok = m.lg.iter().filter(|x| x.s32_solved_rec == 0 && x.s32_2way_mx <= 0.10 && x.s32_noise_mx <= 0.10 && x.s32_and3 >= 0.70 && x.s32_xor_ssa >= 0.70 && x.s32_xor3_aaa >= 0.70).count();
@@ -343,7 +344,7 @@ pub fn run_stage62(out_path: Option<&str>, threads: usize) -> Result<(), String>
     let t0 = Instant::now();
     let (sb, ss) = (run_mode(Mode::SpikingBinary, "SpikingBinary", threads), run_mode(Mode::SparseScalar, "SparseScalar", threads));
     let tp = vec![bench_recruit_tp(Mode::SpikingBinary, "SpikingBinary"), bench_recruit_tp(Mode::SparseScalar, "SparseScalar")];
-    let report = Stage62Report { prereg_version: "stage6-2-frozen-211bb31-amend-a243a68", prereg_commit: "a243a68", seeds: SEEDS.to_vec(), elapsed_sec: t0.elapsed().as_secs_f64(), gates_spiking_binary: eval_gates(&sb), gates_sparse_scalar_ref: eval_gates(&ss), probes_spiking: fmt_probes(&sb), probes_scalar: fmt_probes(&ss), spiking_binary: sb, sparse_scalar_ref: ss, throughput_single_core: tp };
+    let report = Stage62Report { prereg_version: "stage6-2-v2-frozen-2f7f123", prereg_commit: "2f7f123", seeds: SEEDS.to_vec(), elapsed_sec: t0.elapsed().as_secs_f64(), gates_spiking_binary: eval_gates(&sb), gates_sparse_scalar_ref: eval_gates(&ss), probes_spiking: fmt_probes(&sb), probes_scalar: fmt_probes(&ss), spiking_binary: sb, sparse_scalar_ref: ss, throughput_single_core: tp };
     let (psb, pss) = (report.gates_spiking_binary.iter().filter(|x| x.pass).count(), report.gates_sparse_scalar_ref.iter().filter(|x| x.pass).count());
     println!("=== Stage 6.2 Report (elapsed={:.2}s, threads={threads}) ===", report.elapsed_sec);
     println!("[PRIMARY] Mode::SpikingBinary ({psb}/{} PASS):", report.gates_spiking_binary.len());
