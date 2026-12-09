@@ -19,15 +19,20 @@
 
 ---
 
-## 2. 本轮定向改动（严格限定 `latent.rs` 与 `subgoal.rs`）
+## 2. 本轮定向改动（严格限定 `percept.rs`、`latent.rs` 与 `subgoal.rs`，确诊前预冻结）
 
-1. **`WireUnit` 改用恰当 Brier 评分 + 事前预测分离度门控 + 均衡历史步长**（`crates/isla-core/src/latent.rs`）：
+1. **`AuthorityGate::with_window` 显式噪声线窗口构造器**（`crates/isla-core/src/percept.rs`）：
+   - 为 `AuthorityGate` 增加 `with_window(min_gap, gamma, h_vol)`（带 `#[serde(default)]`，原有 `AuthorityGate::new()` 严格保持 `gamma = 0.97, h_vol = 4.5`，`stage1..stage71h` 全部既有模块 100% 比特不变）；
+   - `WireUnit` 使用 `with_window(1, 0.99, 7.0)`（有效窗口 ~100 样本，消除 15% 单线独立丢脉冲在 33 样本窗口内产生的二项 LCB 误跌破，同时保持重映射下 Page-CUSUM 100% 快速撤回）。
+2. **`WireUnit` 改用恰当 Brier 评分 + 事前预测分离度门控 + 均衡历史步长**（`crates/isla-core/src/latent.rs`）：
    - `wire_err(p, y)` 改用与 `stream.rs` / `stream_zones.rs` 完全一致的恰当 Brier 缩放 `(2.0 * (p - y).powi(2)).min(1.0)`；
    - `comparable` 增加**观测 `y` 之前**的严格事前预测分离度条件 `(mod_p - alt_p).abs() >= 0.18`（仅当动作模型与无动作替代解释在观测前确实作出不同预测时才结算相对胜负，否则计入 `observe_uncomparable`，严格遵守“相同预测不增减相对优势”原则）；
    - `LR_HIST` 由 `0.25` 调平至 `0.15`（与 `LR_ACT = 0.15`、`LR_Z = 0.15` 一致）。
-2. **`ConfirmEdge` 跨阶段溢出回退（`vp < cap` 路径零改动）**（`crates/isla-core/src/subgoal.rs`）：
+3. **`ConfirmEdge` 跨阶段溢出回退（`vp < cap` 路径零改动）**（`crates/isla-core/src/subgoal.rs`）：
    - 当 `vp < cap` 时，判定、优先级打分与探针选择与基线 `8585ca6` / `e16c700` **逐分支一致**（保障 `stage71h` 零退化）；
    - 仅当 `vp >= cap && !ret_ctrl`（源通道已在旧阶段用满终生计数）且该具体边本身为干净新涌现边（`g.wins >= 2 && g.losses * 4 <= g.wins && g.brier_ema() < 0.04`）时，允许按该边自身 `edge_tries = g.distinguishable.min(u16::MAX)` 作为有界上限 `edge_tries < cap` 进入确认。
+
+> **运行前修订注记**：上述 `AuthorityGate::with_window(1, 0.99, 7.0)` 修订完全基于设计种子 `9700..=9715` 的二项波动诊断在**未运行任何 `8640..=8651` 种子之前**完成并冻结。
 
 ---
 
