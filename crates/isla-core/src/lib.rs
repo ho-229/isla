@@ -12,6 +12,7 @@
 pub mod agency;
 pub mod events;
 pub mod graph;
+pub mod latent;
 pub(crate) mod ops;
 pub mod percept;
 pub mod planner2d;
@@ -158,6 +159,14 @@ pub struct CoreConfig {
     #[serde(default = "default_plan_depth")] pub stream_plan_depth: u8,
     /// Opt-in internal 4-bit 2D self-state bridge appended onto abstract stream zones (`right_half, bottom_half, self_moved, adjacent_obj`).
     #[serde(default)] pub bridge_2d_to_stream: bool,
+    /// Opt-in Stage 8 anonymous high-D sparse sensory input dim (`0` = disabled) & emergent latent units appended to `StreamStack`.
+    #[serde(default)] pub latent_input_dim: u16,
+    #[serde(default)] pub latent_units: u16,
+    #[serde(default = "default_true")] pub latent_use_salience: bool,
+    #[serde(default)] pub latent_frozen_random: bool,
+    #[serde(default = "default_true")] pub latent_plastic: bool,
+    /// When `true`, feed raw flattened 2D retina `frame.cells` into `LatentAssemblyZone` (no `BridgeMotor` or `BRIDGE_2D_BITS`).
+    #[serde(default)] pub latent_from_retina: bool,
 }
 
 impl CoreConfig {
@@ -170,7 +179,12 @@ impl CoreConfig {
             verify_mode: VerifyMode::Disagreement, random_action_hash: false,
             use_episodic: true, episodic_no_dg: false, use_cost_gate: true, use_wm_zone: true, wm_event_gated: true, wm_relevance_gated: true, use_tool_zone: true,
             stream_channels: 0, stream_max_lag: 6, use_stream_conj: true, use_stream_cross: false, use_stream_recruit: false, use_stream_planner: false, use_2d_planner: false, use_body_slots: false, use_event_driven: false, use_neural_replay: false, use_plastic_cortex: false, cortex_no_homeo: false, cortex_no_third_factor: false, use_subgoal_planner: false, use_curiosity_planner: false, stream_plan_depth: 3, bridge_2d_to_stream: false,
+            latent_input_dim: 0, latent_units: 0, latent_use_salience: true, latent_frozen_random: false, latent_plastic: true, latent_from_retina: false,
         }
+    }
+    #[inline] pub fn stream_total_channels(&self) -> u16 {
+        let base = if self.stream_channels > 0 { self.stream_channels.saturating_add(if self.bridge_2d_to_stream { BRIDGE_2D_BITS as u16 } else { 0 }) } else { 0 };
+        if self.latent_input_dim > 0 { base.saturating_add(self.latent_units) } else { base }
     }
     /// Preset enabling the mature full-player stack (`body_slots`, `planner2d`,
     /// on-demand `event_driven` scheduling, graph-native CLS `neural_replay`, and `plastic_cortex`).
@@ -183,7 +197,15 @@ impl CoreConfig {
         let n = usize::from(self.width) * usize::from(self.height);
         if n == 0 || n > usize::from(u16::MAX) { return Err(CoreError::InvalidDimensions { width: self.width, height: self.height }); }
         if self.num_actions < 2 { return Err(CoreError::InvalidActionCount { actions: self.num_actions }); }
-        if self.base_hold == 0 || (self.stream_channels > 0 && (self.stream_max_lag == 0 || self.stream_max_lag > 16)) || (self.use_stream_planner && !(1..=5).contains(&self.stream_plan_depth)) { return Err(CoreError::InvalidHoldLength); }
+        if self.base_hold == 0 || (self.stream_total_channels() > 0 && (self.stream_max_lag == 0 || self.stream_max_lag > 16)) || (self.use_stream_planner && !(1..=5).contains(&self.stream_plan_depth)) { return Err(CoreError::InvalidHoldLength); }
+        if self.latent_input_dim > 0 {
+            if self.latent_input_dim < 2 || self.latent_input_dim > 1024 || self.latent_units < 2 || self.latent_units > 64 {
+                return Err(CoreError::InvalidDimensions { width: self.latent_input_dim, height: self.latent_units });
+            }
+            if self.latent_from_retina && usize::from(self.latent_input_dim) != n {
+                return Err(CoreError::LengthMismatch { expected: n, got: usize::from(self.latent_input_dim) });
+            }
+        }
         Ok(())
     }
 }
@@ -200,6 +222,7 @@ struct FrameStepOut {
 pub struct Agent {
     config: CoreConfig, tick: u64, rng: u64,
     events: EventLayer, agency: ReafferenceField, tool: stream::ContactToolTracker, vision: VisualFrontend, graph: SparseGraph, ext_graph: SparseGraph,
+    #[serde(default)] latent: Option<latent::LatentAssemblyZone>,
     #[serde(default)] stream: Option<StreamStack>,
     #[serde(default)] planner2d: Option<planner2d::Planner2D>, monitor: SelfMonitor,
     graph_ready: bool, graph_events: u64, context: ContextState,
@@ -235,12 +258,19 @@ impl Agent {
             .with_ablations(GraphAblations { single_slot: config.single_slot, ..Default::default() }))?;
         let ext_graph = SparseGraph::new(GraphConfig::new(12, 2, config.seed.wrapping_add(0x5a5a), config.graph_mode)
             .with_ablations(GraphAblations { single_slot: true, single_fast_trace: true, ..Default::default() }))?;
-        let s_tot = if config.stream_channels > 0 { config.stream_channels.saturating_add(if config.bridge_2d_to_stream { BRIDGE_2D_BITS as u16 } else { 0 }) } else { 0 };
+        let latent = if config.latent_input_dim > 0 {
+            let mut lcfg = latent::LatentConfig::new(config.latent_input_dim, config.latent_units, config.num_actions, config.seed ^ 0x8008_a5a5, config.graph_mode);
+            lcfg.use_event_driven = config.use_event_driven;
+            lcfg.use_salience_gate = config.latent_use_salience;
+            lcfg.frozen_random = config.latent_frozen_random;
+            Some(latent::LatentAssemblyZone::new(lcfg)?)
+        } else { None };
+        let s_tot = config.stream_total_channels();
         let stream = if s_tot > 0 { Some(StreamStack::new(s_tot, &config)?) } else { None };
         let planner2d = config.use_2d_planner.then(|| planner2d::Planner2D::new(config.width, config.height, config.seed ^ 0x632d_0001, config.graph_mode).with_event_driven(config.use_event_driven));
         Ok(Self {
             config, tick: 0, rng: config.seed.wrapping_add(0x9e37_79b9_7f4a_7c15),
-            events, agency, tool, vision, graph, ext_graph, stream, planner2d, monitor: SelfMonitor::with_first_order(config.first_order_gate),
+            events, agency, tool, vision, graph, ext_graph, latent, stream, planner2d, monitor: SelfMonitor::with_first_order(config.first_order_gate),
             graph_ready: false, graph_events: 0, context: ContextState::ProvisionalInitial,
             ext_track_id: None, ext_sx: 1, ext_sy: 1, ext_ready: false,
             held_action: 0, hold_left: 0, explore_left: 0, explore_random_each: false,
@@ -265,6 +295,11 @@ impl Agent {
     #[inline] pub fn reconnect_count(&self) -> u64 { self.reconnect_count }
     #[inline] pub fn agency(&self) -> &ReafferenceField { &self.agency }
     #[inline] pub fn tool(&self) -> &stream::ContactToolTracker { &self.tool }
+    #[inline] pub fn latent(&self) -> Option<&latent::LatentAssemblyZone> { self.latent.as_ref() }
+    #[inline] pub fn set_latent_plastic(&mut self, plastic: bool) { self.config.latent_plastic = plastic; }
+    #[inline] pub fn stream_latent_offset(&self) -> Option<usize> {
+        (self.config.latent_input_dim > 0).then(|| usize::from(self.config.stream_channels) + if self.config.bridge_2d_to_stream && self.config.stream_channels > 0 { BRIDGE_2D_BITS } else { 0 })
+    }
     #[inline] pub fn stream(&self) -> Option<&stream::ChannelAgency> { self.stream.as_ref().map(|s| &s.agency) }
     #[inline] pub fn stream_conj(&self) -> Option<&zone::ConjunctiveDelayZone> { self.stream.as_ref().and_then(|s| s.conj.as_ref()) }
     #[inline] pub fn stream_cross(&self) -> Option<&zone::CrossChannelConjZone> { self.stream.as_ref().and_then(|s| s.cross.as_ref()) }
@@ -280,7 +315,10 @@ impl Agent {
     pub fn query_curiosity_plan(&self) -> Option<subgoal::CuriosityPlan> { let bm = self.bridge_motor(); self.stream.as_ref().and_then(|s| s.query_curiosity_plan(bm)) }
     #[inline] pub fn curiosity_updates(&self) -> u64 { self.stream.as_ref().and_then(|s| s.curiosity.as_ref()).map_or(0, subgoal::CuriosityMemory::updates) }
     pub fn query_stream_disagreement(&self, c: u16) -> Result<f32, CoreError> { if c >= self.config.num_actions { Err(CoreError::InvalidAction { action: c, num_actions: self.config.num_actions }) } else { self.stream.as_ref().map_or(Ok(0.0), |s| s.agency.query_disagreement(c)) } }
-    pub fn stream_max_auth(&self) -> f32 { self.stream.as_ref().map_or(0.0, |s| s.max_auth(self.config.stream_channels)) }
+    pub fn stream_max_auth(&self) -> f32 {
+        let ch = if self.latent.is_some() { self.config.stream_total_channels() } else { self.config.stream_channels };
+        self.stream.as_ref().map_or(0.0, |s| s.max_auth(ch))
+    }
     #[inline] pub fn agency_mode(&self) -> AgencyMode { self.agency.mode() }
     #[inline] pub fn graph(&self) -> &SparseGraph { &self.graph }
     #[inline] pub fn ext_graph(&self) -> &SparseGraph { &self.ext_graph }
@@ -319,53 +357,87 @@ impl Agent {
     }
 
     fn validate_stream(&self, s: &[u8]) -> Result<(), CoreError> { let e = usize::from(self.config.stream_channels); if s.len() != e { Err(CoreError::LengthMismatch { expected: e, got: s.len() }) } else { s.iter().enumerate().find(|&(_, &v)| v > 1).map_or(Ok(()), |(index, &value)| Err(CoreError::NonBinaryCell { index, value })) } }
+    fn validate_sensory(&self, s: &[u8]) -> Result<(), CoreError> { let e = usize::from(self.config.latent_input_dim); if s.len() != e { Err(CoreError::LengthMismatch { expected: e, got: s.len() }) } else { s.iter().enumerate().find(|&(_, &v)| v > 1).map_or(Ok(()), |(index, &value)| Err(CoreError::NonBinaryCell { index, value })) } }
     fn clear_2d_continuity(&mut self) { self.events.clear_continuity(); self.agency.missing(); self.tool.clear_continuity(); self.vision.clear_continuity(); if let Some(p) = self.planner2d.as_mut() { p.clear_continuity(); } self.graph.missing(); self.ext_graph.missing(); self.graph_ready = false; }
-    pub fn missing_stream(&mut self) { if let Some(s) = self.stream.as_mut() { s.clear_continuity(); } }
+    pub fn missing_stream(&mut self) { if let Some(l) = self.latent.as_mut() { l.clear_continuity(); } if let Some(s) = self.stream.as_mut() { s.clear_continuity(); } }
     pub fn reconnect(&mut self, opening: SensoryInput<'_>) -> Result<(), CoreError> { self.reconnect_multimodal(Some(opening), None) }
-    fn compose_stream(&self, so: &[u8], self_moved: bool, has_frame: bool) -> (Vec<u8>, usize) {
-        let mut v = Vec::with_capacity(so.len() + BRIDGE_2D_BITS); v.extend_from_slice(so);
-        if has_frame && self.agency.local_gate.authority() >= 0.30 && !self.agency.is_occluded() && let Some((px, py, _)) = self.agency.belief_peak() {
-            v.extend_from_slice(&[u8::from(px * 2 >= i32::from(self.config.width)), u8::from(py * 2 >= i32::from(self.config.height)), u8::from(self_moved), u8::from(self.vision.self_adjacent_object())]);
-            (v, so.len() + BRIDGE_2D_BITS)
-        } else {
-            v.extend_from_slice(&[0u8; BRIDGE_2D_BITS]);
-            (v, so.len())
+    fn compose_stream(&self, so: &[u8], z_lat: Option<&[u8]>, self_moved: bool, has_frame: bool) -> (Vec<u8>, usize) {
+        let mut v = Vec::with_capacity(usize::from(self.config.stream_total_channels()));
+        v.extend_from_slice(so);
+        let mut valid_len = so.len();
+        if self.config.bridge_2d_to_stream && self.config.stream_channels > 0 {
+            if has_frame && self.agency.local_gate.authority() >= 0.30 && !self.agency.is_occluded() && let Some((px, py, _)) = self.agency.belief_peak() {
+                v.extend_from_slice(&[u8::from(px * 2 >= i32::from(self.config.width)), u8::from(py * 2 >= i32::from(self.config.height)), u8::from(self_moved), u8::from(self.vision.self_adjacent_object())]);
+                valid_len += BRIDGE_2D_BITS;
+            } else {
+                v.extend_from_slice(&[0u8; BRIDGE_2D_BITS]);
+            }
         }
+        if self.config.latent_input_dim > 0 {
+            let m = usize::from(self.config.latent_units);
+            if let Some(z) = z_lat && valid_len == v.len() {
+                v.extend_from_slice(z);
+                valid_len += m;
+            } else {
+                v.extend(std::iter::repeat_n(0u8, m));
+            }
+        }
+        (v, valid_len)
     }
     pub fn reconnect_multimodal(&mut self, opening: Option<SensoryInput<'_>>, stream_opening: Option<&[u8]>) -> Result<(), CoreError> {
+        self.reconnect_sensory_stream(opening, None, stream_opening)
+    }
+    pub fn reconnect_sensory_stream(&mut self, opening: Option<SensoryInput<'_>>, sensory: Option<&[u8]>, stream_opening: Option<&[u8]>) -> Result<(), CoreError> {
         if let Some(op) = opening { self.events.validate(op)?; }
         if let Some(so) = stream_opening { self.validate_stream(so)?; }
+        let eff_sens = sensory.or_else(|| self.config.latent_from_retina.then(|| opening.map(|f| f.cells)).flatten());
+        if let Some(sx) = eff_sens { self.validate_sensory(sx)?; }
         if let Some(op) = opening { self.events.reconnect(op)?; self.agency.reconnect(op)?; self.tool.reconnect(op, None)?; self.vision.reconnect(op)?; if let Some(p) = self.planner2d.as_mut() { p.clear_continuity(); } self.graph.reconnect(&[0u8; VISUAL_FEAT_DIM])?; self.ext_graph.missing(); self.graph_ready = true; self.context = self.graph.context(); } else { self.clear_2d_continuity(); }
-        if let Some(so) = stream_opening {
-            let bridged = self.config.bridge_2d_to_stream.then(|| self.compose_stream(so, false, opening.is_some()));
-            let (se, vl) = match &bridged { Some((v, vl)) => (v.as_slice(), *vl), None => (so, so.len()) };
+        let z_lat = if let Some(lat) = self.latent.as_mut() {
+            if let Some(sx) = eff_sens { Some(lat.reconnect(sx)?.to_vec()) } else { lat.clear_continuity(); None }
+        } else { None };
+        let has_any_stream = stream_opening.is_some() || (self.config.stream_channels == 0 && z_lat.is_some());
+        if has_any_stream {
+            let so = stream_opening.unwrap_or(&[]);
+            let need_compose = (self.config.bridge_2d_to_stream && self.config.stream_channels > 0) || self.config.latent_input_dim > 0;
+            let composed = need_compose.then(|| self.compose_stream(so, z_lat.as_deref(), false, opening.is_some()));
+            let (se, vl) = match &composed { Some((v, vl)) => (v.as_slice(), *vl), None => (so, so.len()) };
             if let Some(s) = self.stream.as_mut() { s.reconnect_masked(se, vl)?; }
         } else { self.missing_stream(); }
         self.clear_transient(); self.reconnect_count += 1; Ok(())
     }
     pub fn missing(&mut self) { self.clear_2d_continuity(); self.missing_stream(); self.clear_transient(); self.missing_ticks += 1; }
-    fn stream_counts(&self) -> (u64, u64) { self.stream.as_ref().map_or((0, 0), |s| s.counts(self.config.stream_channels, self.config.stream_max_lag)) }
+    fn stream_counts(&self) -> (u64, u64) {
+        let ch = if self.latent.is_some() { self.config.stream_total_channels() } else { self.config.stream_channels };
+        self.stream.as_ref().map_or((0, 0), |s| s.counts(ch, self.config.stream_max_lag))
+    }
     pub fn step(&mut self, input: StepInput<'_>, learn: bool) -> Result<(u16, StepStats), CoreError> { self.step_multimodal(input, None, learn) }
     pub fn step_multimodal(&mut self, input: StepInput<'_>, stream_obs: Option<&[u8]>, learn: bool) -> Result<(u16, StepStats), CoreError> {
+        self.step_sensory_stream(input, None, stream_obs, learn)
+    }
+    pub fn step_sensory_stream(&mut self, input: StepInput<'_>, sensory: Option<&[u8]>, stream_obs: Option<&[u8]>, learn: bool) -> Result<(u16, StepStats), CoreError> {
         if let Some(a) = input.prev_action && a >= self.config.num_actions { return Err(CoreError::InvalidAction { action: a, num_actions: self.config.num_actions }); }
         if !input.utility.is_finite() { return Err(CoreError::NonFiniteScalar { field: "utility" }); }
         if !input.effort.is_finite() { return Err(CoreError::NonFiniteScalar { field: "effort" }); }
         if let Some(frame) = input.frame { self.events.validate(frame)?; }
         if let Some(so) = stream_obs { self.validate_stream(so)?; }
+        let eff_sens = sensory.or_else(|| self.config.latent_from_retina.then(|| input.frame.map(|f| f.cells)).flatten());
+        if let Some(sx) = eff_sens { self.validate_sensory(sx)?; }
         self.tick += 1;
         let use_graph = self.config.ablation != Ablation::LocalOnly;
         let was_verify = self.last_was_verify;
         let (prev_sd, prev_sw) = if was_verify && input.frame.is_none() { self.stream_counts() } else { (0, 0) };
         self.last_was_verify = false;
+        let has_stream_like = stream_obs.is_some() || (self.config.stream_channels == 0 && eff_sens.is_some());
 
         // 1. 2D sensory, reafference, tool, memory, world-graph, external-rollout, and replay stage.
-        let mut f2d = self.step_2d_pipeline(input, stream_obs.is_some(), use_graph, was_verify, learn)?;
-        // 2. Domain-agnostic abstract binary stream stack stage.
-        self.step_stream_pipeline(input, stream_obs, f2d.smv, was_verify, (prev_sd, prev_sw), learn, &mut f2d.tv, &mut f2d.atv)?;
+        let mut f2d = self.step_2d_pipeline(input, has_stream_like, use_graph, was_verify, learn)?;
+        // 2. Domain-agnostic anonymous latent assembly & abstract binary stream stack stage.
+        self.step_stream_pipeline(input, eff_sens, stream_obs, f2d.smv, was_verify, (prev_sd, prev_sw), learn, &mut f2d.tv, &mut f2d.atv)?;
         // 3. Functional self-monitoring verification state machine (CUSUM / volatility / handback).
         let post_ret = self.update_verify_machine(input.frame.is_some(), use_graph, f2d.sf);
         // 4. Read-only prospective action arbitration across stream, offscreen, verify, 2D plan, and graph.
-        let (local_action, chosen_action, authority, upper_authority) = self.arbitrate_action(input.frame, stream_obs.is_some(), use_graph, f2d.sf, post_ret, learn);
+        let (local_action, chosen_action, authority, upper_authority) = self.arbitrate_action(input.frame, has_stream_like, use_graph, f2d.sf, post_ret, learn);
         self.last_proposed_action = Some(chosen_action);
         if authority == AuthoritySource::Verification { self.last_was_verify = true; }
 
@@ -479,15 +551,23 @@ impl Agent {
         Ok(out)
     }
 
-    fn step_stream_pipeline(&mut self, input: StepInput<'_>, stream_obs: Option<&[u8]>, self_moved: bool, was_verify: bool, prev_s: (u64, u64), learn: bool, tv: &mut bool, atv: &mut bool) -> Result<(), CoreError> {
+    fn step_stream_pipeline(&mut self, input: StepInput<'_>, sensory: Option<&[u8]>, stream_obs: Option<&[u8]>, self_moved: bool, was_verify: bool, prev_s: (u64, u64), learn: bool, tv: &mut bool, atv: &mut bool) -> Result<(), CoreError> {
+        let z_lat = if let Some(lat) = self.latent.as_mut() {
+            let z = lat.step(sensory, input.prev_action, learn && self.config.latent_plastic)?.to_vec();
+            sensory.map(|_| z)
+        } else { None };
         if self.stream.is_none() { return Ok(()); }
-        let bridged = stream_obs.and_then(|so| self.config.bridge_2d_to_stream.then(|| self.compose_stream(so, self_moved, input.frame.is_some())));
-        let (se, vl) = match &bridged {
+        let has_any = stream_obs.is_some() || (self.config.stream_channels == 0 && z_lat.is_some());
+        let need_compose = (self.config.bridge_2d_to_stream && self.config.stream_channels > 0) || self.config.latent_input_dim > 0;
+        let composed = if has_any && need_compose {
+            Some(self.compose_stream(stream_obs.unwrap_or(&[]), z_lat.as_deref(), self_moved, input.frame.is_some()))
+        } else { None };
+        let (se, vl) = match &composed {
             Some((v, vl)) => (Some(v.as_slice()), *vl),
             None => (stream_obs, stream_obs.map_or(0, <[u8]>::len)),
         };
         let (s_tv, s_atv, au_inc) = self.stream.as_mut().unwrap().step_masked(se, vl, input.prev_action, input.utility, input.effort, self.config.stream_max_lag, learn)?;
-        if input.frame.is_none() && stream_obs.is_some() {
+        if input.frame.is_none() && has_any {
             *tv = s_tv; *atv = s_atv;
             if learn && au_inc { self.action_transitions += 1; }
             if was_verify && s_atv {
@@ -751,7 +831,15 @@ impl Agent {
         a.vision.migrate_and_validate(a.config.width, a.config.height)?;
         a.graph.validate_state()?;
         a.ext_graph.validate_state()?;
-        let s_tot = if a.config.stream_channels > 0 { a.config.stream_channels.saturating_add(if a.config.bridge_2d_to_stream { BRIDGE_2D_BITS as u16 } else { 0 }) } else { 0 };
+        if let Some(l) = a.latent.as_ref() {
+            l.validate_state()?;
+            if l.config().in_dim != a.config.latent_input_dim || l.config().num_latents != a.config.latent_units || l.config().num_actions != a.config.num_actions {
+                return Err(CoreError::Serialization("LatentAssemblyZone config mismatch".into()));
+            }
+        } else if a.config.latent_input_dim > 0 {
+            return Err(CoreError::Serialization("missing LatentAssemblyZone for configured latent_input_dim".into()));
+        }
+        let s_tot = a.config.stream_total_channels();
         if let Some(s) = a.stream.as_mut() { s.migrate_and_validate(s_tot, a.config.num_actions)?; }
         else if s_tot > 0 { return Err(CoreError::Serialization("missing StreamStack for configured stream_channels".into())); }
         Ok(a)
@@ -998,5 +1086,39 @@ mod tests {
         cx.reconnect(&[1, 0]).unwrap();
         for _ in 0..8 { cx.step(Some(&[1, 1]), Some(1), true).unwrap(); cx.reconnect(&[1, 0]).unwrap(); }
         assert!(cx.cross_visited(1, 0, 1, 0, 1, 1) && !cx.cross_visited(1, 0, 1, 0, 0, 1));
+    }
+
+    #[test] fn latent_agent_end_to_end_retina_and_checkpoint_both_modes() {
+        for mode in [Mode::SpikingBinary, Mode::SparseScalar] {
+            let mut c = CoreConfig::new(8, 8, 4, 9850);
+            c.base_hold = 1; c.graph_mode = mode; c.ablation = Ablation::LocalOnly; c.verify_mode = VerifyMode::Disabled;
+            c.stream_channels = 2; c.stream_max_lag = 1; c.use_stream_conj = false; c.use_stream_cross = true;
+            c.use_subgoal_planner = true; c.use_curiosity_planner = true; c.use_event_driven = true;
+            c.latent_input_dim = 64; c.latent_units = 8; c.latent_from_retina = true;
+            let mut a = Agent::new(c).unwrap();
+            assert!(a.latent().is_some() && a.stream_latent_offset() == Some(2));
+            let f0 = dot_frame(8, 8, 2, 2);
+            a.reconnect_multimodal(Some(SensoryInput::new(8, 8, &f0)), Some(&[0, 0])).unwrap();
+            let s0 = a.save_bytes().unwrap();
+            // Reject invalid sensory length without mutating state.
+            assert!(a.step_sensory_stream(StepInput { frame: None, prev_action: None, utility: 0.0, effort: 0.0 }, Some(&[0; 10]), Some(&[0, 0]), true).is_err());
+            assert_eq!(a.save_bytes().unwrap(), s0);
+            for t in 0..32usize {
+                let ft = dot_frame(8, 8, 1 + (t % 4), 1 + ((t / 4) % 4));
+                let fr = (t != 15).then_some(SensoryInput::new(8, 8, &ft));
+                let _ = a.step_multimodal(StepInput { frame: fr, prev_action: (t > 0 && t != 16).then_some((t % 4) as u16), utility: 0.0, effort: 0.01 }, Some(&[(t & 1) as u8, 0]), true).unwrap();
+            }
+            let snap = a.save_bytes().unwrap();
+            let _ = a.query_subgoal_plan();
+            let _ = a.query_curiosity_plan();
+            assert_eq!(a.save_bytes().unwrap(), snap);
+            let mut b = Agent::load_bytes(&snap).unwrap();
+            for t in 32..56usize {
+                let ft = dot_frame(8, 8, 1 + (t % 4), 1 + ((t / 4) % 4));
+                let inp = StepInput { frame: Some(SensoryInput::new(8, 8, &ft)), prev_action: Some((t % 4) as u16), utility: 0.0, effort: 0.01 };
+                assert_eq!(a.step_multimodal(inp, Some(&[0, 0]), true).unwrap(), b.step_multimodal(inp, Some(&[0, 0]), true).unwrap());
+            }
+            assert_eq!(a.save_bytes().unwrap(), b.save_bytes().unwrap());
+        }
     }
 }
