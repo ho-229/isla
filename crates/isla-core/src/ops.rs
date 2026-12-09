@@ -76,6 +76,11 @@ impl DisjointReadout {
         sl.iter().map(|&j| self.w_out[row + j] * Self::av(self.mode, self.w_in[j])).sum::<f32>().clamp(0.0, 1.0)
     }
     #[inline] pub(crate) fn predict1(&self, class: usize) -> f32 { self.predict(class, 0) }
+    pub(crate) fn set_class(&mut self, class: usize, out: usize, p: f32) {
+        let (h, sl) = (self.w_in.len(), &self.slots[class * DISJOINT_K..(class + 1) * DISJOINT_K]);
+        let w0 = p / sl.iter().map(|&j| Self::av(self.mode, self.w_in[j])).sum::<f32>().max(1e-6);
+        for &j in sl { self.w_out[out * h + j] = w0; }
+    }
     pub(crate) fn update(&mut self, class: usize, out: usize, target: f32, lr: f32) {
         let (pred, h, base) = (self.predict(class, out), self.w_in.len(), class * DISJOINT_K);
         let norm: f32 = (0..DISJOINT_K).map(|t| Self::av(self.mode, self.w_in[self.slots[base + t]]).powi(2)).sum();
