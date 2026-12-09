@@ -20,6 +20,7 @@ mod stage52;
 mod stage53;
 mod stage60;
 mod stage61;
+mod stage62;
 
 use env::arcade::{ArcadeWorld, CourtKind};
 use env::grid::{ActionMap, GridLayout, GridProbe};
@@ -239,7 +240,7 @@ fn main() -> Result<(), String> {
     match args.first().map(String::as_str) {
         Some("info") | None => {
             println!("isla v0.2 (2-crate workspace: isla-core + isla-bench)");
-            println!("commands: info | verify | bench [--ticks N] | stage1..stage61 [--out PATH] [--threads N]");
+            println!("commands: info | verify | bench [--ticks N] | stage1..stage62 [--out PATH] [--threads N]");
             println!("arcade courts: wall-side, wall-bottom, bricks-side, bricks-bottom (3 actions, native polarity)");
             println!("grid probe:    grid-pillars-a, grid-bar-b (4 actions, identity/rotate90/reverse180)");
             Ok(())
@@ -256,7 +257,7 @@ fn main() -> Result<(), String> {
             }
             run_bench(ticks)
         }
-        Some(cmd @ ("stage1" | "stage2" | "stage3" | "stage32" | "stage33" | "stage34" | "stage35" | "stage36" | "stage37" | "stage38" | "stage39" | "stage40" | "stage41" | "stage50" | "stage51" | "stage52" | "stage53" | "stage60" | "stage61")) => {
+        Some(cmd @ ("stage1" | "stage2" | "stage3" | "stage32" | "stage33" | "stage34" | "stage35" | "stage36" | "stage37" | "stage38" | "stage39" | "stage40" | "stage41" | "stage50" | "stage51" | "stage52" | "stage53" | "stage60" | "stage61" | "stage62")) => {
             let mut out: Option<String> = None;
             let mut threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
             let mut i = 1usize;
@@ -295,9 +296,10 @@ fn main() -> Result<(), String> {
                 "stage52" => stage52::run_stage52(out.as_deref(), threads),
                 "stage53" => stage53::run_stage53(out.as_deref(), threads),
                 "stage60" => stage60::run_stage60(out.as_deref(), threads),
-                _ => stage61::run_stage61(out.as_deref(), threads),
+                "stage61" => stage61::run_stage61(out.as_deref(), threads),
+                _ => stage62::run_stage62(out.as_deref(), threads),
             }
         }
-        Some(other) => Err(format!("unknown subcommand `{other}` (expected info | verify | bench | stage1..stage61)")),
+        Some(other) => Err(format!("unknown subcommand `{other}` (expected info | verify | bench | stage1..stage62)")),
     }
 }

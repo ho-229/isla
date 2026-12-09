@@ -519,23 +519,24 @@ impl ContextMemoryZone {
     pub fn spikes(&self) -> Vec<(usize, f32)> { self.mem.iter().enumerate().filter(|&(_, &m)| m >= self.thresh).map(|(i, &m)| (i, if self.mode == Mode::SpikingBinary { 1.0 } else { sigmoid(4.0 * m - 1.0) })).collect() }
 }
 
-const CONJ_K: usize = 4; const CONJ_HW: usize = 64; const CONJ_KW: usize = 8;
-const CONJ_LR_W: f32 = 0.28; const CONJ_LR_S: f32 = 0.08; const CONJ_LR_C: f32 = 0.10;
+const CONJ_K: usize = 4; pub(crate) const CONJ_HW: usize = 64; pub(crate) const CONJ_KW: usize = 8;
+pub(crate) const CONJ_LR_W: f32 = 0.28; pub(crate) const CONJ_LR_S: f32 = 0.08; const CONJ_LR_C: f32 = 0.10;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-struct CoincMap { mode: Mode, slots: Vec<usize>, w_in: Vec<f32>, w_out: Vec<f32> }
+pub(crate) struct CoincMap { mode: Mode, slots: Vec<usize>, w_in: Vec<f32>, w_out: Vec<f32> }
 impl CoincMap {
-    fn new(classes: usize, seed: u64, mode: Mode) -> Self {
+    pub(crate) fn new(classes: usize, seed: u64, mode: Mode) -> Self { Self::new_init(classes, 0.5, seed, mode) }
+    pub(crate) fn new_init(classes: usize, init_p: f32, seed: u64, mode: Mode) -> Self {
         let (mut s, h) = (seed.wrapping_add(0x9e37_79b9_7f4a_7c15), classes * CONJ_K);
         let mut slots: Vec<usize> = (0..h).collect();
         for i in (1..h).rev() { slots.swap(i, (sm_unit(&mut s) * (i + 1) as f32) as usize % (i + 1)); }
         let (w_in, mut w_out): (Vec<f32>, Vec<f32>) = ((0..h).map(|_| 0.8 + 0.4 * sm_unit(&mut s)).collect(), vec![0.0; h]);
-        for c in 0..classes { let sl = &slots[c * CONJ_K..(c + 1) * CONJ_K]; let w0 = 0.5 / sl.iter().map(|&j| Self::av(mode, w_in[j])).sum::<f32>().max(1e-6); for &j in sl { w_out[j] = w0; } }
+        for c in 0..classes { let sl = &slots[c * CONJ_K..(c + 1) * CONJ_K]; let w0 = init_p / sl.iter().map(|&j| Self::av(mode, w_in[j])).sum::<f32>().max(1e-6); for &j in sl { w_out[j] = w0; } }
         Self { mode, slots, w_in, w_out }
     }
     #[inline] fn av(mode: Mode, w: f32) -> f32 { if mode == Mode::SpikingBinary { 1.0 } else { sigmoid(w) } }
-    #[inline] fn predict(&self, class: usize) -> f32 { self.slots[class * CONJ_K..(class + 1) * CONJ_K].iter().map(|&j| self.w_out[j] * Self::av(self.mode, self.w_in[j])).sum::<f32>().clamp(0.0, 1.0) }
-    fn update(&mut self, class: usize, y: f32, lr: f32) {
+    #[inline] pub(crate) fn predict(&self, class: usize) -> f32 { self.slots[class * CONJ_K..(class + 1) * CONJ_K].iter().map(|&j| self.w_out[j] * Self::av(self.mode, self.w_in[j])).sum::<f32>().clamp(0.0, 1.0) }
+    pub(crate) fn update(&mut self, class: usize, y: f32, lr: f32) {
         let (pred, base) = (self.predict(class), class * CONJ_K);
         let norm: f32 = (0..CONJ_K).map(|t| Self::av(self.mode, self.w_in[self.slots[base + t]]).powi(2)).sum();
         let step = (lr / norm.max(1e-6)) * (y - pred);
@@ -543,7 +544,7 @@ impl CoincMap {
     }
 }
 
-fn world_pred(w_in: &[f32], w_out: &[f32], hist: u8, ew_hist: f32, ew_base: f32, base_p: f32, mode: Mode) -> (f32, f32, f32, Vec<(usize, f32)>) {
+pub(crate) fn world_pred(w_in: &[f32], w_out: &[f32], hist: u8, ew_hist: f32, ew_base: f32, base_p: f32, mode: Mode) -> (f32, f32, f32, Vec<(usize, f32)>) {
     let mut x = [0u8; 12]; for b in 0..6 { x[b * 2 + usize::from((hist >> b) & 1)] = 1; }
     let act = sparse_topk(w_in, &x, CONJ_HW, 12, CONJ_KW, mode);
     let ph = act.iter().map(|&(j, v)| w_out[j] * v).sum::<f32>().clamp(0.0, 1.0);
@@ -573,8 +574,8 @@ pub struct ConjunctiveDelayZone {
     channels: u16, num_actions: u16, max_lag: u8, mode: Mode, tick: u64, action_updates: u64,
     has_prev: bool, act_hist: Vec<Option<u16>>, pairs: Vec<(usize, usize)>, units: Vec<ConjUnit>,
 }
-fn val_bin_obs(obs: &[u8], expected: usize) -> Result<(), CoreError> { if obs.len() != expected { Err(CoreError::LengthMismatch { expected, got: obs.len() }) } else { obs.iter().enumerate().find(|&(_, &v)| v > 1).map_or(Ok(()), |(index, &value)| Err(CoreError::NonBinaryCell { index, value })) } }
-fn val_act_id(a: u16, num_actions: u16) -> Result<(), CoreError> { if a >= num_actions { Err(CoreError::InvalidAction { action: a, num_actions }) } else { Ok(()) } }
+pub(crate) fn val_bin_obs(obs: &[u8], expected: usize) -> Result<(), CoreError> { if obs.len() != expected { Err(CoreError::LengthMismatch { expected, got: obs.len() }) } else { obs.iter().enumerate().find(|&(_, &v)| v > 1).map_or(Ok(()), |(index, &value)| Err(CoreError::NonBinaryCell { index, value })) } }
+pub(crate) fn val_act_id(a: u16, num_actions: u16) -> Result<(), CoreError> { if a >= num_actions { Err(CoreError::InvalidAction { action: a, num_actions }) } else { Ok(()) } }
 
 impl ConjunctiveDelayZone {
     pub fn new(channels: u16, num_actions: u16, max_lag: u8, seed: u64, mode: Mode) -> Result<Self, CoreError> {
@@ -777,18 +778,18 @@ impl StreamGoalZone {
 }
 
 #[derive(Clone, Copy)]
-enum PlanEdge { Base(f32), Single, Relay(usize, f32, f32), Cross(usize, usize) }
+enum PlanEdge { Base(f32), Single, Relay(usize, f32, f32), Cross(usize, usize), RecruitSSA(usize, usize) }
 
 /// Strictly read-only depth-bounded (`1..=5`) multilinear-expectation rollout over mature learned causal edges.
-pub fn plan_stream_action(stream: &crate::stream::ChannelAgency, cross: Option<&CrossChannelConjZone>, goal: &StreamGoalZone, depth: u8, use_cost: bool) -> Option<(u16, f32, f32, Vec<f32>)> {
+pub fn plan_stream_action(stream: &crate::stream::ChannelAgency, cross: Option<&CrossChannelConjZone>, recruit: Option<&crate::recruit::ResidualRecruitZone>, goal: &StreamGoalZone, depth: u8, use_cost: bool) -> Option<(u16, f32, f32, Vec<f32>)> {
     if !(1..=5).contains(&depth) { return None; }
     let (nc, na, gamma) = (usize::from(stream.config().channels), usize::from(stream.config().num_actions), 0.88f32);
     let goals: Vec<(usize, f32, f32)> = (0..nc).filter_map(|c| { let (ga, w) = (goal.gate(c)?.authority(), goal.utility_weight(c)); (ga >= 0.50 && w.abs() >= 0.15).then_some((c, w, ga)) }).collect();
     if goals.is_empty() { return None; }
     let g_auth = goals.iter().map(|g| g.2).fold(0.0f32, f32::max);
-    let edges: Vec<PlanEdge> = (0..nc).map(|c| if let Some(xc) = cross && let Some((s, ls, _, _)) = xc.best_plan_edge(c, 0.50) { PlanEdge::Cross(s, ls) } else if stream.gate(c, 1).is_some_and(|g| g.authority() >= 0.50) { PlanEdge::Single } else if let Some(xc) = cross && let Some((s, p0, p1)) = xc.best_state_relay(c, 1) { PlanEdge::Relay(s, p0, p1) } else { PlanEdge::Base(cross.map_or_else(|| stream.query_world(c).unwrap_or(0.5), |xc| xc.base_prob(c))) }).collect();
+    let edges: Vec<PlanEdge> = (0..nc).map(|c| if let Some(rc) = recruit && let Some((s1, s2, _, _, _)) = rc.best_ssa_edge(c, 0.50) { PlanEdge::RecruitSSA(s1, s2) } else if let Some(xc) = cross && let Some((s, ls, _, _)) = xc.best_plan_edge(c, 0.50) { PlanEdge::Cross(s, ls) } else if stream.gate(c, 1).is_some_and(|g| g.authority() >= 0.50) { PlanEdge::Single } else if let Some(xc) = cross && let Some((s, p0, p1)) = xc.best_state_relay(c, 1) { PlanEdge::Relay(s, p0, p1) } else { PlanEdge::Base(cross.map_or_else(|| stream.query_world(c).unwrap_or(0.5), |xc| xc.base_prob(c))) }).collect();
     let mut active = vec![false; nc]; for &(c, _, _) in &goals { active[c] = true; }
-    for _ in 0..nc { let mut chg = false; for c in 0..nc { if active[c] && let PlanEdge::Cross(s, _) | PlanEdge::Relay(s, _, _) = edges[c] && !active[s] { active[s] = true; chg = true; } } if !chg { break; } }
+    for _ in 0..nc { let mut chg = false; for c in 0..nc { if active[c] { match edges[c] { PlanEdge::Cross(s, _) | PlanEdge::Relay(s, _, _) => if !active[s] { active[s] = true; chg = true; }, PlanEdge::RecruitSSA(s1, s2) => { if !active[s1] { active[s1] = true; chg = true; } if !active[s2] { active[s2] = true; chg = true; } } _ => {} } } } if !chg { break; } }
     let act_idx: Vec<usize> = (0..nc).filter(|&c| active[c]).collect();
     let p_cur: Vec<f32> = (0..nc).map(|c| f32::from(cross.and_then(|x| x.state_bit(c, 1)).unwrap_or_else(|| stream.prev_bit(c)))).collect();
     let p_prev: Vec<f32> = (0..nc).map(|c| f32::from(cross.and_then(|x| x.state_bit(c, 2)).unwrap_or(0))).collect();
@@ -798,6 +799,7 @@ pub fn plan_stream_action(stream: &crate::stream::ChannelAgency, cross: Option<&
             PlanEdge::Single => { let p1 = pc[c]; (1.0 - p1) * stream.query_channel_from(c, 1, 0, a).unwrap_or(0.5) + p1 * stream.query_channel_from(c, 1, 1, a).unwrap_or(0.5) }
             PlanEdge::Relay(s, p0, p1) => (1.0 - pc[s]) * p0 + pc[s] * p1,
             PlanEdge::Cross(s, ls) => { let xc = cross.unwrap(); let (p1, q1) = (pc[c], if ls == 1 { pc[s] } else { pp[s] }); (1.0 - p1) * ((1.0 - q1) * xc.query_cross_from(c, s, ls, 0, 0, a).unwrap_or(0.5) + q1 * xc.query_cross_from(c, s, ls, 0, 1, a).unwrap_or(0.5)) + p1 * ((1.0 - q1) * xc.query_cross_from(c, s, ls, 1, 0, a).unwrap_or(0.5) + q1 * xc.query_cross_from(c, s, ls, 1, 1, a).unwrap_or(0.5)) }
+            PlanEdge::RecruitSSA(s1, s2) => { let rc = recruit.unwrap(); let (p1, p2) = (pc[s1], pc[s2]); (1.0 - p1) * ((1.0 - p2) * rc.query_ssa_from(c, s1, s2, 0, 0, a).unwrap_or(0.5) + p2 * rc.query_ssa_from(c, s1, s2, 0, 1, a).unwrap_or(0.5)) + p1 * ((1.0 - p2) * rc.query_ssa_from(c, s1, s2, 1, 0, a).unwrap_or(0.5) + p2 * rc.query_ssa_from(c, s1, s2, 1, 1, a).unwrap_or(0.5)) }
         }; }
     };
     fn rec(pc: &[f32], pp: &[f32], d: u8, na: usize, gamma: f32, use_cost: bool, goal: &StreamGoalZone, goals: &[(usize, f32, f32)], step_p: &impl Fn(&[f32], &[f32], u16, &mut [f32])) -> f32 {
@@ -918,7 +920,7 @@ mod tests {
             gz.step(Some(&[1, 1, 0]), Some(2), 1.0, 0.05, true).unwrap(); gb.step(Some(&[1, 1, 0]), Some(2), 1.0, 0.05, true).unwrap();
             assert_eq!(gz.save_bytes().unwrap(), gb.save_bytes().unwrap());
             let st = crate::stream::ChannelAgency::new(crate::stream::StreamConfig::new(3, 4, 2, 9502, mode)).unwrap();
-            assert!(plan_stream_action(&st, Some(&xc), &gz, 3, true).is_none());
+            assert!(plan_stream_action(&st, Some(&xc), None, &gz, 3, true).is_none());
         }
     }
 }
