@@ -115,9 +115,9 @@ impl HistoryWorldPred {
         for &(j, v) in act { self.w_out[j] = (self.w_out[j] + sw * v).clamp(-0.5, 1.5); }
     }
     pub(crate) fn update_dark(&mut self, base_alpha: f32) {
-        self.base_p *= 1.0 - base_alpha;
         self.ew_base = (1.0 - ERR_ALPHA) * self.ew_base + ERR_ALPHA * self.base_p * self.base_p;
         self.ew_hist = self.ew_base;
+        self.base_p *= 1.0 - base_alpha;
     }
     #[inline] pub(crate) fn push_bit(&mut self, b: u8) { self.hist = ((self.hist << 1) | b) & 0x3F; }
     #[inline] pub(crate) fn clear_hist(&mut self) { self.hist = 0; }
