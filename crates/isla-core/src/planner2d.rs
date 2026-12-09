@@ -1,8 +1,8 @@
 //! Built-in read-only 2D multi-step instrumental & subgoal planner ([`Planner2D`]).
-//! Zero oracle coordinates or host crutches: maps learned `4x4` patch credit ([`AppearanceValenceNet`])
+//! Zero oracle coordinates or host crutches: maps learned `4x4` patch credit ([`EpisodicMemory`] DG separation)
 //! over [`ContactToolTracker`] (joint deadlock-free single-box push BFS), distant barrier-opener credit
 //! (`unlock_val`), and autonomous contact curiosity strictly through learned [`ReafferenceField`] motor maps.
-use crate::{CoreError, agency::ReafferenceField, graph::Mode, percept::{AppearanceValenceNet, PATCH_DIM}, stream::ContactToolTracker, vision::{Track, VisualFrontend}};
+use crate::{CoreError, agency::ReafferenceField, graph::Mode, percept::{EpisodicMemory, PATCH_DIM}, stream::ContactToolTracker, vision::{Track, VisualFrontend}};
 use serde::{Deserialize, Serialize}; use std::collections::VecDeque; const CARD4: [(i32, i32); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)] struct TrackSnap { patch: [u8; PATCH_DIM], min_x: u16, max_x: u16, min_y: u16, max_y: u16, area: u16, cells: Vec<u16>, is_auto: bool }
 impl TrackSnap {
@@ -56,12 +56,12 @@ fn mark_adj(cells: &[u16], w: usize, wi: i32, hi: i32, out: &mut [bool], skip: O
 
 /// Engineering task-agnostic 2D local reachability / single-box joint BFS & patch-credit planner.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Planner2D { width: u16, height: u16, tool_val: AppearanceValenceNet, unlock_val: AppearanceValenceNet, prev_static: Vec<u8>, prev_tracks: Vec<TrackSnap>, prev_self: Option<(i32, i32)>, prev_tool: Option<(i32, i32)>, bump_cd: Vec<u8>, last_try_dir: Option<(i32, i32)>, tool_stuck: u16, cur_step: u32, tool_updates: u64, unlock_updates: u64 }
+pub struct Planner2D { width: u16, height: u16, tool_val: EpisodicMemory, unlock_val: EpisodicMemory, prev_static: Vec<u8>, prev_tracks: Vec<TrackSnap>, prev_self: Option<(i32, i32)>, prev_tool: Option<(i32, i32)>, bump_cd: Vec<u8>, last_try_dir: Option<(i32, i32)>, tool_stuck: u16, cur_step: u32, tool_updates: u64, unlock_updates: u64 }
 impl Planner2D {
-    pub fn new(width: u16, height: u16, seed: u64, mode: Mode) -> Self { let n = usize::from(width) * usize::from(height); Self { width, height, tool_val: AppearanceValenceNet::new(seed ^ 0x7001_5a5a, mode), unlock_val: AppearanceValenceNet::new(seed ^ 0x0910_c3c3, mode), prev_static: vec![0; n], prev_tracks: Vec::new(), prev_self: None, prev_tool: None, bump_cd: vec![0; n], last_try_dir: None, tool_stuck: 0, cur_step: 0, tool_updates: 0, unlock_updates: 0 } }
+    pub fn new(width: u16, height: u16, seed: u64, mode: Mode) -> Self { let n = usize::from(width) * usize::from(height); Self { width, height, tool_val: EpisodicMemory::new(PATCH_DIM, 2, seed ^ 0x7001_5a5a, mode, true), unlock_val: EpisodicMemory::new(PATCH_DIM, 2, seed ^ 0x0910_c3c3, mode, true), prev_static: vec![0; n], prev_tracks: Vec::new(), prev_self: None, prev_tool: None, bump_cd: vec![0; n], last_try_dir: None, tool_stuck: 0, cur_step: 0, tool_updates: 0, unlock_updates: 0 } }
     pub fn clear_continuity(&mut self) { self.prev_static.fill(0); self.prev_tracks.clear(); self.prev_self = None; self.prev_tool = None; self.bump_cd.fill(0); self.last_try_dir = None; self.tool_stuck = 0; }
     #[inline] pub fn set_last_try_dir(&mut self, d: Option<(i32, i32)>) { self.last_try_dir = d; } #[inline] pub fn tool_updates(&self) -> u64 { self.tool_updates } #[inline] pub fn unlock_updates(&self) -> u64 { self.unlock_updates }
-    #[inline] pub fn query_tool_val(&self, patch: &[u8; PATCH_DIM]) -> (f32, f32, f32) { self.tool_val.predict(patch) } #[inline] pub fn query_unlock_val(&self, patch: &[u8; PATCH_DIM]) -> (f32, f32, f32) { self.unlock_val.predict(patch) }
+    #[inline] pub fn query_tool_val(&self, patch: &[u8; PATCH_DIM]) -> (f32, f32) { self.tool_val.query_signed(patch) } #[inline] pub fn query_unlock_val(&self, patch: &[u8; PATCH_DIM]) -> (f32, f32) { self.unlock_val.query_signed(patch) }
     #[allow(clippy::too_many_arguments)]
     pub fn observe(&mut self, frame: &[u8], shift: (i8, i8), pa: Option<u16>, utility: f32, sp: Option<(i32, i32)>, tp: Option<(i32, i32)>, t_auth: f32, push_dir: Option<(i32, i32)>, vis: &VisualFrontend, learn: bool) {
         let (w, h, wi, hi) = (usize::from(self.width), usize::from(self.height), i32::from(self.width), i32::from(self.height));
@@ -78,7 +78,7 @@ impl Planner2D {
                 let moved1 = tp.is_some_and(|ct| (ct.0 - pt.0).abs() + (ct.1 - pt.1).abs() == 1);
                 let pt_next = if moved1 { tp } else if utility != 0.0 { push_dir.map(|(dx, dy)| (pt.0 + dx, pt.1 + dy)).or(Some(pt)) } else { None };
                 if let Some((nx, ny)) = pt_next && let Some(tr) = self.prev_tracks.iter().filter(|t| !t.is_auto && !(t.area == 1 && (i32::from(t.min_x), i32::from(t.min_y)) == pt) && self.prev_self.is_none_or(|ps| !(t.area == 1 && (i32::from(t.min_x), i32::from(t.min_y)) == ps)) && t.box_l1_pt(nx, ny) <= 1).min_by_key(|t| (t.box_l1_pt(nx, ny), std::cmp::Reverse(t.area))) {
-                    if utility != 0.0 { self.tool_val.update(&tr.patch, utility); self.tool_updates = self.tool_updates.saturating_add(1); } else if moved1 && tr.area >= 2 && self.tool_val.predict(&tr.patch).0 < 0.35 { self.tool_val.update(&tr.patch, -0.25); self.tool_updates = self.tool_updates.saturating_add(1); }
+                    if utility != 0.0 { self.tool_val.write_signed(&tr.patch, utility); self.tool_updates = self.tool_updates.saturating_add(1); } else if moved1 && tr.area >= 2 && self.tool_val.query_signed(&tr.patch).0 < 0.35 { self.tool_val.write_signed(&tr.patch, -0.25); self.tool_updates = self.tool_updates.saturating_add(1); }
                 }
             }
             if utility == 0.0 && let (Some(ps), Some(cs)) = (self.prev_self, sp) && let Some((tx, ty)) = if cs != ps { Some(cs) } else { self.last_try_dir.map(|(dx, dy)| (cs.0 + dx, cs.1 + dy)) } && tx >= 0 && ty >= 0 && tx < wi && ty < hi {
@@ -87,7 +87,7 @@ impl Planner2D {
                     let pushed = tr.area == 1 && cs != ps && { let (fx, fy) = (cs.0 + (cs.0 - ps.0), cs.1 + (cs.1 - ps.1)); fx >= 0 && fy >= 0 && fx < wi && fy < hi && frame[fy as usize * w + fx as usize] == 1 && self.prev_static[fy as usize * w + fx as usize] == 0 };
                     let entered = !pushed && cs != ps && tr.cells.iter().filter(|&&c| c != ti).all(|&c| frame[usize::from(c)] == 0);
                     let dist_off = (0..(w * h)).filter(|&i| self.prev_static[i] == 1 && frame[i] == 0 && !tr.cells.contains(&(i as u16)) && { let (x, y) = ((i % w) as i32, (i / w) as i32); (x - cs.0).abs() + (y - cs.1).abs() >= 2 && (x - ps.0).abs() + (y - ps.1).abs() >= 2 && self.prev_tool.is_none_or(|pt| (x, y) != pt) && !self.prev_tracks.iter().any(|mt| mt.is_auto && mt.cells.contains(&(i as u16))) }).count();
-                    if entered { self.unlock_val.update(&tr.patch, if dist_off >= 1 { 1.0 } else { -0.85 }); self.unlock_updates = self.unlock_updates.saturating_add(1); } else if cs == ps && dist_off >= 1 { self.unlock_val.update(&tr.patch, 1.0); self.unlock_updates = self.unlock_updates.saturating_add(1); }
+                    if entered { self.unlock_val.write_signed(&tr.patch, if dist_off >= 1 { 1.0 } else { -0.85 }); self.unlock_updates = self.unlock_updates.saturating_add(1); } else if cs == ps && dist_off >= 1 { self.unlock_val.write_signed(&tr.patch, 1.0); self.unlock_updates = self.unlock_updates.saturating_add(1); }
                 }
             }
         }
@@ -102,12 +102,12 @@ impl Planner2D {
         if s_auth < 0.45 || ag.is_occluded() || sp.0 < 0 || sp.1 < 0 || sp.0 >= wi || sp.1 >= hi || frame.len() != w * h { return None; }
         let (si, sid, t_auth, tp) = (sp.1 as usize * w + sp.0 as usize, vis.self_id(), if use_tool { tool.gate.authority() } else { 0.0 }, if use_tool { tool.tool_peak().map(|(x, y, _)| (x, y)) } else { None });
         let mut bad_adj = vec![false; w * h];
-        for tr in vis.tracks() { if Some(tr.id) != sid && tr.motion_ema < 0.25 && self.tool_val.predict(&tr.patch).0 < -0.35 { mark_adj(&tr.cells, w, wi, hi, &mut bad_adj, None); } }
+        for tr in vis.tracks() { if Some(tr.id) != sid && tr.motion_ema < 0.25 && self.tool_val.query_signed(&tr.patch).0 < -0.35 { mark_adj(&tr.cells, w, wi, hi, &mut bad_adj, None); } }
         if t_auth >= 0.30 && let Some(bp) = tp && bp.0 >= 0 && bp.1 >= 0 && bp.0 < wi && bp.1 < hi && bp != sp {
             let (bi, cur_occ) = (bp.1 as usize * w + bp.0 as usize, (0..(w * h)).map(|i| frame[i] == 1 && i != si).collect::<Vec<_>>());
             let mut stat_occ = cur_occ.clone(); stat_occ[bi] = false;
             for tr in vis.tracks() { if Some(tr.id) != sid && tr.motion_ema >= 0.25 { for &c in &tr.cells { stat_occ[usize::from(c)] = false; } } }
-            let mut cands: Vec<(f32, &Track)> = vis.tracks().iter().filter_map(|tr| { if Some(tr.id) == sid || tr.motion_ema >= 0.25 || tr.cells.contains(&(bi as u16)) { return None; } let (tv, tc, tst) = self.tool_val.predict(&tr.patch); (tv >= -0.35 && (tr.area >= 2 || tv > 0.15)).then_some((2.5 * tv + 0.55 * (1.0 - tc) + 0.03 * tst, tr)) }).collect();
+            let mut cands: Vec<(f32, &Track)> = vis.tracks().iter().filter_map(|tr| { if Some(tr.id) == sid || tr.motion_ema >= 0.25 || tr.cells.contains(&(bi as u16)) { return None; } let (tv, tc) = self.tool_val.query_signed(&tr.patch); (tv >= -0.35 && (tr.area >= 2 || tv > 0.15)).then_some((2.5 * tv + 0.55 * (1.0 - tc), tr)) }).collect();
             cands.sort_by(|a, b| b.0.total_cmp(&a.0));
             for (_, tr) in cands {
                 let mut goal = vec![false; w * h]; mark_adj(&tr.cells, w, wi, hi, &mut goal, Some(&stat_occ));
@@ -133,15 +133,15 @@ impl Planner2D {
             if Some(tr.id) == sid || tr.motion_ema >= 0.25 || tr.blocked_hits > 0 || tr.cells.iter().any(|&c| self.bump_cd[usize::from(c)] > 0) { continue; }
             let vv = vis.track_valence(tr).0; if vv < -0.15 { continue; }
             if !tr.cells.iter().any(|&c| reach[usize::from(c)]) { has_unreach = true; continue; }
-            if vv >= 0.25 { pos_goals.push((vv, tr)); }
-            let ((uv, uc, ust), d) = (self.unlock_val.predict(&tr.patch), tr.cells.iter().map(|&c| ((usize::from(c) % w) as i32 - sp.0).abs() + ((usize::from(c) / w) as i32 - sp.1).abs()).min().unwrap_or(20) as f32);
-            keys.push((2.5 * uv + 0.50 * (1.0 - uc) + 0.03 * ust - 0.015 * d, tr));
+            let ((uv, uc), d) = (self.unlock_val.query_signed(&tr.patch), tr.cells.iter().map(|&c| ((usize::from(c) % w) as i32 - sp.0).abs() + ((usize::from(c) / w) as i32 - sp.1).abs()).min().unwrap_or(20) as f32);
+            if vv >= 0.45 && uv >= -0.30 { pos_goals.push((vv, tr)); }
+            keys.push((2.5 * uv + 0.50 * (1.0 - uc) - 0.015 * d, tr));
         }
         if !pos_goals.is_empty() && t_auth < 0.45 { pos_goals.sort_by(|a, b| b.0.total_cmp(&a.0)); let mut g = vec![false; w * h]; for &c in &pos_goals[0].1.cells { g[usize::from(c)] = true; } if let Some(fd) = bfs_first(w, h, sp, &g, &solid, eff) && let Some(a) = act_for_dir(ag, None, fd, na) { return Some((a, fd)); } }
         if has_unreach && pos_goals.is_empty() && !keys.is_empty() { keys.sort_by(|a, b| b.0.total_cmp(&a.0)); for (_, tr) in keys { let mut g = vec![false; w * h]; for &c in &tr.cells { g[usize::from(c)] = true; } if let Some(fd) = bfs_first(w, h, sp, &g, &solid, eff) && let Some(a) = act_for_dir(ag, None, fd, na) { return Some((a, fd)); } } }
         if use_tool && s_auth >= 0.50 && (t_auth < 0.30 || tp.is_none()) && (pos_goals.is_empty() || t_auth >= 0.45) {
             let occ: Vec<bool> = (0..(w * h)).map(|i| frame[i] == 1 && i != si).collect();
-            let mut objs: Vec<(i32, i32)> = vis.tracks().iter().filter(|tr| Some(tr.id) != sid && tr.area == 1 && tr.motion_ema < 0.25 && tr.blocked_hits == 0 && { let ci = usize::from(tr.cells[0]); self.bump_cd[ci] == 0 && !hm[ci] && vis.track_valence(tr).0 >= -0.15 && self.unlock_val.predict(&tr.patch).0 >= -0.35 }).map(|tr| { let ci = usize::from(tr.cells[0]); ((ci % w) as i32, (ci / w) as i32) }).collect();
+            let mut objs: Vec<(i32, i32)> = vis.tracks().iter().filter(|tr| Some(tr.id) != sid && tr.area == 1 && tr.motion_ema < 0.25 && tr.blocked_hits == 0 && { let ci = usize::from(tr.cells[0]); self.bump_cd[ci] == 0 && !hm[ci] && vis.track_valence(tr).0 >= -0.15 && self.unlock_val.query_signed(&tr.patch).0 >= -0.35 }).map(|tr| { let ci = usize::from(tr.cells[0]); ((ci % w) as i32, (ci / w) as i32) }).collect();
             objs.sort_unstable();
             if let Some(&(ox, oy)) = tp.filter(|p| objs.contains(p)).as_ref().or_else(|| (!objs.is_empty()).then(|| &objs[(self.cur_step as usize / 28) % objs.len()])) {
                 let (mx, my, r0, mut best) = (wi / 2, hi / 2, reach_mask(w, h, sp, &occ), None::<(i32, (i32, i32), (i32, i32))>);
