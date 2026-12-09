@@ -312,6 +312,7 @@ pub struct StreamStack {
     pub(crate) cross: Option<CrossChannelConjZone>,
     pub(crate) recruit: Option<ResidualRecruitZone>,
     pub(crate) goal: Option<StreamGoalZone>,
+    #[serde(default)] pub(crate) curiosity: Option<crate::subgoal::CuriosityMemory>,
 }
 
 impl StreamStack {
@@ -323,19 +324,22 @@ impl StreamStack {
         let cross = if total_channels >= 2 && cfg.use_stream_cross { Some(CrossChannelConjZone::new(total_channels, cfg.num_actions, 2, cfg.stream_max_lag.min(4), cfg.seed ^ 0x57ea_0003, cfg.graph_mode)?) } else { None };
         let recruit = if total_channels >= 2 && cfg.use_stream_recruit { Some(ResidualRecruitZone::new(total_channels, cfg.num_actions, cfg.stream_max_lag.min(6), DEFAULT_RECRUIT_SLOTS as u16, cfg.seed ^ 0x57ea_0004, cfg.graph_mode)?.with_event_driven(cfg.use_event_driven)) } else { None };
         let goal = if cfg.use_stream_planner || cfg.use_subgoal_planner { Some(StreamGoalZone::new(total_channels, cfg.num_actions, cfg.graph_mode)?) } else { None };
-        Ok(Self { agency, conj, cross, recruit, goal })
+        let curiosity = cfg.use_curiosity_planner.then(|| crate::subgoal::CuriosityMemory::new(total_channels, cfg.num_actions));
+        Ok(Self { agency, conj, cross, recruit, goal, curiosity })
     }
     pub fn clear_continuity(&mut self) {
         self.agency.clear_continuity();
         if let Some(z) = self.conj.as_mut() { z.clear_continuity(); }
         if let Some(x) = self.cross.as_mut() { x.clear_continuity(); }
         if let Some(r) = self.recruit.as_mut() { r.clear_continuity(); }
+        if let Some(cm) = self.curiosity.as_mut() { cm.clear_continuity(); }
     }
     pub fn reconnect(&mut self, opening: &[u8]) -> Result<(), CoreError> {
         self.agency.reconnect(opening)?;
         if let Some(z) = self.conj.as_mut() { z.reconnect(opening)?; }
         if let Some(x) = self.cross.as_mut() { x.reconnect(opening)?; }
         if let Some(r) = self.recruit.as_mut() { r.reconnect(opening)?; }
+        if let Some(cm) = self.curiosity.as_mut() { cm.reconnect(opening); }
         Ok(())
     }
     /// Advances every active stream zone; returns `true` iff 1st-order `agency.action_updates` incremented.
@@ -353,6 +357,7 @@ impl StreamStack {
             if let Some(rc) = self.recruit.as_mut() { rc.step_with_solved(obs, prev_action, obs.map(|_| &solved[..]), learn)?; }
         }
         if let Some(sg) = self.goal.as_mut() { sg.step(obs, prev_action, utility, effort, learn)?; }
+        if let Some(cm) = self.curiosity.as_mut() { cm.step(obs, prev_action, learn); }
         Ok(self.agency.action_updates() > prev_au)
     }
     pub fn counts(&self, raw_channels: u16, max_lag: u8) -> (u64, u64) {
@@ -374,6 +379,9 @@ impl StreamStack {
     }
     pub fn query_subgoal_plan(&self, use_cost: bool, bridge: Option<crate::subgoal::BridgeMotor<'_>>) -> Option<crate::subgoal::SubgoalPlan> {
         crate::subgoal::plan_subgoal_action(&self.agency, self.cross.as_ref(), self.recruit.as_ref(), self.goal.as_ref()?, use_cost, bridge)
+    }
+    pub fn query_curiosity_plan(&self, bridge: Option<crate::subgoal::BridgeMotor<'_>>) -> Option<crate::subgoal::CuriosityPlan> {
+        crate::subgoal::plan_curiosity_action(&self.agency, self.cross.as_ref(), self.recruit.as_ref(), self.goal.as_ref(), self.curiosity.as_ref()?, bridge)
     }
     pub fn needs_verify(&self, raw_channels: u16, max_lag: u8, use_planner: bool) -> bool {
         (0..usize::from(raw_channels)).any(|c| {
