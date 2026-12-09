@@ -1,4 +1,4 @@
-//! Stage 6.1 frozen confirmatory benchmarks on fresh unseen seeds `6640..=6651` (prereg `81c3080`):
+//! Stage 6.1 v2 frozen confirmatory benchmarks on fresh unseen seeds `6740..=6751` (prereg `6140da3`):
 //! 1. Utility-relevance gated working memory + Kamin blocking + prediction-error candidate promotion
 //!    (breaks `S53_distractor_wm_wall_probe`, closes 4-choice `160`-tick long WM delta `1.000 vs 0.250`,
 //!    plus anti-cheat promotion test when novel `T4` genuinely overrides `R0` without forgetting `R0`).
@@ -16,7 +16,7 @@ use isla_core::{Agent, BRIDGE_2D_BITS, CoreConfig, SensoryInput, StepInput};
 use serde::Serialize;
 use std::time::Instant;
 
-const SEEDS: [u64; 12] = [6640, 6641, 6642, 6643, 6644, 6645, 6646, 6647, 6648, 6649, 6650, 6651];
+const SEEDS: [u64; 12] = [6740, 6741, 6742, 6743, 6744, 6745, 6746, 6747, 6748, 6749, 6750, 6751];
 const CARD4: [(i32, i32); 4] = [(0, -1), (1, 0), (0, 1), (-1, 0)];
 const ANCHOR_PAIRS: [(u16, u16); 4] = [(2, 0), (0, 2), (1, 3), (3, 1)];
 const ROOM_CUES: [[(i32, i32); 4]; 5] = [
@@ -250,27 +250,27 @@ pub struct BridgeXorSeed {
     pub ch0_best: (usize, usize, usize), pub ch0_auth: f32,
     pub ch1_best: (usize, usize, usize), pub ch1_auth: f32,
     pub noise_max: f32, pub goal0_auth: f32, pub wrong_goal_max: f32,
-    pub nobridge_max: f32, pub ctrl_rate: f64, pub rand_rate: f64, pub left_t: u32, pub right_t: u32,
-    pub fine_parity_wall_max: f32,
+    pub nobridge_xc0: f32, pub abl_ctrl_rate: f64, pub ctrl_rate: f64, pub rand_rate: f64, pub left_t: u32, pub right_t: u32,
+    pub fine_band_xc_max: f32, pub fine_band_st_max: f32,
 }
 
 fn run_bridge_xor(seed: u64, mode: Mode) -> BridgeXorSeed {
-    const W: i32 = 16; const H: i32 = 10; const K: usize = 5; // ch0..3 gate + ch4 fine-coord probe (NO ax/ay channel!)
+    const W: i32 = 16; const H: i32 = 10; const K: usize = 5; // ch0..3 gate + ch4 center-band probe (NO ax/ay channel!)
     let rot90 = seed % 2 == 1;
     let train = |bridge: bool| -> Agent {
         let mut ag = mk_bridge(16, 10, seed + 0x6120, mode, K as u16, 2, bridge, true, false);
         let (mut b, mut rng, mut ax, mut ay, mut pa) = (vec![0u8; 160], seed ^ 0x6120, 7i32, 5i32, None::<u16>);
-        let (mut p_rh, mut p_bh, mut p_par) = (u8::from(ax >= 8), u8::from(ay >= 5), (ax & 1) as u8);
+        let (mut p_rh, mut p_bh, mut p_band) = (u8::from(ax >= 8), u8::from(ay >= 5), u8::from((4..12).contains(&ax)));
         let mut ball = (2i32, 2i32, 1i32, 1i32);
         b[(ay * W + ax) as usize] = 1; b[(ball.1 * W + ball.0) as usize] = 1;
         ag.reconnect_multimodal(Some(SensoryInput::new(16, 10, &b)), Some(&[0u8; K])).unwrap();
         for t in 1..=2_600usize {
             let (c0, c1, c4) = match pa {
-                Some(a) => { let ab = (a & 1) as u8; (p_rh ^ ab, u8::from(p_bh == ab), p_par ^ ab) }
+                Some(a) => { let ab = (a & 1) as u8; (p_rh ^ ab, u8::from(p_bh == ab), p_band ^ ab) }
                 None => (0, 0, 0),
             };
             let obs = [c0, c1, bern(&mut rng, 0.50), u8::from(t % 4 == 0), c4];
-            p_rh = u8::from(ax >= 8); p_bh = u8::from(ay >= 5); p_par = (ax & 1) as u8;
+            p_rh = u8::from(ax >= 8); p_bh = u8::from(ay >= 5); p_band = u8::from((4..12).contains(&ax));
             b.fill(0); b[(ay * W + ax) as usize] = 1; b[(ball.1 * W + ball.0) as usize] = 1;
             let _ = ag.step_multimodal(StepInput { frame: Some(SensoryInput::new(16, 10, &b)), prev_action: pa, utility: f32::from(c0), effort: 0.0 }, Some(&obs), true).unwrap();
             let act = (next_u32(&mut rng) % 4) as u16; let (dx, dy) = map_dir(act, rot90);
@@ -281,43 +281,46 @@ fn run_bridge_xor(seed: u64, mode: Mode) -> BridgeXorSeed {
         }
         ag
     };
-    let (mut ag, abl) = (train(true), train(false));
+    let (mut ag, mut abl) = (train(true), train(false));
     let (body_auth, st, xc, sg) = (ag.agency().local_gate.authority(), ag.stream().unwrap(), ag.stream_cross().unwrap(), ag.stream_goal().unwrap());
     let bt = |c: usize| xc.best_triple(c).map_or(((0, 0, 0), 0.0), |(s, ls, la, a)| ((s, ls, la), a));
     let ((ch0_best, ch0_auth), (ch1_best, ch1_auth)) = (bt(0), bt(1));
     let noise_max = [2usize, 3].into_iter().map(|c| st.max_authority(c).max(xc.max_authority(c))).fold(0.0f32, f32::max);
     let goal0_auth = sg.gate(0).unwrap().authority();
     let wrong_goal_max = (1..(K + BRIDGE_2D_BITS)).map(|c| sg.gate(c).unwrap().authority()).fold(0.0f32, f32::max);
-    let fine_parity_wall_max = st.max_authority(4).max(xc.max_authority(4));
-    let nobridge_max = [0usize, 1].into_iter().map(|c| abl.stream().unwrap().max_authority(c).max(abl.stream_cross().unwrap().max_authority(c))).fold(0.0f32, f32::max);
+    let (fine_band_xc_max, fine_band_st_max) = (xc.max_authority(4), st.max_authority(4));
+    let nobridge_xc0 = abl.stream_cross().unwrap().max_authority(0);
 
     // Pure utility-driven read-only `query_plan_stream(3)` closed-loop control across 4 x 75-tick alternating left/right starts!
-    let (mut rng, mut b, mut on_ag, mut on_rn, mut scored, mut left_t, mut right_t) = (seed ^ 0x6129, vec![0u8; 160], 0u64, 0u64, 0u64, 0u32, 0u32);
-    for blk in 0..4usize {
-        let (mut ax, mut ay) = (if blk % 2 == 0 { 5i32 } else { 10i32 }, 5i32);
-        let (mut p_rh, mut p_bh, mut pa, mut rpa) = (u8::from(ax >= 8), u8::from(ay >= 5), None::<u16>, None::<u16>);
-        b.fill(0); b[(ay * W + ax) as usize] = 1;
-        ag.reconnect_multimodal(Some(SensoryInput::new(16, 10, &b)), Some(&[0u8; K])).unwrap();
-        for k in 0..75usize {
-            let (c0, c1) = match pa { Some(a) => (p_rh ^ (a & 1) as u8, u8::from(p_bh == (a & 1) as u8)), None => (0, 0) };
-            let y_rn = rpa.map_or(0, |a| p_rh ^ (a & 1) as u8);
-            if k >= 4 { scored += 1; on_ag += u64::from(c0); on_rn += u64::from(y_rn); if p_rh == 0 { left_t += 1; } else { right_t += 1; } }
-            p_rh = u8::from(ax >= 8); p_bh = u8::from(ay >= 5);
-            let obs = [c0, c1, bern(&mut rng, 0.50), u8::from(k % 4 == 0), 0];
+    let eval_ctrl = |a_ref: &mut Agent| -> (f64, f64, u32, u32) {
+        let (mut rng, mut b, mut on_ag, mut on_rn, mut scored, mut left_t, mut right_t) = (seed ^ 0x6129, vec![0u8; 160], 0u64, 0u64, 0u64, 0u32, 0u32);
+        for blk in 0..4usize {
+            let (mut ax, mut ay) = (if blk % 2 == 0 { 5i32 } else { 10i32 }, 5i32);
+            let (mut p_rh, mut p_bh, mut pa, mut rpa) = (u8::from(ax >= 8), u8::from(ay >= 5), None::<u16>, None::<u16>);
             b.fill(0); b[(ay * W + ax) as usize] = 1;
-            let _ = ag.step_multimodal(StepInput { frame: Some(SensoryInput::new(16, 10, &b)), prev_action: pa, utility: f32::from(c0), effort: 0.0 }, Some(&obs), false).unwrap();
-            let act = if k < 2 { (k % 4) as u16 } else if bern(&mut rng, 0.10) == 1 { (next_u32(&mut rng) % 4) as u16 } else {
-                if let Some(qs) = ag.query_plan_stream_scores(3).unwrap() {
+            a_ref.reconnect_multimodal(Some(SensoryInput::new(16, 10, &b)), Some(&[0u8; K])).unwrap();
+            for k in 0..75usize {
+                let (c0, c1) = match pa { Some(a) => (p_rh ^ (a & 1) as u8, u8::from(p_bh == (a & 1) as u8)), None => (0, 0) };
+                let y_rn = rpa.map_or(0, |a| p_rh ^ (a & 1) as u8);
+                if k >= 4 { scored += 1; on_ag += u64::from(c0); on_rn += u64::from(y_rn); if p_rh == 0 { left_t += 1; } else { right_t += 1; } }
+                p_rh = u8::from(ax >= 8); p_bh = u8::from(ay >= 5);
+                let obs = [c0, c1, bern(&mut rng, 0.50), u8::from(k % 4 == 0), 0];
+                b.fill(0); b[(ay * W + ax) as usize] = 1;
+                let _ = a_ref.step_multimodal(StepInput { frame: Some(SensoryInput::new(16, 10, &b)), prev_action: pa, utility: f32::from(c0), effort: 0.0 }, Some(&obs), false).unwrap();
+                let act = if k < 2 { (k % 4) as u16 } else if bern(&mut rng, 0.10) == 1 { (next_u32(&mut rng) % 4) as u16 } else if let Some(qs) = a_ref.query_plan_stream_scores(3).unwrap() {
                     let mx = qs.iter().copied().fold(f32::NEG_INFINITY, f32::max);
                     let tied: Vec<u16> = (0..4u16).filter(|&a| qs[usize::from(a)] >= mx - 0.05).collect();
                     tied[(next_u32(&mut rng) as usize) % tied.len()]
-                } else { (next_u32(&mut rng) % 4) as u16 }
-            };
-            let (dx, dy) = map_dir(act, rot90); ax = (ax + dx).clamp(0, W - 1); ay = (ay + dy).clamp(0, H - 1);
-            pa = Some(act); rpa = Some((next_u32(&mut rng) % 4) as u16);
+                } else { (next_u32(&mut rng) % 4) as u16 };
+                let (dx, dy) = map_dir(act, rot90); ax = (ax + dx).clamp(0, W - 1); ay = (ay + dy).clamp(0, H - 1);
+                pa = Some(act); rpa = Some((next_u32(&mut rng) % 4) as u16);
+            }
         }
-    }
-    BridgeXorSeed { seed, body_auth, ch0_best, ch0_auth, ch1_best, ch1_auth, noise_max, goal0_auth, wrong_goal_max, nobridge_max, ctrl_rate: on_ag as f64 / scored as f64, rand_rate: on_rn as f64 / scored as f64, left_t, right_t, fine_parity_wall_max }
+        (on_ag as f64 / scored as f64, on_rn as f64 / scored as f64, left_t, right_t)
+    };
+    let (ctrl_rate, rand_rate, left_t, right_t) = eval_ctrl(&mut ag);
+    let (abl_ctrl_rate, ..) = eval_ctrl(&mut abl);
+    BridgeXorSeed { seed, body_auth, ch0_best, ch0_auth, ch1_best, ch1_auth, noise_max, goal0_auth, wrong_goal_max, nobridge_xc0, abl_ctrl_rate, ctrl_rate, rand_rate, left_t, right_t, fine_band_xc_max, fine_band_st_max }
 }
 
 // ---------- 3. S61_2d_proximity_2step_lock ----------
@@ -361,25 +364,25 @@ fn run_prox_lock(seed: u64, mode: Mode) -> ProxLockSeed {
     let rand_max = st.max_authority(2).max(xc.max_authority(2));
     let nobridge_ch0_max = abl.stream_cross().unwrap().max_authority(0);
 
-    // Probe pure read-only `query_plan_stream(3)` in 3 clean anchored states (after 2 real motion steps so belief_peak re-anchors without oracle!).
-    let probe_at = |path: [(i32, i32); 3], unl: u8| -> Option<u16> {
+    // Probe pure read-only `query_plan_stream(3)` after 4 real turning motion steps so belief_peak re-anchors without oracle!
+    let probe_at = |path: &[(i32, i32)], unl: u8| -> Option<u16> {
         let mut a = ag.clone(); let mut b = vec![0u8; 80];
         draw_ped(&mut b, path[0].0, path[0].1);
         a.reconnect_multimodal(Some(SensoryInput::new(10, 8, &b)), Some(&[unl, 0, 0])).unwrap();
         let mut pa = None;
-        for i in 0..3 {
+        for i in 0..path.len() {
             draw_ped(&mut b, path[i].0, path[i].1);
             let _ = a.step_multimodal(StepInput { frame: Some(SensoryInput::new(10, 8, &b)), prev_action: pa, utility: 0.0, effort: 0.0 }, Some(&[unl, 0, 0]), false).unwrap();
-            if i < 2 {
+            if i + 1 < path.len() {
                 let d = (path[i + 1].0 - path[i].0, path[i + 1].1 - path[i].1);
                 pa = (0..4u16).find(|&act| map_dir(act, rot90) == d);
             }
         }
         a.query_plan_stream(3).unwrap().map(|(act, _, _)| act)
     };
-    let plan_adj_locked = probe_at([(1, 3), (2, 3), (3, 3)], 0);
-    let plan_unlocked = probe_at([(1, 1), (2, 1), (1, 1)], 1);
-    let plan_far_locked = probe_at([(1, 1), (2, 1), (1, 1)], 0);
+    let plan_adj_locked = probe_at(&[(0, 2), (1, 2), (1, 3), (2, 3), (3, 3)], 0);
+    let plan_unlocked = probe_at(&[(0, 0), (1, 0), (1, 1), (2, 1), (1, 1)], 1);
+    let plan_far_locked = probe_at(&[(0, 0), (1, 0), (1, 1), (2, 1), (1, 1)], 0);
     ProxLockSeed { seed, body_auth: ag.agency().local_gate.authority(), g_unlock, g_chest, goal_chest, rand_max, nobridge_ch0_max, plan_adj_locked, plan_unlocked, plan_far_locked }
 }
 
@@ -461,7 +464,7 @@ fn run_arcade_notool(seed: u64, mode: Mode) -> f64 {
 
 fn bench_bridge_tp(mode: Mode, label: &str) -> TpRow {
     const TICKS: usize = 16_384;
-    let mut ag = mk_bridge(16, 10, 6640, mode, 4, 2, true, true, false);
+    let mut ag = mk_bridge(16, 10, 6740, mode, 4, 2, true, true, false);
     let (mut b, mut o, mut ax, mut pa, t0) = (vec![0u8; 160], [0u8; 4], 2usize, None, Instant::now());
     b[82] = 1; ag.reconnect_multimodal(Some(SensoryInput::new(16, 10, &b)), Some(&o)).unwrap();
     for t in 0..TICKS {
@@ -492,7 +495,8 @@ fn eval_gates(m: &ModeStage61) -> Vec<GateRow> {
     let (m_e160, m_p160) = (mean(m.wm.iter().map(|x| x.eg_160)), mean(m.wm.iter().map(|x| x.pas_160)));
     let (m_dg, m_du) = (mean(m.wm.iter().map(|x| x.dist_gated)), mean(m.wm.iter().map(|x| x.dist_ungated)));
     let bx_ok = m.bxor.iter().filter(|x| x.body_auth >= 0.70 && x.ch0_best == (5, 1, 1) && x.ch0_auth >= 0.70 && x.ch1_best == (6, 1, 1) && x.ch1_auth >= 0.70 && x.noise_max <= 0.10 && x.goal0_auth >= 0.70 && x.wrong_goal_max <= 0.10 && x.ctrl_rate >= 0.80).count();
-    let bx_ab = m.bxor.iter().filter(|x| x.nobridge_max <= 0.10).count();
+    let bx_ab = m.bxor.iter().filter(|x| x.abl_ctrl_rate <= 0.65).count();
+    let (m_bc, m_ac) = (mean(m.bxor.iter().map(|x| x.ctrl_rate)), mean(m.bxor.iter().map(|x| x.abl_ctrl_rate)));
     let px_ok = m.prox.iter().filter(|x| x.body_auth >= 0.70 && x.g_unlock >= 0.70 && x.g_chest >= 0.70 && x.goal_chest >= 0.70 && x.rand_max <= 0.10 && x.plan_adj_locked == Some(0) && x.plan_unlocked == Some(2) && x.plan_far_locked.is_none()).count();
     let px_ab = m.prox.iter().filter(|x| x.nobridge_ch0_max <= 0.10).count();
     let ro_ok = m.ro_null.iter().filter(|x| x.ro_ok).count();
@@ -503,7 +507,7 @@ fn eval_gates(m: &ModeStage61) -> Vec<GateRow> {
     let md = m.arcade_wb.iter().zip(&m.arcade_wb_notool).map(|(a, &b)| (a.rate_2h - b).abs()).fold(0.0f64, f64::max);
     vec![
         GateRow { id: "S61_relevance_gated_wm_4choice".into(), pass: wm_ok >= 11 && wm_rc == 12 && m_e160 >= m_p160 + 0.60 && m_dg >= m_du + 0.55, detail: format!("{wm_ok}/12 (rc={wm_rc}/12) | 160t: {m_e160:.3} vs pas={m_p160:.3} [{:+.3}] | T4_dist: {m_dg:.3} vs ung={m_du:.3} [{:+.3}] | sw={:.3} | kamin={:.3}(rel={:.4}) | promo: t4={:.3} r0={:.3}", m_e160 - m_p160, m_dg - m_du, mean(m.wm.iter().map(|x| x.sw_40_40)), mean(m.wm.iter().map(|x| x.kamin_acc)), m.wm.iter().map(|x| x.kamin_t4_rel).fold(0.0f32, f32::max), mean(m.wm.iter().map(|x| x.promo_t4_acc)), mean(m.wm.iter().map(|x| x.promo_r0_keep))) },
-        GateRow { id: "S61_2d_bridge_xor_utility_plan".into(), pass: bx_ok >= 11 && bx_ab == 12, detail: format!("{bx_ok}/12 (abl={bx_ab}/12 mx={:.4}) | body={:.2} c0={:.2} c1={:.2} g0={:.2} wg_mx={:.4} n_mx={:.4} | ctrl={:.3} vs {:.3} (L={:.0}/R={:.0})", m.bxor.iter().map(|x| x.nobridge_max).fold(0.0f32, f32::max), mean(m.bxor.iter().map(|x| f64::from(x.body_auth))), mean(m.bxor.iter().map(|x| f64::from(x.ch0_auth))), mean(m.bxor.iter().map(|x| f64::from(x.ch1_auth))), mean(m.bxor.iter().map(|x| f64::from(x.goal0_auth))), m.bxor.iter().map(|x| x.wrong_goal_max).fold(0.0f32, f32::max), m.bxor.iter().map(|x| x.noise_max).fold(0.0f32, f32::max), mean(m.bxor.iter().map(|x| x.ctrl_rate)), mean(m.bxor.iter().map(|x| x.rand_rate)), mean(m.bxor.iter().map(|x| f64::from(x.left_t))), mean(m.bxor.iter().map(|x| f64::from(x.right_t)))) },
+        GateRow { id: "S61_2d_bridge_xor_utility_plan".into(), pass: bx_ok >= 11 && bx_ab == 12 && m_bc >= m_ac + 0.35, detail: format!("{bx_ok}/12 (abl_ctrl<=0.65: {bx_ab}/12, abl_xc0_mx={:.4}) | body={:.2} c0={:.2} c1={:.2} g0={:.2} wg_mx={:.4} n_mx={:.4} | ctrl={m_bc:.3} vs nobridge={m_ac:.3} [{:+.3}] rnd={:.3} (L={:.0}/R={:.0})", m.bxor.iter().map(|x| x.nobridge_xc0).fold(0.0f32, f32::max), mean(m.bxor.iter().map(|x| f64::from(x.body_auth))), mean(m.bxor.iter().map(|x| f64::from(x.ch0_auth))), mean(m.bxor.iter().map(|x| f64::from(x.ch1_auth))), mean(m.bxor.iter().map(|x| f64::from(x.goal0_auth))), m.bxor.iter().map(|x| x.wrong_goal_max).fold(0.0f32, f32::max), m.bxor.iter().map(|x| x.noise_max).fold(0.0f32, f32::max), m_bc - m_ac, mean(m.bxor.iter().map(|x| x.rand_rate)), mean(m.bxor.iter().map(|x| f64::from(x.left_t))), mean(m.bxor.iter().map(|x| f64::from(x.right_t)))) },
         GateRow { id: "S61_2d_proximity_2step_lock".into(), pass: px_ok >= 11 && px_ab == 12, detail: format!("{px_ok}/12 (abl={px_ab}/12 mx={:.4}) | body={:.2} unl={:.2} ch={:.2} goal={:.2} r_mx={:.4} | plan(adj=0:{}/12, unl=2:{}/12, far=None:{}/12)", m.prox.iter().map(|x| x.nobridge_ch0_max).fold(0.0f32, f32::max), mean(m.prox.iter().map(|x| f64::from(x.body_auth))), mean(m.prox.iter().map(|x| f64::from(x.g_unlock))), mean(m.prox.iter().map(|x| f64::from(x.g_chest))), mean(m.prox.iter().map(|x| f64::from(x.goal_chest))), m.prox.iter().map(|x| x.rand_max).fold(0.0f32, f32::max), m.prox.iter().filter(|x| x.plan_adj_locked == Some(0)).count(), m.prox.iter().filter(|x| x.plan_unlocked == Some(2)).count(), m.prox.iter().filter(|x| x.plan_far_locked.is_none()).count()) },
         GateRow { id: "S61_ro_ckpt_and_null_bridge".into(), pass: ro_ok == 12 && nu_ok == 12, detail: format!("ro_ckpt={ro_ok}/12 | null={nu_ok}/12 (body_mx={:.4}, ext_mx={:.4}, goal_mx={:.4})", m.ro_null.iter().map(|x| x.null_body_mx).fold(0.0f32, f32::max), m.ro_null.iter().map(|x| x.null_ext_mx).fold(0.0f32, f32::max), m.ro_null.iter().map(|x| x.null_goal_mx).fold(0.0f32, f32::max)) },
         GateRow { id: "S61_core_regression".into(), pass: nb_ok == 12 && cr_ok >= 10 && wbt >= 0.45 && wbt >= wbf - 0.05, detail: format!("no_body={nb_ok}/12 (mx={:.4}), cross={cr_ok}/12 ({:.4}), arcade_wb tool=true:{wbt:.4} vs tool=false:{wbf:.4} (max_abs_diff={md:.6})", m.no_body.iter().map(|x| x.false_self_frac).fold(0.0f64, f64::max), mean(m.cross.iter().map(|x| x.true_self_frac))) },
@@ -513,7 +517,7 @@ fn eval_gates(m: &ModeStage61) -> Vec<GateRow> {
 fn fmt_probes(m: &ModeStage61) -> Vec<String> {
     vec![
         format!("S61_familiar_distractor_wm_wall_probe: keep_r0={:.3}, follow_r1={:.3} (ExpectedWall: familiar utility-relevant cue R1 is accepted as a valid task switch)", mean(m.wm.iter().map(|x| x.fam_dist_keep_r0)), mean(m.wm.iter().map(|x| x.fam_dist_follow_r1))),
-        format!("S61_fine_coord_bridge_wall_probe: max_auth={:.4} (ExpectedWall: XOR(ax%2==1, a_bit) exceeds coarse 4-bit 2D self-bridge)", m.bxor.iter().map(|x| x.fine_parity_wall_max).fold(0.0f32, f32::max)),
+        format!("S61_fine_coord_bridge_wall_probe: xc_max={:.4}, st_max={:.4} (ExpectedWall: center-band XOR(4<=ax<12, a_bit) is orthogonal to coarse 4-bit self-bridge)", m.bxor.iter().map(|x| x.fine_band_xc_max).fold(0.0f32, f32::max), m.bxor.iter().map(|x| x.fine_band_st_max).fold(0.0f32, f32::max)),
     ]
 }
 
@@ -525,9 +529,9 @@ pub fn run_stage61(out_path: Option<&str>, threads: usize) -> Result<(), String>
     let t0 = Instant::now();
     let (sb, ss) = (run_mode(Mode::SpikingBinary, "SpikingBinary", threads), run_mode(Mode::SparseScalar, "SparseScalar", threads));
     let tp = vec![bench_bridge_tp(Mode::SpikingBinary, "SpikingBinary"), bench_bridge_tp(Mode::SparseScalar, "SparseScalar")];
-    let report = Stage61Report { prereg_version: "stage6-1-frozen-81c3080", prereg_commit: "81c3080", seeds: SEEDS.to_vec(), elapsed_sec: t0.elapsed().as_secs_f64(), gates_spiking_binary: eval_gates(&sb), gates_sparse_scalar_ref: eval_gates(&ss), probes_spiking: fmt_probes(&sb), probes_scalar: fmt_probes(&ss), spiking_binary: sb, sparse_scalar_ref: ss, throughput_single_core: tp };
+    let report = Stage61Report { prereg_version: "stage6-1-v2-frozen-6140da3", prereg_commit: "6140da3", seeds: SEEDS.to_vec(), elapsed_sec: t0.elapsed().as_secs_f64(), gates_spiking_binary: eval_gates(&sb), gates_sparse_scalar_ref: eval_gates(&ss), probes_spiking: fmt_probes(&sb), probes_scalar: fmt_probes(&ss), spiking_binary: sb, sparse_scalar_ref: ss, throughput_single_core: tp };
     let (psb, pss) = (report.gates_spiking_binary.iter().filter(|x| x.pass).count(), report.gates_sparse_scalar_ref.iter().filter(|x| x.pass).count());
-    println!("=== Stage 6.1 Report (elapsed={:.2}s, threads={threads}) ===", report.elapsed_sec);
+    println!("=== Stage 6.1 v2 Report (elapsed={:.2}s, threads={threads}) ===", report.elapsed_sec);
     println!("[PRIMARY] Mode::SpikingBinary ({psb}/{} PASS):", report.gates_spiking_binary.len());
     for g in &report.gates_spiking_binary { println!("  {:<32} {:<4} {}", g.id, if g.pass { "PASS" } else { "FAIL" }, g.detail); }
     for p in &report.probes_spiking { println!("  WALL {p}"); }
