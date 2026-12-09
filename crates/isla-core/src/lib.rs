@@ -1,11 +1,13 @@
 //! `isla-core`: environment-agnostic, pure-CPU sparse event-driven online learner core.
 //!
 //! Single unified closed-loop player [`Agent`] composing:
-//! - Domain-agnostic [`graph::SparseGraph`] (self action->motion + external autonomous object prediction);
-//! - Multi-zone [`zone::ZoneGraph`] (emergent `Assembly` research substrate);
+//! - Domain-agnostic [`graph::SparseGraph`] (self action->motion + passive external object prediction);
 //! - Reusable [`percept`] primitives (`MotionCompLayer`, `AppearanceValenceNet`, `EpisodicMemory`,
 //!   `AuthorityGate` L3, `SelfMonitor`, `rollout_external_target`);
-//! - Single canonical isotropic 2D visual frontend [`vision::VisualFrontend`] (`ZERO` duplicate agents).
+//! - Single canonical isotropic 2D visual frontend [`vision::VisualFrontend`] (`ZERO` duplicate agents);
+//! - Optional abstract-stream stack [`stream_zones::StreamStack`] and read-only planners ([`planner2d`], [`subgoal`]).
+//!
+//! Standalone research module [`zone::ZoneGraph`] is exported separately for multi-zone assembly tests.
 
 pub mod agency;
 pub mod events;
@@ -204,7 +206,7 @@ pub struct Agent {
     ext_track_id: Option<u32>, ext_sx: i8, ext_sy: i8, ext_ready: bool,
     held_action: u16, hold_left: u8, explore_left: u8, explore_random_each: bool,
     stall_ticks: u16, since_self_move: u16, warmup_ticks: u16, rr_cursor: u16,
-    action_obs: Vec<u16>, last_exec_action: Option<u16>,
+    action_obs: Vec<u16>, last_exec_action: Option<u16>, #[serde(default)] last_proposed_action: Option<u16>,
     key_streak: u16, key_moves: u16, prev_key_dir: (i8, i8), last_move_dir: (i8, i8),
     #[serde(default)] verifying: bool, #[serde(default)] verify_used_probe: bool,
     #[serde(default)] verify_steps: u16, #[serde(default)] verify_cooldown: u16,
@@ -243,7 +245,7 @@ impl Agent {
             ext_track_id: None, ext_sx: 1, ext_sy: 1, ext_ready: false,
             held_action: 0, hold_left: 0, explore_left: 0, explore_random_each: false,
             stall_ticks: 0, since_self_move: 0, warmup_ticks: 0, rr_cursor: 0,
-            action_obs: vec![0; usize::from(config.num_actions)], last_exec_action: None,
+            action_obs: vec![0; usize::from(config.num_actions)], last_exec_action: None, last_proposed_action: None,
             key_streak: 0, key_moves: 0, prev_key_dir: (0, 0), last_move_dir: (0, 0),
             verifying: false, verify_used_probe: false, verify_steps: 0, verify_cooldown: 0,
             verify_hold_left: 0, last_verify_action: None, last_was_verify: false, episode_verify_effort: 0.0,
@@ -309,7 +311,7 @@ impl Agent {
 
     fn clear_transient(&mut self) {
         self.hold_left = 0; self.explore_left = 0; self.explore_random_each = false;
-        self.stall_ticks = 0; self.since_self_move = 0; self.last_exec_action = None;
+        self.stall_ticks = 0; self.since_self_move = 0; self.last_exec_action = None; self.last_proposed_action = None;
         self.key_streak = 0; self.key_moves = 0; self.prev_key_dir = (0, 0); self.last_move_dir = (0, 0);
         self.ext_track_id = None; self.ext_ready = false;
         self.verifying = false; self.verify_used_probe = false; self.verify_steps = 0;
@@ -320,12 +322,15 @@ impl Agent {
     fn clear_2d_continuity(&mut self) { self.events.clear_continuity(); self.agency.missing(); self.tool.clear_continuity(); self.vision.clear_continuity(); if let Some(p) = self.planner2d.as_mut() { p.clear_continuity(); } self.graph.missing(); self.ext_graph.missing(); self.graph_ready = false; }
     pub fn missing_stream(&mut self) { if let Some(s) = self.stream.as_mut() { s.clear_continuity(); } }
     pub fn reconnect(&mut self, opening: SensoryInput<'_>) -> Result<(), CoreError> { self.reconnect_multimodal(Some(opening), None) }
-    fn compose_stream(&self, so: &[u8], self_moved: bool, has_frame: bool) -> Vec<u8> {
+    fn compose_stream(&self, so: &[u8], self_moved: bool, has_frame: bool) -> (Vec<u8>, usize) {
         let mut v = Vec::with_capacity(so.len() + BRIDGE_2D_BITS); v.extend_from_slice(so);
-        let bits = if has_frame && self.agency.local_gate.authority() >= 0.30 && !self.agency.is_occluded() && let Some((px, py, _)) = self.agency.belief_peak() {
-            [u8::from(px * 2 >= i32::from(self.config.width)), u8::from(py * 2 >= i32::from(self.config.height)), u8::from(self_moved), u8::from(self.vision.self_adjacent_object())]
-        } else { [0u8; BRIDGE_2D_BITS] };
-        v.extend_from_slice(&bits); v
+        if has_frame && self.agency.local_gate.authority() >= 0.30 && !self.agency.is_occluded() && let Some((px, py, _)) = self.agency.belief_peak() {
+            v.extend_from_slice(&[u8::from(px * 2 >= i32::from(self.config.width)), u8::from(py * 2 >= i32::from(self.config.height)), u8::from(self_moved), u8::from(self.vision.self_adjacent_object())]);
+            (v, so.len() + BRIDGE_2D_BITS)
+        } else {
+            v.extend_from_slice(&[0u8; BRIDGE_2D_BITS]);
+            (v, so.len())
+        }
     }
     pub fn reconnect_multimodal(&mut self, opening: Option<SensoryInput<'_>>, stream_opening: Option<&[u8]>) -> Result<(), CoreError> {
         if let Some(op) = opening { self.events.validate(op)?; }
@@ -333,8 +338,8 @@ impl Agent {
         if let Some(op) = opening { self.events.reconnect(op)?; self.agency.reconnect(op)?; self.tool.reconnect(op, None)?; self.vision.reconnect(op)?; if let Some(p) = self.planner2d.as_mut() { p.clear_continuity(); } self.graph.reconnect(&[0u8; VISUAL_FEAT_DIM])?; self.ext_graph.missing(); self.graph_ready = true; self.context = self.graph.context(); } else { self.clear_2d_continuity(); }
         if let Some(so) = stream_opening {
             let bridged = self.config.bridge_2d_to_stream.then(|| self.compose_stream(so, false, opening.is_some()));
-            let se = bridged.as_deref().unwrap_or(so);
-            if let Some(s) = self.stream.as_mut() { s.reconnect(se)?; }
+            let (se, vl) = match &bridged { Some((v, vl)) => (v.as_slice(), *vl), None => (so, so.len()) };
+            if let Some(s) = self.stream.as_mut() { s.reconnect_masked(se, vl)?; }
         } else { self.missing_stream(); }
         self.clear_transient(); self.reconnect_count += 1; Ok(())
     }
@@ -361,6 +366,7 @@ impl Agent {
         let post_ret = self.update_verify_machine(input.frame.is_some(), use_graph, f2d.sf);
         // 4. Read-only prospective action arbitration across stream, offscreen, verify, 2D plan, and graph.
         let (local_action, chosen_action, authority, upper_authority) = self.arbitrate_action(input.frame, stream_obs.is_some(), use_graph, f2d.sf, post_ret, learn);
+        self.last_proposed_action = Some(chosen_action);
         if authority == AuthoritySource::Verification { self.last_was_verify = true; }
 
         Ok((chosen_action, StepStats {
@@ -414,6 +420,9 @@ impl Agent {
         let uncertain = self.context == ContextState::Unknown || self.graph.is_paused();
         let mem_dis = self.monitor.memory.losses >= 3 && self.monitor.memory.authority() < 0.10 && self.monitor.memory.expected_err() > 0.40;
         self.vision.set_memory_gate(self.monitor.memory.authority(), mem_dis);
+        if input.prev_action.is_none() || input.prev_action != self.last_proposed_action {
+            self.vision.set_last_pred_dir(clean_pa.and_then(|a| self.agency.cardinal_dir(a)));
+        }
         let vs = self.vision.observe(frame, out.shift, self_hint, ast.local_auth, input.utility, input.effort, learn, uncertain)?;
         if let Some(p) = self.planner2d.as_mut() {
             let tp = self.config.use_tool_zone.then(|| self.tool.tool_peak().map(|(x, y, _)| (x, y))).flatten();
@@ -473,12 +482,15 @@ impl Agent {
     fn step_stream_pipeline(&mut self, input: StepInput<'_>, stream_obs: Option<&[u8]>, self_moved: bool, was_verify: bool, prev_s: (u64, u64), learn: bool, tv: &mut bool, atv: &mut bool) -> Result<(), CoreError> {
         if self.stream.is_none() { return Ok(()); }
         let bridged = stream_obs.and_then(|so| self.config.bridge_2d_to_stream.then(|| self.compose_stream(so, self_moved, input.frame.is_some())));
-        let se = if self.config.bridge_2d_to_stream { bridged.as_deref() } else { stream_obs };
-        let au_inc = self.stream.as_mut().unwrap().step(se, input.prev_action, input.utility, input.effort, self.config.stream_max_lag, learn)?;
+        let (se, vl) = match &bridged {
+            Some((v, vl)) => (Some(v.as_slice()), *vl),
+            None => (stream_obs, stream_obs.map_or(0, <[u8]>::len)),
+        };
+        let (s_tv, s_atv, au_inc) = self.stream.as_mut().unwrap().step_masked(se, vl, input.prev_action, input.utility, input.effort, self.config.stream_max_lag, learn)?;
         if input.frame.is_none() && stream_obs.is_some() {
-            *tv = true; *atv = input.prev_action.is_some();
+            *tv = s_tv; *atv = s_atv;
             if learn && au_inc { self.action_transitions += 1; }
-            if was_verify && input.prev_action.is_some() {
+            if was_verify && s_atv {
                 self.monitor.verify_effort += f64::from(input.effort); self.monitor.verify_utility += f64::from(input.utility);
                 self.episode_verify_effort += input.effort.max(0.0);
                 let (cd, cw) = self.stream_counts();
@@ -594,7 +606,7 @@ impl Agent {
             if eo.dy_cell != 0 { self.ext_sy = eo.dy_cell.signum() as i8; }
             let mut obs = [u8::from(self.ext_sx < 0), u8::from(self.ext_sx > 0), u8::from(self.ext_sy < 0), u8::from(self.ext_sy > 0), 0,0,0,0,0,0,0,0];
             obs[4..12].copy_from_slice(&eo.local8);
-            let out = self.ext_graph.step(Some(&obs), Some(0), 0.0, 0.0, learn)?;
+            let out = self.ext_graph.step_passive(Some(&obs), 0.0, 0.0, learn)?;
             if learn {
                 let (msx, msy) = (if out.predicted_probs[1] >= out.predicted_probs[0] { 1i8 } else { -1 }, if out.predicted_probs[3] >= out.predicted_probs[2] { 1i8 } else { -1 });
                 let merr = if msx == self.ext_sx && msy == self.ext_sy { 0.0 } else { 1.0 };
@@ -728,11 +740,20 @@ impl Agent {
     }
     pub fn save_bytes(&self) -> Result<Vec<u8>, CoreError> { serde_json::to_vec(self).map_err(|e| CoreError::Serialization(e.to_string())) }
     pub fn load_bytes(bytes: &[u8]) -> Result<Self, CoreError> {
-        let a: Self = serde_json::from_slice(bytes).map_err(|e| CoreError::Serialization(e.to_string()))?;
+        let mut a: Self = serde_json::from_slice(bytes).map_err(|e| CoreError::Serialization(e.to_string()))?;
         a.config.validate()?;
-        if usize::from(a.events.width()) * usize::from(a.events.height()) != usize::from(a.config.width) * usize::from(a.config.height) {
+        if a.events.width() != a.config.width || a.events.height() != a.config.height {
             return Err(CoreError::DimensionMismatch { expected: (a.config.width, a.config.height), got: (a.events.width(), a.events.height()) });
         }
+        if a.action_obs.len() != usize::from(a.config.num_actions) {
+            return Err(CoreError::LengthMismatch { expected: usize::from(a.config.num_actions), got: a.action_obs.len() });
+        }
+        a.vision.migrate_and_validate(a.config.width, a.config.height)?;
+        a.graph.validate_state()?;
+        a.ext_graph.validate_state()?;
+        let s_tot = if a.config.stream_channels > 0 { a.config.stream_channels.saturating_add(if a.config.bridge_2d_to_stream { BRIDGE_2D_BITS as u16 } else { 0 }) } else { 0 };
+        if let Some(s) = a.stream.as_mut() { s.migrate_and_validate(s_tot, a.config.num_actions)?; }
+        else if s_tot > 0 { return Err(CoreError::Serialization("missing StreamStack for configured stream_channels".into())); }
         Ok(a)
     }
     #[inline] fn next_u32(&mut self) -> u32 { self.rng = self.rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407); (self.rng >> 32) as u32 }
@@ -906,5 +927,76 @@ mod tests {
             }
             assert_eq!(a.save_bytes().unwrap(), b.save_bytes().unwrap());
         }
+    }
+
+    #[test] fn audit_p1_p2_invariants_dropout_opening_override_migration_wide_frame() {
+        // 1. Pure-stream opening frame after missing reports transition_valid=false, action_transition_valid=false.
+        let mut c = CoreConfig::new(6, 5, 4, 9801); c.base_hold = 1; c.stream_channels = 4; c.use_stream_cross = true; c.use_stream_planner = true;
+        let mut a = Agent::new(c).unwrap();
+        a.missing();
+        let (_, st0) = a.step_multimodal(StepInput { frame: None, prev_action: Some(0), utility: 0.0, effort: 0.0 }, Some(&[1, 0, 0, 0]), true).unwrap();
+        assert!(!st0.transition_valid && !st0.action_transition_valid);
+        let (_, st1) = a.step_multimodal(StepInput { frame: None, prev_action: Some(1), utility: 0.0, effort: 0.0 }, Some(&[0, 1, 0, 0]), true).unwrap();
+        assert!(st1.transition_valid && st1.action_transition_valid);
+
+        // 2. Camera missing + stream alive with bridge_2d_to_stream=true censors bridge bits instead of feeding fake 0000.
+        let mut cb = c; cb.bridge_2d_to_stream = true;
+        let mut ab = Agent::new(cb).unwrap();
+        let f0 = dot_frame(6, 5, 2, 2);
+        ab.reconnect_multimodal(Some(SensoryInput::new(6, 5, &f0)), Some(&[0, 0, 0, 0])).unwrap();
+        for t in 0..40usize {
+            let act = (t % 4) as u16;
+            let _ = ab.step_multimodal(StepInput { frame: None, prev_action: Some(act), utility: 0.0, effort: 0.0 }, Some(&[u8::from(act == 0), 0, 0, 0]), true).unwrap();
+        }
+        assert!(ab.stream().unwrap().gate(0, 1).unwrap().wins > 0);
+        for bch in 4..8 { let g = ab.stream().unwrap().gate(bch, 1).unwrap(); assert_eq!((g.distinguishable, g.wins, g.losses, g.unknown_judgments, g.brier_ema().to_bits()), (0, 0, 0, 0, 0.25f32.to_bits())); }
+
+        // 3. Same-area different-shape Agent checkpoint is rejected; legacy plastic cortex missing `rate` migrates cleanly.
+        let mut cp = CoreConfig::full_player(8, 6, 4, 9802); cp.base_hold = 1;
+        let ap = Agent::new(cp).unwrap();
+        let mut jv: serde_json::Value = serde_json::from_slice(&ap.save_bytes().unwrap()).unwrap();
+        jv["vision"]["val_net"].as_object_mut().unwrap().remove("rate");
+        let ap_mig = Agent::load_bytes(&serde_json::to_vec(&jv).unwrap()).unwrap();
+        assert_eq!(ap_mig.val_net().theta().len(), 64);
+        jv["config"]["width"] = serde_json::json!(6); jv["config"]["height"] = serde_json::json!(8);
+        assert!(Agent::load_bytes(&serde_json::to_vec(&jv).unwrap()).is_err());
+
+        // 4. Wide 20000x1 frame keeps positive i32 cx2 (no i16 wraparound).
+        let mut aw = Agent::new(CoreConfig::new(20000, 1, 2, 9803)).unwrap();
+        let mut wf = vec![0u8; 20000]; wf[17000] = 1;
+        aw.reconnect(SensoryInput::new(20000, 1, &wf)).unwrap();
+        let _ = aw.step(StepInput { frame: Some(SensoryInput::new(20000, 1, &wf)), prev_action: Some(0), utility: 0.0, effort: 0.0 }, true).unwrap();
+        assert_eq!(aw.vision.tracks()[0].cx2, 34000);
+
+        // 5. VisualFrontend ED quiet-frame fast path preserves moving external object parity across stop/resume.
+        let mut c0 = CoreConfig::new(10, 6, 4, 9804); c0.base_hold = 1;
+        let mut c1 = c0; c1.use_event_driven = true;
+        let (mut e0, mut e1, mut f) = (Agent::new(c0).unwrap(), Agent::new(c1).unwrap(), vec![0u8; 60]);
+        for t in 0..30usize {
+            f.fill(0);
+            let ex = if t < 8 { 2 + (t % 5) } else if t < 20 { 4 } else { 4 + ((t - 20) % 4) };
+            f[2 * 10 + ex] = 1; f[4 * 10 + 1] = 1;
+            let fr = SensoryInput::new(10, 6, &f);
+            if t == 0 { e0.reconnect(fr).unwrap(); e1.reconnect(fr).unwrap(); }
+            let inp = StepInput { frame: Some(fr), prev_action: (t > 0).then_some(0), utility: 0.0, effort: 0.0 };
+            assert_eq!(e0.step(inp, true).unwrap(), e1.step(inp, true).unwrap());
+            assert_eq!(e0.ext_ready, e1.ext_ready);
+        }
+
+        // 6. Unexecuted proposal override / prev_action=None must NOT write obstacle credit in VisualFrontend.
+        let mut co = CoreConfig::new(6, 5, 4, 9805); co.base_hold = 1;
+        let mut ao = Agent::new(co).unwrap();
+        let mut fo = vec![0u8; 30]; fo[2 * 6 + 2] = 1; fo[2 * 6 + 3] = 1; // body@(2,2), wall@(3,2)
+        ao.reconnect(SensoryInput::new(6, 5, &fo)).unwrap();
+        ao.vision.set_last_pred_dir(Some((1, 0))); ao.last_proposed_action = Some(1);
+        let _ = ao.step(StepInput { frame: Some(SensoryInput::new(6, 5, &fo)), prev_action: None, utility: 0.0, effort: 0.0 }, true).unwrap();
+        let _ = ao.step(StepInput { frame: Some(SensoryInput::new(6, 5, &fo)), prev_action: Some(2), utility: 0.0, effort: 0.0 }, true).unwrap();
+        assert!(ao.vision.tracks().iter().all(|t| t.blocked_hits == 0));
+
+        // 7. CrossChannelConjZone unvisited counterfactual cell cannot fabricate a state-contrast subgoal operator.
+        let mut cx = stream_zones::CrossChannelConjZone::new(2, 4, 1, 1, 9806, Mode::SpikingBinary).unwrap();
+        cx.reconnect(&[1, 0]).unwrap();
+        for _ in 0..8 { cx.step(Some(&[1, 1]), Some(1), true).unwrap(); cx.reconnect(&[1, 0]).unwrap(); }
+        assert!(cx.cross_visited(1, 0, 1, 0, 1, 1) && !cx.cross_visited(1, 0, 1, 0, 0, 1));
     }
 }

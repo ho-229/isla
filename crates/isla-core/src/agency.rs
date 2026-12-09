@@ -245,7 +245,9 @@ impl ReafferenceField {
             let gd = dir_idx(i32::from(gx), i32::from(gy));
             let mut psoh = [0u8; 9]; psoh[self.prev_shift_dir] = 1;
             let ew_p = self.ego_world.predict(&psoh);
-            let ew_alt = (if argmax(&ew_p) == gd && ew_p[gd] >= 0.35 { 0.0f32 } else { 1.0 }).min(if gd == self.prev_shift_dir || gd == STAY { 0.0 } else { 1.0 });
+            let wd = argmax(&ew_p);
+            let w_pred = if ew_p[wd] >= 0.35 { wd } else { self.prev_shift_dir };
+            let ew_alt = if w_pred == gd { 0.0f32 } else { 1.0 };
             if let Some(a) = clean_a {
                 let mut aoh = vec![0u8; usize::from(self.cfg.num_actions)]; aoh[usize::from(a)] = 1;
                 let es_p = self.ego_self.predict(&aoh); let pd = argmax(&es_p);
@@ -348,9 +350,13 @@ impl ReafferenceField {
             if n_on == 0 { continue; }
 
             let prior_p = prior_peak.map_or(0.0, |(bx, by, bv)| if (bx == x && by == y) || (rigid_trail && (bx - x).abs() <= 2 && (by - y).abs() <= 2) { bv } else { 0.0 });
+            let wd = argmax(&pw);
+            let has_slow_inert = (3..=48).contains(&self.vel_age[pi]) && (self.vel_x[pi] != 0 || self.vel_y[pi] != 0);
             for &(d, nx, ny) in &onsets[..n_on] {
-                let is_inert = inert == Some(d) || self.slow_inert_match(pi, d);
-                let ew = (if argmax(&pw) == d && pw[d] >= 0.35 { 0.0f32 } else { 1.0 }).min(if is_inert { 0.0 } else { 1.0 });
+                let ew = if let Some(id) = inert { if d == id { 0.0f32 } else { 1.0 } }
+                    else if pw[wd] >= 0.35 { if d == wd { 0.0 } else { 1.0 } }
+                    else if has_slow_inert { if self.slow_inert_match(pi, d) { 0.0 } else { 1.0 } }
+                    else if d == STAY { 0.0 } else { 1.0 };
                 if let Some((_, ref ps)) = ps_vec {
                     let es = if argmax(ps) == d && ps[d] >= 0.40 { 0.0 } else { 1.0 };
                     let (delta, ni, bi) = (ew - es, ny as usize * w + nx as usize, (ny as usize + BELIEF_MARGIN) * self.pw + (nx as usize + BELIEF_MARGIN));
@@ -460,7 +466,7 @@ impl ReafferenceField {
                         for (si, (sm, sg)) in self.body_slots.iter().zip(self.slot_gates.iter_mut()).enumerate() {
                             let sp = sm.predict(aoh); let (d_s, c_s) = (argmax(&sp), top2_conf(&sp));
                             let es = if d_s == sd && sp[d_s] >= 0.40 { 0.0 } else { 1.0 };
-                            sg.observe(self.tick, es, 1.0, c_s, es > 0.5, Some(brier_of(c_s, es)));
+                            sg.observe(self.tick, es, cur_es, c_s, es > 0.5, Some(brier_of(c_s, es)));
                             let sa = sg.authority();
                             if sa >= 0.35 && sg.expected_err() < 0.20 && Self::map_sig(sm, na) != cur_sig && best_r.is_none_or(|(_, ba)| sa > ba) { best_r = Some((si, sa)); }
                         }

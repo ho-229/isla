@@ -352,6 +352,15 @@ impl SparseGraph {
     }
 
     pub fn step(&mut self, obs: Option<&[u8]>, prev_action: Option<u16>, utility: f32, effort: f32, learn: bool) -> Result<GraphStepOut, CoreError> {
+        self.step_inner(obs, prev_action, false, utility, effort, learn)
+    }
+
+    /// Explicit autonomous/passive external-world step (`s_t -> s_{t+1}` with no executed action; `action_transition_valid` is always `false`).
+    pub fn step_passive(&mut self, obs: Option<&[u8]>, utility: f32, effort: f32, learn: bool) -> Result<GraphStepOut, CoreError> {
+        self.step_inner(obs, None, true, utility, effort, learn)
+    }
+
+    fn step_inner(&mut self, obs: Option<&[u8]>, prev_action: Option<u16>, passive_world: bool, utility: f32, effort: f32, learn: bool) -> Result<GraphStepOut, CoreError> {
         if let Some(a) = prev_action && a >= self.config.num_actions {
             return Err(CoreError::InvalidAction { action: a, num_actions: self.config.num_actions });
         }
@@ -372,11 +381,12 @@ impl SparseGraph {
         };
 
         self.cumulative_effort += f64::from(effort);
-        let (tv, atv, active_slot) = (self.has_prev, self.has_prev && prev_action.is_some(), self.readout_slot());
+        let (tv, atv, active_slot) = (self.has_prev, self.has_prev && !passive_world && prev_action.is_some(), self.readout_slot());
+        let tx_head = if passive_world { Some(0u16) } else { prev_action };
         let mut pred_probs = vec![0.5f32; d];
         let (mut spikes, mut flipped, mut visits, mut margin_k, mut settled) = (0u32, 0u32, 0u32, 0.0f32, false);
 
-        if let (true, Some(a)) = (tv, prev_action) {
+        if let (true, Some(a)) = (tv, tx_head) {
             let mut ax = Vec::with_capacity(f);
             let nx = collect_features(d, &self.traces, &self.trace_mean, &self.obs_mean, &self.config.ablations, &mut ax);
             let (mut u_minus, mut h_minus) = (vec![0.0f32; h], Vec::with_capacity(self.config.top_k));
@@ -444,22 +454,23 @@ impl SparseGraph {
             }
             if !is_dup && self.config.effective_max_slots() > 1 {
                 visits += self.record_block_tx(a, s_curr, &ax, nx, learn);
-                if self.block_count >= BLOCK_LEN { visits += self.settle_block(); settled = true; }
+                if self.block_count >= BLOCK_LEN { visits += self.settle_block(learn); settled = true; }
             }
         } else {
             self.last_tx = None;
         }
 
-        // Update slow sensory baselines ONLY on valid action transitions with learn == true.
+        // Update slow sensory baselines ONLY on valid transitions (`atv` or explicit `passive_world`) with `learn == true`.
+        let update_bg = learn && (atv || (passive_world && tv));
         for (lv, &alpha) in self.config.alphas().iter().enumerate() {
             let (decay, base) = (1.0 - alpha, lv * d);
             for i in 0..d {
                 let r = (if tv { decay * self.traces[base + i] } else { 0.0 }).max(f32::from(s_curr[i]));
                 self.traces[base + i] = r;
-                if learn && atv { self.trace_mean[base + i] += ALPHA_BG * (r - self.trace_mean[base + i]); }
+                if update_bg { self.trace_mean[base + i] += ALPHA_BG * (r - self.trace_mean[base + i]); }
             }
         }
-        if learn && atv {
+        if update_bg {
             for i in 0..d { self.obs_mean[i] += ALPHA_BG * (f32::from(s_curr[i]) - self.obs_mean[i]); }
         }
         self.prev_obs.copy_from_slice(s_curr);
@@ -478,11 +489,14 @@ impl SparseGraph {
 
     pub fn query_depth(&self, first_action: u16, depth: usize) -> Result<GraphQueryOut, CoreError> {
         if first_action >= self.config.num_actions { return Err(CoreError::InvalidAction { action: first_action, num_actions: self.config.num_actions }); }
-        if depth == 0 { return Err(CoreError::InvalidHoldLength); }
+        if depth == 0 || depth > 8 { return Err(CoreError::InvalidHoldLength); }
         let slot = self.readout_slot();
         let (step1_probs, predicted_utility) = self.rollout(&self.traces, first_action, depth, slot);
         Ok(GraphQueryOut { first_action, depth, predicted_utility, step1_probs, context: self.context, slot_used: slot })
     }
+
+    /// Read-only 1-step autonomous/passive external-world prediction (`s_t -> s_{t+1}`).
+    pub fn query_passive(&self) -> Result<GraphQueryOut, CoreError> { self.query_depth(0, 1) }
 
     pub fn predict_slot(&self, slot: usize, action: u16) -> Result<Vec<f32>, CoreError> {
         if action >= self.config.num_actions { return Err(CoreError::InvalidAction { action, num_actions: self.config.num_actions }); }
@@ -514,11 +528,18 @@ impl SparseGraph {
         pr
     }
 
+    pub fn validate_state(&self) -> Result<(), CoreError> {
+        self.config.validate()?;
+        let (d, f) = (self.config.input_dim, self.config.feature_dim());
+        if self.prev_obs.len() != d || self.traces.len() != f || self.trace_mean.len() != f || self.obs_mean.len() != d || self.models.is_empty() || self.slot_loss_ema.len() != self.models.len() {
+            return Err(CoreError::LengthMismatch { expected: d, got: self.prev_obs.len() });
+        }
+        Ok(())
+    }
     pub fn save_bytes(&self) -> Result<Vec<u8>, CoreError> { serde_json::to_vec(self).map_err(|e| CoreError::Serialization(e.to_string())) }
     pub fn load_bytes(bytes: &[u8]) -> Result<Self, CoreError> {
         let g: Self = serde_json::from_slice(bytes).map_err(|e| CoreError::Serialization(e.to_string()))?;
-        g.config.validate()?;
-        if g.prev_obs.len() != g.config.input_dim { return Err(CoreError::LengthMismatch { expected: g.config.input_dim, got: g.prev_obs.len() }); }
+        g.validate_state()?;
         Ok(g)
     }
 
@@ -603,7 +624,7 @@ impl SparseGraph {
         visits
     }
 
-    fn settle_block(&mut self) -> u32 {
+    fn settle_block(&mut self, learn: bool) -> u32 {
         self.settled_blocks += 1;
         let (m_cnt, mut recruited, mut visits) = (self.models.len(), false, 0u32);
         let (mut mean_m, has_w, has_stat) = (Vec::new(), self.block_weight_sum > 0.0, self.block_weight_sum >= 8.0);
@@ -612,22 +633,26 @@ impl SparseGraph {
             mean_m = self.block_loss_sum.iter().map(|&s| s * inv).collect();
             let mean_rec = self.block_rec_loss_sum * inv;
             for p in 0..m_cnt { for q in 0..m_cnt { if p != q { push_cap(&mut self.pair_wins[p][q], mean_m[q] - mean_m[p], WIN_LEN); } } }
-            if self.recent_blocks >= REC_WARM {
-                let mut all_pos = true;
-                for m in 0..m_cnt { let b = mean_m[m] - mean_rec; push_cap(&mut self.rec_wins[m], b, WIN_LEN); all_pos &= b > 0.0; }
-                if all_pos && !self.learn_buf.is_empty() { push_cap(&mut self.pure_new_blocks, self.learn_buf.clone(), 2); }
-            }
             let spike0 = has_stat && m_cnt == 1 && self.slot_loss_ema[0] >= 0.0 && mean_m[0] > 2.0 * self.slot_loss_ema[0] + SURPRISE_PAD;
-            if !self.learn_buf.is_empty() && m_cnt < self.config.effective_max_slots() && self.recent_blocks >= REC_WARM
-                && (0..m_cnt).all(|m| passes_recruit(&self.rec_wins[m], DELTA_REC)) && !self.pure_new_blocks.is_empty()
-            {
-                visits += self.recruit_slot();
-                recruited = true;
+            if learn {
+                if self.recent_blocks >= REC_WARM {
+                    let mut all_pos = true;
+                    for m in 0..m_cnt { let b = mean_m[m] - mean_rec; push_cap(&mut self.rec_wins[m], b, WIN_LEN); all_pos &= b > 0.0; }
+                    if all_pos && !self.learn_buf.is_empty() { push_cap(&mut self.pure_new_blocks, self.learn_buf.clone(), 2); }
+                }
+                if !self.learn_buf.is_empty() && m_cnt < self.config.effective_max_slots() && self.recent_blocks >= REC_WARM
+                    && (0..m_cnt).all(|m| passes_recruit(&self.rec_wins[m], DELTA_REC)) && !self.pure_new_blocks.is_empty()
+                {
+                    visits += self.recruit_slot();
+                    recruited = true;
+                } else {
+                    self.step_context_gate(spike0);
+                }
             } else {
                 self.step_context_gate(spike0);
             }
         }
-        if !recruited && !self.learn_buf.is_empty() {
+        if learn && !recruited && !self.learn_buf.is_empty() {
             let samples = std::mem::take(&mut self.learn_buf);
             if let Some(m) = self.writable_slot() {
                 let ema = self.slot_loss_ema[m];
@@ -644,7 +669,7 @@ impl SparseGraph {
             self.recent_blocks = self.recent_blocks.saturating_add(1);
         }
         self.reset_block();
-        self.refresh_snap();
+        if learn { self.refresh_snap(); }
         visits
     }
 
@@ -845,9 +870,13 @@ mod tests {
             let mut obs = [0u8; 4]; obs[(t + 1) % 4] = 1;
             g.step(Some(&obs), Some((t % 2) as u16), 0.0, 0.0, true).unwrap();
         }
-        let before_last = g.slot_weights_bytes(0).unwrap();
+        let (before_last, before_rec, before_ema, before_enc, before_nb, before_rb) = (g.slot_weights_bytes(0).unwrap(), g.recent.clone(), g.slot_loss_ema.clone(), g.encoder.clone(), g.models.len(), g.recent_blocks);
         assert!(g.step(Some(&[1, 0, 0, 0]), Some(1), 0.0, 0.0, false).unwrap().block_settled);
-        assert_eq!(g.slot_weights_bytes(0).unwrap(), before_last);
+        assert_eq!((g.slot_weights_bytes(0).unwrap(), g.recent.clone(), g.slot_loss_ema.clone(), g.encoder.clone(), g.models.len(), g.recent_blocks),
+                   (before_last, before_rec, before_ema, before_enc, before_nb, before_rb));
+        assert!(g.query_depth(0, 9).is_err());
+        let p_out = g.step_passive(Some(&[0, 1, 0, 0]), 0.0, 0.0, true).unwrap();
+        assert!(p_out.transition_valid && !p_out.action_transition_valid && g.query_passive().is_ok());
 
         // Actionless utility exposure (prev_action=None) learns V without touching sensory/context baselines.
         g.reconnect(&[1, 0, 0, 0]).unwrap();

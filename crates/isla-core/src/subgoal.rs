@@ -26,26 +26,37 @@ pub struct CuriosityPlan { pub kind: CuriosityKind, pub target_channel: usize, p
 
 /// Graph-owned visit memory for finite, Noisy-TV-immune epistemic frontier probing.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct CuriosityMemory { channels: usize, num_actions: usize, has_prev: bool, updates: u64, prev_obs: Vec<u8>, sa_visits: Vec<u16>, pair_visits: Vec<u16> }
+pub struct CuriosityMemory { channels: usize, num_actions: usize, has_prev: bool, updates: u64, prev_obs: Vec<u8>, #[serde(default)] prev_valid_len: usize, sa_visits: Vec<u16>, pair_visits: Vec<u16> }
 
 impl CuriosityMemory {
     pub fn new(channels: u16, num_actions: u16) -> Self {
         let (nc, na) = (usize::from(channels), usize::from(num_actions));
-        Self { channels: nc, num_actions: na, has_prev: false, updates: 0, prev_obs: vec![0; nc], sa_visits: vec![0; nc * 2 * na], pair_visits: if nc <= PAIR_MAX_CH { vec![0u16; nc * nc * na] } else { Vec::new() } }
+        Self { channels: nc, num_actions: na, has_prev: false, updates: 0, prev_obs: vec![0; nc], prev_valid_len: nc, sa_visits: vec![0; nc * 2 * na], pair_visits: if nc <= PAIR_MAX_CH { vec![0u16; nc * nc * na] } else { Vec::new() } }
     }
-    pub fn clear_continuity(&mut self) { self.has_prev = false; self.prev_obs.fill(0); }
-    pub fn reconnect(&mut self, opening: &[u8]) { self.clear_continuity(); if opening.len() == self.channels { self.prev_obs.copy_from_slice(opening); self.has_prev = true; } }
-    pub fn step(&mut self, obs: Option<&[u8]>, prev_action: Option<u16>, learn: bool) {
+    pub fn clear_continuity(&mut self) { self.has_prev = false; self.prev_valid_len = 0; self.prev_obs.fill(0); }
+    pub fn reconnect(&mut self, opening: &[u8]) { self.reconnect_masked(opening, opening.len()); }
+    pub fn reconnect_masked(&mut self, opening: &[u8], valid_len: usize) { self.clear_continuity(); if opening.len() == self.channels { self.prev_obs.copy_from_slice(opening); self.prev_valid_len = valid_len.min(self.channels); self.has_prev = true; } }
+    pub fn step(&mut self, obs: Option<&[u8]>, prev_action: Option<u16>, learn: bool) { self.step_masked(obs, obs.map_or(0, <[u8]>::len), prev_action, learn); }
+    pub fn step_masked(&mut self, obs: Option<&[u8]>, valid_len: usize, prev_action: Option<u16>, learn: bool) {
         let Some(o) = obs else { self.clear_continuity(); return; };
         if o.len() != self.channels { return; }
-        if !self.has_prev { self.prev_obs.copy_from_slice(o); self.has_prev = true; return; }
+        let cur_vl = valid_len.min(self.channels);
+        if !self.has_prev { self.prev_obs.copy_from_slice(o); self.prev_valid_len = cur_vl; self.has_prev = true; return; }
+        let prev_vl = self.prev_valid_len.min(self.channels);
         if learn && let Some(a) = prev_action && usize::from(a) < self.num_actions {
             let (ai, na) = (usize::from(a), self.num_actions);
             self.updates = self.updates.saturating_add(1);
-            for (c, &pv) in self.prev_obs.iter().enumerate() { let i = (c * 2 + usize::from(pv != 0)) * na + ai; self.sa_visits[i] = self.sa_visits[i].saturating_add(1); }
-            if !self.pair_visits.is_empty() { for i in 0..self.channels { if self.prev_obs[i] == 0 { continue; } for j in (i + 1)..self.channels { if self.prev_obs[j] != 0 { let k = (i * self.channels + j) * na + ai; self.pair_visits[k] = self.pair_visits[k].saturating_add(1); } } } }
+            for (c, &pv) in self.prev_obs[..prev_vl].iter().enumerate() { let i = (c * 2 + usize::from(pv != 0)) * na + ai; self.sa_visits[i] = self.sa_visits[i].saturating_add(1); }
+            if !self.pair_visits.is_empty() { for i in 0..prev_vl { if self.prev_obs[i] == 0 { continue; } for j in (i + 1)..prev_vl { if self.prev_obs[j] != 0 { let k = (i * self.channels + j) * na + ai; self.pair_visits[k] = self.pair_visits[k].saturating_add(1); } } } }
         }
-        self.prev_obs.copy_from_slice(o);
+        self.prev_obs.copy_from_slice(o); self.prev_valid_len = cur_vl;
+    }
+    pub fn migrate_and_validate(&mut self, nc: usize, na: usize) -> Result<(), crate::CoreError> {
+        if self.channels != nc || self.num_actions != na || self.prev_obs.len() != nc || self.sa_visits.len() != nc * 2 * na {
+            return Err(crate::CoreError::Serialization("CuriosityMemory dimension mismatch".into()));
+        }
+        if self.prev_valid_len == 0 && self.has_prev { self.prev_valid_len = nc; }
+        Ok(())
     }
     #[inline] pub fn updates(&self) -> u64 { self.updates }
     #[inline] pub fn sa(&self, c: usize, bit: u8, a: u16) -> u16 { self.sa_visits.get((c * 2 + usize::from(bit != 0)) * self.num_actions + usize::from(a)).copied().unwrap_or(0) }
@@ -62,9 +73,10 @@ struct PlanCtx<'a> { cur: &'a [u8], prev: &'a [u8], na: usize, use_cost: bool, s
 impl<'a> PlanCtx<'a> {
     #[inline] fn eff(&self, a: u16) -> f32 { if self.use_cost { self.goal.map_or(0.0, |g| g.action_effort(a)) } else { 0.0 } }
     #[inline] fn rank(&self, p: &SubPlan) -> f32 { p.steps + if self.use_cost { 6.0 * p.effort } else { 0.0 } }
+    #[inline] fn stream_auth1(&self, c: usize) -> f32 { if self.stream.config().use_event_driven && !self.stream.is_ever_active(c) { 0.0 } else { self.stream.gate(c, 1).map_or(0.0, |g| g.authority()) } }
     fn is_controllable(&self, c: usize) -> bool {
         self.bridge.is_some_and(|bm| bm.agency.local_gate.authority() >= MIN_EDGE_AUTH && c >= bm.offset && (c - bm.offset) <= 2)
-            || self.stream.gate(c, 1).is_some_and(|g| g.authority() >= MIN_EDGE_AUTH)
+            || self.stream_auth1(c) >= MIN_EDGE_AUTH
             || self.cross.is_some_and(|xc| xc.best_plan_edge(c, MIN_EDGE_AUTH).is_some())
             || self.recruit.is_some_and(|rc| rc.best_ssa_edge(c, MIN_EDGE_AUTH).is_some())
     }
@@ -87,10 +99,16 @@ impl<'a> PlanCtx<'a> {
                 let mut cands = Vec::new();
                 for (s, ls, _, _) in xc.mature_plan_edges(c, MIN_EDGE_AUTH) {
                     for sv in 0..=1u8 { for a in 0..self.na as u16 {
+                        if !xc.cross_visited(c, s, ls, self.cur[c], sv, a) { continue; }
                         let p = p_tgt(xc.query_cross_from(c, s, ls, self.cur[c], sv, a).unwrap_or(0.5), tgt);
                         if p < 0.65 { continue; }
-                        if p - p_tgt(xc.query_cross_from(c, s, ls, self.cur[c], 1 - sv, a).unwrap_or(0.5), tgt) >= 0.45 {
-                            let (reqs, sc) = if ls == 1 { (vec![(s, sv)], 1.0 / p.min(1.0)) } else if self.prev[s] == sv { (Vec::new(), 1.0 / p.min(1.0)) } else { (vec![(s, sv)], 2.0 / p.min(1.0)) };
+                        let state_cf = xc.cross_visited(c, s, ls, self.cur[c], 1 - sv, a)
+                            && p - p_tgt(xc.query_cross_from(c, s, ls, self.cur[c], 1 - sv, a).unwrap_or(0.5), tgt) >= 0.45;
+                        let live_sv = if ls == 1 { self.cur[s] == sv } else { self.prev[s] == sv };
+                        let act_cf = live_sv && (0..self.na as u16).any(|a2| a2 != a && xc.cross_visited(c, s, ls, self.cur[c], sv, a2)
+                            && p - p_tgt(xc.query_cross_from(c, s, ls, self.cur[c], sv, a2).unwrap_or(0.5), tgt) >= 0.45);
+                        if state_cf || act_cf {
+                            let (reqs, sc) = if live_sv { (Vec::new(), 1.0 / p.min(1.0)) } else if ls == 1 { (vec![(s, sv)], 1.0 / p.min(1.0)) } else { (vec![(s, sv)], 2.0 / p.min(1.0)) };
                             cands.push((p, CausalOp { reqs, action: Some(a), step_cost: sc, eff_cost: self.eff(a) }));
                         }
                     } }
@@ -108,7 +126,7 @@ impl<'a> PlanCtx<'a> {
                         for a in 0..self.na as u16 { if bm.agency.cardinal_dir(a).is_some() { ops.push(CausalOp { reqs: Vec::new(), action: Some(a), step_cost: 1.0, eff_cost: self.eff(a) }); } }
                     }
                 }
-                if ops.is_empty() && self.stream.gate(c, 1).is_some_and(|g| g.authority() >= MIN_EDGE_AUTH) {
+                if ops.is_empty() && self.stream_auth1(c) >= MIN_EDGE_AUTH {
                     let ps: Vec<f32> = (0..self.na as u16).map(|a| p_tgt(self.stream.query_channel_from(c, 1, self.cur[c], a).unwrap_or(0.5), tgt)).collect();
                     for a in 0..self.na {
                         let bo = ps.iter().enumerate().filter(|&(j, _)| j != a).map(|(_, &v)| v).fold(0.0f32, f32::max);
@@ -126,13 +144,13 @@ impl<'a> PlanCtx<'a> {
         let avg = |f: &dyn Fn(u16) -> f32| (0..self.na as u16).map(|a| p_tgt(f(a), bit)).sum::<f32>() / self.na as f32;
         if let Some(rc) = self.recruit && let Some((s1, s2, _, _, _)) = rc.best_ssa_edge(c, MIN_EDGE_AUTH) { return avg(&|a| rc.query_ssa_from(c, s1, s2, self.cur[s1], self.cur[s2], a).unwrap_or(0.5)) >= 0.65; }
         if let Some(xc) = self.cross && let Some((s, ls, _, _)) = xc.best_plan_edge(c, MIN_EDGE_AUTH) { return avg(&|a| xc.query_cross_from(c, s, ls, bit, self.cur[s], a).unwrap_or(0.5)) >= 0.65; }
-        if self.stream.gate(c, 1).is_some_and(|g| g.authority() >= MIN_EDGE_AUTH) { return avg(&|a| self.stream.query_channel_from(c, 1, bit, a).unwrap_or(0.5)) >= 0.65; }
+        if self.stream_auth1(c) >= MIN_EDGE_AUTH { return avg(&|a| self.stream.query_channel_from(c, 1, bit, a).unwrap_or(0.5)) >= 0.65; }
         true
     }
     fn predict_next_1step(&self, c: usize, a: u16) -> f32 {
         if let Some(rc) = self.recruit && let Some((s1, s2, _, _, _)) = rc.best_ssa_edge(c, MIN_EDGE_AUTH) { return rc.query_ssa_from(c, s1, s2, self.cur[s1], self.cur[s2], a).unwrap_or(0.5); }
         if let Some(xc) = self.cross && let Some((s, ls, _, _)) = xc.best_plan_edge(c, MIN_EDGE_AUTH) { return xc.query_cross_from(c, s, ls, self.cur[c], if ls == 1 { self.cur[s] } else { self.prev[s] }, a).unwrap_or(0.5); }
-        if self.stream.gate(c, 1).is_some_and(|g| g.authority() >= MIN_EDGE_AUTH) { return self.stream.query_channel_from(c, 1, self.cur[c], a).unwrap_or(0.5); }
+        if self.stream_auth1(c) >= MIN_EDGE_AUTH { return self.stream.query_channel_from(c, 1, self.cur[c], a).unwrap_or(0.5); }
         if let Some(xc) = self.cross && let Some((s, p0, p1)) = xc.best_state_relay(c, 1) { return if self.cur[s] == 0 { p0 } else { p1 }; }
         self.cross.map_or_else(|| self.stream.query_world(c).unwrap_or(0.5), |xc| xc.base_prob(c))
     }
@@ -199,7 +217,7 @@ pub fn plan_curiosity_action(stream: &ChannelAgency, cross: Option<&CrossChannel
     if let Some(xc) = cross {
         let mut best = None;
         for dst in 0..nc {
-            if cur[dst] != 0 || stream.gate(dst, 1).is_some_and(|g| g.authority() >= 0.58) || xc.best_plan_edge(dst, 0.58).is_some() { continue; }
+            if cur[dst] != 0 || ctx.stream_auth1(dst) >= 0.58 || xc.best_plan_edge(dst, 0.58).is_some() { continue; }
             for src in 0..nc {
             if src == dst || !ctrl[src] { continue; }
             let Some(g) = xc.cross_gate(dst, src, 1, 1) else { continue; };
@@ -207,6 +225,7 @@ pub fn plan_curiosity_action(stream: &ChannelAgency, cross: Option<&CrossChannel
             if auth >= 0.58 || !(auth >= 0.05 || (g.wins >= 2 && g.brier_ema() < 0.08)) { continue; }
             let cap = if auth >= 0.05 { CONFIRM_RISING_CAP } else { CONFIRM_CAP };
             for sv in 0..=1u8 { for a in 0..na as u16 {
+                if !xc.cross_visited(dst, src, 1, 0, sv, a) { continue; }
                 let p = xc.query_cross_from(dst, src, 1, 0, sv, a).unwrap_or(0.5);
                 if p < 0.58 { continue; }
                 let pf = xc.query_cross_from(dst, src, 1, 0, 1 - sv, a).unwrap_or(0.5);
@@ -217,7 +236,7 @@ pub fn plan_curiosity_action(stream: &ChannelAgency, cross: Option<&CrossChannel
                 let v_oth: u16 = (0..na as u16).filter(|&j| j != a).map(|j| mem.sa(src, sv, j)).fold(0u16, u16::saturating_add);
                 let ac = (0..na as u16).filter(|&j| j != a).min_by_key(|&j| mem.sa(src, sv, j)).unwrap_or(a);
                 let probe = if (vp.saturating_add(v_oth)) % 2 == 1 { ac } else { a };
-                let Some((fa, st)) = (if (ret_ctrl || vn * 2 < vp) && cur[src] == 1 - sv { Some((a, 1.0)) } else { ctx.scaffold(&[(src, sv)], probe, &mut visited) }) else { continue; };
+                let Some((fa, st)) = (if (ret_ctrl || usize::from(vn) * 2 < usize::from(vp)) && cur[src] == 1 - sv { Some((a, 1.0)) } else { ctx.scaffold(&[(src, sv)], probe, &mut visited) }) else { continue; };
                 pick(&mut best, (p - pf) * 20.0 + cap.saturating_sub(vp) as f32 + if cur[src] == sv { 4.0 } else { 0.0 } - 0.5 * st, CuriosityPlan { kind: CuriosityKind::ConfirmEdge, target_channel: dst, source_channel: src, probe_action: probe, first_action: fa, planned_steps: st, visits: vp });
             } }
         } }

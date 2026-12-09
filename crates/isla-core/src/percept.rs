@@ -129,6 +129,21 @@ impl AppearanceValenceNet {
     #[inline] pub fn theta(&self) -> &[f32] { &self.theta }
     #[inline] pub fn rf_updates(&self) -> u64 { self.rf_updates }
     /// Read-only `(expected_utility in [-1, 1], confidence in [0, 1], staleness)`.
+    pub fn migrate_and_validate(&mut self) -> Result<(), CoreError> {
+        if self.w_in.len() != VAL_HIDDEN * PATCH_DIM || self.w_out.len() != VAL_HIDDEN || self.vis.len() != VAL_HIDDEN || self.last_hit.len() != VAL_HIDDEN {
+            return Err(CoreError::Serialization("AppearanceValenceNet dimension mismatch".into()));
+        }
+        if self.plastic {
+            if self.theta.is_empty() { self.theta = vec![0.0; VAL_HIDDEN]; }
+            else if self.theta.len() != VAL_HIDDEN { return Err(CoreError::Serialization("AppearanceValenceNet theta mismatch".into())); }
+            if self.rate.is_empty() { self.rate = vec![VAL_K as f32 / VAL_HIDDEN as f32; VAL_HIDDEN]; }
+            else if self.rate.len() != VAL_HIDDEN { return Err(CoreError::Serialization("AppearanceValenceNet rate mismatch".into())); }
+        } else {
+            if !self.theta.is_empty() && self.theta.len() != VAL_HIDDEN { return Err(CoreError::Serialization("AppearanceValenceNet theta mismatch".into())); }
+            if !self.rate.is_empty() && self.rate.len() != VAL_HIDDEN { return Err(CoreError::Serialization("AppearanceValenceNet rate mismatch".into())); }
+        }
+        Ok(())
+    }
     pub fn predict(&self, patch: &[u8; PATCH_DIM]) -> (f32, f32, f32) {
         if self.use_event_driven && self.hits == 0 && self.replay_hits == 0 { return (0.0, 0.0, 0.0); }
         let act = self.encode(patch);
@@ -281,6 +296,7 @@ pub struct AuthorityGate {
     armed: bool, was_mature: bool, first_order: bool, last_ev_tick: u64, min_gap: u64,
     pub distinguishable: u64, pub wins: u64, pub losses: u64, pub passive_wins: u64, pub active_wins: u64,
     pub high_conf_errors: u64, pub retractions: u64, pub handbacks: u64, pub unknown_judgments: u64,
+    #[serde(default)] pub uncomparable_obs: u64,
     #[serde(default)] pub transfer_proposals: u64,
     brier_sum: f64, brier_n: u64, brier_ema: f32,
 }
@@ -289,7 +305,7 @@ impl AuthorityGate {
     pub fn new(min_gap: u64) -> Self { Self::with_mode(min_gap, false) }
     pub fn new_first_order(min_gap: u64) -> Self { Self::with_mode(min_gap, true) }
     fn with_mode(min_gap: u64, first_order: bool) -> Self {
-        Self { evidence: 0.0, win_m: 0.0, loss_m: 0.0, err_m: 0.0, var_m: 0.0, cnt_m: 0.0, cusum: 0.0, authority: 0.0, armed: false, was_mature: false, first_order, last_ev_tick: 0, min_gap, distinguishable: 0, wins: 0, losses: 0, passive_wins: 0, active_wins: 0, high_conf_errors: 0, retractions: 0, handbacks: 0, unknown_judgments: 0, transfer_proposals: 0, brier_sum: 0.0, brier_n: 0, brier_ema: 0.25 }
+        Self { evidence: 0.0, win_m: 0.0, loss_m: 0.0, err_m: 0.0, var_m: 0.0, cnt_m: 0.0, cusum: 0.0, authority: 0.0, armed: false, was_mature: false, first_order, last_ev_tick: 0, min_gap, distinguishable: 0, wins: 0, losses: 0, passive_wins: 0, active_wins: 0, high_conf_errors: 0, retractions: 0, handbacks: 0, unknown_judgments: 0, uncomparable_obs: 0, transfer_proposals: 0, brier_sum: 0.0, brier_n: 0, brier_ema: 0.25 }
     }
     #[inline] pub fn authority(&self) -> f32 { self.authority }
     #[inline] pub fn evidence(&self) -> f32 { if self.first_order { self.evidence } else { self.win_m - self.loss_m } }
@@ -336,17 +352,26 @@ impl AuthorityGate {
         else { self.update_latch(prev); }
     }
 
+    /// Records an explicitly uncomparable cold-start or zero-variance observation (tracks Brier & calibration without fabricating wins/losses).
+    pub fn observe_uncomparable(&mut self, conf: f32, wrong: bool, brier: Option<f64>) {
+        if let Some(b) = brier { self.brier_sum += b; self.brier_n += 1; self.brier_ema = self.brier_ema * (1.0 - GATE_BRIER_ALPHA) + GATE_BRIER_ALPHA * b as f32; }
+        let c = conf.clamp(0.0, 1.0);
+        if c < 0.25 { self.unknown_judgments += 1; }
+        if wrong && c >= 0.50 { self.high_conf_errors += 1; }
+        self.uncomparable_obs = self.uncomparable_obs.saturating_add(1);
+    }
     pub fn observe(&mut self, tick: u64, model_err: f32, alt_err: f32, conf: f32, wrong: bool, brier: Option<f64>) {
         if let Some(b) = brier { self.brier_sum += b; self.brier_n += 1; self.brier_ema = self.brier_ema * (1.0 - GATE_BRIER_ALPHA) + GATE_BRIER_ALPHA * b as f32; }
         let c = conf.clamp(0.0, 1.0);
         if c < 0.25 { self.unknown_judgments += 1; }
+        if wrong && c >= 0.50 { self.high_conf_errors += 1; }
         let adv = alt_err - model_err;
         if adv.abs() <= 0.05 || (self.last_ev_tick > 0 && tick.saturating_sub(self.last_ev_tick) < self.min_gap) { return; }
         self.last_ev_tick = tick; self.distinguishable += 1;
         let prev = self.authority;
         if self.first_order {
             if adv > 0.05 { self.wins += 1; if prev < 0.50 { self.passive_wins += 1; } else { self.active_wins += 1; } self.evidence = (self.evidence * 0.96 + 0.35 + 0.65 * c).clamp(0.0, 12.0); }
-            else { self.losses += 1; self.evidence = (self.evidence - 2.5 * (1.0 + c)).max(0.0); if wrong && c >= 0.50 { self.high_conf_errors += 1; self.evidence *= 0.4; } }
+            else { self.losses += 1; self.evidence = (self.evidence - 2.5 * (1.0 + c)).max(0.0); if wrong && c >= 0.50 { self.evidence *= 0.4; } }
             self.authority = ((self.evidence - 2.0) / 5.0).clamp(0.0, 1.0);
             if prev >= 0.50 && self.authority < 0.30 { self.retractions += 1; self.was_mature = true; }
             else if self.was_mature && prev < 0.65 && self.authority >= 0.65 { self.handbacks += 1; self.was_mature = false; }
@@ -355,7 +380,7 @@ impl AuthorityGate {
         let (m, is_loss, mu_pre) = (adv.abs().clamp(0.0, 1.0), adv < 0.0, (self.err_m + 0.5) / (self.cnt_m + 1.0));
         let p0 = mu_pre.clamp(0.04, 0.35);
         let (y, llr) = if is_loss {
-            self.losses += 1; if wrong && c >= 0.50 { self.high_conf_errors += 1; }
+            self.losses += 1;
             (1.0f32, m * (0.75 + 0.45 * c) * (GATE_P1 / p0).ln())
         } else {
             self.wins += 1; if prev < 0.50 { self.passive_wins += 1; } else { self.active_wins += 1; }
@@ -418,7 +443,7 @@ pub fn rollout_external_target(
             obs[4 + i] = if nx < 0 || ny < 0 || nx >= width as i32 || ny >= height as i32 { 1 } else { static_frame[ny as usize * width + nx as usize] };
         }
         if sim.reconnect(&obs).is_err() { break; }
-        let Ok(q) = sim.query_depth(0, 1) else { break; };
+        let Ok(q) = sim.query_passive() else { break; };
         let (nsx, nsy) = (if q.step1_probs[1] >= q.step1_probs[0] { 1 } else { -1 }, if q.step1_probs[3] >= q.step1_probs[2] { 1 } else { -1 });
         if nsx != sx { vx = -vx; sx = nsx; }
         if nsy != sy { vy = -vy; sy = nsy; }
@@ -498,6 +523,12 @@ mod tests {
         for i in 0..40u64 { ga.observe(1 + i * 5, 0.0, 1.0, 0.85, false, Some(0.005)); }
         for _ in 0..160 { ga.decay_absent(0.92f32.powf(1.0 / 6.0)); }
         assert!(ga.authority() < 0.30 && ga.retractions == 1 && ga.expected_err() < 0.05);
+        // Equal-error high-confidence wrongs and uncomparable cold-start samples are audited honestly.
+        let mut gh = AuthorityGate::new(2);
+        gh.observe(10, 1.0, 1.0, 0.85, true, Some(1.0));
+        assert_eq!((gh.wins, gh.losses, gh.high_conf_errors), (0, 0, 1));
+        gh.observe_uncomparable(0.10, false, Some(0.0));
+        assert_eq!((gh.wins, gh.losses, gh.uncomparable_obs), (0, 0, 1));
     }
 
     #[test] fn appearance_and_episodic_memory_work_both_modes() {

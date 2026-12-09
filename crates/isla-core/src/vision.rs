@@ -29,10 +29,10 @@ const WAVE_KEEP: f32 = 0.25;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Track {
     pub id: u32,
-    pub cx2: i16, pub cy2: i16,
+    pub cx2: i32, pub cy2: i32,
     pub min_x: u16, pub max_x: u16, pub min_y: u16, pub max_y: u16, pub area: u16,
     pub patch: [u8; PATCH_DIM], pub cells: Vec<u16>,
-    pub vx2: i16, pub vy2: i16, pub vx_ema: f32, pub vy_ema: f32,
+    pub vx2: i32, pub vy2: i32, pub vx_ema: f32, pub vy_ema: f32,
     pub motion_ema: f32, pub total_moves: u32, pub age: u32,
     pub valence: f32, pub blocked_hits: u16,
 }
@@ -45,7 +45,7 @@ impl Track {
     }
 }
 
-struct Blob { cx2: i16, cy2: i16, min_x: u16, max_x: u16, min_y: u16, max_y: u16, area: u16, patch: [u8; PATCH_DIM], cells: Vec<u16> }
+struct Blob { cx2: i32, cy2: i32, min_x: u16, max_x: u16, min_y: u16, max_y: u16, area: u16, patch: [u8; PATCH_DIM], cells: Vec<u16> }
 
 #[derive(Clone, Debug)]
 pub struct ExtObs {
@@ -83,7 +83,7 @@ pub struct VisualFrontend {
     tracks: Vec<Track>,
     self_id: Option<u32>, self_ctrl: f32,
     ever_moved_x: bool, ever_moved_y: bool,
-    focus_id: Option<u32>, focus_cell: Option<(i16, i16)>,
+    focus_id: Option<u32>, focus_cell: Option<(i32, i32)>,
     ext_override_f32: Option<(f32, f32)>,
     last_pred_dir: Option<(i32, i32)>,
     last_ext: Option<(u32, i32, i32)>,
@@ -169,9 +169,18 @@ impl VisualFrontend {
         else { key[..32].copy_from_slice(&self.raw_scene_context_32()); }
         key[32..48].copy_from_slice(patch); key
     }
+    pub fn migrate_and_validate(&mut self, width: u16, height: u16) -> Result<(), CoreError> {
+        let n = usize::from(width) * usize::from(height);
+        if self.width != width || self.height != height || self.on_streak.len() != n || self.prev_owner.len() != n || self.blocked_cells.len() != n || self.val_field.len() != n || self.haz_mask.len() != n || self.visit_adapt.len() != n || self.td_val.len() != n || self.td_elig.len() != n || self.last_static.len() != n {
+            return Err(CoreError::DimensionMismatch { expected: (width, height), got: (self.width, self.height) });
+        }
+        if self.prev_frame.is_empty() { self.prev_frame = vec![0; n]; } else if self.prev_frame.len() != n { return Err(CoreError::Serialization("VisualFrontend prev_frame mismatch".into())); }
+        if self.cell_effort.is_empty() { self.cell_effort = vec![0.0; n]; } else if self.cell_effort.len() != n { return Err(CoreError::Serialization("VisualFrontend cell_effort mismatch".into())); }
+        self.val_net.migrate_and_validate()
+    }
     pub fn static_frame(&self) -> &[u8] { &self.last_static }
     pub fn self_axes(&self) -> (bool, bool, Option<(f32, f32)>) {
-        (self.ever_moved_x, self.ever_moved_y, self.self_track().map(|s| (f32::from(s.cx2) * 0.5, f32::from(s.cy2) * 0.5)))
+        (self.ever_moved_x, self.ever_moved_y, self.self_track().map(|s| (s.cx2 as f32 * 0.5, s.cy2 as f32 * 0.5)))
     }
     pub fn clear_blocked(&mut self) { self.blocked_cells.fill(0); for tr in &mut self.tracks { tr.blocked_hits = 0; } }
 
@@ -235,7 +244,7 @@ impl VisualFrontend {
             let (x0, x1, y0, y1) = (i32::from(t.min_x) + dx, i32::from(t.max_x) + dx, i32::from(t.min_y) + dy, i32::from(t.max_y) + dy);
             if x0 < 0 || y0 < 0 || x1 >= w as i32 || y1 >= h as i32 { return false; }
             t.min_x = x0 as u16; t.max_x = x1 as u16; t.min_y = y0 as u16; t.max_y = y1 as u16;
-            t.cx2 += i16::from(gx) * 2; t.cy2 += i16::from(gy) * 2;
+            t.cx2 += i32::from(gx) * 2; t.cy2 += i32::from(gy) * 2;
             for c in &mut t.cells { *c = (((usize::from(*c) / w) as i32 + dy) as usize * w + ((usize::from(*c) % w) as i32 + dx) as usize) as u16; }
             true
         });
@@ -244,7 +253,7 @@ impl VisualFrontend {
 
     pub fn aligned_with_focus(&self) -> bool {
         let (Some(st), Some((fx, fy))) = (self.self_track(), self.focus_target_f32()) else { return false; };
-        let (tx, ty) = (fx - f32::from(st.cx2), fy - f32::from(st.cy2));
+        let (tx, ty) = (fx - st.cx2 as f32, fy - st.cy2 as f32);
         let ok_x = tx.abs() < 1.0 || (tx < 0.0 && self.is_blocked_dir(st, -1, 0)) || (tx > 0.0 && self.is_blocked_dir(st, 1, 0));
         let ok_y = ty.abs() < 1.0 || (ty < 0.0 && self.is_blocked_dir(st, 0, -1)) || (ty > 0.0 && self.is_blocked_dir(st, 0, 1));
         if self.ever_moved_x && !self.ever_moved_y { ok_x } else if self.ever_moved_y && !self.ever_moved_x { ok_y } else { tx.abs() < 1.0 && ty.abs() < 1.0 }
@@ -264,8 +273,10 @@ impl VisualFrontend {
             for e in &mut self.td_elig { *e *= 0.85; }
             if learn && self.use_cost_gate { for ce in &mut self.cell_effort { if *ce > 0.0 { *ce *= 0.9996; if *ce < 1e-5 { *ce = 0.0; } } } }
             if let Some(st) = self.self_track().cloned() { let si = usize::from(st.min_y) * w + usize::from(st.min_x); self.visit_adapt[si] = (self.visit_adapt[si] + 0.30).min(2.0); self.td_elig[si] = 1.0; }
+            let ext = self.extract_ext(frame.cells);
+            (self.focus_id, self.focus_cell) = self.pick_focus(frame.cells);
             let unobstructed_stay = self.self_track().is_some_and(|st| (self.ever_moved_x || self.ever_moved_y) && !(self.ever_moved_x && (self.is_blocked_dir(st, -1, 0) || self.is_blocked_dir(st, 1, 0))) && !(self.ever_moved_y && (self.is_blocked_dir(st, 0, -1) || self.is_blocked_dir(st, 0, 1))));
-            return Ok(VisionStep { bits: self.encode_bits(0, 0), self_moved: false, clean_self_move: false, unobstructed_stay, self_found: self.self_id.is_some(), contact_pre: None, contact_epi: None, ext: None });
+            return Ok(VisionStep { bits: self.encode_bits(0, 0), self_moved: false, clean_self_move: false, unobstructed_stay, self_found: self.self_id.is_some(), contact_pre: None, contact_epi: None, ext });
         }
         self.quiet_val_ticks = if self.has_prev && shift == (0, 0) && utility == 0.0 && effort == 0.0 && frame.cells == self.prev_frame.as_slice() && self_hint == self.prev_self_hint { self.quiet_val_ticks.saturating_add(1) } else { 0 };
         let blobs = self.extract_blobs(frame.cells);
@@ -278,14 +289,14 @@ impl VisualFrontend {
         let mut pairs = Vec::new();
         for (ti, tr) in self.tracks.iter().enumerate() {
             for (bi, bl) in blobs.iter().enumerate() {
-                let l1 = (i32::from(tr.cx2) - i32::from(bl.cx2)).abs() + (i32::from(tr.cy2) - i32::from(bl.cy2)).abs();
+                let l1 = (tr.cx2 - bl.cx2).abs() + (tr.cy2 - bl.cy2).abs();
                 if l1 > MATCH_MAX_L1_2X { continue; }
                 let da = (i32::from(tr.area) - i32::from(bl.area)).abs();
                 let mut cost = l1 + 2 * da;
                 if self.self_id == Some(tr.id) {
-                    let (ox, oy) = ((i32::from(tr.cx2) / 2).clamp(0, w as i32 - 1) as usize, (i32::from(tr.cy2) / 2).clamp(0, h as i32 - 1) as usize);
+                    let (ox, oy) = ((tr.cx2 / 2).clamp(0, w as i32 - 1) as usize, (tr.cy2 / 2).clamp(0, h as i32 - 1) as usize);
                     if frame.cells[oy * w + ox] == 0 {
-                        if let Some((pdx, pdy)) = self.last_pred_dir && (i32::from(bl.cx2) - (i32::from(tr.cx2) + pdx * 2)).abs() + (i32::from(bl.cy2) - (i32::from(tr.cy2) + pdy * 2)).abs() <= 1 { cost -= 4; }
+                        if let Some((pdx, pdy)) = self.last_pred_dir && (bl.cx2 - (tr.cx2 + pdx * 2)).abs() + (bl.cy2 - (tr.cy2 + pdy * 2)).abs() <= 1 { cost -= 4; }
                         else if utility != 0.0 && l1 <= 2 && da == 0 { cost -= 3; }
                     }
                 }
@@ -294,7 +305,7 @@ impl VisualFrontend {
         }
         pairs.sort_unstable();
         let (mut tu, mut bu, mut next_tr, mut next_own) = (vec![false; self.tracks.len()], vec![false; blobs.len()], Vec::with_capacity(blobs.len().min(MAX_TRACKS)), vec![0u32; w * h]);
-        let (mut sdx2, mut sdy2, mut sda) = (0i16, 0i16, 0i32);
+        let (mut sdx2, mut sdy2, mut sda) = (0i32, 0i32, 0i32);
         for (_, ti, bi) in pairs {
             if tu[ti] || bu[bi] { continue; }
             tu[ti] = true; bu[bi] = true;
@@ -306,8 +317,8 @@ impl VisualFrontend {
             tr.min_x = bl.min_x; tr.max_x = bl.max_x; tr.min_y = bl.min_y; tr.max_y = bl.max_y;
             tr.vx2 = dx2; tr.vy2 = dy2;
             if da < 2 {
-                tr.vx_ema = tr.vx_ema * 0.90 + 0.10 * f32::from(dx2);
-                tr.vy_ema = tr.vy_ema * 0.90 + 0.10 * f32::from(dy2);
+                tr.vx_ema = tr.vx_ema * 0.90 + 0.10 * dx2 as f32;
+                tr.vy_ema = tr.vy_ema * 0.90 + 0.10 * dy2 as f32;
                 if moved { tr.total_moves = tr.total_moves.saturating_add(1); }
             } else { tr.vx_ema *= 0.90; tr.vy_ema *= 0.90; }
             tr.motion_ema = tr.motion_ema * 0.90 + if moved { 0.10 } else { 0.0 };
@@ -331,8 +342,8 @@ impl VisualFrontend {
             if hx < 0 || hy < 0 || hx >= w as i32 || hy >= h as i32 { return None; }
             let hi = (hy as usize * w + hx as usize) as u16;
             self.tracks.iter().find(|t| t.cells.contains(&hi))
-                .or_else(|| self.tracks.iter().filter(|t| (i32::from(t.cx2) - hx * 2).abs() + (i32::from(t.cy2) - hy * 2).abs() <= 2)
-                    .min_by_key(|t| (i32::from(t.cx2) - hx * 2).abs() + (i32::from(t.cy2) - hy * 2).abs()))
+                .or_else(|| self.tracks.iter().filter(|t| (t.cx2 - hx * 2).abs() + (t.cy2 - hy * 2).abs() <= 2)
+                    .min_by_key(|t| (t.cx2 - hx * 2).abs() + (t.cy2 - hy * 2).abs()))
                 .map(|t| t.id)
         });
         self.self_ctrl = if self.self_id.is_some() { self_ctrl } else { 0.0 };
@@ -403,7 +414,7 @@ impl VisualFrontend {
         let ext = self.extract_ext(frame.cells);
         (self.focus_id, self.focus_cell) = self.pick_focus(frame.cells);
         if self.use_value_wave || self.td_trace_only { self.relax_value_field(); }
-        let clean_self_move = self.self_id.is_some() && self_moved && sda == 0 && (i32::from(sdx2).abs() + i32::from(sdy2).abs()) <= 4;
+        let clean_self_move = self.self_id.is_some() && self_moved && sda == 0 && (sdx2.abs() + sdy2.abs()) <= 4;
         let unobstructed_stay = self.self_track().is_some_and(|st| {
             !self_moved && sda == 0 && (self.ever_moved_x || self.ever_moved_y)
                 && !(self.ever_moved_x && (self.is_blocked_dir(st, -1, 0) || self.is_blocked_dir(st, 1, 0)))
@@ -418,7 +429,7 @@ impl VisualFrontend {
         self.last_static.copy_from_slice(cells);
         for &c in &mt.cells { self.last_static[usize::from(c)] = 0; }
         if let Some(st) = self.tracks.iter().find(|t| t.id == sid) { for &c in &st.cells { self.last_static[usize::from(c)] = 0; } }
-        let (fx, fy) = (f32::from(mt.cx2) * 0.5, f32::from(mt.cy2) * 0.5);
+        let (fx, fy) = (mt.cx2 as f32 * 0.5, mt.cy2 as f32 * 0.5);
         let (cx, cy) = (fx.round() as i32, fy.round() as i32);
         let (moved_cell, dx_cell, dy_cell) = match self.last_ext {
             Some((pid, px, py)) if pid == mt.id => ((cx != px || cy != py), cx - px, cy - py),
@@ -489,9 +500,9 @@ impl VisualFrontend {
         if let Some((ox, oy)) = self.ext_override_f32 { return Some((ox * 2.0, oy * 2.0)); }
         let (bx, by) = self.focus_cell?;
         if let Some(ft) = self.focus_id.and_then(|id| self.tracks.iter().find(|t| t.id == id)) {
-            Some(((f32::from(ft.cx2) + VEL_LEAD_TICKS * ft.vx_ema).clamp(0.0, f32::from(self.width - 1) * 2.0),
-                  (f32::from(ft.cy2) + VEL_LEAD_TICKS * ft.vy_ema).clamp(0.0, f32::from(self.height - 1) * 2.0)))
-        } else { Some((f32::from(bx), f32::from(by))) }
+            Some(((ft.cx2 as f32 + VEL_LEAD_TICKS * ft.vx_ema).clamp(0.0, f32::from(self.width - 1) * 2.0),
+                  (ft.cy2 as f32 + VEL_LEAD_TICKS * ft.vy_ema).clamp(0.0, f32::from(self.height - 1) * 2.0)))
+        } else { Some((bx as f32, by as f32)) }
     }
 
     pub fn has_moving_external(&self) -> bool { self.tracks.iter().any(|t| Some(t.id) != self.self_id && t.total_moves >= 1) }
@@ -508,11 +519,11 @@ impl VisualFrontend {
             return if self.haz_mask[ni] { -12.0 } else { self.val_field[ni] - 0.02 * self.visit_adapt[ni] };
         }
         let Some((fx, fy)) = self.focus_target_f32() else { return 0.0; };
-        let (tx, ty) = (fx - f32::from(st.cx2), fy - f32::from(st.cy2));
+        let (tx, ty) = (fx - st.cx2 as f32, fy - st.cy2 as f32);
         let (fx_c, fy_c) = ((fx.round() as i32) / 2, (fy.round() as i32) / 2);
         let (sx_u, sy_u) = if let Some((wx, wy)) = self.wavefront_dir(st, fx_c, fy_c) {
-            (if wx != 0 { wx as f32 } else if fx_c == i32::from(st.cx2) / 2 && tx.abs() >= 1.0 { tx.signum() } else { 0.0 },
-             if wy != 0 { wy as f32 } else if fy_c == i32::from(st.cy2) / 2 && ty.abs() >= 1.0 { ty.signum() } else { 0.0 })
+            (if wx != 0 { wx as f32 } else if fx_c == st.cx2 / 2 && tx.abs() >= 1.0 { tx.signum() } else { 0.0 },
+             if wy != 0 { wy as f32 } else if fy_c == st.cy2 / 2 && ty.abs() >= 1.0 { ty.signum() } else { 0.0 })
         } else { (if tx.abs() >= 1.0 { tx.signum() } else { 0.0 }, if ty.abs() >= 1.0 { ty.signum() } else { 0.0 }) };
         let mut sc = sx_u * dx_hat + sy_u * dy_hat - 0.03 * (dx_hat.abs() + dy_hat.abs());
         if step_x != 0 || step_y != 0 {
@@ -526,7 +537,7 @@ impl VisualFrontend {
 
     fn wavefront_dir(&self, st: &Track, fx_raw: i32, fy_raw: i32) -> Option<(i32, i32)> {
         let (w, h) = (usize::from(self.width), usize::from(self.height));
-        let (sx, sy) = ((i32::from(st.cx2) / 2).clamp(0, w as i32 - 1), (i32::from(st.cy2) / 2).clamp(0, h as i32 - 1));
+        let (sx, sy) = ((st.cx2 / 2).clamp(0, w as i32 - 1), (st.cy2 / 2).clamp(0, h as i32 - 1));
         let (fx, fy) = (fx_raw.clamp(0, w as i32 - 1), fy_raw.clamp(0, h as i32 - 1));
         if (sx, sy) == (fx, fy) { return None; }
         let (mut dist, mut q, si) = (vec![u16::MAX; w * h], VecDeque::with_capacity(w * h), sy as usize * w + sx as usize);
@@ -549,15 +560,15 @@ impl VisualFrontend {
         if wx == 0 && wy == 0 { first } else { Some((wx.signum(), wy.signum())) }
     }
 
-    fn pick_focus(&self, cells: &[u8]) -> (Option<u32>, Option<(i16, i16)>) {
+    fn pick_focus(&self, cells: &[u8]) -> (Option<u32>, Option<(i32, i32)>) {
         let Some(st) = self.self_track() else { return (None, None); };
         let w = usize::from(self.width);
-        let mut best: Option<(u32, (i16, i16), f32)> = None;
-        let mut fallback_neg: Option<(u32, (i16, i16), f32)> = None;
+        let mut best: Option<(u32, (i32, i32), f32)> = None;
+        let mut fallback_neg: Option<(u32, (i32, i32), f32)> = None;
         for tr in &self.tracks {
             if tr.id == st.id || tr.blocked_hits >= 1 { continue; }
             let (v, c, stale) = self.track_val(tr);
-            let ((px, py), d) = tr.cells.iter().map(|&ci| { let (x, y) = ((usize::from(ci) % w) as i16 * 2, (usize::from(ci) / w) as i16 * 2); ((x, y), (i32::from(x) - i32::from(st.cx2)).abs() + (i32::from(y) - i32::from(st.cy2)).abs()) }).min_by_key(|&(_, d)| d).unwrap_or(((tr.cx2, tr.cy2), 99));
+            let ((px, py), d) = tr.cells.iter().map(|&ci| { let (x, y) = ((usize::from(ci) % w) as i32 * 2, (usize::from(ci) / w) as i32 * 2); ((x, y), (x - st.cx2).abs() + (y - st.cy2).abs()) }).min_by_key(|&(_, d)| d).unwrap_or(((tr.cx2, tr.cy2), 99));
             let pt = if tr.total_moves >= 1 { (tr.cx2, tr.cy2) } else { (px, py) };
             if v < -0.15 {
                 let fs = v + 0.08 * stale - 0.02 * d as f32;
@@ -569,13 +580,13 @@ impl VisualFrontend {
         }
         if let Some((id, c, _)) = best { return (Some(id), Some(c)); }
         if self.use_appearance && !self.valence_respawn && let Some((id, c, _)) = fallback_neg { return (Some(id), Some(c)); }
-        let mut cb = None::<((i16, i16), i32)>;
+        let mut cb = None::<((i32, i32), i32)>;
         for (i, &v) in cells.iter().enumerate() {
             if v == 0 || self.blocked_cells[i] >= 1 { continue; }
             let oid = self.prev_owner[i];
             if oid == st.id || (oid != 0 && self.tracks.iter().any(|t| t.id == oid && self.track_val(t).0 < -0.15)) { continue; }
-            let (cx2, cy2) = (((i % w) as i16) * 2, ((i / w) as i16) * 2);
-            let d = (i32::from(cx2) - i32::from(st.cx2)).abs() + (i32::from(cy2) - i32::from(st.cy2)).abs();
+            let (cx2, cy2) = (((i % w) as i32) * 2, ((i / w) as i32) * 2);
+            let d = (cx2 - st.cx2).abs() + (cy2 - st.cy2).abs();
             if cb.is_none_or(|(_, bd)| d < bd) { cb = Some(((cx2, cy2), d)); }
         }
         (None, cb.map(|(c, _)| c))
@@ -583,8 +594,8 @@ impl VisualFrontend {
 
     fn self_track(&self) -> Option<&Track> { self.self_id.and_then(|id| self.tracks.iter().find(|t| t.id == id)) }
     fn neighbor_cell(&self, st: &Track, dx: i32, dy: i32) -> (i32, i32) {
-        (if dx > 0 { i32::from(st.max_x) + 1 } else if dx < 0 { i32::from(st.min_x) - 1 } else { i32::from(st.cx2) / 2 },
-         if dy > 0 { i32::from(st.max_y) + 1 } else if dy < 0 { i32::from(st.min_y) - 1 } else { i32::from(st.cy2) / 2 })
+        (if dx > 0 { i32::from(st.max_x) + 1 } else if dx < 0 { i32::from(st.min_x) - 1 } else { st.cx2 / 2 },
+         if dy > 0 { i32::from(st.max_y) + 1 } else if dy < 0 { i32::from(st.min_y) - 1 } else { st.cy2 / 2 })
     }
     fn is_oob_or_solid(&self, x: i32, y: i32) -> bool {
         let (w, h) = (i32::from(self.width), i32::from(self.height));
@@ -597,7 +608,7 @@ impl VisualFrontend {
         oid != 0 && oid != sid && self.tracks.iter().any(|t| t.id == oid && self.track_val(t).0 < -0.15)
     }
     fn is_blocked_dir(&self, st: &Track, dx: i32, dy: i32) -> bool { let (nx, ny) = self.neighbor_cell(st, dx, dy); self.is_oob_or_solid(nx, ny) }
-    fn encode_bits(&self, dx2: i16, dy2: i16) -> [u8; VISUAL_FEAT_DIM] {
+    fn encode_bits(&self, dx2: i32, dy2: i32) -> [u8; VISUAL_FEAT_DIM] {
         let mut b = [u8::from(dx2 < 0), u8::from(dx2 > 0), u8::from(dy2 < 0), u8::from(dy2 > 0), 0, 0];
         if let Some(st) = self.self_track() { b[4] = ((st.cx2 + st.cy2) & 1) as u8; b[5] = (((st.cx2 >> 1) + (st.cy2 >> 1)) & 1) as u8; }
         b
@@ -646,7 +657,7 @@ impl VisualFrontend {
             let mut patch = [0u8; PATCH_DIM];
             for &c in &pix { let (rx, ry) = ((usize::from(c) % w) - usize::from(x0), (usize::from(c) / w) - usize::from(y0)); if rx < 4 && ry < 4 { patch[ry * 4 + rx] = 1; } }
             let a = pix.len() as u32;
-            out.push(Blob { cx2: ((sx * 2 + a / 2) / a) as i16, cy2: ((sy * 2 + a / 2) / a) as i16, min_x: x0, max_x: x1, min_y: y0, max_y: y1, area: a as u16, patch, cells: pix });
+            out.push(Blob { cx2: ((sx * 2 + a / 2) / a) as i32, cy2: ((sy * 2 + a / 2) / a) as i32, min_x: x0, max_x: x1, min_y: y0, max_y: y1, area: a as u16, patch, cells: pix });
         }
         out
     }

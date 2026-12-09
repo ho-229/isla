@@ -73,17 +73,21 @@ impl ConjunctiveDelayZone {
     }
     fn pair_idx(&self, l1: usize, l2: usize) -> Option<usize> { (l1 >= 1 && l1 < l2 && l2 <= usize::from(self.max_lag)).then(|| self.pairs.iter().position(|&(i, j)| i + 1 == l1 && j + 1 == l2)).flatten() }
     pub fn clear_continuity(&mut self) { self.has_prev = false; self.act_hist.fill(None); for u in &mut self.units { u.world.clear_hist(); } }
-    pub fn reconnect(&mut self, opening: &[u8]) -> Result<(), CoreError> { val_bin_obs(opening, self.units.len())?; self.clear_continuity(); for (u, &b) in self.units.iter_mut().zip(opening) { u.world.hist = b; } self.has_prev = true; Ok(()) }
-    pub fn step(&mut self, obs: Option<&[u8]>, prev_action: Option<u16>, learn: bool) -> Result<(), CoreError> {
+    pub fn reconnect(&mut self, opening: &[u8]) -> Result<(), CoreError> { self.reconnect_masked(opening, opening.len()) }
+    pub fn reconnect_masked(&mut self, opening: &[u8], valid_len: usize) -> Result<(), CoreError> { val_bin_obs(opening, self.units.len())?; self.clear_continuity(); let vl = valid_len.min(self.units.len()); for (ch, (u, &b)) in self.units.iter_mut().zip(opening).enumerate() { if ch < vl { u.world.hist = b; } else { u.world.clear_hist(); } } self.has_prev = true; Ok(()) }
+    pub fn step(&mut self, obs: Option<&[u8]>, prev_action: Option<u16>, learn: bool) -> Result<(), CoreError> { self.step_masked(obs, obs.map_or(0, <[u8]>::len), prev_action, learn) }
+    pub fn step_masked(&mut self, obs: Option<&[u8]>, valid_len: usize, prev_action: Option<u16>, learn: bool) -> Result<(), CoreError> {
         if let Some(a) = prev_action { val_act_id(a, self.num_actions)?; }
         if let Some(o) = obs { val_bin_obs(o, self.units.len())?; }
         self.tick = self.tick.saturating_add(1);
         let Some(o) = obs else { self.clear_continuity(); return Ok(()); };
-        if !self.has_prev { for (u, &b) in self.units.iter_mut().zip(o) { u.world.hist = b; } self.has_prev = true; return Ok(()); }
+        let vl = valid_len.min(self.units.len());
+        if !self.has_prev { for (ch, (u, &b)) in self.units.iter_mut().zip(o).enumerate() { if ch < vl { u.world.hist = b; } else { u.world.clear_hist(); } } self.has_prev = true; return Ok(()); }
         self.act_hist.rotate_right(1); self.act_hist[0] = prev_action;
         let (na, ml, mode, has_act) = (usize::from(self.num_actions), usize::from(self.max_lag), self.mode, prev_action.is_some());
         if learn && has_act { self.action_updates = self.action_updates.saturating_add(1); }
-        for (u, &b) in self.units.iter_mut().zip(o) {
+        for (ch, (u, &b)) in self.units.iter_mut().zip(o).enumerate() {
+            if ch >= vl { u.world.clear_hist(); continue; }
             if learn {
                 let (y, (pw, we, ph, act_w)) = (f32::from(b), u.world.predict(mode));
                 let (mut bp, mut be) = (pw, we);
@@ -114,8 +118,17 @@ impl ConjunctiveDelayZone {
     pub fn query_pair(&self, ch: usize, l1: usize, l2: usize, u: u16, v: u16) -> Result<f32, CoreError> { val_act_id(u, self.num_actions)?; val_act_id(v, self.num_actions)?; let pi = self.pair_idx(l1, l2).ok_or(CoreError::InvalidHoldLength)?; Ok(self.units.get(ch).ok_or(CoreError::LengthMismatch { expected: self.units.len(), got: ch + 1 })?.c_maps[pi].predict1(usize::from(u) * usize::from(self.num_actions) + usize::from(v))) }
     /// Read-only next-tick prediction combining candidate `a_now` (at `l1 == 1`) with live buffered `act_hist[l2 - 2]`.
     pub fn query_conj(&self, ch: usize, l1: usize, l2: usize, a_now: u16) -> Result<f32, CoreError> { val_act_id(a_now, self.num_actions)?; let pi = self.pair_idx(l1, l2).ok_or(CoreError::InvalidHoldLength)?; let cu = self.units.get(ch).ok_or(CoreError::LengthMismatch { expected: self.units.len(), got: ch + 1 })?; Ok(if l1 != 1 { 0.5 } else { self.act_hist[l2 - 2].map_or(0.5, |prev| cu.c_maps[pi].predict1(usize::from(a_now) * usize::from(self.num_actions) + usize::from(prev))) }) }
+    pub fn validate_state(&self) -> Result<(), CoreError> {
+        let (nc, na, ml) = (usize::from(self.channels), usize::from(self.num_actions), usize::from(self.max_lag));
+        if self.channels == 0 || self.num_actions < 2 || !(2..=12).contains(&self.max_lag) || self.units.len() != nc || self.act_hist.len() != ml {
+            return Err(CoreError::LengthMismatch { expected: nc, got: self.units.len() });
+        }
+        let np = self.pairs.len();
+        for u in &self.units { if u.s_p.len() != ml * na || u.s_eb.len() != ml || u.add_eb.len() != np || u.c_maps.len() != np || u.gates.len() != np { return Err(CoreError::Serialization("ConjUnit dimension mismatch".into())); } }
+        Ok(())
+    }
     pub fn save_bytes(&self) -> Result<Vec<u8>, CoreError> { serde_json::to_vec(self).map_err(|e| CoreError::Serialization(e.to_string())) }
-    pub fn load_bytes(bytes: &[u8]) -> Result<Self, CoreError> { let s: Self = serde_json::from_slice(bytes).map_err(|e| CoreError::Serialization(e.to_string()))?; if s.channels == 0 || s.units.len() != usize::from(s.channels) { Err(CoreError::LengthMismatch { expected: usize::from(s.channels), got: s.units.len() }) } else { Ok(s) } }
+    pub fn load_bytes(bytes: &[u8]) -> Result<Self, CoreError> { let s: Self = serde_json::from_slice(bytes).map_err(|e| CoreError::Serialization(e.to_string()))?; s.validate_state()?; Ok(s) }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -136,7 +149,10 @@ impl CrossUnit {
 /// Pairwise cross-channel `(self_prev, state(src, t - ls), action(t - la))` coincidence zone (`src != ch`);
 /// competes causally against `{H_world, H_act, H_self(self_prev, act), H_state, p_add}`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct CrossChannelConjZone { channels: u16, num_actions: u16, max_s_lag: u8, max_a_lag: u8, mode: Mode, tick: u64, action_updates: u64, valid_hist: usize, state_hist: Vec<Vec<u8>>, act_hist: Vec<Option<u16>>, units: Vec<CrossUnit> }
+pub struct CrossChannelConjZone {
+    channels: u16, num_actions: u16, max_s_lag: u8, max_a_lag: u8, mode: Mode, tick: u64, action_updates: u64,
+    valid_hist: usize, state_hist: Vec<Vec<u8>>, #[serde(default)] valid_ch_hist: Vec<usize>, act_hist: Vec<Option<u16>>, units: Vec<CrossUnit>,
+}
 impl CrossChannelConjZone {
     pub fn new(channels: u16, num_actions: u16, max_s_lag: u8, max_a_lag: u8, seed: u64, mode: Mode) -> Result<Self, CoreError> {
         if channels < 2 { return Err(CoreError::LengthMismatch { expected: 2, got: usize::from(channels) }); }
@@ -144,48 +160,67 @@ impl CrossChannelConjZone {
         if !(1..=6).contains(&max_s_lag) || !(1..=8).contains(&max_a_lag) { return Err(CoreError::InvalidHoldLength); }
         let (nc, na, msl, mal) = (usize::from(channels), usize::from(num_actions), usize::from(max_s_lag), usize::from(max_a_lag));
         let units = (0..nc).map(|c| CrossUnit::new(nc - 1, na, msl, mal, seed.wrapping_add((c as u64 + 1).wrapping_mul(0x9e37_79b9)), mode)).collect();
-        Ok(Self { channels, num_actions, max_s_lag, max_a_lag, mode, tick: 0, action_updates: 0, valid_hist: 0, state_hist: vec![vec![0u8; nc]; msl], act_hist: vec![None; mal], units })
+        Ok(Self { channels, num_actions, max_s_lag, max_a_lag, mode, tick: 0, action_updates: 0, valid_hist: 0, state_hist: vec![vec![0u8; nc]; msl], valid_ch_hist: vec![0; msl], act_hist: vec![None; mal], units })
     }
     #[inline] fn triple_idx(&self, ch: usize, src: usize, ls: usize, la: usize) -> Option<usize> { let (nc, msl, mal) = (self.units.len(), usize::from(self.max_s_lag), usize::from(self.max_a_lag)); (ch < nc && src < nc && src != ch && ls >= 1 && ls <= msl && la >= 1 && la <= mal).then(|| ((if src < ch { src } else { src - 1 }) * msl + (ls - 1)) * mal + (la - 1)) }
     #[inline] fn decode_triple(&self, ch: usize, ti: usize) -> (usize, usize, usize) { let (msl, mal) = (usize::from(self.max_s_lag), usize::from(self.max_a_lag)); let (la, r) = (ti % mal, ti / mal); let (ls, si) = (r % msl, r / msl); (if si < ch { si } else { si + 1 }, ls + 1, la + 1) }
-    pub fn clear_continuity(&mut self) { self.valid_hist = 0; self.act_hist.fill(None); for u in &mut self.units { u.world.clear_hist(); } }
-    pub fn reconnect(&mut self, opening: &[u8]) -> Result<(), CoreError> { val_bin_obs(opening, self.units.len())?; self.clear_continuity(); self.state_hist[0].copy_from_slice(opening); self.valid_hist = 1; for (u, &b) in self.units.iter_mut().zip(opening) { u.world.hist = b; } Ok(()) }
-    pub fn step(&mut self, obs: Option<&[u8]>, prev_action: Option<u16>, learn: bool) -> Result<(), CoreError> {
+    pub fn clear_continuity(&mut self) { self.valid_hist = 0; self.valid_ch_hist.fill(0); self.act_hist.fill(None); for u in &mut self.units { u.world.clear_hist(); } }
+    pub fn reconnect(&mut self, opening: &[u8]) -> Result<(), CoreError> { self.reconnect_masked(opening, opening.len()) }
+    pub fn reconnect_masked(&mut self, opening: &[u8], valid_len: usize) -> Result<(), CoreError> {
+        val_bin_obs(opening, self.units.len())?; self.clear_continuity();
+        let vl = valid_len.min(self.units.len());
+        self.state_hist[0].copy_from_slice(opening); self.valid_ch_hist[0] = vl; self.valid_hist = 1;
+        for (ch, (u, &b)) in self.units.iter_mut().zip(opening).enumerate() { if ch < vl { u.world.hist = b; } else { u.world.clear_hist(); } }
+        Ok(())
+    }
+    pub fn step(&mut self, obs: Option<&[u8]>, prev_action: Option<u16>, learn: bool) -> Result<(), CoreError> { self.step_masked(obs, obs.map_or(0, <[u8]>::len), prev_action, learn) }
+    pub fn step_masked(&mut self, obs: Option<&[u8]>, valid_len: usize, prev_action: Option<u16>, learn: bool) -> Result<(), CoreError> {
         if let Some(a) = prev_action { val_act_id(a, self.num_actions)?; }
         if let Some(o) = obs { val_bin_obs(o, self.units.len())?; }
         self.tick = self.tick.saturating_add(1);
         let Some(o) = obs else { self.clear_continuity(); return Ok(()); };
-        if self.valid_hist == 0 { self.state_hist[0].copy_from_slice(o); self.valid_hist = 1; for (u, &b) in self.units.iter_mut().zip(o) { u.world.hist = b; } return Ok(()); }
-        self.act_hist.rotate_right(1); self.act_hist[0] = prev_action;
         let (nc, na, msl, mal, mode, has_act, vh) = (self.units.len(), usize::from(self.num_actions), usize::from(self.max_s_lag), usize::from(self.max_a_lag), self.mode, prev_action.is_some(), self.valid_hist);
+        let cur_vlen = valid_len.min(nc);
+        if self.valid_ch_hist.len() != msl { self.valid_ch_hist = vec![nc; msl]; }
+        if vh == 0 {
+            self.state_hist[0].copy_from_slice(o); self.valid_ch_hist[0] = cur_vlen; self.valid_hist = 1;
+            for (ch, (u, &b)) in self.units.iter_mut().zip(o).enumerate() { if ch < cur_vlen { u.world.hist = b; } else { u.world.clear_hist(); } }
+            return Ok(());
+        }
+        self.act_hist.rotate_right(1); self.act_hist[0] = prev_action;
         let avail_s = msl.min(vh);
+        let prev_vlen = self.valid_ch_hist[0].min(nc);
         if learn && has_act { self.action_updates = self.action_updates.saturating_add(1); }
         for (ch, (u, &b)) in self.units.iter_mut().zip(o).enumerate() {
+            if ch >= cur_vlen { u.world.clear_hist(); continue; }
+            if ch >= prev_vlen { u.world.hist = b; continue; }
             if learn {
                 let pv = usize::from(self.state_hist[0][ch]);
-                u.seen_mask |= (1u8 << pv) | (1u8 << b);
-                let has_var = u.seen_mask == 3;
+                let had_var = u.seen_mask == 3;
                 let (y, (pw, we, ph, act_w)) = (f32::from(b), u.world.predict(mode));
                 let (mut bp, mut be) = (pw, we);
-                for la in 0..mal { if let Some(al) = self.act_hist[la] {
-                    let isa = (la * 2 + pv) * na + usize::from(al);
-                    if u.sa_vis.get(isa).is_some_and(|&v| v == 0) { u.sa_p[isa] = pw; if let Some(slot) = u.sa_vis.get_mut(isa) { *slot = 1; } }
-                    if u.a_eb[la] < be { be = u.a_eb[la]; bp = u.a_p[la * na + usize::from(al)]; }
-                    if u.sa_eb[la] < be { be = u.sa_eb[la]; bp = u.sa_p[isa]; }
-                } }
-                for si in 0..(nc - 1) { let src = if si < ch { si } else { si + 1 }; for ls in 0..avail_s { let sk = si * msl + ls; let idx = sk * 2 + usize::from(self.state_hist[ls][src]); if u.s_vis.get(idx).is_some_and(|&v| v == 0) { u.s_p[idx] = pw; if let Some(slot) = u.s_vis.get_mut(idx) { *slot = 1; } } if u.s_eb[sk] < be { be = u.s_eb[sk]; bp = u.s_p[idx]; } } }
+                if has_act {
+                    for la in 0..mal { if let Some(al) = self.act_hist[la] {
+                        let isa = (la * 2 + pv) * na + usize::from(al);
+                        if u.sa_vis.get(isa).is_some_and(|&v| v == 0) { u.sa_p[isa] = pw; if let Some(slot) = u.sa_vis.get_mut(isa) { *slot = 1; } }
+                        if u.a_eb[la] < be { be = u.a_eb[la]; bp = u.a_p[la * na + usize::from(al)]; }
+                        if u.sa_eb[la] < be { be = u.sa_eb[la]; bp = u.sa_p[isa]; }
+                    } }
+                }
+                for si in 0..(nc - 1) { let src = if si < ch { si } else { si + 1 }; for ls in 0..avail_s { if src >= self.valid_ch_hist[ls] { continue; } let sk = si * msl + ls; let idx = sk * 2 + usize::from(self.state_hist[ls][src]); if u.s_vis.get(idx).is_some_and(|&v| v == 0) { u.s_p[idx] = pw; if let Some(slot) = u.s_vis.get_mut(idx) { *slot = 1; } } if u.s_eb[sk] < be { be = u.s_eb[sk]; bp = u.s_p[idx]; } } }
                 if has_act {
                     for si in 0..(nc - 1) { let src = if si < ch { si } else { si + 1 }; for ls in 0..avail_s {
+                        if src >= self.valid_ch_hist[ls] { continue; }
                         let (sk, sv) = (si * msl + ls, usize::from(self.state_hist[ls][src])); let ps = u.s_p[sk * 2 + sv];
                         for la in 0..mal { let Some(al) = self.act_hist[la] else { continue; };
                             let (ti, cls, p_add) = (sk * mal + la, (pv * 2 + sv) * na + usize::from(al), (ps + u.a_p[la * na + usize::from(al)] - u.world.base_p).clamp(0.0, 1.0));
                             let vi = ti * 4 * na + cls;
                             let first = u.c_vis.get(vi).is_some_and(|&v| v == 0);
+                            let (alt_p, pc) = (if u.add_eb[ti] < be { p_add } else { bp }, if first { pw } else { u.c_maps[ti].predict1(cls) });
+                            let br = Some(f64::from((pc - y).powi(2)));
+                            if had_var && !first { u.gates[ti].observe(self.tick, brier_scaled(pc, y), brier_scaled(alt_p, y), (2.0 * pc - 1.0).abs(), (pc >= 0.5) != (b == 1), br); }
+                            else { u.gates[ti].observe_uncomparable((2.0 * pc - 1.0).abs(), (pc >= 0.5) != (b == 1), br); }
                             if first { u.c_maps[ti].set_class(cls, 0, pw); if let Some(slot) = u.c_vis.get_mut(vi) { *slot = 1; } }
-                            let (alt_p, pc) = (if u.add_eb[ti] < be { p_add } else { bp }, u.c_maps[ti].predict1(cls));
-                            let me = brier_scaled(pc, y);
-                            let ae = if has_var && !first { brier_scaled(alt_p, y) } else { me };
-                            u.gates[ti].observe(self.tick, me, ae, (2.0 * pc - 1.0).abs(), (pc >= 0.5) != (b == 1), Some(f64::from((pc - y).powi(2))));
                             u.c_maps[ti].update1(cls, y, CROSS_LR_C); u.add_eb[ti] = 0.96 * u.add_eb[ti] + 0.04 * (p_add - y).powi(2);
                         }
                     } }
@@ -196,12 +231,15 @@ impl CrossChannelConjZone {
                         u.sa_eb[la] = 0.96 * u.sa_eb[la] + 0.04 * (psa - y).powi(2); u.sa_p[isa] = (psa + CONJ_LR_S * (y - psa)).clamp(0.0, 1.0);
                     } }
                 }
-                for si in 0..(nc - 1) { let src = if si < ch { si } else { si + 1 }; for ls in 0..avail_s { let sk = si * msl + ls; let idx = sk * 2 + usize::from(self.state_hist[ls][src]); let ps = u.s_p[idx]; u.s_eb[sk] = 0.96 * u.s_eb[sk] + 0.04 * (ps - y).powi(2); u.s_p[idx] = (ps + CROSS_LR_ST * (y - ps)).clamp(0.0, 1.0); } }
+                for si in 0..(nc - 1) { let src = if si < ch { si } else { si + 1 }; for ls in 0..avail_s { if src >= self.valid_ch_hist[ls] { continue; } let sk = si * msl + ls; let idx = sk * 2 + usize::from(self.state_hist[ls][src]); let ps = u.s_p[idx]; u.s_eb[sk] = 0.96 * u.s_eb[sk] + 0.04 * (ps - y).powi(2); u.s_p[idx] = (ps + CROSS_LR_ST * (y - ps)).clamp(0.0, 1.0); } }
                 u.world.update(y, ph, &act_w, 0.04);
+                u.seen_mask |= (1u8 << pv) | (1u8 << b);
             }
             u.world.push_bit(b);
         }
-        self.state_hist.rotate_right(1); self.state_hist[0].copy_from_slice(o); self.valid_hist = (vh + 1).min(msl);
+        self.state_hist.rotate_right(1); self.state_hist[0].copy_from_slice(o);
+        self.valid_ch_hist.rotate_right(1); self.valid_ch_hist[0] = cur_vlen;
+        self.valid_hist = (vh + 1).min(msl);
         Ok(())
     }
     #[inline] pub fn action_updates(&self) -> u64 { self.action_updates }
@@ -231,11 +269,40 @@ impl CrossChannelConjZone {
         for si in 0..(nc - 1) { let sk = si * msl + (ls - 1); let eb = u.s_eb[sk]; if eb < limit && best.is_none_or(|b| eb < b.0) { best = Some((eb, if si < ch { si } else { si + 1 }, u.s_p[sk * 2], u.s_p[sk * 2 + 1])); } }
         best.map(|(_, s, p0, p1)| (s, p0, p1))
     }
+    /// Returns whether exact cell `(prev_ch, src_val, action)` has been observed at least once (`la == 1`).
+    pub fn cross_visited(&self, ch: usize, src: usize, ls: usize, prev_ch: u8, src_val: u8, action: u16) -> bool {
+        if prev_ch > 1 || src_val > 1 || action >= self.num_actions { return false; }
+        let (Some(u), Some(ti)) = (self.units.get(ch), self.triple_idx(ch, src, ls, 1)) else { return false; };
+        let cls = (usize::from(prev_ch) * 2 + usize::from(src_val)) * usize::from(self.num_actions) + usize::from(action);
+        u.c_vis.get(ti * 4 * usize::from(self.num_actions) + cls).is_some_and(|&v| v != 0)
+    }
     /// Read-only next-tick prediction combining live buffered `(self_prev, state_hist[ls - 1][src])` with candidate `a_now` (at `la == 1`).
     pub fn query_cross(&self, ch: usize, src: usize, ls: usize, a_now: u16) -> Result<f32, CoreError> { val_act_id(a_now, self.num_actions)?; if ch >= self.units.len() { return Err(CoreError::LengthMismatch { expected: self.units.len(), got: ch + 1 }); } if self.triple_idx(ch, src, ls, 1).is_none() { return Err(CoreError::InvalidHoldLength); } if self.valid_hist < ls { Ok(0.5) } else { self.query_cross_from(ch, src, ls, self.state_hist[0][ch], self.state_hist[ls - 1][src], a_now) } }
-    pub fn query_cross_from(&self, ch: usize, src: usize, ls: usize, prev_ch: u8, src_val: u8, action: u16) -> Result<f32, CoreError> { val_act_id(action, self.num_actions)?; if prev_ch > 1 { return Err(CoreError::NonBinaryCell { index: ch, value: prev_ch }); } if src_val > 1 { return Err(CoreError::NonBinaryCell { index: src, value: src_val }); } let u = self.units.get(ch).ok_or(CoreError::LengthMismatch { expected: self.units.len(), got: ch + 1 })?; let ti = self.triple_idx(ch, src, ls, 1).ok_or(CoreError::InvalidHoldLength)?; let cls = (usize::from(prev_ch) * 2 + usize::from(src_val)) * usize::from(self.num_actions) + usize::from(action); if u.c_vis.get(ti * 4 * usize::from(self.num_actions) + cls).is_some_and(|&v| v == 0) { Ok(0.5) } else { Ok(u.c_maps[ti].predict1(cls)) } }
+    pub fn query_cross_from(&self, ch: usize, src: usize, ls: usize, prev_ch: u8, src_val: u8, action: u16) -> Result<f32, CoreError> { val_act_id(action, self.num_actions)?; if prev_ch > 1 { return Err(CoreError::NonBinaryCell { index: ch, value: prev_ch }); } if src_val > 1 { return Err(CoreError::NonBinaryCell { index: src, value: src_val }); } let u = self.units.get(ch).ok_or(CoreError::LengthMismatch { expected: self.units.len(), got: ch + 1 })?; let ti = self.triple_idx(ch, src, ls, 1).ok_or(CoreError::InvalidHoldLength)?; let cls = (usize::from(prev_ch) * 2 + usize::from(src_val)) * usize::from(self.num_actions) + usize::from(action); if u.c_vis.get(ti * 4 * usize::from(self.num_actions) + cls).is_some_and(|&v| v == 0) { if self.valid_hist > 0 && prev_ch == (u.world.hist & 1) { Ok(u.world.predict(self.mode).0) } else { Ok(0.5) } } else { Ok(u.c_maps[ti].predict1(cls)) } }
+    pub fn migrate_and_validate(&mut self) -> Result<(), CoreError> {
+        let (nc, na, msl, mal) = (usize::from(self.channels), usize::from(self.num_actions), usize::from(self.max_s_lag), usize::from(self.max_a_lag));
+        if self.channels < 2 || self.num_actions < 2 || !(1..=6).contains(&self.max_s_lag) || !(1..=8).contains(&self.max_a_lag) || self.units.len() != nc || self.state_hist.len() != msl || self.act_hist.len() != mal || self.state_hist.iter().any(|r| r.len() != nc) {
+            return Err(CoreError::LengthMismatch { expected: nc, got: self.units.len() });
+        }
+        if self.valid_ch_hist.is_empty() { self.valid_ch_hist = vec![nc; msl]; }
+        else if self.valid_ch_hist.len() != msl { return Err(CoreError::Serialization("CrossChannelConjZone valid_ch_hist mismatch".into())); }
+        let (ns, nt) = (nc - 1, (nc - 1) * msl * mal);
+        for u in &mut self.units {
+            if u.a_p.len() != mal * na || u.a_eb.len() != mal || u.s_p.len() != ns * msl * 2 || u.s_eb.len() != ns * msl || u.add_eb.len() != nt || u.c_maps.len() != nt || u.gates.len() != nt {
+                return Err(CoreError::Serialization("CrossUnit dimension mismatch".into()));
+            }
+            if u.sa_p.is_empty() { u.sa_p = vec![0.5; mal * 2 * na]; } else if u.sa_p.len() != mal * 2 * na { return Err(CoreError::Serialization("CrossUnit sa_p mismatch".into())); }
+            if u.sa_eb.is_empty() { u.sa_eb = vec![0.25; mal]; } else if u.sa_eb.len() != mal { return Err(CoreError::Serialization("CrossUnit sa_eb mismatch".into())); }
+            let (mig, legacy_vis) = (u8::from(self.tick > 0), u.c_vis.is_empty());
+            if u.sa_vis.is_empty() { u.sa_vis = vec![mig; mal * 2 * na]; } else if u.sa_vis.len() != mal * 2 * na { return Err(CoreError::Serialization("CrossUnit sa_vis mismatch".into())); }
+            if u.s_vis.is_empty() { u.s_vis = vec![mig; ns * msl * 2]; } else if u.s_vis.len() != ns * msl * 2 { return Err(CoreError::Serialization("CrossUnit s_vis mismatch".into())); }
+            if u.c_vis.is_empty() { u.c_vis = vec![mig; nt * 4 * na]; } else if u.c_vis.len() != nt * 4 * na { return Err(CoreError::Serialization("CrossUnit c_vis mismatch".into())); }
+            if legacy_vis && self.tick > 0 && u.seen_mask == 0 { u.seen_mask = 3; }
+        }
+        Ok(())
+    }
     pub fn save_bytes(&self) -> Result<Vec<u8>, CoreError> { serde_json::to_vec(self).map_err(|e| CoreError::Serialization(e.to_string())) }
-    pub fn load_bytes(bytes: &[u8]) -> Result<Self, CoreError> { let s: Self = serde_json::from_slice(bytes).map_err(|e| CoreError::Serialization(e.to_string()))?; if s.channels < 2 || s.units.len() != usize::from(s.channels) { Err(CoreError::LengthMismatch { expected: usize::from(s.channels), got: s.units.len() }) } else { Ok(s) } }
+    pub fn load_bytes(bytes: &[u8]) -> Result<Self, CoreError> { let mut s: Self = serde_json::from_slice(bytes).map_err(|e| CoreError::Serialization(e.to_string()))?; s.migrate_and_validate()?; Ok(s) }
 }
 
 /// Online leave-one-out Rescorla-Wagner utility attribution + realized per-action effort tracker (`AuthorityGate(1)`).
@@ -248,7 +315,8 @@ impl StreamGoalZone {
         Ok(Self { channels, num_actions, mode, tick: 0, action_updates: 0, base_u: 0.0, w_u: vec![0.0; usize::from(channels)], gates: (0..usize::from(channels)).map(|_| AuthorityGate::new(1)).collect(), act_effort: vec![0.0; usize::from(num_actions)] })
     }
     #[inline] fn av(&self) -> f32 { if self.mode == Mode::SpikingBinary { 1.0 } else { sigmoid(1.0) } }
-    pub fn step(&mut self, obs: Option<&[u8]>, prev_action: Option<u16>, utility: f32, effort: f32, learn: bool) -> Result<(), CoreError> {
+    pub fn step(&mut self, obs: Option<&[u8]>, prev_action: Option<u16>, utility: f32, effort: f32, learn: bool) -> Result<(), CoreError> { self.step_masked(obs, obs.map_or(0, <[u8]>::len), prev_action, utility, effort, learn) }
+    pub fn step_masked(&mut self, obs: Option<&[u8]>, valid_len: usize, prev_action: Option<u16>, utility: f32, effort: f32, learn: bool) -> Result<(), CoreError> {
         if let Some(a) = prev_action { val_act_id(a, self.num_actions)?; }
         if !utility.is_finite() { return Err(CoreError::NonFiniteScalar { field: "utility" }); }
         if !effort.is_finite() { return Err(CoreError::NonFiniteScalar { field: "effort" }); }
@@ -256,13 +324,14 @@ impl StreamGoalZone {
         self.tick = self.tick.saturating_add(1);
         let Some(o) = obs else { return Ok(()); };
         if !learn { return Ok(()); }
+        let vl = valid_len.min(self.w_u.len());
         let (av, u) = (self.av(), utility.clamp(-1.0, 1.0));
-        let u_hat = self.base_u + o.iter().enumerate().filter(|&(_, &b)| b != 0).map(|(c, _)| self.w_u[c] * av).sum::<f32>();
+        let u_hat = self.base_u + o[..vl].iter().enumerate().filter(|&(_, &b)| b != 0).map(|(c, _)| self.w_u[c] * av).sum::<f32>();
         let pw = u_hat.clamp(-1.0, 1.0);
-        for (c, &b) in o.iter().enumerate() { if b == 0 { continue; } let eff_w = self.w_u[c] * av; let pwo = (u_hat - eff_w).clamp(-1.0, 1.0); let (ew, ea) = (((pw - u).powi(2)).min(1.0), ((pwo - u).powi(2)).min(1.0)); if (ea - ew).abs() > 0.05 { self.gates[c].observe(self.tick, ew, ea, eff_w.abs().min(1.0), eff_w.abs() >= 0.45 && ew > 0.25, Some(f64::from(ew))); } else if eff_w.abs() < 0.25 { self.gates[c].decay_absent(0.90); } }
-        let (ka, err) = (o.iter().filter(|&&b| b != 0).count(), u - pw);
+        for (c, &b) in o[..vl].iter().enumerate() { if b == 0 { continue; } let eff_w = self.w_u[c] * av; let pwo = (u_hat - eff_w).clamp(-1.0, 1.0); let (ew, ea) = (((pw - u).powi(2)).min(1.0), ((pwo - u).powi(2)).min(1.0)); if (ea - ew).abs() > 0.05 { self.gates[c].observe(self.tick, ew, ea, eff_w.abs().min(1.0), eff_w.abs() >= 0.45 && ew > 0.25, Some(f64::from(ew))); } else if eff_w.abs() < 0.25 { self.gates[c].decay_absent(0.90); } }
+        let (ka, err) = (o[..vl].iter().filter(|&&b| b != 0).count(), u - pw);
         self.base_u = (self.base_u + 0.03 * err).clamp(-1.0, 1.0);
-        if ka > 0 { let st = 0.25 * err / ((1.0 + ka as f32) * av); for (c, &b) in o.iter().enumerate() { if b == 0 { continue; } let (ow, nw) = (self.w_u[c], (self.w_u[c] + st).clamp(-1.5 / av, 1.5 / av)); self.w_u[c] = nw; if ow * nw < 0.0 && self.gates[c].authority() >= 0.30 { self.gates[c].reset_for_transfer(); } } }
+        if ka > 0 { let st = 0.25 * err / ((1.0 + ka as f32) * av); for (c, &b) in o[..vl].iter().enumerate() { if b == 0 { continue; } let (ow, nw) = (self.w_u[c], (self.w_u[c] + st).clamp(-1.5 / av, 1.5 / av)); self.w_u[c] = nw; if ow * nw < 0.0 && self.gates[c].authority() >= 0.30 { self.gates[c].reset_for_transfer(); } } }
         if let Some(a) = prev_action { self.action_updates = self.action_updates.saturating_add(1); let i = usize::from(a); self.act_effort[i] = 0.85 * self.act_effort[i] + 0.15 * effort.max(0.0); }
         Ok(())
     }
@@ -273,8 +342,15 @@ impl StreamGoalZone {
     pub fn max_authority(&self) -> f32 { self.gates.iter().map(AuthorityGate::authority).fold(0.0, f32::max) }
     #[inline] pub fn action_effort(&self, a: u16) -> f32 { self.act_effort.get(usize::from(a)).copied().unwrap_or(0.0) }
     pub fn query_utility(&self, obs: &[u8]) -> Result<f32, CoreError> { val_bin_obs(obs, self.w_u.len())?; let av = self.av(); Ok((self.base_u + obs.iter().enumerate().filter(|&(_, &b)| b != 0).map(|(c, _)| self.w_u[c] * av).sum::<f32>()).clamp(-1.0, 1.0)) }
+    pub fn validate_state(&self) -> Result<(), CoreError> {
+        let (nc, na) = (usize::from(self.channels), usize::from(self.num_actions));
+        if self.channels == 0 || self.num_actions < 2 || self.w_u.len() != nc || self.gates.len() != nc || self.act_effort.len() != na {
+            return Err(CoreError::LengthMismatch { expected: nc, got: self.w_u.len() });
+        }
+        Ok(())
+    }
     pub fn save_bytes(&self) -> Result<Vec<u8>, CoreError> { serde_json::to_vec(self).map_err(|e| CoreError::Serialization(e.to_string())) }
-    pub fn load_bytes(bytes: &[u8]) -> Result<Self, CoreError> { let s: Self = serde_json::from_slice(bytes).map_err(|e| CoreError::Serialization(e.to_string()))?; if s.channels == 0 || s.w_u.len() != usize::from(s.channels) { Err(CoreError::LengthMismatch { expected: usize::from(s.channels), got: s.w_u.len() }) } else { Ok(s) } }
+    pub fn load_bytes(bytes: &[u8]) -> Result<Self, CoreError> { let s: Self = serde_json::from_slice(bytes).map_err(|e| CoreError::Serialization(e.to_string()))?; s.validate_state()?; Ok(s) }
 }
 
 #[derive(Clone, Copy)]
@@ -287,7 +363,8 @@ pub fn plan_stream_action(stream: &ChannelAgency, cross: Option<&CrossChannelCon
     let goals: Vec<(usize, f32, f32)> = (0..nc).filter_map(|c| { let (ga, w) = (goal.gate(c)?.authority(), goal.utility_weight(c)); (ga >= 0.50 && w.abs() >= 0.15).then_some((c, w, ga)) }).collect();
     if goals.is_empty() { return None; }
     let g_auth = goals.iter().map(|g| g.2).fold(0.0f32, f32::max);
-    let edges: Vec<PlanEdge> = (0..nc).map(|c| if let Some(rc) = recruit && let Some((s1, s2, _, _, _)) = rc.best_ssa_edge(c, 0.50) { PlanEdge::RecruitSSA(s1, s2) } else if let Some(xc) = cross && let Some((s, ls, _, _)) = xc.best_plan_edge(c, 0.50) { PlanEdge::Cross(s, ls) } else if stream.gate(c, 1).is_some_and(|g| g.authority() >= 0.50) { PlanEdge::Single } else if let Some(xc) = cross && let Some((s, p0, p1)) = xc.best_state_relay(c, 1) { PlanEdge::Relay(s, p0, p1) } else { PlanEdge::Base(cross.map_or_else(|| stream.query_world(c).unwrap_or(0.5), |xc| xc.base_prob(c))) }).collect();
+    let ed = stream.config().use_event_driven;
+    let edges: Vec<PlanEdge> = (0..nc).map(|c| if let Some(rc) = recruit && let Some((s1, s2, _, _, _)) = rc.best_ssa_edge(c, 0.50) { PlanEdge::RecruitSSA(s1, s2) } else if let Some(xc) = cross && let Some((s, ls, _, _)) = xc.best_plan_edge(c, 0.50) { PlanEdge::Cross(s, ls) } else if (!ed || stream.is_ever_active(c)) && stream.gate(c, 1).is_some_and(|g| g.authority() >= 0.50) { PlanEdge::Single } else if let Some(xc) = cross && let Some((s, p0, p1)) = xc.best_state_relay(c, 1) { PlanEdge::Relay(s, p0, p1) } else { PlanEdge::Base(cross.map_or_else(|| stream.query_world(c).unwrap_or(0.5), |xc| xc.base_prob(c))) }).collect();
     let mut active = vec![false; nc]; for &(c, _, _) in &goals { active[c] = true; }
     for _ in 0..nc { let mut chg = false; for c in 0..nc { if active[c] { match edges[c] { PlanEdge::Cross(s, _) | PlanEdge::Relay(s, _, _) => if !active[s] { active[s] = true; chg = true; }, PlanEdge::RecruitSSA(s1, s2) => { if !active[s1] { active[s1] = true; chg = true; } if !active[s2] { active[s2] = true; chg = true; } } _ => {} } } } if !chg { break; } }
     let act_idx: Vec<usize> = (0..nc).filter(|&c| active[c]).collect();
@@ -345,31 +422,45 @@ impl StreamStack {
         if let Some(r) = self.recruit.as_mut() { r.clear_continuity(); }
         if let Some(cm) = self.curiosity.as_mut() { cm.clear_continuity(); }
     }
-    pub fn reconnect(&mut self, opening: &[u8]) -> Result<(), CoreError> {
-        self.agency.reconnect(opening)?;
-        if let Some(z) = self.conj.as_mut() { z.reconnect(opening)?; }
-        if let Some(x) = self.cross.as_mut() { x.reconnect(opening)?; }
-        if let Some(r) = self.recruit.as_mut() { r.reconnect(opening)?; }
-        if let Some(cm) = self.curiosity.as_mut() { cm.reconnect(opening); }
+    pub fn reconnect_masked(&mut self, opening: &[u8], valid_len: usize) -> Result<(), CoreError> {
+        self.agency.reconnect_masked(opening, valid_len)?;
+        if let Some(z) = self.conj.as_mut() { z.reconnect_masked(opening, valid_len)?; }
+        if let Some(x) = self.cross.as_mut() { x.reconnect_masked(opening, valid_len)?; }
+        if let Some(r) = self.recruit.as_mut() { r.reconnect_masked(opening, valid_len)?; }
+        if let Some(cm) = self.curiosity.as_mut() { cm.reconnect_masked(opening, valid_len); }
         Ok(())
     }
-    /// Advances every active stream zone; returns `true` iff 1st-order `agency.action_updates` incremented.
-    pub fn step(&mut self, obs: Option<&[u8]>, prev_action: Option<u16>, utility: f32, effort: f32, max_lag: u8, learn: bool) -> Result<bool, CoreError> {
-        let prev_au = self.agency.action_updates();
-        self.agency.step(obs, prev_action, learn)?;
-        if let Some(cz) = self.conj.as_mut() { cz.step(obs, prev_action, learn)?; }
-        if let Some(xc) = self.cross.as_mut() { xc.step(obs, prev_action, learn)?; }
+    /// Advances every active stream zone; returns `(transition_valid, action_transition_valid, agency_action_updates_inc)`.
+    pub fn step_masked(&mut self, obs: Option<&[u8]>, valid_len: usize, prev_action: Option<u16>, utility: f32, effort: f32, max_lag: u8, learn: bool) -> Result<(bool, bool, bool), CoreError> {
+        let (had_prev, prev_au) = (self.agency.has_prev(), self.agency.action_updates());
+        let stream_tv = obs.is_some() && had_prev;
+        let stream_atv = stream_tv && prev_action.is_some();
+        self.agency.step_masked(obs, valid_len, prev_action, learn)?;
+        if let Some(cz) = self.conj.as_mut() { cz.step_masked(obs, valid_len, prev_action, learn)?; }
+        if let Some(xc) = self.cross.as_mut() { xc.step_masked(obs, valid_len, prev_action, learn)?; }
         if self.recruit.is_some() {
-            let s_len = obs.map_or(0, <[u8]>::len);
+            let (s_len, ed) = (obs.map_or(0, <[u8]>::len), self.agency.config().use_event_driven);
             let solved: Vec<bool> = (0..s_len).map(|c| {
-                (1..=usize::from(max_lag)).any(|l| self.agency.gate(c, l).is_some_and(|g| g.authority() >= 0.70 && g.brier_ema() < 0.005 && g.expected_err() < 0.025))
+                ((!ed || self.agency.is_ever_active(c)) && (1..=usize::from(max_lag)).any(|l| self.agency.gate(c, l).is_some_and(|g| g.authority() >= 0.70 && g.brier_ema() < 0.005 && g.expected_err() < 0.025)))
                     || self.cross.as_ref().is_some_and(|xc| xc.best_plan_edge(c, 0.70).is_some_and(|(s, ls, _, be)| be < 0.005 && xc.cross_gate(c, s, ls, 1).is_some_and(|g| g.expected_err() < 0.025)))
             }).collect();
-            if let Some(rc) = self.recruit.as_mut() { rc.step_with_solved(obs, prev_action, obs.map(|_| &solved[..]), learn)?; }
+            if let Some(rc) = self.recruit.as_mut() { rc.step_with_solved_masked(obs, valid_len, prev_action, obs.map(|_| &solved[..]), learn)?; }
         }
-        if let Some(sg) = self.goal.as_mut() { sg.step(obs, prev_action, utility, effort, learn)?; }
-        if let Some(cm) = self.curiosity.as_mut() { cm.step(obs, prev_action, learn); }
-        Ok(self.agency.action_updates() > prev_au)
+        if let Some(sg) = self.goal.as_mut() { sg.step_masked(obs, valid_len, prev_action, utility, effort, learn)?; }
+        if let Some(cm) = self.curiosity.as_mut() { cm.step_masked(obs, valid_len, prev_action, learn); }
+        Ok((stream_tv, stream_atv, self.agency.action_updates() > prev_au))
+    }
+    pub fn migrate_and_validate(&mut self, expected_channels: u16, expected_actions: u16) -> Result<(), CoreError> {
+        self.agency.validate_state()?;
+        if self.agency.config().channels != expected_channels || self.agency.config().num_actions != expected_actions {
+            return Err(CoreError::LengthMismatch { expected: usize::from(expected_channels), got: usize::from(self.agency.config().channels) });
+        }
+        if let Some(z) = self.conj.as_ref() { z.validate_state()?; }
+        if let Some(x) = self.cross.as_mut() { x.migrate_and_validate()?; }
+        if let Some(r) = self.recruit.as_mut() { r.migrate_and_validate()?; }
+        if let Some(g) = self.goal.as_ref() { g.validate_state()?; }
+        if let Some(cm) = self.curiosity.as_mut() { cm.migrate_and_validate(usize::from(expected_channels), usize::from(expected_actions))?; }
+        Ok(())
     }
     pub fn counts(&self, raw_channels: u16, max_lag: u8) -> (u64, u64) {
         let (mut d, mut w) = (0, 0);
@@ -395,7 +486,9 @@ impl StreamStack {
         crate::subgoal::plan_curiosity_action(&self.agency, self.cross.as_ref(), self.recruit.as_ref(), self.goal.as_ref(), self.curiosity.as_ref()?, bridge)
     }
     pub fn needs_verify(&self, raw_channels: u16, max_lag: u8, use_planner: bool) -> bool {
+        let ed = self.agency.config().use_event_driven;
         (0..usize::from(raw_channels)).any(|c| {
+            if ed && !self.agency.is_ever_active(c) { return false; }
             let calm_x = use_planner && (self.cross.as_ref().is_some_and(|x| x.best_plan_edge(c, 0.50).is_some_and(|(s, ls, _, _)| x.cross_gate(c, s, ls, 1).is_some_and(|xg| xg.volatility() < 0.45))) || self.recruit.as_ref().is_some_and(|r| r.best_ssa_edge(c, 0.50).is_some_and(|(_, _, _, _, v)| v < 0.45)));
             !calm_x && (1..=usize::from(max_lag)).any(|l| self.agency.gate(c, l).is_some_and(|g| if use_planner { g.authority() >= 0.30 && g.volatility() >= 0.45 } else { g.volatility() >= 0.45 || (g.retractions > 0 && g.authority() < 0.50) }))
         })
@@ -456,7 +549,18 @@ mod tests {
             let mut xd = CrossChannelConjZone::new(2, 4, 1, 1, 9505, mode).unwrap(); xd.reconnect(&[0, 0]).unwrap();
             for t in 0..120usize { xd.step(Some(&[u8::from(t % 2 == 0), 0]), Some((t % 4) as u16), true).unwrap(); }
             let gd = xd.cross_gate(1, 0, 1, 1).unwrap();
-            assert!(gd.losses == 0 && gd.brier_ema() < 0.05, "dark cold-start gate={gd:?}");
+            assert!(gd.losses == 0 && gd.brier_ema() < 0.05 && gd.uncomparable_obs > 0, "dark cold-start gate={gd:?}");
+            // Action -> None sequence must NOT mutate sa_p/sa_vis or action_updates.
+            let mut xa = CrossChannelConjZone::new(2, 4, 1, 2, 9506, mode).unwrap(); xa.reconnect(&[0, 0]).unwrap();
+            xa.step(Some(&[1, 0]), Some(1), true).unwrap();
+            let (au_pre, sa_pre) = (xa.action_updates(), xa.units[1].sa_vis.clone());
+            xa.step(Some(&[0, 0]), None, true).unwrap();
+            assert_eq!((xa.action_updates(), xa.units[1].sa_vis.clone()), (au_pre, sa_pre));
+            // Legacy checkpoint missing *_vis/valid_ch_hist migrates cleanly on load_bytes.
+            let mut v: serde_json::Value = serde_json::from_slice(&xs).unwrap();
+            v.as_object_mut().unwrap().remove("valid_ch_hist");
+            for u in v["units"].as_array_mut().unwrap() { for k in ["sa_vis", "s_vis", "c_vis"] { u.as_object_mut().unwrap().remove(k); } }
+            assert!(CrossChannelConjZone::load_bytes(&serde_json::to_vec(&v).unwrap()).is_ok());
             let mut rx = 9505u64;
             for _ in 0..320usize { rx = rx.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1); let a = ((rx >> 32) % 4) as u16; let p0 = xd.state_bit(0, 1).unwrap(); xd.step(Some(&[u8::from(a == 0), u8::from(p0 == 1 && a == 1)]), Some(a), true).unwrap(); }
             let g = xd.cross_gate(1, 0, 1, 1).unwrap();

@@ -31,12 +31,13 @@ struct ChannelUnit {
     world: HistoryWorldPred,
     self_maps: Vec<DisjointReadout>, gates: Vec<AuthorityGate>, prev: u8, flips: u64,
     #[serde(default)] ever_active: bool,
+    #[serde(default = "default_true_s")] unit_valid: bool,
 }
 impl ChannelUnit {
     fn new(na: usize, max_lag: usize, seed: u64, mode: Mode) -> Self {
         let world = HistoryWorldPred::new(seed, 0x517c_c1b7_2722_0a95, mode);
         let self_maps = (0..max_lag).map(|l| DisjointReadout::new_scalar(2 * na, 0.5, seed.wrapping_mul(131).wrapping_add(l as u64 + 17), mode)).collect();
-        Self { world, self_maps, gates: (0..max_lag).map(|_| AuthorityGate::new(2)).collect(), prev: 0, flips: 0, ever_active: false }
+        Self { world, self_maps, gates: (0..max_lag).map(|_| AuthorityGate::new(2)).collect(), prev: 0, flips: 0, ever_active: false, unit_valid: true }
     }
     fn step_exact(&mut self, tick: u64, b: u8, has_act: bool, act_hist: &[Option<u16>], mode: Mode, na: usize, learn: bool) {
         if learn {
@@ -70,28 +71,42 @@ impl ChannelAgency {
         let units = (0..usize::from(config.channels)).map(|i| ChannelUnit::new(na, ml, config.seed.wrapping_add((i as u64 + 1).wrapping_mul(0x9e37_79b9)), config.mode)).collect();
         Ok(Self { config, tick: 0, action_updates: 0, has_prev: false, act_hist: vec![None; ml], units, dark_log: Vec::new() })
     }
-    pub fn clear_continuity(&mut self) { self.has_prev = false; self.act_hist.fill(None); for u in &mut self.units { u.world.clear_hist(); u.prev = 0; } }
-    fn seed_opening(&mut self, opening: &[u8]) {
+    pub fn clear_continuity(&mut self) { self.has_prev = false; self.act_hist.fill(None); for u in &mut self.units { u.world.clear_hist(); u.prev = 0; u.unit_valid = false; } }
+    fn seed_opening(&mut self, opening: &[u8], valid_len: usize) {
         let (ed, mode, na) = (self.config.use_event_driven, self.config.mode, usize::from(self.config.num_actions));
-        for (u, &b) in self.units.iter_mut().zip(opening) {
+        for (ch, (u, &b)) in self.units.iter_mut().zip(opening).enumerate() {
+            if ch >= valid_len {
+                if ed && !u.ever_active { u.replay_dark(&self.dark_log, mode, na); u.ever_active = true; }
+                u.unit_valid = false; u.prev = 0; u.world.clear_hist(); continue;
+            }
             if ed && !u.ever_active && b != 0 { u.replay_dark(&self.dark_log, mode, na); u.ever_active = true; }
-            u.prev = b; u.world.hist = b;
+            u.prev = b; u.world.hist = b; u.unit_valid = true;
         }
         if ed && !self.dark_log.is_empty() && self.units.iter().all(|u| u.ever_active) { self.dark_log.clear(); }
         self.has_prev = true;
     }
-    pub fn reconnect(&mut self, opening: &[u8]) -> Result<(), CoreError> { val_bin_obs(opening, self.units.len())?; self.clear_continuity(); self.seed_opening(opening); Ok(()) }
-    pub fn step(&mut self, obs: Option<&[u8]>, prev_action: Option<u16>, learn: bool) -> Result<(), CoreError> {
+    pub fn reconnect(&mut self, opening: &[u8]) -> Result<(), CoreError> { self.reconnect_masked(opening, opening.len()) }
+    pub fn reconnect_masked(&mut self, opening: &[u8], valid_len: usize) -> Result<(), CoreError> { val_bin_obs(opening, self.units.len())?; self.clear_continuity(); self.seed_opening(opening, valid_len); Ok(()) }
+    pub fn step(&mut self, obs: Option<&[u8]>, prev_action: Option<u16>, learn: bool) -> Result<(), CoreError> { self.step_masked(obs, obs.map_or(0, <[u8]>::len), prev_action, learn) }
+    pub fn step_masked(&mut self, obs: Option<&[u8]>, valid_len: usize, prev_action: Option<u16>, learn: bool) -> Result<(), CoreError> {
         if let Some(a) = prev_action { val_act_id(a, self.config.num_actions)?; }
         if let Some(o) = obs { val_bin_obs(o, self.units.len())?; }
         self.tick = self.tick.saturating_add(1);
         let Some(o) = obs else { self.clear_continuity(); return Ok(()); };
-        if !self.has_prev { self.seed_opening(o); return Ok(()); }
+        if !self.has_prev { self.seed_opening(o, valid_len); return Ok(()); }
         self.act_hist.rotate_right(1); self.act_hist[0] = prev_action;
         let (ed, mode, na, has_act) = (self.config.use_event_driven, self.config.mode, usize::from(self.config.num_actions), prev_action.is_some());
         if learn && has_act { self.action_updates = self.action_updates.saturating_add(1); }
         let mut any_dark = false;
-        for (u, &b) in self.units.iter_mut().zip(o) {
+        for (ch, (u, &b)) in self.units.iter_mut().zip(o).enumerate() {
+            if ch >= valid_len {
+                if ed && !u.ever_active { u.replay_dark(&self.dark_log, mode, na); u.ever_active = true; }
+                u.unit_valid = false; u.prev = 0; u.world.clear_hist(); continue;
+            }
+            if !u.unit_valid {
+                if ed && !u.ever_active && b != 0 { u.replay_dark(&self.dark_log, mode, na); u.ever_active = true; }
+                u.prev = b; u.world.hist = b; u.unit_valid = true; continue;
+            }
             if b != u.prev { u.flips = u.flips.saturating_add(1); }
             if ed && !u.ever_active {
                 if b == 0 { any_dark = true; continue; }
@@ -112,14 +127,34 @@ impl ChannelAgency {
     }
     #[inline] pub fn config(&self) -> StreamConfig { self.config }
     #[inline] pub fn tick(&self) -> u64 { self.tick }
+    #[inline] pub fn has_prev(&self) -> bool { self.has_prev }
+    #[inline] pub fn is_ever_active(&self, ch: usize) -> bool { self.units.get(ch).is_some_and(|u| u.ever_active) }
     #[inline] pub fn action_updates(&self) -> u64 { self.action_updates }
-    pub fn gate(&self, ch: usize, lag_1based: usize) -> Option<&AuthorityGate> { (lag_1based > 0).then(|| self.units.get(ch)?.gates.get(lag_1based - 1)).flatten() }
-    pub fn max_authority(&self, ch: usize) -> f32 { self.units.get(ch).map_or(0.0, |u| u.gates.iter().map(AuthorityGate::authority).fold(0.0, f32::max)) }
-    pub fn best_lag(&self, ch: usize) -> Option<(usize, f32)> { let (mut bl, mut ba) = (0usize, 0.0f32); for (i, g) in self.units.get(ch)?.gates.iter().enumerate() { let a = g.authority(); if a > ba { ba = a; bl = i + 1; } } (bl > 0).then_some((bl, ba)) }
+    pub fn gate(&self, ch: usize, lag_1based: usize) -> Option<std::borrow::Cow<'_, AuthorityGate>> {
+        if lag_1based == 0 { return None; }
+        let u = self.units.get(ch)?;
+        if lag_1based > u.gates.len() { return None; }
+        if self.config.use_event_driven && !u.ever_active && !self.dark_log.is_empty() {
+            Some(std::borrow::Cow::Owned(self.unit_exact(u).gates[lag_1based - 1].clone()))
+        } else { Some(std::borrow::Cow::Borrowed(&u.gates[lag_1based - 1])) }
+    }
+    pub fn max_authority(&self, ch: usize) -> f32 {
+        let Some(raw) = self.units.get(ch) else { return 0.0; };
+        if self.config.use_event_driven && !raw.ever_active { return 0.0; }
+        raw.gates.iter().map(AuthorityGate::authority).fold(0.0, f32::max)
+    }
+    pub fn best_lag(&self, ch: usize) -> Option<(usize, f32)> {
+        let raw = self.units.get(ch)?;
+        if self.config.use_event_driven && !raw.ever_active { return None; }
+        let (mut bl, mut ba) = (0usize, 0.0f32);
+        for (i, g) in raw.gates.iter().enumerate() { let a = g.authority(); if a > ba { ba = a; bl = i + 1; } }
+        (bl > 0).then_some((bl, ba))
+    }
     pub fn channel_role(&self, ch: usize) -> CausalRole {
-        let Some(u) = self.units.get(ch) else { return CausalRole::UnknownOrStatic; };
-        if let Some((lag, auth)) = self.best_lag(ch) && auth >= 0.50 { return if lag == 1 || u.gates[0].authority() >= 0.30 { CausalRole::DirectSelf } else { CausalRole::DelayedOrIndirect }; }
-        if u.flips >= 4 { CausalRole::ExternalWorld } else { CausalRole::UnknownOrStatic }
+        let Some(raw) = self.units.get(ch) else { return CausalRole::UnknownOrStatic; };
+        if self.config.use_event_driven && !raw.ever_active { return CausalRole::UnknownOrStatic; }
+        if let Some((lag, auth)) = self.best_lag(ch) && auth >= 0.50 { return if lag == 1 || raw.gates[0].authority() >= 0.30 { CausalRole::DirectSelf } else { CausalRole::DelayedOrIndirect }; }
+        if raw.flips >= 4 { CausalRole::ExternalWorld } else { CausalRole::UnknownOrStatic }
     }
     fn unit_exact<'a>(&self, u: &'a ChannelUnit) -> std::borrow::Cow<'a, ChannelUnit> {
         if self.config.use_event_driven && !u.ever_active && !self.dark_log.is_empty() { let mut c = u.clone(); c.replay_dark(&self.dark_log, self.config.mode, usize::from(self.config.num_actions)); std::borrow::Cow::Owned(c) } else { std::borrow::Cow::Borrowed(u) }
@@ -142,8 +177,15 @@ impl ChannelAgency {
         for raw in &self.units { let u = self.unit_exact(raw); let (pw, idx) = (u.world.predict(mode).0, usize::from(u.prev) * na + usize::from(action)); for (l, g) in u.gates.iter().enumerate() { if l == 0 || g.authority() >= 0.30 || g.volatility() > 0.05 { sum += (u.self_maps[l].predict1(idx) - pw).abs() * (0.25 + g.volatility() + g.epistemic_se()); } } }
         Ok(sum)
     }
+    pub fn validate_state(&self) -> Result<(), CoreError> {
+        self.config.validate()?;
+        let (nc, ml) = (usize::from(self.config.channels), usize::from(self.config.max_lag));
+        if self.units.len() != nc || self.act_hist.len() != ml { return Err(CoreError::LengthMismatch { expected: nc, got: self.units.len() }); }
+        for u in &self.units { if u.gates.len() != ml || u.self_maps.len() != ml { return Err(CoreError::Serialization("ChannelUnit lag mismatch".into())); } }
+        Ok(())
+    }
     pub fn save_bytes(&self) -> Result<Vec<u8>, CoreError> { serde_json::to_vec(self).map_err(|e| CoreError::Serialization(e.to_string())) }
-    pub fn load_bytes(bytes: &[u8]) -> Result<Self, CoreError> { let s: Self = serde_json::from_slice(bytes).map_err(|e| CoreError::Serialization(e.to_string()))?; s.config.validate()?; Ok(s) }
+    pub fn load_bytes(bytes: &[u8]) -> Result<Self, CoreError> { let s: Self = serde_json::from_slice(bytes).map_err(|e| CoreError::Serialization(e.to_string()))?; s.validate_state()?; Ok(s) }
 }
 
 /// Anonymous 2D conditional-contact indirect tool tracker with causal detachability & rigid-follow falsification.
@@ -302,11 +344,22 @@ mod tests {
                 e0.step(o.as_ref().map(|x| &x[..]), pa, true).unwrap(); e1.step(o.as_ref().map(|x| &x[..]), pa, true).unwrap();
                 for ch in 0..3 {
                     assert_eq!(e0.query_world(ch).unwrap().to_bits(), e1.query_world(ch).unwrap().to_bits());
+                    assert_eq!(e0.gate(ch, 1).unwrap().as_ref(), e1.gate(ch, 1).unwrap().as_ref());
+                    assert_eq!((e0.max_authority(ch).to_bits(), e0.best_lag(ch), e0.channel_role(ch)), (e1.max_authority(ch).to_bits(), e1.best_lag(ch), e1.channel_role(ch)));
                     for a in 0..4u16 { assert_eq!(e0.query_channel(ch, 1, a).unwrap().to_bits(), e1.query_channel(ch, 1, a).unwrap().to_bits()); }
                 }
                 for a in 0..4u16 { assert_eq!(e0.query_disagreement(a).unwrap().to_bits(), e1.query_disagreement(a).unwrap().to_bits()); }
             }
-            for ch in 0..3 { assert_eq!(e0.gate(ch, 1).unwrap().authority().to_bits(), e1.gate(ch, 1).unwrap().authority().to_bits()); }
+            // Verify dark_log 4096-entry flush preserves bit-exact parity.
+            for t in 80..4_200usize {
+                let a = (t % 4) as u16;
+                let o = [u8::from(a == 0), u8::from(t % 3 == 0), 0u8];
+                e0.step(Some(&o), Some(a), true).unwrap(); e1.step(Some(&o), Some(a), true).unwrap();
+            }
+            for ch in 0..3 {
+                assert_eq!(e0.gate(ch, 1).unwrap().as_ref(), e1.gate(ch, 1).unwrap().as_ref());
+                assert_eq!(e0.query_world(ch).unwrap().to_bits(), e1.query_world(ch).unwrap().to_bits());
+            }
         }
     }
     #[test] fn contact_tool_tracker_learns_push_ignores_wall_and_retracts_on_nail() {
