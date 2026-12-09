@@ -1,4 +1,4 @@
-//! Stage 6.5 frozen confirmatory benchmarks on fresh unseen seeds `7640..=7651` (prereg `c8817dd`):
+//! Stage 6.5 v2 frozen confirmatory benchmarks on fresh unseen seeds `7740..=7751` (prereg `bb76927`):
 //! 1. `S65_plastic_cortex_occlusion_and_noise`: 8-shape 1px-occ (`44`), 1px-salt (`84`), 2px-occ (`100`) & assembly Jaccard (`PLASTIC+REPLAY` vs `FROZEN+REPLAY` vs `PLASTIC+SHAM` vs `DG_ONLY`).
 //! 2. `S65_continual_3block_new_repr_and_retention`: 16-shape 3-block continual learning (`A:4px -> B:5px -> C:6px`), live 2D choice (`A` & `C`), and minimal-pair separation.
 //! 3. `S65_live_2d_corrupted_foraging_and_reversal`: live closed-loop 2D unseen corrupted-shape foraging + valence reversal without lock-in.
@@ -15,7 +15,7 @@ use serde::Serialize;
 use std::collections::BTreeSet;
 use std::time::Instant;
 
-const SEEDS: [u64; 12] = [7640, 7641, 7642, 7643, 7644, 7645, 7646, 7647, 7648, 7649, 7650, 7651];
+const SEEDS: [u64; 12] = [7740, 7741, 7742, 7743, 7744, 7745, 7746, 7747, 7748, 7749, 7750, 7751];
 const CARD4: [(i32, i32); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
 
 const SHAPES8: [([usize; 6], usize, f32); 8] = [
@@ -464,7 +464,7 @@ pub fn run_stage65(out_path: Option<&str>, threads: usize) -> Result<(), String>
         TpRow { mode: "SpikingBinary".into(), task: "full_player_plastic_ed".into(), ticks: 4_096, ticks_per_sec: 1e6 / sb.tool_plastic_us_on.max(1e-9), us_per_tick: sb.tool_plastic_us_on },
         TpRow { mode: "SparseScalar".into(), task: "full_player_plastic_ed".into(), ticks: 4_096, ticks_per_sec: 1e6 / ss.tool_plastic_us_on.max(1e-9), us_per_tick: ss.tool_plastic_us_on },
     ];
-    let report = Stage65Report { prereg_version: "stage6-5-v1-frozen-c8817dd", prereg_commit: "c8817dd", seeds: SEEDS.to_vec(), elapsed_sec: t0.elapsed().as_secs_f64(), gates_spiking_binary: eval_gates(&sb), gates_sparse_scalar_ref: eval_gates(&ss), probes_spiking: fmt_probes(&sb), probes_scalar: fmt_probes(&ss), spiking_binary: sb, sparse_scalar_ref: ss, throughput_single_core: tp };
+    let report = Stage65Report { prereg_version: "stage6-5-v2-frozen-bb76927", prereg_commit: "bb76927", seeds: SEEDS.to_vec(), elapsed_sec: t0.elapsed().as_secs_f64(), gates_spiking_binary: eval_gates(&sb), gates_sparse_scalar_ref: eval_gates(&ss), probes_spiking: fmt_probes(&sb), probes_scalar: fmt_probes(&ss), spiking_binary: sb, sparse_scalar_ref: ss, throughput_single_core: tp };
     let (psb, pss) = (report.gates_spiking_binary.iter().filter(|x| x.pass).count(), report.gates_sparse_scalar_ref.iter().filter(|x| x.pass).count());
     println!("=== Stage 6.5 Report (elapsed={:.2}s, threads={threads}) ===", report.elapsed_sec);
     println!("[PRIMARY] Mode::SpikingBinary ({psb}/{} PASS):", report.gates_spiking_binary.len());

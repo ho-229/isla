@@ -94,18 +94,19 @@ pub struct AppearanceValenceNet {
     mode: Mode, w_in: Vec<f32>, w_out: Vec<f32>, vis: Vec<f32>, last_hit: Vec<u64>, hits: u64,
     #[serde(default)] use_event_driven: bool, #[serde(default)] replay_hits: u64,
     #[serde(default)] plastic: bool, #[serde(default)] no_homeo: bool, #[serde(default)] no_third: bool,
-    #[serde(default)] theta: Vec<f32>, #[serde(default)] rf_updates: u64,
+    #[serde(default)] rate: Vec<f32>, #[serde(default)] theta: Vec<f32>, #[serde(default)] rf_updates: u64,
 }
 
 impl AppearanceValenceNet {
     pub fn new(seed: u64, mode: Mode) -> Self {
         let mut s = seed.wrapping_add(0x517c_c1b7_2722_0a95);
-        Self { mode, w_in: (0..VAL_HIDDEN * PATCH_DIM).map(|_| 2.0 * sm_unit(&mut s) - 1.0).collect(), w_out: vec![0.0; VAL_HIDDEN], vis: vec![0.0; VAL_HIDDEN], last_hit: vec![0; VAL_HIDDEN], hits: 0, use_event_driven: false, replay_hits: 0, plastic: false, no_homeo: false, no_third: false, theta: Vec::new(), rf_updates: 0 }
+        Self { mode, w_in: (0..VAL_HIDDEN * PATCH_DIM).map(|_| 2.0 * sm_unit(&mut s) - 1.0).collect(), w_out: vec![0.0; VAL_HIDDEN], vis: vec![0.0; VAL_HIDDEN], last_hit: vec![0; VAL_HIDDEN], hits: 0, use_event_driven: false, replay_hits: 0, plastic: false, no_homeo: false, no_third: false, rate: Vec::new(), theta: Vec::new(), rf_updates: 0 }
     }
     pub fn with_event_driven(mut self, ed: bool) -> Self { self.use_event_driven = ed; self }
     pub fn with_plastic_cortex(mut self, enabled: bool, no_homeo: bool, no_third: bool) -> Self {
         self.plastic = enabled; self.no_homeo = no_homeo; self.no_third = no_third;
         if enabled {
+            self.rate = vec![VAL_K as f32 / VAL_HIDDEN as f32; VAL_HIDDEN];
             self.theta = vec![0.0; VAL_HIDDEN];
             for j in 0..VAL_HIDDEN {
                 let row = &mut self.w_in[j * PATCH_DIM..(j + 1) * PATCH_DIM];
@@ -148,13 +149,14 @@ impl AppearanceValenceNet {
         let step = (lr / act.iter().map(|&(_, v)| v * v).sum::<f32>().max(1.0)) * (target - pred);
         if self.plastic && target.abs() >= 1e-6 {
             self.rf_updates = self.rf_updates.saturating_add(1);
-            if !self.no_homeo && self.theta.len() == VAL_HIDDEN {
-                let (eta_th, target_rate) = (if is_replay { 0.015 } else { 0.030 }, VAL_K as f32 / VAL_HIDDEN as f32);
+            if !self.no_homeo && self.theta.len() == VAL_HIDDEN && self.rate.len() == VAL_HIDDEN {
+                let (alpha, target_rate) = (if is_replay { 0.024 } else { 0.040 }, VAL_K as f32 / VAL_HIDDEN as f32);
                 let mut fired = [false; VAL_HIDDEN];
                 for &(j, _) in &act { fired[j] = true; }
                 for j in 0..VAL_HIDDEN {
                     let f = if fired[j] { 1.0 } else { 0.0 };
-                    self.theta[j] = (self.theta[j] + eta_th * (f - target_rate)).clamp(0.0, 0.45);
+                    self.rate[j] = (1.0 - alpha) * self.rate[j] + alpha * f;
+                    self.theta[j] = (2.0 * (self.rate[j] - target_rate)).clamp(0.0, 0.45);
                 }
             }
             let base_eta = if is_replay { 0.14 } else { 0.24 };
