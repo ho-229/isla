@@ -12,17 +12,18 @@
 use crate::CoreError;
 use crate::graph::Mode;
 use crate::ops::{sm_unit, val_act_id, val_bin_obs};
-#[inline] fn wire_err(p: f32, y: f32) -> f32 { 1.25 * (p - y).abs() }
+#[inline] fn wire_err(p: f32, y: f32) -> f32 { (2.0 * (p - y).powi(2)).min(1.0) }
 use crate::percept::AuthorityGate;
 use serde::{Deserialize, Serialize};
 
 const LR_W: f32 = 0.08;
-const LR_HIST: f32 = 0.25;
+const LR_HIST: f32 = 0.15;
 const LR_ACT: f32 = 0.15;
 const LR_Z: f32 = 0.15;
 const EB_ALPHA: f32 = 0.04;
 const SAL_THRESH: f32 = 0.30;
 const MIN_SAL_OVERLAP: f32 = 0.20;
+const MIN_PRED_SEP: f32 = 0.18;
 const HIST_LEN: usize = 64;
 const DARK_LOG_CAP: usize = 4096;
 
@@ -76,7 +77,7 @@ impl WireUnit {
             a_p: vec![0.5; 2 * na], a_vis: vec![0; 2 * na], a_eb: 0.25,
             z_no_p: vec![0.5; m], z_no_vis: vec![0; m], z_no_eb: 0.25,
             z_ac_p: vec![0.5; m * na], z_ac_vis: vec![0; m * na], z_ac_eb: 0.25,
-            gate: AuthorityGate::new(1), seen_mask: 0, ever_active: false,
+            gate: AuthorityGate::with_window(1, 0.99, 7.0), seen_mask: 0, ever_active: false,
         }
     }
     fn step_obs(&mut self, tick: u64, pb: usize, b: u8, prev_z: Option<usize>, prev_action: Option<u16>, na: usize) {
@@ -110,7 +111,7 @@ impl WireUnit {
                 if !first_za && (first_a || self.z_ac_eb < self.a_eb) { mod_p = pza; first_m = false; use_z = true; }
             }
             let br = Some(f64::from((mod_p - y).powi(2)));
-            let comparable = pb == 1 || (use_z && (mod_p >= 0.40 || alt_p >= 0.40));
+            let comparable = (pb == 1 || (use_z && (mod_p >= 0.40 || alt_p >= 0.40))) && (mod_p - alt_p).abs() >= MIN_PRED_SEP;
             if had_var && !first_m && comparable {
                 self.gate.observe(tick, wire_err(mod_p, y), wire_err(alt_p, y), (2.0 * mod_p - 1.0).abs(), (mod_p >= 0.5) != (b == 1), br);
             } else {
@@ -582,6 +583,27 @@ mod tests {
                 zc.step(Some(&x), Some(((t - 1) % 4) as u16), true).unwrap();
             }
             assert_eq!((zc.max_wire_authority(), zc.allocated_units()), (0.0, 0), "6-bit wire history must reject lockstep period-4 clock!");
+
+            // 4. Policy-locked 92%-deterministic loop on 15%-dropout controllable wires must hold high salience without false collapse.
+            let mut zp = LatentAssemblyZone::new(LatentConfig::new(64, 10, 4, 9704, mode)).unwrap();
+            let (mut rp, mut stp, mut pap) = (9704u64, 0usize, None::<u16>);
+            let op0 = render_4state(stp, &mut rp, &perm, 0, false);
+            zp.reconnect(&op0).unwrap();
+            for t in 1..=2000usize {
+                let obs = render_4state(stp, &mut rp, &perm, t % 4, false);
+                zp.step(Some(&obs), pap, true).unwrap();
+                rp = rp.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                let a = if t <= 700 || (rp >> 32) % 100 < 8 { ((rp >> 40) % 4) as u16 } else {
+                    match stp { 0 => 1, 1 => 3, 3 => 2, _ => 0 }
+                };
+                let (mut x, mut y) = (stp % 2, stp / 2);
+                match a { 0 => x = 0, 1 => x = 1, 2 => y = 0, _ => y = 1 }
+                stp = y * 2 + x; pap = Some(a);
+            }
+            let cidx: Vec<usize> = (0..32).map(|i| perm[i]).collect();
+            let didx: Vec<usize> = (32..64).map(|i| perm[i]).collect();
+            assert!(zp.mean_wire_authority(&cidx) >= 0.65, "policy-locked ctrl sal collapsed: {:.3}", zp.mean_wire_authority(&cidx));
+            assert!(didx.iter().map(|&i| zp.wire_authority(i)).fold(0.0f32, f32::max) <= 0.05, "policy-locked distractor leaked!");
         }
     }
 }

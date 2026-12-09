@@ -285,6 +285,8 @@ impl EpisodicMemory {
 
 const GATE_GAMMA: f32 = 0.97; const GATE_PRIOR: f32 = 1.2; const GATE_Z_LCB: f32 = 1.96;
 const GATE_LCB_SPAN: f32 = 0.22; const GATE_P1: f32 = 0.68; const GATE_H_VOL: f32 = 4.5; const GATE_BRIER_ALPHA: f32 = 0.05;
+fn default_gate_gamma() -> f32 { GATE_GAMMA }
+fn default_gate_h_vol() -> f32 { GATE_H_VOL }
 
 /// `L3` developmental revocable authority gate competing against an explicit alternative explanation.
 /// Starts at `0.0` (silent observer), adds **zero** credit on equal predictions (`|adv| <= 0.05`),
@@ -299,13 +301,23 @@ pub struct AuthorityGate {
     #[serde(default)] pub uncomparable_obs: u64,
     #[serde(default)] pub transfer_proposals: u64,
     brier_sum: f64, brier_n: u64, brier_ema: f32,
+    #[serde(default = "default_gate_gamma")] gamma: f32,
+    #[serde(default = "default_gate_h_vol")] h_vol: f32,
 }
 
 impl AuthorityGate {
     pub fn new(min_gap: u64) -> Self { Self::with_mode(min_gap, false) }
     pub fn new_first_order(min_gap: u64) -> Self { Self::with_mode(min_gap, true) }
+    /// Second-order gate with explicit effective sample decay `gamma` and Page-CUSUM threshold `h_vol`
+    /// (for high-variance individual sensory wires; default `new()` keeps `0.97` / `4.5`).
+    pub fn with_window(min_gap: u64, gamma: f32, h_vol: f32) -> Self {
+        let mut g = Self::with_mode(min_gap, false);
+        g.gamma = gamma.clamp(0.80, 0.998);
+        g.h_vol = h_vol.clamp(1.5, 20.0);
+        g
+    }
     fn with_mode(min_gap: u64, first_order: bool) -> Self {
-        Self { evidence: 0.0, win_m: 0.0, loss_m: 0.0, err_m: 0.0, var_m: 0.0, cnt_m: 0.0, cusum: 0.0, authority: 0.0, armed: false, was_mature: false, first_order, last_ev_tick: 0, min_gap, distinguishable: 0, wins: 0, losses: 0, passive_wins: 0, active_wins: 0, high_conf_errors: 0, retractions: 0, handbacks: 0, unknown_judgments: 0, uncomparable_obs: 0, transfer_proposals: 0, brier_sum: 0.0, brier_n: 0, brier_ema: 0.25 }
+        Self { evidence: 0.0, win_m: 0.0, loss_m: 0.0, err_m: 0.0, var_m: 0.0, cnt_m: 0.0, cusum: 0.0, authority: 0.0, armed: false, was_mature: false, first_order, last_ev_tick: 0, min_gap, distinguishable: 0, wins: 0, losses: 0, passive_wins: 0, active_wins: 0, high_conf_errors: 0, retractions: 0, handbacks: 0, unknown_judgments: 0, uncomparable_obs: 0, transfer_proposals: 0, brier_sum: 0.0, brier_n: 0, brier_ema: 0.25, gamma: GATE_GAMMA, h_vol: GATE_H_VOL }
     }
     #[inline] pub fn authority(&self) -> f32 { self.authority }
     #[inline] pub fn evidence(&self) -> f32 { if self.first_order { self.evidence } else { self.win_m - self.loss_m } }
@@ -314,7 +326,7 @@ impl AuthorityGate {
     #[inline] pub fn brier_ema(&self) -> f32 { self.brier_ema }
     #[inline] pub fn expected_err(&self) -> f32 { (self.err_m + 0.25) / (self.cnt_m + 0.5) }
     #[inline] pub fn err_var(&self) -> f32 { (self.var_m + 0.0625) / (self.cnt_m + 0.5) }
-    #[inline] pub fn volatility(&self) -> f32 { (self.cusum / GATE_H_VOL).clamp(0.0, 1.0) }
+    #[inline] pub fn volatility(&self) -> f32 { (self.cusum / self.h_vol.max(1e-6)).clamp(0.0, 1.0) }
     #[inline] pub fn epistemic_se(&self) -> f32 { let (a, b) = (self.win_m + GATE_PRIOR, self.loss_m + GATE_PRIOR); let mu = a / (a + b); (mu * (1.0 - mu) / (a + b + 1.0)).sqrt() }
     #[inline] fn compute_auth(&self) -> f32 {
         let (a, b) = (self.win_m + GATE_PRIOR, self.loss_m + GATE_PRIOR);
@@ -386,13 +398,14 @@ impl AuthorityGate {
             self.wins += 1; if prev < 0.50 { self.passive_wins += 1; } else { self.active_wins += 1; }
             (0.0f32, m * ((1.0 - GATE_P1) / (1.0 - p0)).ln())
         };
+        let gam = self.gamma;
         self.cusum = (self.cusum + llr).max(0.0);
-        self.err_m = self.err_m * GATE_GAMMA + m * y;
-        self.var_m = self.var_m * GATE_GAMMA + m * (y - mu_pre).powi(2);
-        self.cnt_m = self.cnt_m * GATE_GAMMA + m;
-        self.win_m *= GATE_GAMMA; self.loss_m *= GATE_GAMMA;
+        self.err_m = self.err_m * gam + m * y;
+        self.var_m = self.var_m * gam + m * (y - mu_pre).powi(2);
+        self.cnt_m = self.cnt_m * gam + m;
+        self.win_m *= gam; self.loss_m *= gam;
         if is_loss { self.loss_m += m * (0.65 + 0.35 * c); } else { self.win_m += m * (0.35 + 0.65 * c); }
-        if self.win_m > self.loss_m && self.cusum >= GATE_H_VOL {
+        if self.win_m > self.loss_m && self.cusum >= self.h_vol {
             self.win_m = 0.0; self.loss_m = 0.0; self.err_m *= 0.5; self.var_m *= 0.5; self.cnt_m *= 0.5; self.cusum = 0.0;
         } else if self.win_m <= self.loss_m { self.cusum = 0.0; }
         self.authority = self.compute_auth(); self.update_latch(prev);
