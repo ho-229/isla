@@ -132,6 +132,8 @@ pub struct CoreConfig {
     #[serde(default)] pub use_stream_planner: bool,
     /// Opt-in built-in read-only 2D multi-step tool/key-door planner (`Planner2D`).
     #[serde(default)] pub use_2d_planner: bool,
+    /// Opt-in multi-slot body map archive/recall (`ReafferenceField`) & agency-vs-graph handback (default `false`).
+    #[serde(default)] pub use_body_slots: bool,
     #[serde(default = "default_plan_depth")] pub stream_plan_depth: u8,
     /// Opt-in internal 4-bit 2D self-state bridge appended onto abstract stream zones (`right_half, bottom_half, self_moved, adjacent_obj`).
     #[serde(default)] pub bridge_2d_to_stream: bool,
@@ -146,7 +148,7 @@ impl CoreConfig {
             td_trace_only: false, use_ext_rollout: true, use_l3_gate: true, first_order_gate: false,
             verify_mode: VerifyMode::Disagreement, random_action_hash: false,
             use_episodic: true, episodic_no_dg: false, use_cost_gate: true, use_wm_zone: true, wm_event_gated: true, wm_relevance_gated: true, use_tool_zone: true,
-            stream_channels: 0, stream_max_lag: 6, use_stream_conj: true, use_stream_cross: false, use_stream_recruit: false, use_stream_planner: false, use_2d_planner: false, stream_plan_depth: 3, bridge_2d_to_stream: false,
+            stream_channels: 0, stream_max_lag: 6, use_stream_conj: true, use_stream_cross: false, use_stream_recruit: false, use_stream_planner: false, use_2d_planner: false, use_body_slots: false, stream_plan_depth: 3, bridge_2d_to_stream: false,
         }
     }
     pub fn validate(&self) -> Result<(), CoreError> {
@@ -184,7 +186,7 @@ impl Agent {
         config.validate()?;
         let events = EventLayer::new(config.width, config.height)?;
         let mut acfg = AgencyConfig::new(config.width, config.height, config.num_actions, config.seed, config.graph_mode);
-        acfg.base_hold = config.base_hold; acfg.use_motion_comp = config.use_motion_comp; acfg.first_order_gate = config.first_order_gate; acfg.random_action_hash = config.random_action_hash;
+        acfg.base_hold = config.base_hold; acfg.use_motion_comp = config.use_motion_comp; acfg.first_order_gate = config.first_order_gate; acfg.random_action_hash = config.random_action_hash; acfg.use_body_slots = config.use_body_slots;
         let agency = ReafferenceField::new(acfg)?;
         let tool = stream::ContactToolTracker::new(config.width, config.height, config.num_actions, config.seed, config.graph_mode)?;
         let use_epi = config.use_episodic && matches!(config.ablation, Ablation::WithMemory | Ablation::Full);
@@ -555,12 +557,20 @@ impl Agent {
 
     fn select_graph_action(&mut self, fallback: u16) -> (u16, AuthoritySource, f32) {
         let na = self.config.num_actions;
-        let (mut motions, mut max_mag) = (Vec::with_capacity(usize::from(na)), 0.0f32);
+        let (mut motions, mut max_mag, mut ag_contradict) = (Vec::with_capacity(usize::from(na)), 0.0f32, 0u16);
         for a in 0..na {
             let q = self.graph.query_depth(a, 1).expect("valid action");
             let (dx, dy) = (q.step1_probs[1] - q.step1_probs[0], q.step1_probs[3] - q.step1_probs[2]);
+            if self.config.use_body_slots && let Some((adx, ady)) = self.agency.cardinal_dir(a) && (dx * adx as f32 + dy * ady as f32) < -0.25 { ag_contradict += 1; }
             max_mag = max_mag.max(dx.abs() + dy.abs());
             motions.push((dx, dy));
+        }
+        if self.config.use_body_slots && ag_contradict >= 2 && self.agency.local_gate.authority() >= 0.65 && self.agency.vis_conf() >= 0.45 {
+            max_mag = 0.0;
+            for a in 0..na {
+                let (adx, ady) = self.agency.cardinal_dir(a).map_or((0.0, 0.0), |(x, y)| (x as f32, y as f32));
+                motions[usize::from(a)] = (adx, ady); max_mag = max_mag.max(adx.abs() + ady.abs());
+            }
         }
         if max_mag < 0.25 || !self.vision.has_focus() {
             self.vision.set_last_pred_dir(None);

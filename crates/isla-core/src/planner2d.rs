@@ -56,10 +56,10 @@ fn mark_adj(cells: &[u16], w: usize, wi: i32, hi: i32, out: &mut [bool], skip: O
 
 /// Engineering task-agnostic 2D local reachability / single-box joint BFS & patch-credit planner.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Planner2D { width: u16, height: u16, tool_val: EpisodicMemory, unlock_val: EpisodicMemory, prev_static: Vec<u8>, prev_tracks: Vec<TrackSnap>, prev_self: Option<(i32, i32)>, prev_tool: Option<(i32, i32)>, bump_cd: Vec<u8>, last_try_dir: Option<(i32, i32)>, tool_stuck: u16, cur_step: u32, tool_updates: u64, unlock_updates: u64 }
+pub struct Planner2D { width: u16, height: u16, tool_val: EpisodicMemory, unlock_val: EpisodicMemory, prev_static: Vec<u8>, prev_tracks: Vec<TrackSnap>, prev_self: Option<(i32, i32)>, prev_tool: Option<(i32, i32)>, bump_cd: Vec<u8>, last_try_dir: Option<(i32, i32)>, tool_stuck: u16, cur_step: u32, tool_updates: u64, unlock_updates: u64, #[serde(default)] prior_enabler_fail: bool, #[serde(default)] last_failed_patch: Option<[u8; PATCH_DIM]> }
 impl Planner2D {
-    pub fn new(width: u16, height: u16, seed: u64, mode: Mode) -> Self { let n = usize::from(width) * usize::from(height); Self { width, height, tool_val: EpisodicMemory::new(PATCH_DIM, 2, seed ^ 0x7001_5a5a, mode, true), unlock_val: EpisodicMemory::new(PATCH_DIM, 2, seed ^ 0x0910_c3c3, mode, true), prev_static: vec![0; n], prev_tracks: Vec::new(), prev_self: None, prev_tool: None, bump_cd: vec![0; n], last_try_dir: None, tool_stuck: 0, cur_step: 0, tool_updates: 0, unlock_updates: 0 } }
-    pub fn clear_continuity(&mut self) { self.prev_static.fill(0); self.prev_tracks.clear(); self.prev_self = None; self.prev_tool = None; self.bump_cd.fill(0); self.last_try_dir = None; self.tool_stuck = 0; }
+    pub fn new(width: u16, height: u16, seed: u64, mode: Mode) -> Self { let n = usize::from(width) * usize::from(height); Self { width, height, tool_val: EpisodicMemory::new(PATCH_DIM, 2, seed ^ 0x7001_5a5a, mode, true), unlock_val: EpisodicMemory::new(PATCH_DIM, 2, seed ^ 0x0910_c3c3, mode, true), prev_static: vec![0; n], prev_tracks: Vec::new(), prev_self: None, prev_tool: None, bump_cd: vec![0; n], last_try_dir: None, tool_stuck: 0, cur_step: 0, tool_updates: 0, unlock_updates: 0, prior_enabler_fail: false, last_failed_patch: None } }
+    pub fn clear_continuity(&mut self) { self.prev_static.fill(0); self.prev_tracks.clear(); self.prev_self = None; self.prev_tool = None; self.bump_cd.fill(0); self.last_try_dir = None; self.tool_stuck = 0; self.prior_enabler_fail = false; }
     #[inline] pub fn set_last_try_dir(&mut self, d: Option<(i32, i32)>) { self.last_try_dir = d; } #[inline] pub fn tool_updates(&self) -> u64 { self.tool_updates } #[inline] pub fn unlock_updates(&self) -> u64 { self.unlock_updates }
     #[inline] pub fn query_tool_val(&self, patch: &[u8; PATCH_DIM]) -> (f32, f32) { self.tool_val.query_signed(patch) } #[inline] pub fn query_unlock_val(&self, patch: &[u8; PATCH_DIM]) -> (f32, f32) { self.unlock_val.query_signed(patch) }
     #[allow(clippy::too_many_arguments)]
@@ -67,7 +67,7 @@ impl Planner2D {
         let (w, h, wi, hi) = (usize::from(self.width), usize::from(self.height), i32::from(self.width), i32::from(self.height));
         if shift != (0, 0) { self.clear_continuity(); }
         self.cur_step = self.cur_step.wrapping_add(1);
-        for c in &mut self.bump_cd { *c = c.saturating_sub(1); }
+        for (i, c) in self.bump_cd.iter_mut().enumerate() { *c = if frame[i] == 0 { 0 } else { c.saturating_sub(1) }; }
         self.tool_stuck = if tp.is_some() && tp == self.prev_tool { self.tool_stuck.saturating_add(1) } else { 0 };
         if learn && pa.is_some() && !self.prev_tracks.is_empty() {
             if let (Some(ps), Some(cs), Some((dx, dy))) = (self.prev_self, sp, self.last_try_dir) && ps == cs && utility == 0.0 {
@@ -87,7 +87,7 @@ impl Planner2D {
                     let pushed = tr.area == 1 && cs != ps && { let (fx, fy) = (cs.0 + (cs.0 - ps.0), cs.1 + (cs.1 - ps.1)); fx >= 0 && fy >= 0 && fx < wi && fy < hi && frame[fy as usize * w + fx as usize] == 1 && self.prev_static[fy as usize * w + fx as usize] == 0 };
                     let entered = !pushed && cs != ps && tr.cells.iter().filter(|&&c| c != ti).all(|&c| frame[usize::from(c)] == 0);
                     let dist_off = (0..(w * h)).filter(|&i| self.prev_static[i] == 1 && frame[i] == 0 && !tr.cells.contains(&(i as u16)) && { let (x, y) = ((i % w) as i32, (i / w) as i32); (x - cs.0).abs() + (y - cs.1).abs() >= 2 && (x - ps.0).abs() + (y - ps.1).abs() >= 2 && self.prev_tool.is_none_or(|pt| (x, y) != pt) && !self.prev_tracks.iter().any(|mt| mt.is_auto && mt.cells.contains(&(i as u16))) }).count();
-                    if entered { self.unlock_val.write_signed(&tr.patch, if dist_off >= 1 { 1.0 } else { -0.85 }); self.unlock_updates = self.unlock_updates.saturating_add(1); } else if cs == ps && dist_off >= 1 { self.unlock_val.write_signed(&tr.patch, 1.0); self.unlock_updates = self.unlock_updates.saturating_add(1); }
+                    if dist_off >= 1 && (entered || cs == ps) { self.unlock_val.write_signed(&tr.patch, 1.0); self.unlock_updates = self.unlock_updates.saturating_add(1); self.prior_enabler_fail = false; self.last_failed_patch = None; } else if entered && !self.prior_enabler_fail { self.unlock_val.write_signed(&tr.patch, -0.85); self.unlock_updates = self.unlock_updates.saturating_add(1); self.prior_enabler_fail = true; self.last_failed_patch = Some(tr.patch); }
                 }
             }
         }
@@ -128,17 +128,22 @@ impl Planner2D {
         let mut solid: Vec<bool> = (0..(w * h)).map(|i| bc[i] >= 1 || hm[i] || self.bump_cd[i] > 0).collect();
         for tr in vis.tracks() { if Some(tr.id) != sid && (tr.blocked_hits > 0 || tr.cells.iter().any(|&c| self.bump_cd[usize::from(c)] > 0)) { for &c in &tr.cells { solid[usize::from(c)] = true; } } }
         solid[si] = false; let reach = reach_mask(w, h, sp, &solid);
+        let mut nav_solid = solid.clone();
         let (mut has_unreach, mut pos_goals, mut keys) = (false, Vec::<(f32, &Track)>::new(), Vec::<(f32, &Track)>::new());
         for tr in vis.tracks() {
             if Some(tr.id) == sid || tr.motion_ema >= 0.25 || tr.blocked_hits > 0 || tr.cells.iter().any(|&c| self.bump_cd[usize::from(c)] > 0) { continue; }
             let vv = vis.track_valence(tr).0; if vv < -0.15 { continue; }
+            let (uv, uc) = self.unlock_val.query_signed(&tr.patch);
+            if uv < -0.35 { for &c in &tr.cells { nav_solid[usize::from(c)] = true; } }
             if !tr.cells.iter().any(|&c| reach[usize::from(c)]) { has_unreach = true; continue; }
-            let ((uv, uc), d) = (self.unlock_val.query_signed(&tr.patch), tr.cells.iter().map(|&c| ((usize::from(c) % w) as i32 - sp.0).abs() + ((usize::from(c) / w) as i32 - sp.1).abs()).min().unwrap_or(20) as f32);
+            let d = tr.cells.iter().map(|&c| ((usize::from(c) % w) as i32 - sp.0).abs() + ((usize::from(c) / w) as i32 - sp.1).abs()).min().unwrap_or(20) as f32;
             if vv >= 0.45 && uv >= -0.30 { pos_goals.push((vv, tr)); }
-            keys.push((2.5 * uv + 0.50 * (1.0 - uc) - 0.015 * d, tr));
+            let rpen = if self.last_failed_patch == Some(tr.patch) { 0.35 } else { 0.0 };
+            keys.push((2.5 * uv + 0.50 * (1.0 - uc) - rpen - 0.015 * d, tr));
         }
-        if !pos_goals.is_empty() && t_auth < 0.45 { pos_goals.sort_by(|a, b| b.0.total_cmp(&a.0)); let mut g = vec![false; w * h]; for &c in &pos_goals[0].1.cells { g[usize::from(c)] = true; } if let Some(fd) = bfs_first(w, h, sp, &g, &solid, eff) && let Some(a) = act_for_dir(ag, None, fd, na) { return Some((a, fd)); } }
-        if has_unreach && pos_goals.is_empty() && !keys.is_empty() { keys.sort_by(|a, b| b.0.total_cmp(&a.0)); for (_, tr) in keys { let mut g = vec![false; w * h]; for &c in &tr.cells { g[usize::from(c)] = true; } if let Some(fd) = bfs_first(w, h, sp, &g, &solid, eff) && let Some(a) = act_for_dir(ag, None, fd, na) { return Some((a, fd)); } } }
+        if !pos_goals.is_empty() && t_auth < 0.45 { pos_goals.sort_by(|a, b| b.0.total_cmp(&a.0)); let mut g = vec![false; w * h]; for &c in &pos_goals[0].1.cells { g[usize::from(c)] = true; } if let Some(fd) = bfs_first(w, h, sp, &g, &nav_solid, eff) && let Some(a) = act_for_dir(ag, None, fd, na) { return Some((a, fd)); } }
+        keys.sort_by(|a, b| b.0.total_cmp(&a.0));
+        if (has_unreach || keys.first().is_some_and(|&(sc, _)| sc > 0.75)) && pos_goals.is_empty() && !keys.is_empty() { for (_, tr) in &keys { let mut g = vec![false; w * h]; for &c in &tr.cells { g[usize::from(c)] = true; } if let Some(fd) = bfs_first(w, h, sp, &g, &nav_solid, eff) && let Some(a) = act_for_dir(ag, None, fd, na) { return Some((a, fd)); } } }
         if use_tool && s_auth >= 0.50 && (t_auth < 0.30 || tp.is_none()) && (pos_goals.is_empty() || t_auth >= 0.45) {
             let occ: Vec<bool> = (0..(w * h)).map(|i| frame[i] == 1 && i != si).collect();
             let mut objs: Vec<(i32, i32)> = vis.tracks().iter().filter(|tr| Some(tr.id) != sid && tr.area == 1 && tr.motion_ema < 0.25 && tr.blocked_hits == 0 && { let ci = usize::from(tr.cells[0]); self.bump_cd[ci] == 0 && !hm[ci] && vis.track_valence(tr).0 >= -0.15 && self.unlock_val.query_signed(&tr.patch).0 >= -0.35 }).map(|tr| { let ci = usize::from(tr.cells[0]); ((ci % w) as i32, (ci / w) as i32) }).collect();
@@ -149,6 +154,7 @@ impl Planner2D {
                 if let Some((_, st, pd)) = best { return if st == sp { act_for_dir(ag, None, pd, na).map(|a| (a, pd)) } else { step_to(w, h, sp, st, &occ, ag, na) }; }
             }
         }
+        if pos_goals.is_empty() && !keys.is_empty() && !vis.has_moving_external() { for (_, tr) in &keys { let mut g = vec![false; w * h]; for &c in &tr.cells { g[usize::from(c)] = true; } if let Some(fd) = bfs_first(w, h, sp, &g, &nav_solid, eff) && let Some(a) = act_for_dir(ag, None, fd, na) { return Some((a, fd)); } } }
         None
     }
     pub fn save_bytes(&self) -> Result<Vec<u8>, CoreError> { serde_json::to_vec(self).map_err(|e| CoreError::Serialization(e.to_string())) } pub fn load_bytes(bytes: &[u8]) -> Result<Self, CoreError> { serde_json::from_slice(bytes).map_err(|e| CoreError::Serialization(e.to_string())) }
@@ -163,5 +169,21 @@ impl Planner2D {
         let mut a2 = Agent::load_bytes(&snap).unwrap();
         for t in 0..16usize { b.fill(0); b[12 + (t % 5)] = 1; b[45] = 1; let inp = StepInput { frame: (t != 7).then_some(SensoryInput::new(10, 6, &b)), prev_action: (t != 8).then_some((t % 4) as u16), utility: 0.0, effort: 0.0 }; assert_eq!(a.step(inp, true).unwrap(), a2.step(inp, true).unwrap()); }
         assert_eq!(a.save_bytes().unwrap(), a2.save_bytes().unwrap());
+    } }
+    #[test] fn planner2d_unconfounded_enabler_and_open_door_clear_both_modes() { for mode in [Mode::SpikingBinary, Mode::SparseScalar] {
+        let mut p = Planner2D::new(8, 6, 7241, mode); let mut vis = VisualFrontend::new(8, 6, 7241, mode, false, true, true, false, true, true, true, false, false, false).unwrap();
+        let mut b = vec![0u8; 48]; b[10] = 1; b[11] = 1; b[26] = 1; b[34] = 1; b[21] = 1; // decoy(2x1)@(2,1), key(1x2)@(2,3), wall@(5,2)
+        vis.reconnect(SensoryInput::new(8, 6, &b)).unwrap(); p.observe(&b, (0, 0), None, 0.0, Some((4, 2)), None, 0.0, None, &vis, true);
+        p.set_last_try_dir(Some((1, 0))); p.observe(&b, (0, 0), Some(1), 0.0, Some((4, 2)), None, 0.0, None, &vis, true);
+        assert!(p.bump_cd[21] > 0);
+        b[21] = 0; p.observe(&b, (0, 0), Some(1), 0.0, Some((4, 2)), None, 0.0, None, &vis, true);
+        assert_eq!(p.bump_cd[21], 0);
+        b.fill(0); b[10] = 1; b[11] = 1; b[26] = 1; b[34] = 1;
+        vis.reconnect(SensoryInput::new(8, 6, &b)).unwrap(); p.clear_continuity(); p.observe(&b, (0, 0), None, 0.0, Some((3, 2)), None, 0.0, None, &vis, true);
+        b[10] = 0; b[11] = 1; p.observe(&b, (0, 0), Some(0), 0.0, Some((3, 1)), None, 0.0, None, &vis, true);
+        let (mut pd, mut pk) = ([0u8; PATCH_DIM], [0u8; PATCH_DIM]); pd[0] = 1; pd[1] = 1; pk[0] = 1; pk[4] = 1;
+        assert!(p.query_unlock_val(&pd).0 < -0.35 && p.prior_enabler_fail);
+        b[11] = 0; b[34] = 0; b[26] = 1; p.observe(&b, (0, 0), Some(2), 0.0, Some((2, 3)), None, 0.0, None, &vis, true);
+        assert!(p.query_unlock_val(&pk).0.abs() < 0.25);
     } }
 }

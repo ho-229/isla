@@ -35,11 +35,12 @@ pub struct AgencyConfig {
     pub mode: Mode, pub base_hold: u8, pub use_motion_comp: bool, pub use_transport: bool,
     #[serde(default)] pub first_order_gate: bool,
     #[serde(default)] pub random_action_hash: bool,
+    #[serde(default)] pub use_body_slots: bool,
 }
 
 impl AgencyConfig {
     pub fn new(width: u16, height: u16, num_actions: u16, seed: u64, mode: Mode) -> Self {
-        Self { width, height, num_actions, seed, mode, base_hold: 1, use_motion_comp: true, use_transport: true, first_order_gate: false, random_action_hash: false }
+        Self { width, height, num_actions, seed, mode, base_hold: 1, use_motion_comp: true, use_transport: true, first_order_gate: false, random_action_hash: false, use_body_slots: false }
     }
     pub fn validate(&self) -> Result<(), CoreError> {
         let n = usize::from(self.width) * usize::from(self.height);
@@ -107,6 +108,10 @@ pub struct ReafferenceField {
     pw: usize, ph: usize, belief: Vec<f32>, pre_belief: Vec<f32>,
     agency_map: Vec<f32>, delta_map: Vec<f32>, vis_conf: f32, occluded: bool,
     #[serde(default)] last_anchor: Option<(i32, i32)>,
+    #[serde(default)] body_slots: Vec<SparseMap>,
+    #[serde(default)] slot_gates: Vec<AuthorityGate>,
+    #[serde(default)] cur_err_ema: f32,
+    #[serde(default)] slots_armed: bool,
     pub action_updates: u64, pub missing_ticks: u64,
 }
 
@@ -128,7 +133,7 @@ impl ReafferenceField {
             prev_shift_dir: STAY, last_act: None, key_streak: 0, stale_peak: 0,
             pw, ph, belief: vec![0.0; pw * ph], pre_belief: vec![0.0; pw * ph],
             agency_map: vec![0.0; n], delta_map: vec![0.0; n],
-            vis_conf: 0.0, occluded: false, last_anchor: None, action_updates: 0, missing_ticks: 0,
+            vis_conf: 0.0, occluded: false, last_anchor: None, body_slots: Vec::new(), slot_gates: Vec::new(), cur_err_ema: 0.0, slots_armed: false, action_updates: 0, missing_ticks: 0,
         })
     }
 
@@ -137,6 +142,16 @@ impl ReafferenceField {
     pub fn delta_map(&self) -> &[f32] { &self.delta_map }
     pub fn is_occluded(&self) -> bool { self.occluded }
     pub fn vis_conf(&self) -> f32 { self.vis_conf }
+    pub fn body_slots_len(&self) -> usize { self.body_slots.len() }
+    fn map_sig(m: &SparseMap, na: usize) -> Vec<usize> { (0..na).map(|a| { let mut oh = vec![0u8; na]; oh[a] = 1; let p = m.predict(&oh); let d = argmax(&p); if p[d] >= 0.40 { d } else { STAY } }).collect() }
+    fn archive_body_slot(&mut self) {
+        let (na, mut seen, mut uniq) = (usize::from(self.cfg.num_actions), [false; 9], 0usize);
+        let sig = Self::map_sig(&self.self_local, na);
+        for &d in &sig { if d != STAY { if seen[d] { return; } seen[d] = true; uniq += 1; } }
+        if uniq < na.min(4) { return; }
+        if let Some(i) = self.body_slots.iter().position(|m| Self::map_sig(m, na) == sig) { self.body_slots[i] = self.self_local.clone(); }
+        else if self.body_slots.len() < 6 { self.body_slots.push(self.self_local.clone()); self.slot_gates.push(AuthorityGate::new(2)); }
+    }
     pub fn mode(&self) -> AgencyMode {
         match (self.local_gate.authority() >= 0.50, self.ego_gate.authority() >= 0.50) {
             (true, true) => AgencyMode::Both, (true, false) => AgencyMode::LocalBody,
@@ -281,6 +296,7 @@ impl ReafferenceField {
         let mut pre_at_onset = 0.0f32;
         for i in 0..w * h { if curr[i] == 1 && self.prev1[i] == 0 { pre_at_onset = pre_at_onset.max(self.pre_belief_at((i % w) as i32, (i / w) as i32)); } }
         let (mut gate_sample, mut seed_cand, mut any_pos_vis) = (None::<(f32, f32, f32, f32)>, None::<(i32, i32, f32)>, false);
+        let (mut surp_cnt, mut surp_obs) = (0u32, None::<(usize, i32, i32)>);
         let mut vel_writes: Vec<(usize, i8, i8)> = Vec::new();
 
         for y in 0..h as i32 { for x in 0..w as i32 {
@@ -342,7 +358,7 @@ impl ReafferenceField {
                     let ew_surp = (1.0 - pw[d]).min(if is_inert { 0.0 } else { 1.0 });
                     let blr = 0.35 * hold_scale;
                     let dw = if !self.occluded && !prior_peak.is_some_and(|(px, py, _)| (px - x).abs() + (py - y).abs() <= 2) { attn_damp } else { 1.0 };
-                    if let Some((ref aoh, _)) = ps_vec && ew_surp > 0.45 { self.self_local.update(aoh, d, blr * dw * ew_surp); self.action_updates += 1; }
+                    if let Some((ref aoh, _)) = ps_vec && ew_surp > 0.45 { surp_cnt += 1; surp_obs = Some((d, nx, ny)); self.self_local.update(aoh, d, blr * dw * ew_surp); self.action_updates += 1; }
                     self.world_local.update(&wf, d, 0.55);
                 }
             }
@@ -408,6 +424,31 @@ impl ReafferenceField {
             if let Some((_, es, ew, conf)) = gate_sample { self.local_gate.observe(self.tick, es, ew, conf, es > 0.5, Some(brier_of(conf, es))); }
             else if !self.occluded && open_ahead && self.stale_peak >= stale_lim { self.local_gate.observe(self.tick, 1.0, 0.0, ps_conf, true, Some(brier_of(ps_conf, 1.0))); }
             else if !self.occluded && self.belief_peak().is_none() && prev_action.is_some() { self.local_gate.decay_absent(0.92f32.powf(1.0 / f32::from(self.cfg.base_hold))); }
+            if self.cfg.use_body_slots {
+                if surp_cnt == 1 && let (Some((aoh, ps)), Some((sd, snx, sny))) = (&ps_vec, surp_obs) {
+                    let cur_es = if argmax(ps) == sd && ps[sd] >= 0.40 { 0.0f32 } else { 1.0 };
+                    self.cur_err_ema = 0.72 * self.cur_err_ema + 0.28 * cur_es;
+                    if self.cur_err_ema >= 0.35 && !self.slots_armed { for g in &mut self.slot_gates { g.reset_for_transfer(); } self.slots_armed = true; }
+                    else if self.cur_err_ema < 0.08 { self.slots_armed = false; }
+                    if self.slots_armed && !self.body_slots.is_empty() {
+                        let (na, mut best_r) = (usize::from(self.cfg.num_actions), None::<(usize, f32)>);
+                        let cur_sig = Self::map_sig(&self.self_local, na);
+                        for (si, (sm, sg)) in self.body_slots.iter().zip(self.slot_gates.iter_mut()).enumerate() {
+                            let sp = sm.predict(aoh); let (d_s, c_s) = (argmax(&sp), top2_conf(&sp));
+                            let es = if d_s == sd && sp[d_s] >= 0.40 { 0.0 } else { 1.0 };
+                            sg.observe(self.tick, es, 1.0, c_s, es > 0.5, Some(brier_of(c_s, es)));
+                            let sa = sg.authority();
+                            if sa >= 0.35 && sg.expected_err() < 0.20 && Self::map_sig(sm, na) != cur_sig && best_r.is_none_or(|(_, ba)| sa > ba) { best_r = Some((si, sa)); }
+                        }
+                        if let Some((si, _)) = best_r {
+                            self.self_local = self.body_slots[si].clone(); self.cur_err_ema = 0.0; self.slots_armed = false;
+                            self.belief.fill(0.0); self.belief[(sny as usize + BELIEF_MARGIN) * self.pw + (snx as usize + BELIEF_MARGIN)] = 1.0;
+                            self.occluded = false; self.vis_conf = 0.75; self.stale_peak = 0; self.last_anchor = Some((snx, sny));
+                        }
+                    }
+                }
+                if self.local_gate.authority() >= 0.80 && self.cur_err_ema < 0.06 && any_pos_vis { self.archive_body_slot(); }
+            }
         }
         self.prev2.copy_from_slice(&self.prev1); self.prev1.copy_from_slice(curr);
         Ok(self.receipt((gx, gy), pred_ego, pre_at_onset))
@@ -526,6 +567,28 @@ mod tests {
                 assert_eq!(rf.step(inp, Some((t % 4) as u16), true).unwrap(), cp.step(inp, Some((t % 4) as u16), true).unwrap());
             }
             assert_eq!((rf.missing_ticks, rf.save_bytes().unwrap()), (1, cp.save_bytes().unwrap()));
+        }
+    }
+    #[test] fn body_slots_actionless_readonly_checkpoint_both_modes() {
+        for mode in [Mode::SpikingBinary, Mode::SparseScalar] {
+            let mut cfg = AgencyConfig::new(10, 8, 4, 7240, mode); cfg.use_body_slots = true;
+            let mut rf = ReafferenceField::new(cfg).unwrap();
+            let mut f = vec![0u8; 80]; f[3 * 10 + 4] = 1; rf.reconnect(SensoryInput::new(10, 8, &f)).unwrap();
+            for t in 0..16usize { f.fill(0); f[(2 + (t % 4)) * 10 + (3 + (t % 4))] = 1; rf.step(Some(SensoryInput::new(10, 8, &f)), None, true).unwrap(); }
+            assert_eq!((rf.action_updates, rf.body_slots_len()), (0, 0));
+            let (mut x, mut y, mut pa, mut st) = (4i32, 4i32, None, 12345u64);
+            for _ in 0..160usize {
+                st = st.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                let a = ((st >> 32) % 4) as u16; let (dx, dy) = match a { 0 => (0, -1), 1 => (1, 0), 2 => (0, 1), _ => (-1, 0) };
+                f.fill(0); f[y as usize * 10 + x as usize] = 1;
+                rf.step(Some(SensoryInput::new(10, 8, &f)), pa, true).unwrap();
+                x = (x + dx).clamp(1, 8); y = (y + dy).clamp(1, 6); pa = Some(a);
+            }
+            assert_eq!(rf.body_slots_len(), 1);
+            let snap = rf.save_bytes().unwrap(); let mut cp = ReafferenceField::load_bytes(&snap).unwrap();
+            for a in 0..4 { let _ = rf.query_local(a).unwrap(); } assert_eq!(rf.save_bytes().unwrap(), snap);
+            for t in 0..10usize { f.fill(0); f[(2 + (t % 5)) * 10 + (2 + (t % 6))] = 1; assert_eq!(rf.step(Some(SensoryInput::new(10, 8, &f)), Some((t % 4) as u16), true).unwrap(), cp.step(Some(SensoryInput::new(10, 8, &f)), Some((t % 4) as u16), true).unwrap()); }
+            assert_eq!(rf.save_bytes().unwrap(), cp.save_bytes().unwrap());
         }
     }
 }
