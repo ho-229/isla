@@ -2,7 +2,7 @@
 //! Recruits candidate 3-way [`CoincMap`] slots (`SStateAct(s1, s2, la=0)` or `ActActAct(l1, l2, l3)`)
 //! ONLY on channels with persistent unexplained residual error, with internal pairwise sub-tables `(p12, p13, p23)` for 2-way Occam silence.
 
-use crate::{CoreError, graph::Mode, ops::{DisjointReadout, HistoryWorldPred, brier_scaled, sm_unit, val_act_id, val_bin_obs}, percept::AuthorityGate};
+use crate::{CoreError, authority::AuthorityGate, graph::Mode, ops::{DisjointReadout, HistoryWorldPred, brier_scaled, sm_unit, val_act_id, val_bin_obs}};
 use serde::{Deserialize, Serialize};
 pub const DEFAULT_RECRUIT_SLOTS: usize = 24;
 const LR_ACT: f32 = 0.08;

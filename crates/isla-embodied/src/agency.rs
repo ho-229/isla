@@ -7,10 +7,12 @@
 //! multi-tick edge traces (for slow subpixel objects), and a padded topographic `belief` field
 //! transported by the online-learned action kernel `K(a)`.
 
-use crate::graph::Mode;
-use crate::ops::{argmax, sm_unit, sparse_topk_ed};
-use crate::percept::{AuthorityGate, MotionCompLayer};
-use crate::{CoreError, SensoryInput};
+use crate::SensoryInput;
+use crate::motion::MotionCompLayer;
+use isla_core::CoreError;
+use isla_core::authority::AuthorityGate;
+use isla_core::graph::Mode;
+use isla_core::ops::{argmax, sm_unit, sparse_topk_ed};
 use serde::{Deserialize, Serialize};
 
 const BELIEF_MARGIN_I32: i32 = BELIEF_MARGIN as i32;
@@ -391,13 +393,16 @@ impl ReafferenceField {
                 }
             }
         }
-        // Multi-pixel rigid body leading edge (verified by aligned recent trailing offset <= EDGE_WIN).
+        // Multi-pixel rigid body leading edge (verified by aligned recent trailing offset <= EDGE_WIN
+        // AND directional coherence so dense multi-directional white TV static cannot cherry-pick a win).
         let lead_n = if self.cfg.use_event_driven { cur_onsets.len() } else { w * h };
+        let mut lead_hits: Vec<(usize, i32, i32, i32, i32, usize, f32, Option<(i32, i32, f32)>)> = Vec::new();
+        let (mut all_lead_dirs, mut near_lead_dirs) = (0u8, 0u8);
         for idx_k in 0..lead_n {
             let i = if self.cfg.use_event_driven { cur_onsets[idx_k] } else { idx_k };
             if !self.cfg.use_event_driven && (curr[i] != 1 || self.prev1[i] != 0) { continue; }
             let (x, y) = ((i % w) as i32, (i / w) as i32);
-            for &(ox, oy) in &CARD4 {
+            for (ci, &(ox, oy)) in CARD4.iter().enumerate() {
                 let (bx, by) = (x - ox, y - oy);
                 if bx >= 0 && by >= 0 && bx < w as i32 && by < h as i32 {
                     let b_idx = by as usize * w + bx as usize;
@@ -405,22 +410,32 @@ impl ReafferenceField {
                         let d = dir_idx(ox, oy);
                         let slow_m = self.slow_inert_match(b_idx, d);
                         let ew = if slow_m { 0.0f32 } else { 1.0 };
-                        if let Some((ref aoh, ref ps)) = ps_vec {
-                            let es = if argmax(ps) == d && ps[d] >= 0.40 { 0.0 } else { 1.0 };
-                            let near = prior_peak.filter(|&(px, py, _)| (px - bx).abs() + (py - by).abs() <= 2);
-                            if es < 0.5 {
-                                if ew > 0.5 { self.agency_map[i] = (self.agency_map[i] * 0.4 + 0.6).min(1.0); if seed_cand.is_none_or(|(_, _, bs)| ps[d] > bs) { seed_cand = Some((x, y, ps[d])); } }
-                                if near.is_some() { self.belief[(y as usize + BELIEF_MARGIN) * self.pw + (x as usize + BELIEF_MARGIN)] += 0.60; any_pos_vis = true; }
-                            }
-                            if !(k_dir == (0, 0) && ew < 0.5) && let Some((_, _, pv)) = near && gate_sample.is_none_or(|(bp,_,_,_)| pv > bp) { gate_sample = Some((pv, es, ew, ps_conf)); }
-                            let llr = (0.25 * hold_scale) * if !self.occluded && near.is_none() { attn_damp } else { 1.0 };
-                            if learn && ew > 0.5 { self.self_local.update(aoh, d, llr); self.action_updates += 1; }
+                        let near = prior_peak.filter(|&(px, py, _)| (px - bx).abs() + (py - by).abs() <= 2);
+                        if ew > 0.5 {
+                            all_lead_dirs |= 1u8 << ci;
+                            if near.is_some() { near_lead_dirs |= 1u8 << ci; }
                         }
-                        let (nvx, nvy) = (if ox != 0 { ox as i8 } else { self.vel_x[b_idx] }, if oy != 0 { oy as i8 } else { self.vel_y[b_idx] });
-                        vel_writes.push((i, nvx, nvy));
+                        lead_hits.push((i, x, y, ox, oy, d, ew, near));
                     }
                 }
             }
+        }
+        let lead_coherent = all_lead_dirs != 0b1111;
+        let near_coherent = (near_lead_dirs & 0b0011) != 0b0011 && (near_lead_dirs & 0b1100) != 0b1100;
+        for (i, x, y, ox, oy, d, ew, near) in lead_hits {
+            let b_idx = (y - oy) as usize * w + (x - ox) as usize;
+            if lead_coherent && let Some((ref aoh, ref ps)) = ps_vec {
+                let es = if argmax(ps) == d && ps[d] >= 0.40 { 0.0 } else { 1.0 };
+                if es < 0.5 {
+                    if ew > 0.5 { self.agency_map[i] = (self.agency_map[i] * 0.4 + 0.6).min(1.0); if seed_cand.is_none_or(|(_, _, bs)| ps[d] > bs) { seed_cand = Some((x, y, ps[d])); } }
+                    if near.is_some() && near_coherent { self.belief[(y as usize + BELIEF_MARGIN) * self.pw + (x as usize + BELIEF_MARGIN)] += 0.60; any_pos_vis = true; }
+                }
+                if near_coherent && !(k_dir == (0, 0) && ew < 0.5) && let Some((_, _, pv)) = near && gate_sample.is_none_or(|(bp,_,_,_)| pv > bp) { gate_sample = Some((pv, es, ew, ps_conf)); }
+                let llr = (0.25 * hold_scale) * if !self.occluded && near.is_none() { attn_damp } else { 1.0 };
+                if learn && ew > 0.5 && (near.is_none() || near_coherent) { self.self_local.update(aoh, d, llr); self.action_updates += 1; }
+            }
+            let (nvx, nvy) = (if ox != 0 { ox as i8 } else { self.vel_x[b_idx] }, if oy != 0 { oy as i8 } else { self.vel_y[b_idx] });
+            vel_writes.push((i, nvx, nvy));
         }
         for i in 0..w * h { if curr[i] == 1 { self.vel_age[i] = self.vel_age[i].saturating_add(1); } else { self.vel_x[i] = 0; self.vel_y[i] = 0; self.vel_age[i] = 255; } }
         for (idx, vx, vy) in vel_writes { if curr[idx] == 1 { self.vel_x[idx] = vx; self.vel_y[idx] = vy; self.vel_age[idx] = 0; } }
@@ -619,6 +634,31 @@ mod tests {
             for a in 0..4 { let _ = rf.query_local(a).unwrap(); } assert_eq!(rf.save_bytes().unwrap(), snap);
             for t in 0..10usize { f.fill(0); f[(2 + (t % 5)) * 10 + (2 + (t % 6))] = 1; assert_eq!(rf.step(Some(SensoryInput::new(10, 8, &f)), Some((t % 4) as u16), true).unwrap(), cp.step(Some(SensoryInput::new(10, 8, &f)), Some((t % 4) as u16), true).unwrap()); }
             assert_eq!(rf.save_bytes().unwrap(), cp.save_bytes().unwrap());
+        }
+    }
+
+    #[test] fn white_noise_tv_static_silence_both_modes() {
+        for mode in [Mode::SpikingBinary, Mode::SparseScalar] {
+            for seed in [7447u64, 7450, 7451] {
+                let mut ac = AgencyConfig::new(10, 6, 4, seed + 0x503, mode);
+                ac.use_body_slots = true; ac.use_event_driven = true;
+                let mut rf = ReafferenceField::new(ac).unwrap();
+                let (mut rn, mut nb) = (seed ^ 0x503, vec![0u8; 60]);
+                for t in 0..240usize {
+                    for v in &mut nb { rn = rn.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407); *v = ((rn >> 32) & 1) as u8; }
+                    let fr = SensoryInput::new(10, 6, &nb);
+                    rn = rn.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                    let a = ((rn >> 32) % 4) as u16;
+                    if t == 0 { rf.reconnect(fr).unwrap(); }
+                    rf.step(Some(fr), Some(a), true).unwrap();
+                }
+                assert!(
+                    rf.local_gate.authority() <= 0.05 && rf.ego_gate.authority() <= 0.05,
+                    "mode={mode:?} seed={seed} local_auth={:.3}(w={},l={}) ego_auth={:.3}(w={},l={})",
+                    rf.local_gate.authority(), rf.local_gate.wins, rf.local_gate.losses,
+                    rf.ego_gate.authority(), rf.ego_gate.wins, rf.ego_gate.losses
+                );
+            }
         }
     }
 }

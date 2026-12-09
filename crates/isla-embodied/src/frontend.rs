@@ -1,6 +1,6 @@
 //! Single unified pluggable 2D isotropic visual/physical prior frontend (`sensory_2d`).
 //!
-//! Eliminates all duplicate per-stage trackers; owned exclusively by [`crate::Agent`].
+//! Eliminates all duplicate per-stage trackers; owned exclusively by [`crate::EmbodiedAgent`].
 //! Combines:
 //! 1. Receives global shift & `self_hint` strictly from [`crate::agency::ReafferenceField`]
 //!    (ZERO hand-coded `Track::controllability`, ZERO duplicate `MotionCompLayer`!).
@@ -10,10 +10,10 @@
 //!    (plus ablatable `wavefront_dir` BFS and `td_trace_only` modes).
 //! 5. Event-driven autonomous external-object observation (`ExtObs`) for `ext_graph` bounce rollout.
 
-use crate::graph::Mode;
-use crate::percept::{AppearanceValenceNet, EpisodicMemory, PATCH_DIM};
-use crate::zone::ContextMemoryZone;
-use crate::{CoreError, SensoryInput};
+use crate::SensoryInput;
+use isla_core::CoreError;
+use isla_core::graph::Mode;
+use isla_core::memory::{AppearanceValenceNet, ContextMemoryZone, EpisodicMemory, PATCH_DIM};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
@@ -363,19 +363,21 @@ impl VisualFrontend {
                 for i in 0..(w * h) { if self.td_elig[i] > 0.01 { self.td_val[i] = (self.td_val[i] * 0.95 + 0.25 * utility * self.td_elig[i]).clamp(-1.0, 1.0); } }
             }
             if learn && !graph_uncertain && !self_moved && utility == 0.0 && let Some((pdx, pdy)) = self.last_pred_dir {
-                let (bx, by) = self.neighbor_cell(&st, pdx, pdy);
-                if bx >= 0 && by >= 0 && bx < w as i32 && by < h as i32 {
-                    let (bi, oid) = (by as usize * w + bx as usize, self.prev_owner[by as usize * w + bx as usize]);
-                    if frame.cells[bi] == 1 && oid != 0 && oid != st.id && let Some(tr) = self.tracks.iter_mut().find(|t| t.id == oid) && tr.motion_ema < 0.05 {
-                        self.blocked_cells[bi] = self.blocked_cells[bi].saturating_add(1).min(10);
-                        tr.blocked_hits = tr.blocked_hits.saturating_add(1).min(10);
-                        tr.valence = tr.valence.min(0.0);
+                for (bx, by) in self.leading_edge_cells(&st, pdx, pdy) {
+                    if bx >= 0 && by >= 0 && bx < w as i32 && by < h as i32 {
+                        let (bi, oid) = (by as usize * w + bx as usize, self.prev_owner[by as usize * w + bx as usize]);
+                        if frame.cells[bi] == 1 && oid != 0 && oid != st.id && let Some(tr) = self.tracks.iter_mut().find(|t| t.id == oid) && tr.motion_ema < 0.05 {
+                            self.blocked_cells[bi] = self.blocked_cells[bi].saturating_add(1).min(10);
+                            tr.blocked_hits = tr.blocked_hits.saturating_add(1).min(10);
+                            tr.valence = tr.valence.min(0.0);
+                        }
                     }
                 }
             }
             if utility != 0.0 {
                 let sign = utility.signum();
-                let hit_vt = vanished.iter().find(|vt| vt.id != st.id && vt.total_moves == 0 && st.cells.iter().any(|c| vt.cells.contains(c)));
+                let hit_vt = vanished.iter().find(|vt| vt.id != st.id && st.cells.iter().any(|c| vt.cells.contains(c)))
+                    .or_else(|| vanished.iter().find(|vt| vt.id != st.id && vt.box_l1(&st) <= 1));
                 if let Some(vt) = hit_vt {
                     if self.use_appearance && !self.valence_respawn {
                         let sem_pre = self.val_net.predict(&vt.patch).0;
@@ -446,15 +448,21 @@ impl VisualFrontend {
     }
 
     fn track_val(&self, t: &Track) -> (f32, f32, f32) {
-        if self.use_appearance && !self.valence_respawn && t.total_moves == 0 {
+        if self.use_appearance && !self.valence_respawn {
             let (sv, sc, st) = self.val_net.predict(&t.patch);
-            if !self.use_episodic { return (sv, sc, st); }
-            let (ev, ec) = self.epi_mem.query_signed(&self.epi_key_for_patch(&t.patch));
-            if ec < 0.05 { return (sv, sc, st); }
-            let (ew, sw) = (ec * if self.mem_distrust { 0.20 } else { 1.0 }, sc * (0.15 * (1.0 - 0.70 * self.mem_auth)));
-            let w = ew / (ew + sw + 1e-4);
-            (w * ev + (1.0 - w) * sv, sc.max(ec), st)
-        } else { (t.valence, if t.valence != 0.0 { 0.8 } else { 0.0 }, 0.0) }
+            let app = if !self.use_episodic {
+                (sv, sc, st)
+            } else {
+                let (ev, ec) = self.epi_mem.query_signed(&self.epi_key_for_patch(&t.patch));
+                if ec < 0.05 { (sv, sc, st) } else {
+                    let (ew, sw) = (ec * if self.mem_distrust { 0.20 } else { 1.0 }, sc * (0.15 * (1.0 - 0.70 * self.mem_auth)));
+                    let w = ew / (ew + sw + 1e-4);
+                    (w * ev + (1.0 - w) * sv, sc.max(ec), st)
+                }
+            };
+            if t.total_moves == 0 || app.1 >= 0.15 { return app; }
+        }
+        (t.valence, if t.valence != 0.0 { 0.8 } else { 0.0 }, 0.0)
     }
 
     fn relax_value_field(&mut self) {
@@ -527,10 +535,10 @@ impl VisualFrontend {
         } else { (if tx.abs() >= 1.0 { tx.signum() } else { 0.0 }, if ty.abs() >= 1.0 { ty.signum() } else { 0.0 }) };
         let mut sc = sx_u * dx_hat + sy_u * dy_hat - 0.03 * (dx_hat.abs() + dy_hat.abs());
         if step_x != 0 || step_y != 0 {
-            let (nx, ny) = self.neighbor_cell(st, step_x, step_y);
+            let edge = self.leading_edge_cells(st, step_x, step_y);
             let axis_ok = (!self.ever_moved_x && !self.ever_moved_y) || (step_x != 0 && self.ever_moved_x) || (step_y != 0 && self.ever_moved_y);
-            if axis_ok && self.is_oob_or_solid(nx, ny) { sc -= 3.0; }
-            if self.is_hazard(st.id, nx, ny) { sc -= 10.0; }
+            if axis_ok && edge.iter().any(|&(nx, ny)| self.is_oob_or_solid(nx, ny)) { sc -= 3.0; }
+            if edge.iter().any(|&(nx, ny)| self.is_hazard(st.id, nx, ny)) { sc -= 10.0; }
         }
         sc
     }
@@ -593,9 +601,19 @@ impl VisualFrontend {
     }
 
     fn self_track(&self) -> Option<&Track> { self.self_id.and_then(|id| self.tracks.iter().find(|t| t.id == id)) }
-    fn neighbor_cell(&self, st: &Track, dx: i32, dy: i32) -> (i32, i32) {
-        (if dx > 0 { i32::from(st.max_x) + 1 } else if dx < 0 { i32::from(st.min_x) - 1 } else { st.cx2 / 2 },
-         if dy > 0 { i32::from(st.max_y) + 1 } else if dy < 0 { i32::from(st.min_y) - 1 } else { st.cy2 / 2 })
+    fn leading_edge_cells(&self, st: &Track, dx: i32, dy: i32) -> Vec<(i32, i32)> {
+        let (w, h) = (i32::from(self.width), i32::from(self.height));
+        let mut out = Vec::new();
+        for &c in &st.cells {
+            let (nx, ny) = (i32::from(c) % w + dx, i32::from(c) / w + dy);
+            if nx < 0 || ny < 0 || nx >= w || ny >= h {
+                out.push((nx, ny));
+            } else {
+                let ni = (ny * w + nx) as u16;
+                if !st.cells.contains(&ni) { out.push((nx, ny)); }
+            }
+        }
+        out
     }
     fn is_oob_or_solid(&self, x: i32, y: i32) -> bool {
         let (w, h) = (i32::from(self.width), i32::from(self.height));
@@ -607,7 +625,9 @@ impl VisualFrontend {
         let oid = self.prev_owner[y as usize * w as usize + x as usize];
         oid != 0 && oid != sid && self.tracks.iter().any(|t| t.id == oid && self.track_val(t).0 < -0.15)
     }
-    fn is_blocked_dir(&self, st: &Track, dx: i32, dy: i32) -> bool { let (nx, ny) = self.neighbor_cell(st, dx, dy); self.is_oob_or_solid(nx, ny) }
+    fn is_blocked_dir(&self, st: &Track, dx: i32, dy: i32) -> bool {
+        self.leading_edge_cells(st, dx, dy).into_iter().any(|(nx, ny)| self.is_oob_or_solid(nx, ny))
+    }
     fn encode_bits(&self, dx2: i32, dy2: i32) -> [u8; VISUAL_FEAT_DIM] {
         let mut b = [u8::from(dx2 < 0), u8::from(dx2 > 0), u8::from(dy2 < 0), u8::from(dy2 > 0), 0, 0];
         if let Some(st) = self.self_track() { b[4] = ((st.cx2 + st.cy2) & 1) as u8; b[5] = (((st.cx2 >> 1) + (st.cy2 >> 1)) & 1) as u8; }
@@ -625,22 +645,50 @@ impl VisualFrontend {
         let (n, mut offset_ids) = (w * h, Vec::new());
         for i in 0..n { if cells[i] == 0 && self.prev_owner[i] != 0 && !offset_ids.contains(&self.prev_owner[i]) { offset_ids.push(self.prev_owner[i]); } }
         let mut seed = vec![0u32; n];
+        // Preserve rigid unity of a moving self-body stepping onto/consuming another object.
+        if let Some(st) = self.self_track() && st.cells.iter().any(|&c| cells[usize::from(c)] == 0) {
+            let mut dirs = Vec::with_capacity(5);
+            if let Some(pd) = self.last_pred_dir && pd != (0, 0) { dirs.push(pd); }
+            for d in [(-1, 0), (1, 0), (0, -1), (0, 1)] { if !dirs.contains(&d) { dirs.push(d); } }
+            for (dx, dy) in dirs {
+                let mut shifted = Vec::with_capacity(st.cells.len());
+                let mut ok = true;
+                for &c in &st.cells {
+                    let (nx, ny) = ((usize::from(c) % w) as i32 + dx, (usize::from(c) / w) as i32 + dy);
+                    if nx < 0 || ny < 0 || nx >= w as i32 || ny >= h as i32 { ok = false; break; }
+                    let ni = ny as usize * w + nx as usize;
+                    if cells[ni] == 0 || self.blocked_cells[ni] >= 1 { ok = false; break; }
+                    shifted.push(ni);
+                }
+                if ok {
+                    for ni in shifted { seed[ni] = st.id; }
+                    break;
+                }
+            }
+        }
         for i in 0..n {
-            if cells[i] == 0 { continue; }
+            if cells[i] == 0 || seed[i] != 0 { continue; }
             if self.on_streak[i] >= 2 { seed[i] = self.prev_owner[i]; continue; }
             let (x, y) = (i % w, i / w);
             let nbrs = [(x > 0).then(|| i - 1), (x + 1 < w).then(|| i + 1), (y > 0).then(|| i - w), (y + 1 < h).then(|| i + w)];
-            let off_best = nbrs.into_iter().flatten().filter(|&ni| cells[ni] == 0 && self.prev_owner[ni] != 0).map(|ni| self.prev_owner[ni]).min().unwrap_or(0);
-            if off_best != 0 { seed[i] = off_best; continue; }
-            let mut cont: Option<(bool, u32)> = None;
+            let mut cont_had: Option<u32> = None;
+            let mut cont_mv: Option<u32> = None;
             for ni in nbrs.into_iter().flatten() {
-                let oid = self.prev_owner[ni];
-                if cells[ni] == 1 && self.on_streak[ni] >= 2 && oid != 0 && let Some(tr) = self.tracks.iter().find(|t| t.id == oid) {
-                    let had = offset_ids.contains(&oid);
-                    if tr.area >= 2 && (tr.total_moves >= 1 || had) && cont.is_none_or(|(bh, bi)| had > bh || (had == bh && oid < bi)) { cont = Some((had, oid)); }
+                let oid = if seed[ni] != 0 { seed[ni] } else { self.prev_owner[ni] };
+                if cells[ni] == 1 && (seed[ni] != 0 || self.on_streak[ni] >= 2) && oid != 0
+                    && let Some(tr) = self.tracks.iter().find(|t| t.id == oid) && tr.area >= 2
+                {
+                    if offset_ids.contains(&oid) {
+                        if cont_had.is_none_or(|bi| oid < bi) { cont_had = Some(oid); }
+                    } else if tr.total_moves >= 1 && cont_mv.is_none_or(|bi| oid < bi) {
+                        cont_mv = Some(oid);
+                    }
                 }
             }
-            seed[i] = cont.map_or(0, |(_, id)| id);
+            if let Some(id) = cont_had { seed[i] = id; continue; }
+            let off_best = nbrs.into_iter().flatten().filter(|&ni| cells[ni] == 0 && self.prev_owner[ni] != 0).map(|ni| self.prev_owner[ni]).min().unwrap_or(0);
+            if off_best != 0 { seed[i] = off_best; continue; }
+            seed[i] = cont_mv.unwrap_or(0);
         }
         let (mut seen, mut stack, mut out) = (vec![false; n], Vec::with_capacity(32), Vec::new());
         for s in 0..n {

@@ -3,7 +3,8 @@
 //! Strictly zero heap allocation on the per-tick hot path after construction.
 //! Validates exact dimensions and binary `{0, 1}` luminance before mutating state.
 
-use crate::{CoreError, SensoryInput};
+use crate::SensoryInput;
+use isla_core::CoreError;
 use serde::{Deserialize, Serialize};
 
 const SHIFT_CLAMP: i32 = 4;

@@ -1,18 +1,24 @@
 //! Strictly read-only, domain-agnostic backward-chaining AND/OR hierarchical subgoal planner
 //! (`CausalSubgoalPlanner`) and subgoal-scaffolded active epistemic curiosity (`CuriosityMemory` + `plan_curiosity_action`).
 
-use crate::{agency::ReafferenceField, recruit::ResidualRecruitZone, stream::ChannelAgency, stream_zones::{CrossChannelConjZone, StreamGoalZone}};
+use crate::{recruit::ResidualRecruitZone, stream::ChannelAgency, stream_zones::{CrossChannelConjZone, StreamGoalZone}};
 use serde::{Deserialize, Serialize};
 
 const MIN_EDGE_AUTH: f32 = 0.50; const MAX_CHAIN_DEPTH: usize = 12; const PLAN_GAMMA: f32 = 0.90;
 const CONFIRM_CAP: u16 = 44; const CONFIRM_RISING_CAP: u16 = 110; const CONFIRM_SSA_CAP: u16 = 48;
 const PROBE_CAP: u16 = 14; const PAIR_CAP: u16 = 6; const PAIR_MAX_CH: usize = 12;
 
-/// Read-only view of matured 2D proprioceptive motor grounding for 2D->stream bridge channels.
-#[derive(Clone, Copy)]
-pub struct BridgeMotor<'a> { pub offset: usize, pub width: i32, pub height: i32, pub agency: &'a ReafferenceField }
+/// Domain-agnostic motor bridge allowing an embodied module (e.g. `isla-embodied`)
+/// to expose matured proprioceptive motor actions for bridged stream channels
+/// without coupling `isla-core` to 2D coordinates or visual trackers.
+pub trait MotorBridge {
+    /// Whether `channel` is currently backed by a matured external motor pathway.
+    fn is_controllable(&self, channel: usize) -> bool;
+    /// Candidate `(action, estimated_steps)` pairs that drive `channel` toward `target_bit`.
+    fn actions_for_target(&self, channel: usize, target_bit: u8, num_actions: u16) -> Vec<(u16, f32)>;
+}
 
-/// Auditable read-only subgoal plan returned by [`crate::Agent::query_subgoal_plan`].
+/// Auditable read-only subgoal plan returned by [`plan_subgoal_action`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SubgoalPlan { pub goal_channel: usize, pub goal_auth: f32, pub first_action: u16, pub planned_steps: f32, pub expected_net_value: f32, pub subgoal_chain: Vec<(usize, u8)> }
 
@@ -20,7 +26,7 @@ pub struct SubgoalPlan { pub goal_channel: usize, pub goal_auth: f32, pub first_
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CuriosityKind { ConfirmEdge, ConfirmSSA, ExploreReachable, ExplorePair }
 
-/// Auditable read-only active-curiosity plan returned by [`crate::Agent::query_curiosity_plan`].
+/// Auditable read-only active-curiosity plan returned by [`plan_curiosity_action`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CuriosityPlan { pub kind: CuriosityKind, pub target_channel: usize, pub source_channel: usize, pub probe_action: u16, pub first_action: u16, pub planned_steps: f32, pub visits: u16 }
 
@@ -68,14 +74,14 @@ impl CuriosityMemory {
 #[inline] fn p_tgt(p: f32, bit: u8) -> f32 { if bit == 1 { p } else { 1.0 - p } }
 fn keep_near_best(cands: Vec<(f32, CausalOp)>) -> Vec<CausalOp> { let cut = (cands.iter().map(|x| x.0).fold(0.0f32, f32::max) - 0.08).max(0.65); cands.into_iter().filter(|x| x.0 >= cut).map(|x| x.1).collect() }
 
-struct PlanCtx<'a> { cur: &'a [u8], prev: &'a [u8], na: usize, use_cost: bool, stream: &'a ChannelAgency, cross: Option<&'a CrossChannelConjZone>, recruit: Option<&'a ResidualRecruitZone>, goal: Option<&'a StreamGoalZone>, bridge: Option<BridgeMotor<'a>> }
+struct PlanCtx<'a> { cur: &'a [u8], prev: &'a [u8], na: usize, use_cost: bool, stream: &'a ChannelAgency, cross: Option<&'a CrossChannelConjZone>, recruit: Option<&'a ResidualRecruitZone>, goal: Option<&'a StreamGoalZone>, bridge: Option<&'a dyn MotorBridge> }
 
 impl<'a> PlanCtx<'a> {
     #[inline] fn eff(&self, a: u16) -> f32 { if self.use_cost { self.goal.map_or(0.0, |g| g.action_effort(a)) } else { 0.0 } }
     #[inline] fn rank(&self, p: &SubPlan) -> f32 { p.steps + if self.use_cost { 6.0 * p.effort } else { 0.0 } }
     #[inline] fn stream_auth1(&self, c: usize) -> f32 { if self.stream.config().use_event_driven && !self.stream.is_ever_active(c) { 0.0 } else { self.stream.gate(c, 1).map_or(0.0, |g| g.authority()) } }
     fn is_controllable(&self, c: usize) -> bool {
-        self.bridge.is_some_and(|bm| bm.agency.local_gate.authority() >= MIN_EDGE_AUTH && c >= bm.offset && (c - bm.offset) <= 2)
+        self.bridge.is_some_and(|bm| bm.is_controllable(c))
             || self.stream_auth1(c) >= MIN_EDGE_AUTH
             || self.cross.is_some_and(|xc| xc.best_plan_edge(c, MIN_EDGE_AUTH).is_some())
             || self.recruit.is_some_and(|rc| rc.best_ssa_edge(c, MIN_EDGE_AUTH).is_some())
@@ -116,14 +122,9 @@ impl<'a> PlanCtx<'a> {
                 return keep_near_best(cands);
             },
             2 => {
-                if let Some(bm) = self.bridge && bm.agency.local_gate.authority() >= MIN_EDGE_AUTH && c >= bm.offset {
-                    let (bi, want) = (c - bm.offset, if tgt == 1 { 1 } else { -1 });
-                    if bi <= 1 {
-                        let rem = bm.agency.belief_peak().map_or(2.0, |(px, py, _)| { let (pos, half) = if bi == 0 { (px, bm.width / 2) } else { (py, bm.height / 2) }; if tgt == 1 { (half - pos).max(1) as f32 } else { (pos - (half - 1)).max(1) as f32 } });
-                        let dir = if bi == 0 { (want, 0) } else { (0, want) };
-                        for a in 0..self.na as u16 { if bm.agency.cardinal_dir(a) == Some(dir) { ops.push(CausalOp { reqs: Vec::new(), action: Some(a), step_cost: rem, eff_cost: rem * self.eff(a) }); } }
-                    } else if bi == 2 && tgt == 1 {
-                        for a in 0..self.na as u16 { if bm.agency.cardinal_dir(a).is_some() { ops.push(CausalOp { reqs: Vec::new(), action: Some(a), step_cost: 1.0, eff_cost: self.eff(a) }); } }
+                if let Some(bm) = self.bridge && bm.is_controllable(c) {
+                    for (a, rem) in bm.actions_for_target(c, tgt, self.na as u16) {
+                        ops.push(CausalOp { reqs: Vec::new(), action: Some(a), step_cost: rem, eff_cost: rem * self.eff(a) });
                     }
                 }
                 if ops.is_empty() && self.stream_auth1(c) >= MIN_EDGE_AUTH {
@@ -185,7 +186,7 @@ impl<'a> PlanCtx<'a> {
 }
 
 /// Strictly read-only hierarchical AND/OR subgoal planner over mature learned causal edges.
-pub fn plan_subgoal_action(stream: &ChannelAgency, cross: Option<&CrossChannelConjZone>, recruit: Option<&ResidualRecruitZone>, goal: &StreamGoalZone, use_cost: bool, bridge: Option<BridgeMotor<'_>>) -> Option<SubgoalPlan> {
+pub fn plan_subgoal_action(stream: &ChannelAgency, cross: Option<&CrossChannelConjZone>, recruit: Option<&ResidualRecruitZone>, goal: &StreamGoalZone, use_cost: bool, bridge: Option<&dyn MotorBridge>) -> Option<SubgoalPlan> {
     let (nc, na) = (usize::from(stream.config().channels), usize::from(stream.config().num_actions));
     let (mut pos_goals, mut hazards) = (Vec::new(), Vec::new());
     for c in 0..nc { let (Some(g), w) = (goal.gate(c), goal.utility_weight(c)) else { continue; }; let ga = g.authority(); if ga >= MIN_EDGE_AUTH { if w >= 0.15 { pos_goals.push((c, w, ga)); } else if w <= -0.15 { hazards.push((c, w)); } } }
@@ -205,7 +206,7 @@ pub fn plan_subgoal_action(stream: &ChannelAgency, cross: Option<&CrossChannelCo
 }
 
 /// Strictly read-only subgoal-scaffolded active epistemic curiosity planner (Noisy-TV immune, 2-factor counterfactual control).
-pub fn plan_curiosity_action(stream: &ChannelAgency, cross: Option<&CrossChannelConjZone>, recruit: Option<&ResidualRecruitZone>, goal: Option<&StreamGoalZone>, mem: &CuriosityMemory, bridge: Option<BridgeMotor<'_>>) -> Option<CuriosityPlan> {
+pub fn plan_curiosity_action(stream: &ChannelAgency, cross: Option<&CrossChannelConjZone>, recruit: Option<&ResidualRecruitZone>, goal: Option<&StreamGoalZone>, mem: &CuriosityMemory, bridge: Option<&dyn MotorBridge>) -> Option<CuriosityPlan> {
     let (nc, na) = (usize::from(stream.config().channels), usize::from(stream.config().num_actions));
     let cur: Vec<u8> = (0..nc).map(|c| cross.and_then(|x| x.state_bit(c, 1)).unwrap_or_else(|| stream.prev_bit(c))).collect();
     let prev: Vec<u8> = (0..nc).map(|c| cross.and_then(|x| x.state_bit(c, 2)).unwrap_or(0)).collect();

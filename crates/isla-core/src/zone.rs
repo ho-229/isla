@@ -8,8 +8,9 @@
 use crate::CoreError;
 use crate::graph::Mode;
 use crate::ops::{SplitMix64, sigmoid};
+pub use crate::memory::ContextMemoryZone;
 pub use crate::stream_zones::{
-    ConjunctiveDelayZone, ContextMemoryZone, CrossChannelConjZone, StreamGoalZone, plan_stream_action,
+    ConjunctiveDelayZone, CrossChannelConjZone, StreamGoalZone, plan_stream_action,
 };
 use serde::{Deserialize, Serialize};
 

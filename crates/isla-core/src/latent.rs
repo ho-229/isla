@@ -10,11 +10,12 @@
 //!   cluster splitting under bit dropout/salt noise and recycling denervated slots after remaps.
 
 use crate::CoreError;
+use crate::authority::AuthorityGate;
 use crate::graph::Mode;
 use crate::ops::{sm_unit, val_act_id, val_bin_obs};
-#[inline] fn wire_err(p: f32, y: f32) -> f32 { (2.0 * (p - y).powi(2)).min(1.0) }
-use crate::percept::AuthorityGate;
 use serde::{Deserialize, Serialize};
+
+#[inline] fn wire_err(p: f32, y: f32) -> f32 { (2.0 * (p - y).powi(2)).min(1.0) }
 
 const LR_W: f32 = 0.08;
 const LR_HIST: f32 = 0.15;
@@ -38,7 +39,6 @@ pub struct LatentConfig {
     #[serde(default = "default_true")] pub use_salience_gate: bool,
     #[serde(default)] pub frozen_random: bool,
     #[serde(default = "default_vigilance")] pub vigilance: f32,
-    #[serde(default)] pub use_lateral_salience: bool,
 }
 
 fn default_true() -> bool { true }
@@ -47,42 +47,15 @@ fn default_eb() -> f32 { 0.25 }
 
 impl LatentConfig {
     pub fn new(in_dim: u16, num_latents: u16, num_actions: u16, seed: u64, mode: Mode) -> Self {
-        Self { in_dim, num_latents, num_actions, seed, mode, use_event_driven: false, use_salience_gate: true, frozen_random: false, vigilance: default_vigilance(), use_lateral_salience: false }
+        Self { in_dim, num_latents, num_actions, seed, mode, use_event_driven: false, use_salience_gate: true, frozen_random: false, vigilance: default_vigilance() }
     }
     pub fn validate(&self) -> Result<(), CoreError> {
         if self.in_dim < 2 || self.in_dim > 1024 || self.num_latents < 2 || self.num_latents > 64 {
             return Err(CoreError::InvalidDimensions { width: self.in_dim, height: self.num_latents });
         }
-        if self.use_lateral_salience && self.in_dim > 256 {
-            return Err(CoreError::InvalidDimensions { width: self.in_dim, height: self.num_latents });
-        }
         if self.num_actions < 2 { return Err(CoreError::InvalidActionCount { actions: self.num_actions }); }
         if !self.vigilance.is_finite() || !(0.05..=0.98).contains(&self.vigilance) { return Err(CoreError::NonFiniteScalar { field: "vigilance" }); }
         Ok(())
-    }
-}
-
-/// Optional sparse lateral onset predictor for wide continuous anonymous bodies (zero 2D coordinates).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-struct LateralState {
-    base_p: Vec<f32>,
-    no_p: Vec<f32>,
-    no_eb: Vec<f32>,
-    ac_p: Vec<f32>,
-    ac_eb: Vec<f32>,
-    vis: Vec<u16>,
-    ac_vis: Vec<u16>,
-    #[serde(default)] gates: Vec<AuthorityGate>,
-}
-
-impl LateralState {
-    fn new(d: usize, na: usize) -> Self {
-        Self {
-            base_p: vec![0.0; d], no_p: vec![0.0; d * d], no_eb: vec![0.25; d * d],
-            ac_p: vec![0.0; d * d * na], ac_eb: vec![0.25; d * d],
-            vis: vec![0; d * d], ac_vis: vec![0; d * d * na],
-            gates: (0..d).map(|_| AuthorityGate::with_window(1, 0.99, 7.0)).collect(),
-        }
     }
 }
 
@@ -222,8 +195,6 @@ pub struct LatentAssemblyZone {
     wires: Vec<WireUnit>,
     protos: Vec<LatentProto>,
     #[serde(default)] dark_log: Vec<(u64, Option<usize>, Option<u16>)>,
-    #[serde(default)] lateral: Option<LateralState>,
-    #[serde(default)] last_cleared_mask: u64,
 }
 
 impl LatentAssemblyZone {
@@ -241,12 +212,10 @@ impl LatentAssemblyZone {
                 p.norm = 1.0; p.allocated = true;
             }
         }
-        let lateral = config.use_lateral_salience.then(|| LateralState::new(d, na));
         Ok(Self {
             config, tick: 0, action_updates: 0, recruits: 0, recycles: 0,
             has_prev: false, prev_obs: vec![0; d], prev_winner: None, last_out: vec![0; m],
             wires: (0..d).map(|_| WireUnit::new(na, m)).collect(), protos, dark_log: Vec::new(),
-            lateral, last_cleared_mask: 0,
         })
     }
 
@@ -256,22 +225,12 @@ impl LatentAssemblyZone {
     #[inline] pub fn recycles(&self) -> u64 { self.recycles }
     #[inline] pub fn last_out(&self) -> &[u8] { &self.last_out }
     #[inline] pub fn last_winner(&self) -> Option<usize> { self.prev_winner }
-    #[inline] pub fn last_cleared_mask(&self) -> u64 { self.last_cleared_mask }
     pub fn is_proto_supported(&self, slot: usize) -> bool { self.protos.get(slot).is_some_and(|p| p.allocated && self.proto_supported(p)) }
-    pub fn is_wire_in_winner(&self, i: usize) -> bool { self.prev_winner.is_some_and(|z| self.protos[z].w.get(i).is_some_and(|&w| w >= 0.12)) }
     pub fn wire_seen_both(&self, i: usize) -> bool { self.wires.get(i).is_some_and(|w| w.seen_mask == 3) }
     pub fn allocated_units(&self) -> usize { self.protos.iter().filter(|p| p.allocated).count() }
     pub fn active_supported_units(&self) -> usize { self.protos.iter().filter(|p| p.allocated && self.proto_supported(p)).count() }
-    pub fn wire_authority(&self, i: usize) -> f32 {
-        let wa = self.wires.get(i).map_or(0.0, |w| w.gate.authority());
-        let la = self.lateral.as_ref().and_then(|l| l.gates.get(i)).map_or(0.0, AuthorityGate::authority);
-        wa.max(la)
-    }
-    pub fn wire_retractions(&self, i: usize) -> u64 {
-        let wr = self.wires.get(i).map_or(0, |w| w.gate.retractions);
-        let lr = self.lateral.as_ref().and_then(|l| l.gates.get(i)).map_or(0, |g| g.retractions);
-        wr.saturating_add(lr)
-    }
+    pub fn wire_authority(&self, i: usize) -> f32 { self.wires.get(i).map_or(0.0, |w| w.gate.authority()) }
+    pub fn wire_retractions(&self, i: usize) -> u64 { self.wires.get(i).map_or(0, |w| w.gate.retractions) }
     pub fn max_wire_authority(&self) -> f32 { (0..self.wires.len()).map(|i| self.wire_authority(i)).fold(0.0, f32::max) }
     pub fn mean_wire_authority(&self, indices: &[usize]) -> f32 {
         if indices.is_empty() { return 0.0; }
@@ -279,7 +238,6 @@ impl LatentAssemblyZone {
     }
 
     fn clear_proto_slot(&mut self, slot: usize) {
-        if slot < 64 { self.last_cleared_mask |= 1u64 << slot; }
         let p = &mut self.protos[slot];
         p.allocated = false; p.w.fill(0.0); p.norm = 0.0; p.hits = 0; p.peak_k = 0; p.act_ema = 0.0; p.last_tick = 0;
         let na = usize::from(self.config.num_actions);
@@ -330,8 +288,7 @@ impl LatentAssemblyZone {
     fn match_best(&self, gx: &[(usize, f32)], gx_norm: f32) -> (Option<usize>, f32, bool, bool) {
         if gx.is_empty() || gx_norm <= 1e-6 { return (None, 0.0, false, false); }
         let gx_e2 = (gx_norm * gx_norm).max(1e-6);
-        let cont_pz = (self.config.use_lateral_salience && !self.config.frozen_random).then_some(self.prev_winner).flatten();
-        let (mut best_j, mut best_sim, mut best_score, mut grow_match, mut sub_match) = (None::<usize>, f32::NEG_INFINITY, f32::NEG_INFINITY, false, false);
+        let (mut best_j, mut best_sim, mut grow_match, mut sub_match) = (None::<usize>, f32::NEG_INFINITY, false, false);
         for (j, p) in self.protos.iter().enumerate() {
             if !p.allocated || !self.proto_supported(p) { continue; }
             let (mut dot, mut sub_e, mut cov_e) = (0.0f32, 0.0f32, 0.0f32);
@@ -343,15 +300,9 @@ impl LatentAssemblyZone {
             }
             if dot <= 1e-6 { continue; }
             let sim = dot / (p.norm.max(1e-6) * gx_norm);
-            let cont_bonus = if let Some(pz) = cont_pz && self.protos[pz].allocated {
-                let ov: f32 = p.w.iter().zip(&self.protos[pz].w).map(|(&a, &b)| a * b).sum();
-                0.15 * ov.max(0.0)
-            } else { 0.0 };
-            let score = sim + cont_bonus;
-            let discrete = !self.config.frozen_random && !self.config.use_lateral_salience;
-            let is_grow = discrete && (gx.len() as u16) > p.peak_k && sub_e >= 0.70 * p.norm * p.norm;
-            let is_sub = discrete && sim >= 0.50 && cov_e >= 0.75 * gx_e2;
-            if score > best_score { best_score = score; best_sim = sim; best_j = Some(j); grow_match = is_grow; sub_match = is_sub; }
+            let is_grow = !self.config.frozen_random && (gx.len() as u16) > p.peak_k && sub_e >= 0.70 * p.norm * p.norm;
+            let is_sub = !self.config.frozen_random && sim >= 0.50 && cov_e >= 0.75 * gx_e2;
+            if sim > best_sim { best_sim = sim; best_j = Some(j); grow_match = is_grow; sub_match = is_sub; }
         }
         (best_j, best_sim, grow_match, sub_match)
     }
@@ -371,7 +322,7 @@ impl LatentAssemblyZone {
 
     /// Read-only snapshot of learned parameters (wires + prototypes + counters) for frozen-learn invariance checks.
     pub fn learned_fingerprint_bytes(&self) -> Result<Vec<u8>, CoreError> {
-        serde_json::to_vec(&(&self.action_updates, &self.recruits, &self.recycles, &self.wires, &self.protos, &self.lateral))
+        serde_json::to_vec(&(&self.action_updates, &self.recruits, &self.recycles, &self.wires, &self.protos))
             .map_err(|e| CoreError::Serialization(e.to_string()))
     }
 
@@ -391,17 +342,9 @@ impl LatentAssemblyZone {
     }
 
     pub fn step(&mut self, obs: Option<&[u8]>, prev_action: Option<u16>, learn: bool) -> Result<&[u8], CoreError> {
-        self.step_causal(obs, prev_action, learn, true)
-    }
-
-    /// Step with explicit unconfounded-action flag for lateral causal onset estimation
-    /// (prevents reverse-causal policy confounding `exog_velocity -> policy -> action` from
-    /// leaking exogenous objects into self salience once closed-loop control matures).
-    pub fn step_causal(&mut self, obs: Option<&[u8]>, prev_action: Option<u16>, learn: bool, lateral_unconfounded: bool) -> Result<&[u8], CoreError> {
         if let Some(a) = prev_action { val_act_id(a, self.config.num_actions)?; }
         if let Some(o) = obs { val_bin_obs(o, usize::from(self.config.in_dim))?; }
         self.tick = self.tick.saturating_add(1);
-        self.last_cleared_mask = 0;
         let Some(o) = obs else { self.clear_continuity(); return Ok(&self.last_out); };
         let (na, ed) = (usize::from(self.config.num_actions), self.config.use_event_driven);
         if !self.has_prev { return self.reconnect(o); }
@@ -429,56 +372,6 @@ impl LatentAssemblyZone {
                     self.dark_log.clear();
                 }
             }
-            if lateral_unconfounded && let Some(lat) = self.lateral.as_mut() {
-                let d = self.wires.len();
-                let active_prev: Vec<usize> = (0..d).filter(|&j| self.prev_obs[j] == 1 && lat.base_p[j] < 0.65).collect();
-                for (i, &b) in o.iter().enumerate() {
-                    let (pb, y) = (self.prev_obs[i], f32::from(b));
-                    lat.base_p[i] = 0.99 * lat.base_p[i] + 0.01 * y;
-                    if pb != 0 || lat.base_p[i] >= 0.65 { continue; }
-                    if let Some(a) = prev_action {
-                        let ai = usize::from(a);
-                        let mut best_j: Option<(f32, f32, f32)> = None;
-                        for &j in &active_prev {
-                            if j == i { continue; }
-                            let ij = i * d + j;
-                            if lat.vis[ij] < 12 { continue; }
-                            let ija = ij * na + ai;
-                            if lat.ac_vis[ija] < 4 { continue; }
-                            let gain = lat.no_eb[ij] - lat.ac_eb[ij];
-                            let (p_ac, p_no) = (lat.ac_p[ija], lat.no_p[ij]);
-                            if gain > 0.03 && (p_ac - 0.5).abs() >= 0.20 && (p_ac - p_no).abs() >= MIN_PRED_SEP && best_j.is_none_or(|(bg, _, _)| gain > bg) {
-                                best_j = Some((gain, p_ac, p_no));
-                            }
-                        }
-                        if self.wires[i].seen_mask == 3 && let Some((_, p_ac, p_no)) = best_j {
-                            let br = Some(f64::from((p_ac - y).powi(2)));
-                            lat.gates[i].observe(self.tick, wire_err(p_ac, y), wire_err(p_no, y), (2.0 * p_ac - 1.0).abs(), (p_ac >= 0.5) != (b == 1), br);
-                        }
-                        for &j in &active_prev {
-                            if j == i { continue; }
-                            let ij = i * d + j;
-                            let ija = ij * na + ai;
-                            let (pno, pac) = (lat.no_p[ij], lat.ac_p[ija]);
-                            if lat.vis[ij] >= 4 { lat.no_eb[ij] = 0.96 * lat.no_eb[ij] + 0.04 * (pno - y).powi(2); }
-                            if lat.ac_vis[ija] >= 2 { lat.ac_eb[ij] = 0.96 * lat.ac_eb[ij] + 0.04 * (pac - y).powi(2); }
-                            lat.no_p[ij] = if lat.vis[ij] == 0 { y } else { pno + 0.12 * (y - pno) };
-                            lat.vis[ij] = lat.vis[ij].saturating_add(1);
-                            lat.ac_p[ija] = if lat.ac_vis[ija] == 0 { lat.no_p[ij] } else { pac + 0.18 * (y - pac) };
-                            lat.ac_vis[ija] = lat.ac_vis[ija].saturating_add(1);
-                        }
-                    } else {
-                        for &j in &active_prev {
-                            if j == i { continue; }
-                            let ij = i * d + j;
-                            let pno = lat.no_p[ij];
-                            if lat.vis[ij] >= 4 { lat.no_eb[ij] = 0.96 * lat.no_eb[ij] + 0.04 * (pno - y).powi(2); }
-                            lat.no_p[ij] = if lat.vis[ij] == 0 { y } else { pno + 0.12 * (y - pno) };
-                            lat.vis[ij] = lat.vis[ij].saturating_add(1);
-                        }
-                    }
-                }
-            }
         }
         let (gx, gx_norm) = self.build_gated(o);
         let (best_j, best_sim, grow, sub) = self.match_best(&gx, gx_norm);
@@ -494,37 +387,33 @@ impl LatentAssemblyZone {
                     self.protos[j].hits = self.protos[j].hits.saturating_add(1);
                     self.protos[j].last_tick = self.tick;
                 }
-                // Consolidate redundant or subset early fragments absorbed into a stronger prototype
-                // (disabled for continuous lateral spatial sheets where adjacent body positions overlap).
-                if !self.config.use_lateral_salience {
-                    let mut remove = Vec::new();
-                    for k in 0..self.protos.len() {
-                        if k == j || !self.protos[k].allocated || !self.proto_supported(&self.protos[k]) { continue; }
-                        let dot: f32 = self.protos[j].w.iter().zip(&self.protos[k].w).map(|(&a, &b)| a * b).sum();
-                        let sub_k: f32 = self.protos[j].w.iter().zip(&self.protos[k].w).filter(|&(&a, _)| a >= 0.12).map(|(_, &b)| b * b).sum();
-                        if dot >= 0.60 {
-                            let rm = if self.protos[j].hits >= self.protos[k].hits { k } else { j };
-                            remove.push(rm);
-                            if rm == j { break; }
-                        } else if sub_k >= 0.70 * self.protos[k].norm * self.protos[k].norm && self.protos[j].hits >= self.protos[k].hits.saturating_add(4) {
-                            remove.push(k);
-                        }
+                // Consolidate redundant or subset early fragments absorbed into a stronger prototype.
+                let mut remove = Vec::new();
+                for k in 0..self.protos.len() {
+                    if k == j || !self.protos[k].allocated || !self.proto_supported(&self.protos[k]) { continue; }
+                    let dot: f32 = self.protos[j].w.iter().zip(&self.protos[k].w).map(|(&a, &b)| a * b).sum();
+                    let sub_k: f32 = self.protos[j].w.iter().zip(&self.protos[k].w).filter(|&(&a, _)| a >= 0.12).map(|(_, &b)| b * b).sum();
+                    if dot >= 0.60 {
+                        let rm = if self.protos[j].hits >= self.protos[k].hits { k } else { j };
+                        remove.push(rm);
+                        if rm == j { break; }
+                    } else if sub_k >= 0.70 * self.protos[k].norm * self.protos[k].norm && self.protos[j].hits >= self.protos[k].hits.saturating_add(4) {
+                        remove.push(k);
                     }
-                    let mut removed_self = false;
-                    for rm in remove {
-                        self.clear_proto_slot(rm);
-                        if rm == j { removed_self = true; }
-                    }
-                    if removed_self {
-                        let (nj, _, _, _) = self.match_best(&gx, gx_norm);
-                        if let Some(nk) = nj { self.protos[nk].last_tick = self.tick; }
-                        return self.finish_step(o, nj, learn);
-                    }
+                }
+                let mut removed_self = false;
+                for rm in remove {
+                    self.clear_proto_slot(rm);
+                    if rm == j { removed_self = true; }
+                }
+                if removed_self {
+                    let (nj, _, _, _) = self.match_best(&gx, gx_norm);
+                    if let Some(nk) = nj { self.protos[nk].last_tick = self.tick; }
+                    return self.finish_step(o, nj, learn);
                 }
             }
             Some(j)
         } else if learn {
-            // Allocate an unused slot first; otherwise recycle a denervated or stale slot.
             let free = self.protos.iter().position(|p| !p.allocated);
             if let Some(slot) = free {
                 self.protos[slot].set_from(&gx, self.tick);
@@ -546,7 +435,7 @@ impl LatentAssemblyZone {
                     self.protos[slot].set_from(&gx, self.tick);
                     self.recycles = self.recycles.saturating_add(1);
                     Some(slot)
-                } else if let Some(j) = best_j && (!self.config.use_lateral_salience || best_sim >= 0.30) {
+                } else if let Some(j) = best_j {
                     self.protos[j].update_toward(&gx, gx_norm, self.tick, false);
                     Some(j)
                 } else {
@@ -565,10 +454,8 @@ impl LatentAssemblyZone {
             for (j, p) in self.protos.iter().enumerate() {
                 if !p.allocated { continue; }
                 let idle = self.tick.saturating_sub(p.last_tick);
-                let supported = self.proto_supported(p);
                 let act_next = 0.99 * p.act_ema + if winner == Some(j) { 0.01 } else { 0.0 };
-                let prune_stale = !supported || !self.config.use_lateral_salience;
-                if winner != Some(j) && ((p.hits <= 4 && idle >= 120) || (prune_stale && idle >= 240 && act_next < 0.005)) {
+                if winner != Some(j) && ((p.hits <= 4 && idle >= 120) || (idle >= 240 && act_next < 0.005)) {
                     prune.push(j);
                 }
             }
@@ -597,11 +484,6 @@ impl LatentAssemblyZone {
             }
         }
         for p in &self.protos { if p.w.len() != d { return Err(CoreError::Serialization("LatentAssemblyZone proto dimension mismatch".into())); } }
-        if let Some(lat) = &self.lateral {
-            if lat.base_p.len() != d || lat.no_p.len() != d * d || lat.no_eb.len() != d * d || lat.ac_p.len() != d * d * na || lat.ac_eb.len() != d * d || lat.vis.len() != d * d || lat.ac_vis.len() != d * d * na || lat.gates.len() != d {
-                return Err(CoreError::Serialization("LatentAssemblyZone LateralState dimension mismatch".into()));
-            }
-        }
         Ok(())
     }
 

@@ -7,8 +7,9 @@
 pub mod arcade;
 pub mod async_grid;
 pub mod grid;
+pub mod sandbox;
 
-use isla_core::SensoryInput;
+use isla_embodied::SensoryInput;
 use serde::{Deserialize, Serialize};
 
 pub const RETINA_W: u16 = 16;

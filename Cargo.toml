@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/isla-core",
+    "crates/isla-embodied",
     "crates/isla-bench",
 ]
 resolver = "3"

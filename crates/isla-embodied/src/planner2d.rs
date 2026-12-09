@@ -2,7 +2,8 @@
 //! Zero oracle coordinates or host crutches: maps learned `4x4` patch credit ([`EpisodicMemory`] DG separation)
 //! over [`ContactToolTracker`] (joint deadlock-free single-box push BFS), distant barrier-opener credit
 //! (`unlock_val`), and autonomous contact curiosity strictly through learned [`ReafferenceField`] motor maps.
-use crate::{CoreError, agency::ReafferenceField, graph::Mode, percept::{EpisodicMemory, PATCH_DIM}, stream::ContactToolTracker, vision::{Track, VisualFrontend}};
+use crate::{agency::ReafferenceField, frontend::{Track, VisualFrontend}, tool::ContactToolTracker};
+use isla_core::{CoreError, graph::Mode, memory::{EpisodicMemory, PATCH_DIM}};
 use serde::{Deserialize, Serialize}; use std::collections::VecDeque; const CARD4: [(i32, i32); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)] struct TrackSnap { patch: [u8; PATCH_DIM], min_x: u16, max_x: u16, min_y: u16, max_y: u16, area: u16, cells: Vec<u16>, is_auto: bool }
 impl TrackSnap {
@@ -115,6 +116,8 @@ impl Planner2D {
         let (sp, s_auth) = (ag.belief_peak().map(|(x, y, _)| (x, y))?, ag.local_gate.authority());
         if s_auth < 0.45 || ag.is_occluded() || sp.0 < 0 || sp.1 < 0 || sp.0 >= wi || sp.1 >= hi || frame.len() != w * h { return None; }
         let (si, sid, t_auth, tp) = (sp.1 as usize * w + sp.0 as usize, vis.self_id(), if use_tool { tool.gate.authority() } else { 0.0 }, if use_tool { tool.tool_peak().map(|(x, y, _)| (x, y)) } else { None });
+        if vis.tracks().iter().any(|tr| Some(tr.id) == sid && tr.area > 1) { return None; }
+        if t_auth < 0.30 && vis.tracks().iter().any(|tr| Some(tr.id) != sid && tr.motion_ema >= 0.25) { return None; }
         let mut bad_adj = vec![false; w * h];
         for tr in vis.tracks() { if Some(tr.id) != sid && tr.motion_ema < 0.25 && self.lookup_tv(&tr.patch).0 < -0.35 { mark_adj(&tr.cells, w, wi, hi, &mut bad_adj, None); } }
         if t_auth >= 0.30 && let Some(bp) = tp && bp.0 >= 0 && bp.1 >= 0 && bp.0 < wi && bp.1 < hi && bp != sp {
@@ -173,14 +176,14 @@ impl Planner2D {
     }
     pub fn save_bytes(&self) -> Result<Vec<u8>, CoreError> { serde_json::to_vec(self).map_err(|e| CoreError::Serialization(e.to_string())) } pub fn load_bytes(bytes: &[u8]) -> Result<Self, CoreError> { serde_json::from_slice(bytes).map_err(|e| CoreError::Serialization(e.to_string())) }
 }
-#[cfg(test)] mod tests { use super::*; use crate::{Agent, CoreConfig, SensoryInput, StepInput};
+#[cfg(test)] mod tests { use super::*; use crate::{EmbodiedAgent, PlayerConfig, SensoryInput, StepInput};
     #[test] fn planner2d_readonly_actionless_and_checkpoint_both_modes() { for mode in [Mode::SpikingBinary, Mode::SparseScalar] {
-        let mut c = CoreConfig::new(10, 6, 4, 9300); c.base_hold = 1; c.graph_mode = mode; c.use_2d_planner = true;
-        let mut a = Agent::new(c).unwrap(); let mut b = vec![0u8; 60]; b[22] = 1; b[26] = 1; a.reconnect(SensoryInput::new(10, 6, &b)).unwrap();
+        let mut c = PlayerConfig::new(10, 6, 4, 9300); c.base_hold = 1; c.graph_mode = mode; c.use_2d_planner = true;
+        let mut a = EmbodiedAgent::new(c).unwrap(); let mut b = vec![0u8; 60]; b[22] = 1; b[26] = 1; a.reconnect(SensoryInput::new(10, 6, &b)).unwrap();
         for t in 0..8usize { b.fill(0); b[22 + (t & 1)] = 1; b[26] = 1; let _ = a.step(StepInput { frame: Some(SensoryInput::new(10, 6, &b)), prev_action: None, utility: 0.0, effort: 0.0 }, true).unwrap(); }
         assert_eq!((a.planner2d().unwrap().tool_updates(), a.planner2d().unwrap().unlock_updates()), (0, 0));
         let snap = a.save_bytes().unwrap(); let _ = a.query_plan_2d(SensoryInput::new(10, 6, &b)).unwrap(); assert!(a.query_plan_2d(SensoryInput::new(9, 6, &b[..54])).is_err() && a.save_bytes().unwrap() == snap);
-        let mut a2 = Agent::load_bytes(&snap).unwrap();
+        let mut a2 = EmbodiedAgent::load_bytes(&snap).unwrap();
         for t in 0..16usize { b.fill(0); b[12 + (t % 5)] = 1; b[45] = 1; let inp = StepInput { frame: (t != 7).then_some(SensoryInput::new(10, 6, &b)), prev_action: (t != 8).then_some((t % 4) as u16), utility: 0.0, effort: 0.0 }; assert_eq!(a.step(inp, true).unwrap(), a2.step(inp, true).unwrap()); }
         assert_eq!(a.save_bytes().unwrap(), a2.save_bytes().unwrap());
     } }

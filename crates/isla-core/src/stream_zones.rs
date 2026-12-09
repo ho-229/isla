@@ -1,43 +1,19 @@
-//! Live working-memory and abstract-stream causal zones (`ContextMemoryZone`,
-//! `ConjunctiveDelayZone`, `CrossChannelConjZone`, `StreamGoalZone`, `plan_stream_action`)
-//! plus the unified [`StreamStack`] subsystem facade composed by [`crate::Agent`].
+//! Abstract-stream causal zones (`ConjunctiveDelayZone`, `CrossChannelConjZone`,
+//! `StreamGoalZone`, `plan_stream_action`) plus the domain-agnostic [`StreamStack`] subsystem.
 
+use crate::CoreError;
+use crate::authority::AuthorityGate;
 use crate::graph::Mode;
+pub use crate::memory::ContextMemoryZone;
 use crate::ops::{DisjointReadout, HistoryWorldPred, brier_scaled, sigmoid, val_act_id, val_bin_obs};
-use crate::percept::AuthorityGate;
 use crate::recruit::{DEFAULT_RECRUIT_SLOTS, ResidualRecruitZone};
 use crate::stream::{ChannelAgency, StreamConfig};
-use crate::{CoreConfig, CoreError};
 use serde::{Deserialize, Serialize};
 
 const CONJ_LR_S: f32 = 0.08;
 const CONJ_LR_C: f32 = 0.10;
 const CROSS_LR_ST: f32 = 0.12;
 const CROSS_LR_C: f32 = 0.12;
-
-/// Minimal interpretable C1 slow working-memory maintenance zone (engineering persistent-activity
-/// buffer with feed-forward lateral-inhibition reset on non-empty cue and exponential decay;
-/// clears on `missing()` / `reconnect()` — not claimed as biological PFC equivalence).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ContextMemoryZone { dim: usize, gamma: f32, thresh: f32, mode: Mode, #[serde(default)] event_gated: bool, mem: Vec<f32>, age: u32, updates: u64 }
-impl ContextMemoryZone {
-    pub fn new(dim: usize, gamma: f32, thresh: f32, mode: Mode) -> Self { Self { dim, gamma, thresh, mode, event_gated: false, mem: vec![0.0; dim], age: 0, updates: 0 } }
-    /// Enable event-gated bistable maintenance (hold active bits across blank ticks until next cue or `clear`).
-    pub fn with_event_gate(mut self, enabled: bool) -> Self { self.event_gated = enabled; self }
-    pub fn clear(&mut self) { self.mem.fill(0.0); self.age = 0; }
-    pub fn step(&mut self, ctx_in: &[u8]) {
-        if ctx_in.len() != self.dim { return; }
-        if ctx_in.iter().any(|&b| b != 0) { for (m, &b) in self.mem.iter_mut().zip(ctx_in) { *m = if b != 0 { 1.0 } else { 0.0 }; } self.age = 0; self.updates = self.updates.saturating_add(1); }
-        else { if !self.event_gated { for m in &mut self.mem { *m *= self.gamma; if *m < 1e-4 { *m = 0.0; } } } if self.is_active() { self.age = self.age.saturating_add(1); } }
-    }
-    #[inline] pub fn is_active(&self) -> bool { self.mem.iter().any(|&m| m >= self.thresh) }
-    #[inline] pub fn active_count(&self) -> usize { self.mem.iter().filter(|&&m| m >= self.thresh).count() }
-    #[inline] pub fn age(&self) -> u32 { self.age }
-    #[inline] pub fn updates(&self) -> u64 { self.updates }
-    pub fn write_bits_into(&self, dst: &mut [u8]) { for (d, &m) in dst.iter_mut().zip(&self.mem) { *d = u8::from(m >= self.thresh); } }
-    pub fn active_bits(&self) -> Vec<u8> { self.mem.iter().map(|&m| u8::from(m >= self.thresh)).collect() }
-    pub fn spikes(&self) -> Vec<(usize, f32)> { self.mem.iter().enumerate().filter(|&(_, &m)| m >= self.thresh).map(|(i, &m)| (i, if self.mode == Mode::SpikingBinary { 1.0 } else { sigmoid(4.0 * m - 1.0) })).collect() }
-}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct ConjUnit {
@@ -391,28 +367,55 @@ pub fn plan_stream_action(stream: &ChannelAgency, cross: Option<&CrossChannelCon
     (mx - mn > 0.02).then_some((bi as u16, mx, g_auth, qs))
 }
 
-/// Unified abstract-stream subsystem owned by [`crate::Agent`], composing 1st/2nd/3rd-order
-/// stream causal pathways and goal-directed planning behind one clean lifecycle interface.
+/// Domain-agnostic configuration for [`StreamStack`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamStackConfig {
+    pub channels: u16,
+    pub num_actions: u16,
+    pub max_lag: u8,
+    pub seed: u64,
+    pub mode: Mode,
+    pub use_conj: bool,
+    pub use_cross: bool,
+    pub use_recruit: bool,
+    pub use_planner: bool,
+    pub use_subgoal: bool,
+    pub use_curiosity: bool,
+    pub use_event_driven: bool,
+}
+
+impl StreamStackConfig {
+    pub fn new(channels: u16, num_actions: u16, max_lag: u8, seed: u64, mode: Mode) -> Self {
+        Self {
+            channels, num_actions, max_lag, seed, mode,
+            use_conj: true, use_cross: false, use_recruit: false,
+            use_planner: false, use_subgoal: false, use_curiosity: false, use_event_driven: false,
+        }
+    }
+}
+
+/// Unified domain-agnostic abstract-stream causal stack composing 1st/2nd/3rd-order
+/// stream causal pathways and read-only subgoal/curiosity planning.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StreamStack {
-    pub(crate) agency: ChannelAgency,
-    pub(crate) conj: Option<ConjunctiveDelayZone>,
-    pub(crate) cross: Option<CrossChannelConjZone>,
-    pub(crate) recruit: Option<ResidualRecruitZone>,
-    pub(crate) goal: Option<StreamGoalZone>,
-    #[serde(default)] pub(crate) curiosity: Option<crate::subgoal::CuriosityMemory>,
+    pub agency: ChannelAgency,
+    pub conj: Option<ConjunctiveDelayZone>,
+    pub cross: Option<CrossChannelConjZone>,
+    pub recruit: Option<ResidualRecruitZone>,
+    pub goal: Option<StreamGoalZone>,
+    #[serde(default)] pub curiosity: Option<crate::subgoal::CuriosityMemory>,
 }
 
 impl StreamStack {
-    pub fn new(total_channels: u16, cfg: &CoreConfig) -> Result<Self, CoreError> {
-        let mut sc = StreamConfig::new(total_channels, cfg.num_actions, cfg.stream_max_lag, cfg.seed ^ 0x57ea_0001, cfg.graph_mode);
+    pub fn new(cfg: StreamStackConfig) -> Result<Self, CoreError> {
+        let mut sc = StreamConfig::new(cfg.channels, cfg.num_actions, cfg.max_lag, cfg.seed ^ 0x57ea_0001, cfg.mode);
         sc.use_event_driven = cfg.use_event_driven;
         let agency = ChannelAgency::new(sc)?;
-        let conj = if cfg.use_stream_conj && cfg.stream_max_lag >= 2 { Some(ConjunctiveDelayZone::new(total_channels, cfg.num_actions, cfg.stream_max_lag, cfg.seed ^ 0x57ea_0002, cfg.graph_mode)?) } else { None };
-        let cross = if total_channels >= 2 && cfg.use_stream_cross { Some(CrossChannelConjZone::new(total_channels, cfg.num_actions, 2, cfg.stream_max_lag.min(4), cfg.seed ^ 0x57ea_0003, cfg.graph_mode)?) } else { None };
-        let recruit = if total_channels >= 2 && cfg.use_stream_recruit { Some(ResidualRecruitZone::new(total_channels, cfg.num_actions, cfg.stream_max_lag.min(6), DEFAULT_RECRUIT_SLOTS as u16, cfg.seed ^ 0x57ea_0004, cfg.graph_mode)?.with_event_driven(cfg.use_event_driven)) } else { None };
-        let goal = if cfg.use_stream_planner || cfg.use_subgoal_planner { Some(StreamGoalZone::new(total_channels, cfg.num_actions, cfg.graph_mode)?) } else { None };
-        let curiosity = cfg.use_curiosity_planner.then(|| crate::subgoal::CuriosityMemory::new(total_channels, cfg.num_actions));
+        let conj = if cfg.use_conj && cfg.max_lag >= 2 { Some(ConjunctiveDelayZone::new(cfg.channels, cfg.num_actions, cfg.max_lag, cfg.seed ^ 0x57ea_0002, cfg.mode)?) } else { None };
+        let cross = if cfg.channels >= 2 && cfg.use_cross { Some(CrossChannelConjZone::new(cfg.channels, cfg.num_actions, 2, cfg.max_lag.min(4), cfg.seed ^ 0x57ea_0003, cfg.mode)?) } else { None };
+        let recruit = if cfg.channels >= 2 && cfg.use_recruit { Some(ResidualRecruitZone::new(cfg.channels, cfg.num_actions, cfg.max_lag.min(6), DEFAULT_RECRUIT_SLOTS as u16, cfg.seed ^ 0x57ea_0004, cfg.mode)?.with_event_driven(cfg.use_event_driven)) } else { None };
+        let goal = if cfg.use_planner || cfg.use_subgoal { Some(StreamGoalZone::new(cfg.channels, cfg.num_actions, cfg.mode)?) } else { None };
+        let curiosity = cfg.use_curiosity.then(|| crate::subgoal::CuriosityMemory::new(cfg.channels, cfg.num_actions));
         Ok(Self { agency, conj, cross, recruit, goal, curiosity })
     }
     pub fn clear_continuity(&mut self) {
@@ -479,11 +482,19 @@ impl StreamStack {
     pub fn query_plan(&self, depth: u8, use_cost: bool) -> Option<(u16, f32, f32, Vec<f32>)> {
         plan_stream_action(&self.agency, self.cross.as_ref(), self.recruit.as_ref(), self.goal.as_ref()?, depth, use_cost)
     }
-    pub fn query_subgoal_plan(&self, use_cost: bool, bridge: Option<crate::subgoal::BridgeMotor<'_>>) -> Option<crate::subgoal::SubgoalPlan> {
+    pub fn query_subgoal_plan(&self, use_cost: bool, bridge: Option<&dyn crate::subgoal::MotorBridge>) -> Option<crate::subgoal::SubgoalPlan> {
         crate::subgoal::plan_subgoal_action(&self.agency, self.cross.as_ref(), self.recruit.as_ref(), self.goal.as_ref()?, use_cost, bridge)
     }
-    pub fn query_curiosity_plan(&self, bridge: Option<crate::subgoal::BridgeMotor<'_>>) -> Option<crate::subgoal::CuriosityPlan> {
+    pub fn query_curiosity_plan(&self, bridge: Option<&dyn crate::subgoal::MotorBridge>) -> Option<crate::subgoal::CuriosityPlan> {
         crate::subgoal::plan_curiosity_action(&self.agency, self.cross.as_ref(), self.recruit.as_ref(), self.goal.as_ref(), self.curiosity.as_ref()?, bridge)
+    }
+    pub fn save_bytes(&self) -> Result<Vec<u8>, CoreError> { serde_json::to_vec(self).map_err(|e| CoreError::Serialization(e.to_string())) }
+    pub fn load_bytes(bytes: &[u8]) -> Result<Self, CoreError> {
+        let mut s: Self = serde_json::from_slice(bytes).map_err(|e| CoreError::Serialization(e.to_string()))?;
+        let nc = s.agency.config().channels;
+        let na = s.agency.config().num_actions;
+        s.migrate_and_validate(nc, na)?;
+        Ok(s)
     }
     pub fn needs_verify(&self, raw_channels: u16, max_lag: u8, use_planner: bool) -> bool {
         let ed = self.agency.config().use_event_driven;

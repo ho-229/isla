@@ -1,0 +1,11 @@
+[package]
+name = "isla-embodied"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+isla-core = { path = "../isla-core" }
+serde.workspace = true
+serde_json.workspace = true

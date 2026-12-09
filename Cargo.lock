@@ -7,6 +7,7 @@ name = "isla-bench"
 version = "0.2.0"
 dependencies = [
  "isla-core",
+ "isla-embodied",
  "serde",
  "serde_json",
 ]
@@ -15,6 +16,15 @@ dependencies = [
 name = "isla-core"
 version = "0.2.0"
 dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "isla-embodied"
+version = "0.2.0"
+dependencies = [
+ "isla-core",
  "serde",
  "serde_json",
 ]
