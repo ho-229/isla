@@ -10,6 +10,7 @@
 //! Standalone research module [`zone::ZoneGraph`] is exported separately for multi-zone assembly tests.
 
 pub mod agency;
+pub mod align;
 pub mod events;
 pub mod graph;
 pub mod latent;
@@ -167,6 +168,14 @@ pub struct CoreConfig {
     #[serde(default = "default_true")] pub latent_plastic: bool,
     /// When `true`, feed raw flattened 2D retina `frame.cells` into `LatentAssemblyZone` (no `BridgeMotor` or `BRIDGE_2D_BITS`).
     #[serde(default)] pub latent_from_retina: bool,
+    /// Opt-in Stage 9 sparse lateral onset salience inside `LatentAssemblyZone` (default `false`).
+    #[serde(default)] pub latent_use_lateral: bool,
+    /// Opt-in `LatentAssemblyZone` vigilance in percent (`0` = default `68`, else `5..=98`).
+    #[serde(default)] pub latent_vigilance_pct: u8,
+    /// Opt-in Stage 9 domain-agnostic factorized Self x World alignment (`WorldAlignZone`, default `false`).
+    #[serde(default)] pub use_world_align: bool,
+    /// Opt-in `WorldAlignZone` sensory eligibility trace decay in percent (`0` = default `88`, else `10..=98`).
+    #[serde(default)] pub align_trace_decay_pct: u8,
 }
 
 impl CoreConfig {
@@ -180,6 +189,7 @@ impl CoreConfig {
             use_episodic: true, episodic_no_dg: false, use_cost_gate: true, use_wm_zone: true, wm_event_gated: true, wm_relevance_gated: true, use_tool_zone: true,
             stream_channels: 0, stream_max_lag: 6, use_stream_conj: true, use_stream_cross: false, use_stream_recruit: false, use_stream_planner: false, use_2d_planner: false, use_body_slots: false, use_event_driven: false, use_neural_replay: false, use_plastic_cortex: false, cortex_no_homeo: false, cortex_no_third_factor: false, use_subgoal_planner: false, use_curiosity_planner: false, stream_plan_depth: 3, bridge_2d_to_stream: false,
             latent_input_dim: 0, latent_units: 0, latent_use_salience: true, latent_frozen_random: false, latent_plastic: true, latent_from_retina: false,
+            latent_use_lateral: false, latent_vigilance_pct: 0, use_world_align: false, align_trace_decay_pct: 0,
         }
     }
     #[inline] pub fn stream_total_channels(&self) -> u16 {
@@ -206,6 +216,17 @@ impl CoreConfig {
                 return Err(CoreError::LengthMismatch { expected: n, got: usize::from(self.latent_input_dim) });
             }
         }
+        if self.latent_use_lateral && (self.latent_input_dim == 0 || self.latent_input_dim > 256) {
+            return Err(CoreError::InvalidDimensions { width: self.latent_input_dim, height: self.latent_units });
+        }
+        if self.use_world_align && self.latent_input_dim == 0 {
+            return Err(CoreError::InvalidDimensions { width: self.latent_input_dim, height: self.latent_units });
+        }
+        if (self.latent_vigilance_pct != 0 && !(5..=98).contains(&self.latent_vigilance_pct))
+            || (self.align_trace_decay_pct != 0 && !(10..=98).contains(&self.align_trace_decay_pct))
+        {
+            return Err(CoreError::InvalidHoldLength);
+        }
         Ok(())
     }
 }
@@ -223,6 +244,7 @@ pub struct Agent {
     config: CoreConfig, tick: u64, rng: u64,
     events: EventLayer, agency: ReafferenceField, tool: stream::ContactToolTracker, vision: VisualFrontend, graph: SparseGraph, ext_graph: SparseGraph,
     #[serde(default)] latent: Option<latent::LatentAssemblyZone>,
+    #[serde(default)] world_align: Option<align::WorldAlignZone>,
     #[serde(default)] stream: Option<StreamStack>,
     #[serde(default)] planner2d: Option<planner2d::Planner2D>, monitor: SelfMonitor,
     graph_ready: bool, graph_events: u64, context: ContextState,
@@ -234,7 +256,7 @@ pub struct Agent {
     #[serde(default)] verifying: bool, #[serde(default)] verify_used_probe: bool,
     #[serde(default)] verify_steps: u16, #[serde(default)] verify_cooldown: u16,
     #[serde(default)] verify_hold_left: u8, #[serde(default)] last_verify_action: Option<u16>,
-    #[serde(default)] last_was_verify: bool, #[serde(default)] episode_verify_effort: f32,
+    #[serde(default)] last_was_verify: bool, #[serde(default)] last_was_align_prop: bool, #[serde(default)] episode_verify_effort: f32,
     missing_ticks: u64, reconnect_count: u64, action_transitions: u64,
     cumulative_utility: f64, cumulative_effort: f64,
 }
@@ -263,14 +285,21 @@ impl Agent {
             lcfg.use_event_driven = config.use_event_driven;
             lcfg.use_salience_gate = config.latent_use_salience;
             lcfg.frozen_random = config.latent_frozen_random;
+            lcfg.use_lateral_salience = config.latent_use_lateral;
+            if config.latent_vigilance_pct != 0 { lcfg.vigilance = f32::from(config.latent_vigilance_pct) / 100.0; }
             Some(latent::LatentAssemblyZone::new(lcfg)?)
+        } else { None };
+        let world_align = if config.use_world_align {
+            let mut wcfg = align::AlignConfig::new(config.latent_input_dim, config.latent_units, config.num_actions, config.graph_mode);
+            if config.align_trace_decay_pct != 0 { wcfg.trace_decay = f32::from(config.align_trace_decay_pct) / 100.0; }
+            Some(align::WorldAlignZone::new(wcfg)?)
         } else { None };
         let s_tot = config.stream_total_channels();
         let stream = if s_tot > 0 { Some(StreamStack::new(s_tot, &config)?) } else { None };
         let planner2d = config.use_2d_planner.then(|| planner2d::Planner2D::new(config.width, config.height, config.seed ^ 0x632d_0001, config.graph_mode).with_event_driven(config.use_event_driven));
         Ok(Self {
             config, tick: 0, rng: config.seed.wrapping_add(0x9e37_79b9_7f4a_7c15),
-            events, agency, tool, vision, graph, ext_graph, latent, stream, planner2d, monitor: SelfMonitor::with_first_order(config.first_order_gate),
+            events, agency, tool, vision, graph, ext_graph, latent, world_align, stream, planner2d, monitor: SelfMonitor::with_first_order(config.first_order_gate),
             graph_ready: false, graph_events: 0, context: ContextState::ProvisionalInitial,
             ext_track_id: None, ext_sx: 1, ext_sy: 1, ext_ready: false,
             held_action: 0, hold_left: 0, explore_left: 0, explore_random_each: false,
@@ -278,7 +307,7 @@ impl Agent {
             action_obs: vec![0; usize::from(config.num_actions)], last_exec_action: None, last_proposed_action: None,
             key_streak: 0, key_moves: 0, prev_key_dir: (0, 0), last_move_dir: (0, 0),
             verifying: false, verify_used_probe: false, verify_steps: 0, verify_cooldown: 0,
-            verify_hold_left: 0, last_verify_action: None, last_was_verify: false, episode_verify_effort: 0.0,
+            verify_hold_left: 0, last_verify_action: None, last_was_verify: false, last_was_align_prop: false, episode_verify_effort: 0.0,
             missing_ticks: 0, reconnect_count: 0, action_transitions: 0,
             cumulative_utility: 0.0, cumulative_effort: 0.0,
         })
@@ -296,6 +325,16 @@ impl Agent {
     #[inline] pub fn agency(&self) -> &ReafferenceField { &self.agency }
     #[inline] pub fn tool(&self) -> &stream::ContactToolTracker { &self.tool }
     #[inline] pub fn latent(&self) -> Option<&latent::LatentAssemblyZone> { self.latent.as_ref() }
+    #[inline] pub fn world_align(&self) -> Option<&align::WorldAlignZone> { self.world_align.as_ref() }
+    pub fn query_world_align_plan(&self) -> Option<align::AlignPlan> {
+        let (wa, lat) = (self.world_align.as_ref()?, self.latent.as_ref()?);
+        if !wa.has_prev() { return None; }
+        let (d, m) = (usize::from(self.config.latent_input_dim), usize::from(self.config.latent_units));
+        let self_mask: Vec<u8> = (0..d).map(|i| u8::from(lat.wire_authority(i) >= 0.30)).collect();
+        let cur_in_self: Vec<u8> = (0..d).map(|i| u8::from(lat.is_wire_in_winner(i))).collect();
+        let supported: Vec<bool> = (0..m).map(|s| lat.is_proto_supported(s)).collect();
+        wa.query_plan(wa.last_obs(), &self_mask, &cur_in_self, lat.last_winner(), &supported)
+    }
     #[inline] pub fn set_latent_plastic(&mut self, plastic: bool) { self.config.latent_plastic = plastic; }
     #[inline] pub fn stream_latent_offset(&self) -> Option<usize> {
         (self.config.latent_input_dim > 0).then(|| usize::from(self.config.stream_channels) + if self.config.bridge_2d_to_stream && self.config.stream_channels > 0 { BRIDGE_2D_BITS } else { 0 })
@@ -353,13 +392,13 @@ impl Agent {
         self.key_streak = 0; self.key_moves = 0; self.prev_key_dir = (0, 0); self.last_move_dir = (0, 0);
         self.ext_track_id = None; self.ext_ready = false;
         self.verifying = false; self.verify_used_probe = false; self.verify_steps = 0;
-        self.verify_hold_left = 0; self.last_was_verify = false; self.episode_verify_effort = 0.0;
+        self.verify_hold_left = 0; self.last_was_verify = false; self.last_was_align_prop = false; self.episode_verify_effort = 0.0;
     }
 
     fn validate_stream(&self, s: &[u8]) -> Result<(), CoreError> { let e = usize::from(self.config.stream_channels); if s.len() != e { Err(CoreError::LengthMismatch { expected: e, got: s.len() }) } else { s.iter().enumerate().find(|&(_, &v)| v > 1).map_or(Ok(()), |(index, &value)| Err(CoreError::NonBinaryCell { index, value })) } }
     fn validate_sensory(&self, s: &[u8]) -> Result<(), CoreError> { let e = usize::from(self.config.latent_input_dim); if s.len() != e { Err(CoreError::LengthMismatch { expected: e, got: s.len() }) } else { s.iter().enumerate().find(|&(_, &v)| v > 1).map_or(Ok(()), |(index, &value)| Err(CoreError::NonBinaryCell { index, value })) } }
     fn clear_2d_continuity(&mut self) { self.events.clear_continuity(); self.agency.missing(); self.tool.clear_continuity(); self.vision.clear_continuity(); if let Some(p) = self.planner2d.as_mut() { p.clear_continuity(); } self.graph.missing(); self.ext_graph.missing(); self.graph_ready = false; }
-    pub fn missing_stream(&mut self) { if let Some(l) = self.latent.as_mut() { l.clear_continuity(); } if let Some(s) = self.stream.as_mut() { s.clear_continuity(); } }
+    pub fn missing_stream(&mut self) { if let Some(l) = self.latent.as_mut() { l.clear_continuity(); } if let Some(wa) = self.world_align.as_mut() { wa.clear_continuity(); } if let Some(s) = self.stream.as_mut() { s.clear_continuity(); } }
     pub fn reconnect(&mut self, opening: SensoryInput<'_>) -> Result<(), CoreError> { self.reconnect_multimodal(Some(opening), None) }
     fn compose_stream(&self, so: &[u8], z_lat: Option<&[u8]>, self_moved: bool, has_frame: bool) -> (Vec<u8>, usize) {
         let mut v = Vec::with_capacity(usize::from(self.config.stream_total_channels()));
@@ -396,6 +435,14 @@ impl Agent {
         let z_lat = if let Some(lat) = self.latent.as_mut() {
             if let Some(sx) = eff_sens { Some(lat.reconnect(sx)?.to_vec()) } else { lat.clear_continuity(); None }
         } else { None };
+        if let (Some(wa), Some(lat)) = (self.world_align.as_mut(), self.latent.as_ref()) {
+            if let Some(sx) = eff_sens {
+                let d = usize::from(self.config.latent_input_dim);
+                let self_mask: Vec<u8> = (0..d).map(|i| u8::from(lat.wire_authority(i) >= 0.30)).collect();
+                let cur_in_self: Vec<u8> = (0..d).map(|i| u8::from(lat.is_wire_in_winner(i))).collect();
+                wa.reconnect(sx, &self_mask, &cur_in_self, lat.last_winner())?;
+            } else { wa.clear_continuity(); }
+        }
         let has_any_stream = stream_opening.is_some() || (self.config.stream_channels == 0 && z_lat.is_some());
         if has_any_stream {
             let so = stream_opening.unwrap_or(&[]);
@@ -426,20 +473,23 @@ impl Agent {
         self.tick += 1;
         let use_graph = self.config.ablation != Ablation::LocalOnly;
         let was_verify = self.last_was_verify;
+        let was_align_prop = self.last_was_align_prop;
         let (prev_sd, prev_sw) = if was_verify && input.frame.is_none() { self.stream_counts() } else { (0, 0) };
         self.last_was_verify = false;
+        self.last_was_align_prop = false;
         let has_stream_like = stream_obs.is_some() || (self.config.stream_channels == 0 && eff_sens.is_some());
 
         // 1. 2D sensory, reafference, tool, memory, world-graph, external-rollout, and replay stage.
         let mut f2d = self.step_2d_pipeline(input, has_stream_like, use_graph, was_verify, learn)?;
         // 2. Domain-agnostic anonymous latent assembly & abstract binary stream stack stage.
-        self.step_stream_pipeline(input, eff_sens, stream_obs, f2d.smv, was_verify, (prev_sd, prev_sw), learn, &mut f2d.tv, &mut f2d.atv)?;
+        self.step_stream_pipeline(input, eff_sens, stream_obs, f2d.smv, was_verify, !was_align_prop, (prev_sd, prev_sw), learn, &mut f2d.tv, &mut f2d.atv)?;
         // 3. Functional self-monitoring verification state machine (CUSUM / volatility / handback).
         let post_ret = self.update_verify_machine(input.frame.is_some(), use_graph, f2d.sf);
         // 4. Read-only prospective action arbitration across stream, offscreen, verify, 2D plan, and graph.
         let (local_action, chosen_action, authority, upper_authority) = self.arbitrate_action(input.frame, has_stream_like, use_graph, f2d.sf, post_ret, learn);
         self.last_proposed_action = Some(chosen_action);
         if authority == AuthoritySource::Verification { self.last_was_verify = true; }
+        if self.config.use_world_align && authority == AuthoritySource::UpperProposal { self.last_was_align_prop = true; }
 
         Ok((chosen_action, StepStats {
             tick: self.tick, transition_valid: f2d.tv, action_transition_valid: f2d.atv,
@@ -551,11 +601,18 @@ impl Agent {
         Ok(out)
     }
 
-    fn step_stream_pipeline(&mut self, input: StepInput<'_>, sensory: Option<&[u8]>, stream_obs: Option<&[u8]>, self_moved: bool, was_verify: bool, prev_s: (u64, u64), learn: bool, tv: &mut bool, atv: &mut bool) -> Result<(), CoreError> {
+    #[allow(clippy::too_many_arguments)]
+    fn step_stream_pipeline(&mut self, input: StepInput<'_>, sensory: Option<&[u8]>, stream_obs: Option<&[u8]>, self_moved: bool, was_verify: bool, lateral_unconfounded: bool, prev_s: (u64, u64), learn: bool, tv: &mut bool, atv: &mut bool) -> Result<(), CoreError> {
         let z_lat = if let Some(lat) = self.latent.as_mut() {
-            let z = lat.step(sensory, input.prev_action, learn && self.config.latent_plastic)?.to_vec();
+            let z = lat.step_causal(sensory, input.prev_action, learn && self.config.latent_plastic, lateral_unconfounded)?.to_vec();
             sensory.map(|_| z)
         } else { None };
+        if let (Some(wa), Some(lat)) = (self.world_align.as_mut(), self.latent.as_ref()) {
+            let d = usize::from(self.config.latent_input_dim);
+            let self_mask: Vec<u8> = (0..d).map(|i| u8::from(lat.wire_authority(i) >= 0.30)).collect();
+            let cur_in_self: Vec<u8> = (0..d).map(|i| u8::from(lat.is_wire_in_winner(i))).collect();
+            wa.step(sensory, &self_mask, &cur_in_self, lat.last_winner(), lat.last_cleared_mask(), input.prev_action, input.utility, learn)?;
+        }
         if self.stream.is_none() { return Ok(()); }
         let has_any = stream_obs.is_some() || (self.config.stream_channels == 0 && z_lat.is_some());
         let need_compose = (self.config.bridge_2d_to_stream && self.config.stream_channels > 0) || self.config.latent_input_dim > 0;
@@ -621,7 +678,14 @@ impl Agent {
         });
         let (chosen, auth, uauth) = if frame.is_none() {
             self.vision.set_last_pred_dir(None);
-            if has_stream_obs && let Some(st) = self.stream.as_ref() {
+            if self.config.use_world_align && self.world_align.as_ref().is_some_and(align::WorldAlignZone::has_prev) {
+                let roll = (self.next_u32() & 0xffff) as f32 / 65536.0;
+                if (!learn || roll >= 0.08) && let Some(ap) = self.query_world_align_plan() {
+                    (ap.first_action, AuthoritySource::UpperProposal, ap.align_auth)
+                } else {
+                    (local_action, AuthoritySource::Exploration, self.world_align.as_ref().map_or(0.0, align::WorldAlignZone::align_auth))
+                }
+            } else if has_stream_obs && let Some(st) = self.stream.as_ref() {
                 let use_pl = self.config.use_stream_planner || self.config.use_subgoal_planner;
                 let s_need = st.needs_verify(self.config.stream_channels, self.config.stream_max_lag, use_pl);
                 let bok = !(self.config.use_cost_gate && self.episode_verify_effort >= 1.5);
@@ -635,6 +699,14 @@ impl Agent {
                     else { (local_action, AuthoritySource::Exploration, self.stream_max_auth()) }
                 } else { (local_action, AuthoritySource::Exploration, self.stream_max_auth()) }
             } else { (local_action, AuthoritySource::UnknownFallback, 0.0) }
+        } else if self.config.use_world_align && self.world_align.as_ref().is_some_and(align::WorldAlignZone::has_prev) {
+            self.vision.set_last_pred_dir(None);
+            let roll = (self.next_u32() & 0xffff) as f32 / 65536.0;
+            if (!learn || roll >= 0.08) && let Some(ap) = self.query_world_align_plan() {
+                (ap.first_action, AuthoritySource::UpperProposal, ap.align_auth)
+            } else {
+                (local_action, AuthoritySource::Exploration, self.world_align.as_ref().map_or(0.0, align::WorldAlignZone::align_auth))
+            }
         } else if (self.config.use_subgoal_planner || (learn && self.config.use_curiosity_planner)) && has_stream_obs && !needs_warmup && !(self.verifying && (self.context == ContextState::Unknown || self.graph.is_paused())) && let Some((a, src, ua)) = {
             let roll = (self.next_u32() & 0xffff) as f32 / 65536.0;
             if roll >= 0.08 && self.config.use_subgoal_planner && let Some(sp) = self.query_subgoal_plan() { Some((sp.first_action, AuthoritySource::UpperProposal, sp.goal_auth)) }
@@ -838,6 +910,14 @@ impl Agent {
             }
         } else if a.config.latent_input_dim > 0 {
             return Err(CoreError::Serialization("missing LatentAssemblyZone for configured latent_input_dim".into()));
+        }
+        if let Some(wa) = a.world_align.as_ref() {
+            wa.validate_state()?;
+            if wa.config().in_dim != a.config.latent_input_dim || wa.config().num_self != a.config.latent_units || wa.config().num_actions != a.config.num_actions {
+                return Err(CoreError::Serialization("WorldAlignZone config mismatch".into()));
+            }
+        } else if a.config.use_world_align {
+            return Err(CoreError::Serialization("missing WorldAlignZone for configured use_world_align".into()));
         }
         let s_tot = a.config.stream_total_channels();
         if let Some(s) = a.stream.as_mut() { s.migrate_and_validate(s_tot, a.config.num_actions)?; }
@@ -1119,6 +1199,61 @@ mod tests {
                 assert_eq!(a.step_multimodal(inp, Some(&[0, 0]), true).unwrap(), b.step_multimodal(inp, Some(&[0, 0]), true).unwrap());
             }
             assert_eq!(a.save_bytes().unwrap(), b.save_bytes().unwrap());
+        }
+    }
+
+    #[test] fn world_align_agent_ed_parity_ro_checkpoint_and_frozen_both_modes() {
+        for mode in [Mode::SpikingBinary, Mode::SparseScalar] {
+            let mut c0 = CoreConfig::new(8, 8, 4, 9860);
+            c0.base_hold = 1; c0.graph_mode = mode; c0.ablation = Ablation::LocalOnly; c0.verify_mode = VerifyMode::Disabled;
+            c0.stream_max_lag = 1; c0.use_stream_conj = false;
+            c0.latent_input_dim = 48; c0.latent_units = 6; c0.latent_use_lateral = true; c0.use_world_align = true;
+            let mut c1 = c0; c1.use_event_driven = true;
+            let (mut a0, mut a1) = (Agent::new(c0).unwrap(), Agent::new(c1).unwrap());
+            let (mut rng, mut st, mut top, mut pa, mut u) = (9860u64, 0usize, 0usize, None::<u16>, 0.0f32);
+            let render48 = |sv: usize, tv: usize, r: &mut u64| -> [u8; 48] {
+                let mut o = [0u8; 48];
+                for k in 0..4 { o[sv * 4 + k] = 1; o[16 + tv * 4 + k] = 1; }
+                for k in 32..48 { *r = r.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1); o[k] = ((*r >> 32) & 1) as u8; }
+                o
+            };
+            let o0 = render48(st, top, &mut rng);
+            a0.reconnect_sensory_stream(None, Some(&o0), None).unwrap();
+            a1.reconnect_sensory_stream(None, Some(&o0), None).unwrap();
+            for t in 1..=360usize {
+                let obs = (t != 150).then(|| render48(st, top, &mut rng));
+                let inp = StepInput { frame: None, prev_action: pa, utility: u, effort: 0.0 };
+                let r0 = a0.step_sensory_stream(inp, obs.as_ref().map(|x| &x[..]), None, true).unwrap();
+                let r1 = a1.step_sensory_stream(inp, obs.as_ref().map(|x| &x[..]), None, true).unwrap();
+                assert_eq!(r0, r1, "mode={mode:?} ED parity mismatch at t={t}");
+                let act = r0.0;
+                st = usize::from(act);
+                if t % 9 == 0 { top = ((t / 9) * 3) % 4; }
+                u = if obs.is_some() { if st == top { 1.0 } else { -0.5 } } else { 0.0 };
+                pa = obs.map(|_| act);
+            }
+            let snap = a1.save_bytes().unwrap();
+            let fp_l = a1.latent().unwrap().learned_fingerprint_bytes().unwrap();
+            let fp_w = a1.world_align().unwrap().learned_fingerprint_bytes().unwrap();
+            let _ = a1.query_world_align_plan();
+            assert_eq!(a1.save_bytes().unwrap(), snap, "query_world_align_plan must be read-only");
+            let mut b = Agent::load_bytes(&snap).unwrap();
+            let mut bf = Agent::load_bytes(&snap).unwrap();
+            for t in 361..=400usize {
+                let obs = render48(st, top, &mut rng);
+                let inp = StepInput { frame: None, prev_action: pa, utility: u, effort: 0.0 };
+                let r1 = a1.step_sensory_stream(inp, Some(&obs), None, true).unwrap();
+                let rb = b.step_sensory_stream(inp, Some(&obs), None, true).unwrap();
+                assert_eq!(r1, rb);
+                let _ = bf.step_sensory_stream(inp, Some(&obs), None, false).unwrap();
+                st = usize::from(r1.0);
+                if t % 9 == 0 { top = ((t / 9) * 3) % 4; }
+                u = if st == top { 1.0 } else { -0.5 };
+                pa = Some(r1.0);
+            }
+            assert_eq!(a1.save_bytes().unwrap(), b.save_bytes().unwrap());
+            assert_eq!(bf.latent().unwrap().learned_fingerprint_bytes().unwrap(), fp_l);
+            assert_eq!(bf.world_align().unwrap().learned_fingerprint_bytes().unwrap(), fp_w);
         }
     }
 }
