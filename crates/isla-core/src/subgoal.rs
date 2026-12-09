@@ -231,14 +231,13 @@ pub fn plan_curiosity_action(stream: &ChannelAgency, cross: Option<&CrossChannel
                 let pf = xc.query_cross_from(dst, src, 1, 0, 1 - sv, a).unwrap_or(0.5);
                 if p - pf < 0.30 { continue; }
                 let (vp, vn) = (mem.sa(src, sv, a), mem.sa(src, 1 - sv, a));
-                let edge_tries = g.distinguishable.min(u64::from(u16::MAX)) as u16;
                 let ret_ctrl = g.retractions > 0 && p >= 0.85 && p - pf >= 0.65 && g.brier_ema() < 0.05 && vn < vp && cur[src] == 1 - sv;
-                if edge_tries >= cap && !ret_ctrl { continue; }
+                if vp >= cap && !ret_ctrl { continue; }
                 let v_oth: u16 = (0..na as u16).filter(|&j| j != a).map(|j| mem.sa(src, sv, j)).fold(0u16, u16::saturating_add);
                 let ac = (0..na as u16).filter(|&j| j != a).min_by_key(|&j| mem.sa(src, sv, j)).unwrap_or(a);
                 let probe = if (vp.saturating_add(v_oth)) % 2 == 1 { ac } else { a };
                 let Some((fa, st)) = (if (ret_ctrl || usize::from(vn) * 2 < usize::from(vp)) && cur[src] == 1 - sv { Some((a, 1.0)) } else { ctx.scaffold(&[(src, sv)], probe, &mut visited) }) else { continue; };
-                pick(&mut best, (p - pf) * 20.0 + cap.saturating_sub(edge_tries) as f32 + if cur[src] == sv { 4.0 } else { 0.0 } - 0.5 * st, CuriosityPlan { kind: CuriosityKind::ConfirmEdge, target_channel: dst, source_channel: src, probe_action: probe, first_action: fa, planned_steps: st, visits: edge_tries });
+                pick(&mut best, (p - pf) * 20.0 + cap.saturating_sub(vp) as f32 + if cur[src] == sv { 4.0 } else { 0.0 } - 0.5 * st, CuriosityPlan { kind: CuriosityKind::ConfirmEdge, target_channel: dst, source_channel: src, probe_action: probe, first_action: fa, planned_steps: st, visits: vp });
             } }
         } }
         if let Some((_, p)) = best { return Some(p); }
