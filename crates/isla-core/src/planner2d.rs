@@ -56,9 +56,9 @@ fn mark_adj(cells: &[u16], w: usize, wi: i32, hi: i32, out: &mut [bool], skip: O
 
 /// Engineering task-agnostic 2D local reachability / single-box joint BFS & patch-credit planner.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Planner2D { width: u16, height: u16, tool_val: EpisodicMemory, unlock_val: EpisodicMemory, prev_static: Vec<u8>, prev_tracks: Vec<TrackSnap>, prev_self: Option<(i32, i32)>, prev_tool: Option<(i32, i32)>, bump_cd: Vec<u8>, last_try_dir: Option<(i32, i32)>, tool_stuck: u16, cur_step: u32, tool_updates: u64, unlock_updates: u64, #[serde(default)] prior_enabler_fail: bool, #[serde(default)] last_failed_patch: Option<[u8; PATCH_DIM]> }
+pub struct Planner2D { width: u16, height: u16, tool_val: EpisodicMemory, unlock_val: EpisodicMemory, prev_static: Vec<u8>, prev_tracks: Vec<TrackSnap>, prev_self: Option<(i32, i32)>, prev_tool: Option<(i32, i32)>, bump_cd: Vec<u8>, last_try_dir: Option<(i32, i32)>, tool_stuck: u16, cur_step: u32, tool_updates: u64, unlock_updates: u64, #[serde(default)] prior_enabler_fail: bool, #[serde(default)] failed_patches: Vec<[u8; PATCH_DIM]> }
 impl Planner2D {
-    pub fn new(width: u16, height: u16, seed: u64, mode: Mode) -> Self { let n = usize::from(width) * usize::from(height); Self { width, height, tool_val: EpisodicMemory::new(PATCH_DIM, 2, seed ^ 0x7001_5a5a, mode, true), unlock_val: EpisodicMemory::new(PATCH_DIM, 2, seed ^ 0x0910_c3c3, mode, true), prev_static: vec![0; n], prev_tracks: Vec::new(), prev_self: None, prev_tool: None, bump_cd: vec![0; n], last_try_dir: None, tool_stuck: 0, cur_step: 0, tool_updates: 0, unlock_updates: 0, prior_enabler_fail: false, last_failed_patch: None } }
+    pub fn new(width: u16, height: u16, seed: u64, mode: Mode) -> Self { let n = usize::from(width) * usize::from(height); Self { width, height, tool_val: EpisodicMemory::new(PATCH_DIM, 2, seed ^ 0x7001_5a5a, mode, true), unlock_val: EpisodicMemory::new(PATCH_DIM, 2, seed ^ 0x0910_c3c3, mode, true), prev_static: vec![0; n], prev_tracks: Vec::new(), prev_self: None, prev_tool: None, bump_cd: vec![0; n], last_try_dir: None, tool_stuck: 0, cur_step: 0, tool_updates: 0, unlock_updates: 0, prior_enabler_fail: false, failed_patches: Vec::new() } }
     pub fn clear_continuity(&mut self) { self.prev_static.fill(0); self.prev_tracks.clear(); self.prev_self = None; self.prev_tool = None; self.bump_cd.fill(0); self.last_try_dir = None; self.tool_stuck = 0; self.prior_enabler_fail = false; }
     #[inline] pub fn set_last_try_dir(&mut self, d: Option<(i32, i32)>) { self.last_try_dir = d; } #[inline] pub fn tool_updates(&self) -> u64 { self.tool_updates } #[inline] pub fn unlock_updates(&self) -> u64 { self.unlock_updates }
     #[inline] pub fn query_tool_val(&self, patch: &[u8; PATCH_DIM]) -> (f32, f32) { self.tool_val.query_signed(patch) } #[inline] pub fn query_unlock_val(&self, patch: &[u8; PATCH_DIM]) -> (f32, f32) { self.unlock_val.query_signed(patch) }
@@ -87,7 +87,7 @@ impl Planner2D {
                     let pushed = tr.area == 1 && cs != ps && { let (fx, fy) = (cs.0 + (cs.0 - ps.0), cs.1 + (cs.1 - ps.1)); fx >= 0 && fy >= 0 && fx < wi && fy < hi && frame[fy as usize * w + fx as usize] == 1 && self.prev_static[fy as usize * w + fx as usize] == 0 };
                     let entered = !pushed && cs != ps && tr.cells.iter().filter(|&&c| c != ti).all(|&c| frame[usize::from(c)] == 0);
                     let dist_off = (0..(w * h)).filter(|&i| self.prev_static[i] == 1 && frame[i] == 0 && !tr.cells.contains(&(i as u16)) && { let (x, y) = ((i % w) as i32, (i / w) as i32); (x - cs.0).abs() + (y - cs.1).abs() >= 2 && (x - ps.0).abs() + (y - ps.1).abs() >= 2 && self.prev_tool.is_none_or(|pt| (x, y) != pt) && !self.prev_tracks.iter().any(|mt| mt.is_auto && mt.cells.contains(&(i as u16))) }).count();
-                    if dist_off >= 1 && (entered || cs == ps) { self.unlock_val.write_signed(&tr.patch, 1.0); self.unlock_updates = self.unlock_updates.saturating_add(1); self.prior_enabler_fail = false; self.last_failed_patch = None; } else if entered && !self.prior_enabler_fail { self.unlock_val.write_signed(&tr.patch, -0.85); self.unlock_updates = self.unlock_updates.saturating_add(1); self.prior_enabler_fail = true; self.last_failed_patch = Some(tr.patch); }
+                    if dist_off >= 1 && (entered || cs == ps) { self.unlock_val.write_signed(&tr.patch, 1.0); self.unlock_updates = self.unlock_updates.saturating_add(1); self.prior_enabler_fail = false; self.failed_patches.clear(); } else if entered && !self.prior_enabler_fail { self.unlock_val.write_signed(&tr.patch, -0.85); self.unlock_updates = self.unlock_updates.saturating_add(1); self.prior_enabler_fail = true; self.failed_patches.retain(|p| *p != tr.patch); if self.failed_patches.len() >= 8 { self.failed_patches.remove(0); } self.failed_patches.push(tr.patch); }
                 }
             }
         }
@@ -138,7 +138,7 @@ impl Planner2D {
             if !tr.cells.iter().any(|&c| reach[usize::from(c)]) { has_unreach = true; continue; }
             let d = tr.cells.iter().map(|&c| ((usize::from(c) % w) as i32 - sp.0).abs() + ((usize::from(c) / w) as i32 - sp.1).abs()).min().unwrap_or(20) as f32;
             if vv >= 0.45 && uv >= -0.30 { pos_goals.push((vv, tr)); }
-            let rpen = if self.last_failed_patch == Some(tr.patch) { 0.35 } else { 0.0 };
+            let rpen = self.failed_patches.iter().position(|p| *p == tr.patch).map_or(0.0, |pos| 0.45 + 0.05 * pos as f32);
             keys.push((2.5 * uv + 0.50 * (1.0 - uc) - rpen - 0.015 * d, tr));
         }
         if !pos_goals.is_empty() && t_auth < 0.45 { pos_goals.sort_by(|a, b| b.0.total_cmp(&a.0)); let mut g = vec![false; w * h]; for &c in &pos_goals[0].1.cells { g[usize::from(c)] = true; } if let Some(fd) = bfs_first(w, h, sp, &g, &nav_solid, eff) && let Some(a) = act_for_dir(ag, None, fd, na) { return Some((a, fd)); } }

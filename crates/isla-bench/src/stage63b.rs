@@ -13,7 +13,7 @@ use isla_core::{Agent, CoreConfig, SensoryInput, StepInput};
 use serde::Serialize;
 use std::time::Instant;
 
-const SEEDS: [u64; 12] = [7240, 7241, 7242, 7243, 7244, 7245, 7246, 7247, 7248, 7249, 7250, 7251];
+const SEEDS: [u64; 12] = [7340, 7341, 7342, 7343, 7344, 7345, 7346, 7347, 7348, 7349, 7350, 7351];
 const CARD4: [(i32, i32); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
 #[inline] fn nu(s: &mut u64) -> u32 { *s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407); (*s >> 32) as u32 }
 #[inline] fn mdir(k: u16, sh: u16) -> (i32, i32) { match (k + sh) % 4 { 0 => (0, -1), 1 => (1, 0), 2 => (0, 1), _ => (-1, 0) } }
@@ -429,7 +429,7 @@ fn run_arcade_notool(seed: u64, mode: Mode) -> f64 {
 
 fn bench_p2d_tp(mode: Mode, label: &str) -> TpRow {
     const TICKS: usize = 8_192;
-    let mut ag = mk_2d(16, 10, 7240, mode, true);
+    let mut ag = mk_2d(16, 10, 7340, mode, true);
     let (mut buf, mut ax, mut ay, mut bx, mut by, mut pa, mut cu, t0) = (vec![0u8; 160], 4i32, 2i32, 6i32, 4i32, None, 0.0f32, Instant::now());
     for t in 0..TICKS {
         buf.fill(0); for y in 3..=6 { buf[(y * 16 + 8) as usize] = 1; }
@@ -493,7 +493,7 @@ pub fn run_stage63b(out_path: Option<&str>, threads: usize) -> Result<(), String
     let t0 = Instant::now();
     let (sb, ss) = (run_mode(Mode::SpikingBinary, "SpikingBinary", threads), run_mode(Mode::SparseScalar, "SparseScalar", threads));
     let tp = vec![bench_p2d_tp(Mode::SpikingBinary, "SpikingBinary"), bench_p2d_tp(Mode::SparseScalar, "SparseScalar")];
-    let report = Stage63bReport { prereg_version: "stage6-3b-v1-frozen-ce99e1d", prereg_commit: "ce99e1d", seeds: SEEDS.to_vec(), elapsed_sec: t0.elapsed().as_secs_f64(), gates_spiking_binary: eval_gates(&sb), gates_sparse_scalar_ref: eval_gates(&ss), spiking_binary: sb, sparse_scalar_ref: ss, throughput_single_core: tp };
+    let report = Stage63bReport { prereg_version: "stage6-3b-v2-frozen-8ef4960", prereg_commit: "8ef4960", seeds: SEEDS.to_vec(), elapsed_sec: t0.elapsed().as_secs_f64(), gates_spiking_binary: eval_gates(&sb), gates_sparse_scalar_ref: eval_gates(&ss), spiking_binary: sb, sparse_scalar_ref: ss, throughput_single_core: tp };
     let (psb, pss) = (report.gates_spiking_binary.iter().filter(|x| x.pass).count(), report.gates_sparse_scalar_ref.iter().filter(|x| x.pass).count());
     println!("=== Stage 6.3b Report (elapsed={:.2}s, threads={threads}) ===", report.elapsed_sec);
     println!("[PRIMARY] Mode::SpikingBinary ({psb}/{} PASS):", report.gates_spiking_binary.len());
