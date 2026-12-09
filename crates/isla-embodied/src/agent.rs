@@ -7,7 +7,7 @@
 
 use crate::agency::{AgencyConfig, AgencyMode, ReafferenceField};
 use crate::events::{EventLayer, EventView};
-use crate::frontend::{EPI_KEY_DIM, ExtObs, VISUAL_FEAT_DIM, VisualFrontend, quantize_step};
+use crate::frontend::{EPI_KEY_DIM, ExtObs, PROPRIO_DIM, REL_OBS_DIM, VISUAL_FEAT_DIM, VisualFrontend, quantize_step};
 use crate::motion::rollout_external_target;
 use crate::planner2d::Planner2D;
 use crate::tool::ContactToolTracker;
@@ -18,6 +18,7 @@ use isla_core::latent::{LatentAssemblyZone, LatentConfig};
 use isla_core::memory::{ContextMemoryZone, EpisodicMemory, PATCH_DIM, PlasticValenceNet};
 use isla_core::ops::argmax;
 use isla_core::recruit::ResidualRecruitZone;
+use isla_core::relation::{EntityObs, RelConfig, RelGraph, RelPlan};
 use isla_core::stream::ChannelAgency;
 use isla_core::stream_zones::{
     ConjunctiveDelayZone, CrossChannelConjZone, StreamGoalZone, StreamStack, StreamStackConfig,
@@ -132,6 +133,8 @@ pub struct PlayerConfig {
     pub use_plastic_cortex: bool,
     pub use_neural_replay: bool,
     pub use_wm_zone: bool,
+    #[serde(default)]
+    pub use_rel_graph: bool,
     pub stream: Option<StreamAttachConfig>,
 }
 
@@ -153,11 +156,13 @@ impl PlayerConfig {
             use_plastic_cortex: true,
             use_neural_replay: true,
             use_wm_zone: true,
+            use_rel_graph: false,
             stream: None,
         }
     }
     #[inline] pub fn with_hold(mut self, base_hold: u8) -> Self { self.base_hold = base_hold; self }
     #[inline] pub fn with_mode(mut self, mode: Mode) -> Self { self.graph_mode = mode; self }
+    #[inline] pub fn with_rel_graph(mut self, enabled: bool) -> Self { self.use_rel_graph = enabled; self }
     #[inline] pub fn with_stream(mut self, stream: StreamAttachConfig) -> Self { self.stream = Some(stream); self }
     #[inline] pub fn stream_total_channels(&self) -> u16 { self.stream.map_or(0, |s| s.total_channels()) }
 
@@ -248,6 +253,14 @@ pub struct EmbodiedAgent {
     #[serde(default)] latent: Option<LatentAssemblyZone>,
     #[serde(default)] stream: Option<StreamStack>,
     #[serde(default)] planner2d: Option<Planner2D>,
+    #[serde(default)] rel_graph: Option<RelGraph>,
+    #[serde(default)] rel_prev_ents: Vec<EntityObs>,
+    #[serde(default)] rel_idle_ticks: u16,
+    #[serde(default)] rel_stall_ticks: u16,
+    #[serde(default)] rel_escape_left: u8,
+    #[serde(default)] rel_escape_act: u16,
+    #[serde(default)] rel_plan_hold_left: u8,
+    #[serde(default)] rel_plan_held_act: u16,
     monitor: SelfMonitor,
     graph_ready: bool,
     graph_events: u64,
@@ -331,15 +344,37 @@ impl EmbodiedAgent {
             } else { None };
             (lat, st)
         } else { (None, None) };
-        let planner2d = config.use_2d_planner.then(|| {
+        let planner2d = (config.use_2d_planner && !config.use_rel_graph).then(|| {
             Planner2D::new(config.width, config.height, config.seed ^ 0x632d_0001, config.graph_mode)
                 .with_event_driven(config.use_event_driven)
         });
+        let rel_graph = if config.use_rel_graph {
+            let rcfg = RelConfig::new(
+                PATCH_DIM as u16,
+                REL_OBS_DIM as u16,
+                config.num_actions,
+                config.seed ^ 0x5247_0001,
+                config.graph_mode,
+            )
+            .with_proprio(PROPRIO_DIM as u16)
+            .with_event_driven(config.use_event_driven);
+            Some(RelGraph::new(rcfg)?)
+        } else {
+            None
+        };
         Ok(Self {
             config,
             tick: 0,
             rng: config.seed.wrapping_add(0x9e37_79b9_7f4a_7c15),
             events, agency, tool, vision, graph, ext_graph, latent, stream, planner2d,
+            rel_graph,
+            rel_prev_ents: Vec::new(),
+            rel_idle_ticks: 0,
+            rel_stall_ticks: 0,
+            rel_escape_left: 0,
+            rel_escape_act: 0,
+            rel_plan_hold_left: 0,
+            rel_plan_held_act: 0,
             monitor: SelfMonitor::default(),
             graph_ready: false, graph_events: 0, context: ContextState::ProvisionalInitial,
             ext_track_id: None, ext_sx: 1, ext_sy: 1, ext_ready: false,
@@ -374,6 +409,13 @@ impl EmbodiedAgent {
     #[inline] pub fn stream_recruit(&self) -> Option<&ResidualRecruitZone> { self.stream.as_ref().and_then(|s| s.recruit.as_ref()) }
     #[inline] pub fn stream_goal(&self) -> Option<&StreamGoalZone> { self.stream.as_ref().and_then(|s| s.goal.as_ref()) }
     #[inline] pub fn planner2d(&self) -> Option<&Planner2D> { self.planner2d.as_ref() }
+    #[inline] pub fn rel_graph(&self) -> Option<&RelGraph> { self.rel_graph.as_ref() }
+    /// Strictly read-only prospective plan from the opt-in core [`RelGraph`].
+    pub fn query_rel_plan(&self) -> Result<Option<RelPlan>, CoreError> {
+        let Some(rg) = self.rel_graph.as_ref() else { return Ok(None); };
+        let ents = self.vision.extract_rel_entities();
+        rg.query_plan(&ents)
+    }
     #[inline] pub fn agency_mode(&self) -> AgencyMode { self.agency.mode() }
     #[inline] pub fn graph(&self) -> &SparseGraph { &self.graph }
     #[inline] pub fn ext_graph(&self) -> &SparseGraph { &self.ext_graph }
@@ -460,6 +502,7 @@ impl EmbodiedAgent {
         self.ext_track_id = None; self.ext_ready = false;
         self.verifying = false; self.verify_used_probe = false; self.verify_steps = 0;
         self.verify_hold_left = 0; self.last_was_verify = false; self.episode_verify_effort = 0.0;
+        self.rel_prev_ents.clear(); self.rel_idle_ticks = 0; self.rel_stall_ticks = 0; self.rel_escape_left = 0; self.rel_escape_act = 0; self.rel_plan_hold_left = 0; self.rel_plan_held_act = 0;
     }
 
     fn validate_stream(&self, s: &[u8]) -> Result<(), CoreError> {
@@ -475,6 +518,7 @@ impl EmbodiedAgent {
     fn clear_2d_continuity(&mut self) {
         self.events.clear_continuity(); self.agency.missing(); self.tool.clear_continuity(); self.vision.clear_continuity();
         if let Some(p) = self.planner2d.as_mut() { p.clear_continuity(); }
+        if let Some(rg) = self.rel_graph.as_mut() { rg.clear_continuity(); }
         self.graph.missing(); self.ext_graph.missing(); self.graph_ready = false;
     }
     pub fn missing_stream(&mut self) {
@@ -523,6 +567,7 @@ impl EmbodiedAgent {
         if let Some(op) = opening {
             self.events.reconnect(op)?; self.agency.reconnect(op)?; self.tool.reconnect(op, None)?; self.vision.reconnect(op)?;
             if let Some(p) = self.planner2d.as_mut() { p.clear_continuity(); }
+            if let Some(rg) = self.rel_graph.as_mut() { rg.clear_continuity(); }
             self.graph.reconnect(&[0u8; VISUAL_FEAT_DIM])?; self.ext_graph.missing(); self.graph_ready = true; self.context = self.graph.context();
         } else { self.clear_2d_continuity(); }
         let z_lat = if let Some(lat) = self.latent.as_mut() {
@@ -580,7 +625,8 @@ impl EmbodiedAgent {
             upper_authority, authority, local_action, chosen_action,
             shift: f2d.shift, contact_pre_pred: f2d.contact_pre_pred, high_conf_error: f2d.hce,
             body_auth: self.agency.local_gate.authority(), ego_auth: self.agency.ego_gate.authority(),
-            valence_auth: self.monitor.valence.authority(), ext_auth: self.monitor.ext.authority(),
+            valence_auth: self.rel_graph.as_ref().map_or_else(|| self.monitor.valence.authority(), |rg| rg.valence_gate().authority()),
+            ext_auth: self.monitor.ext.authority(),
         }))
     }
 
@@ -635,7 +681,7 @@ impl EmbodiedAgent {
             p.observe(frame.cells, out.shift, input.prev_action, input.utility, self_hint, tp, self.tool.gate.authority(), pd, &self.vision, learn);
         }
         out.sf = vs.self_found; out.smv = vs.self_moved;
-        if let Some((pre, pconf, err)) = vs.contact_pre {
+        if self.rel_graph.is_none() && let Some((pre, pconf, err)) = vs.contact_pre {
             out.contact_pre_pred = Some(pre); out.hce = err;
             if learn && input.utility != 0.0 && self.config.use_cortical_memory {
                 let y = if input.utility > 0.0 { 1.0f32 } else { 0.0 };
@@ -660,6 +706,56 @@ impl EmbodiedAgent {
         let coast_ambig = self.config.base_hold > 1 && self.key_streak < 8 && self.key_moves == 1 && self.prev_key_dir != (0, 0) && move_dir == self.prev_key_dir;
         let stay_sample = self.config.base_hold > 1 && vs.unobstructed_stay && self.since_self_move >= 22 && self.key_streak >= 22 && self.key_streak.is_multiple_of(22);
         let feed_action = ((vs.clean_self_move && !coast_ambig) || stay_sample) && eff_clean && clean_pa.is_some();
+        if self.rel_graph.is_some() {
+            // Only count stall when the previously executed action was EXPECTED to move the body
+            // (so deliberately holding an aligned `Stay` action in Pong never triggers a false stall!).
+            let expected_move = self.config.base_hold <= 1
+                || input.prev_action.and_then(|a| self.agency.cardinal_dir(a)).is_some();
+            if vs.self_moved || !expected_move {
+                self.rel_stall_ticks = 0;
+            } else if vs.self_found {
+                self.rel_stall_ticks = self.rel_stall_ticks.saturating_add(1);
+            }
+            let ents = self.vision.extract_rel_entities();
+            let rel_changed = ents != self.rel_prev_ents;
+            if rel_changed || input.utility != 0.0 {
+                self.rel_idle_ticks = 0;
+                // Only cancel the short 3-tick mechanical hold on utility or own-body move (not on
+                // external ball-only pixel shifts that would interrupt inertial acceleration & `key_streak`).
+                if input.utility != 0.0 || vs.self_moved { self.rel_plan_hold_left = 0; }
+            } else {
+                self.rel_idle_ticks = self.rel_idle_ticks.saturating_add(1);
+            }
+            // For high-frequency inertial actuators (`base_hold > 1`, e.g. ArcadeWorld), only pass
+            // `eff_pa = Some(a)` on clean non-coasting movement/stay events (`feed_action`), keeping
+            // passive ball-only ticks as `prev_action = None` so braking lag never pollutes `H_act`!
+            let do_rel = !ents.is_empty() && (self.config.base_hold <= 1 || feed_action || rel_changed || input.utility != 0.0);
+            if do_rel {
+                let eff_pa = if self.config.base_hold <= 1 {
+                    // For 1-tick grid actuators, treat static wall-blocked no-move ticks as passive
+                    // observations (`None`) so wall collisions never trigger false motor-remap switches,
+                    // while all actual movements (including 90° remapped moves) pass `Some(a)`.
+                    if !vs.self_moved && input.utility == 0.0 && vs.self_found { None } else { input.prev_action }
+                } else if feed_action {
+                    clean_pa
+                } else {
+                    None
+                };
+                let proprio = self.vision.self_proprio_bits();
+                let r_out = self.rel_graph.as_mut().unwrap().step_with_proprio(
+                    Some(&ents),
+                    None,
+                    proprio.as_ref().map(|p| p.as_slice()),
+                    eff_pa,
+                    input.utility,
+                    input.effort,
+                    learn,
+                )?;
+                out.hce = r_out.high_conf_error;
+                self.rel_prev_ents = ents;
+                self.rel_idle_ticks = 0;
+            }
+        }
         if !self.graph_ready {
             self.graph.reconnect(&vs.bits)?; self.graph_ready = true;
         } else if feed_action || input.utility != 0.0 {
@@ -796,6 +892,75 @@ impl EmbodiedAgent {
                 ox + oy
             }).unwrap_or(local_action);
             (act, AuthoritySource::UpperProposal, self.agency.local_gate.authority())
+        } else if self.config.use_rel_graph && use_graph {
+            // Strictly opt-in pure core `RelGraph` action arbitration: completely bypasses
+            // `Planner2D`, `VisualFrontend::pick_focus`, `score_motion`, `wavefront_dir`, and `ext_rollout`.
+            let act_out = if self.rel_escape_left > 0 {
+                self.rel_escape_left -= 1;
+                (self.rel_escape_act, AuthoritySource::Exploration, 0.0)
+            } else if !sf {
+                self.rel_plan_hold_left = 0;
+                (local_action, AuthoritySource::Exploration, 0.0)
+            } else if self.config.base_hold > 1 && self.rel_plan_hold_left > 0 {
+                self.rel_plan_hold_left -= 1;
+                let rg_auth = self.rel_graph.as_ref().map_or(0.0, RelGraph::rel_max_auth);
+                (self.rel_plan_held_act, AuthoritySource::UpperProposal, rg_auth)
+            } else {
+                let ents = self.vision.extract_rel_entities();
+                let rg_auth = self.rel_graph.as_ref().map_or(0.0, RelGraph::rel_max_auth);
+                let slot_upd = self.rel_graph.as_ref().map_or(0, RelGraph::active_slot_updates);
+                let sign_upd = self.rel_graph.as_ref().map_or(0, RelGraph::active_slot_sign_updates);
+                let has_sg = self.rel_graph.as_ref().is_some_and(RelGraph::has_signed_mode);
+                let tot_ev = self.rel_graph.as_ref().map_or(0, RelGraph::total_events);
+                let stall_lim = if self.config.base_hold > 1 { u16::from(self.config.base_hold).saturating_mul(3) } else { 2 };
+                let stalled = rg_auth >= 0.30 && self.rel_stall_ticks >= stall_lim;
+                if let Some(plan) = self.rel_graph.as_ref().and_then(|rg| rg.query_plan(&ents).ok().flatten()) {
+                    if stalled {
+                        // Mask out only the immediately blocked action and pick the best remaining
+                        // action from `RelGraph::query_plan` (steers around walls & unsticks court edges
+                        // without jumping off aligned `Stay` or walking blindly into hazards).
+                        self.rel_stall_ticks = 0;
+                        let blocked = self.last_exec_action;
+                        let alt = plan.scores.iter().enumerate()
+                            .filter(|&(i, _)| Some(i as u16) != blocked)
+                            .max_by(|a, b| a.1.total_cmp(b.1))
+                            .map_or(local_action, |(i, _)| i as u16);
+                        if self.config.base_hold > 1 {
+                            self.rel_escape_act = alt;
+                            self.rel_escape_left = self.config.base_hold.saturating_sub(1);
+                        }
+                        (alt, AuthoritySource::UpperProposal, plan.authority)
+                    } else {
+                        let warm_sign = has_sg && sign_upd < 35;
+                        let eps_pct: u32 = if plan.authority < 0.50 || slot_upd < 80 || tot_ev < 6 || warm_sign {
+                            if self.config.base_hold > 1 { 20 } else { 25 }
+                        } else if self.config.base_hold > 1 {
+                            1
+                        } else {
+                            6
+                        };
+                        if (self.next_u32() % 100) < eps_pct {
+                            if self.config.base_hold > 1 {
+                                self.rel_escape_act = local_action;
+                                self.rel_escape_left = self.config.base_hold.saturating_sub(1);
+                            }
+                            (local_action, AuthoritySource::Exploration, plan.authority)
+                        } else {
+                            // Commit across mechanical acceleration ticks (`vs.self_moved` cancels hold
+                            // immediately on every pixel step so alignment crossing never overshoots!).
+                            if self.config.base_hold > 1 {
+                                self.rel_plan_held_act = plan.best_action;
+                                self.rel_plan_hold_left = (self.config.base_hold / 2).max(3).saturating_sub(1);
+                            }
+                            (plan.best_action, AuthoritySource::UpperProposal, plan.authority)
+                        }
+                    }
+                } else {
+                    (local_action, AuthoritySource::Exploration, rg_auth)
+                }
+            };
+            self.vision.set_last_pred_dir(self.agency.cardinal_dir(act_out.0));
+            act_out
         } else if !use_graph || !sf || needs_warmup {
             self.vision.set_last_pred_dir(None);
             if use_graph && !sf && post_ret && self.verifying {
@@ -816,6 +981,7 @@ impl EmbodiedAgent {
 
     fn update_external(&mut self, ext: &Option<ExtObs>, learn: bool) -> Result<(), CoreError> {
         self.vision.set_ext_override(None);
+        if self.config.use_rel_graph { return Ok(()); }
         let Some(eo) = ext else { self.ext_track_id = None; self.ext_ready = false; return Ok(()); };
         if eo.dx_cell.abs() > 2 || eo.dy_cell.abs() > 2 || self.ext_track_id != Some(eo.track_id) {
             self.ext_track_id = Some(eo.track_id);
@@ -997,6 +1163,12 @@ impl EmbodiedAgent {
         let s_tot = a.config.stream_total_channels();
         if let Some(s) = a.stream.as_mut() { s.migrate_and_validate(s_tot, a.config.num_actions)?; }
         else if s_tot > 0 { return Err(CoreError::Serialization("missing StreamStack for configured stream_channels".into())); }
+        if let Some(rg) = a.rel_graph.as_ref() {
+            if !a.config.use_rel_graph { return Err(CoreError::Serialization("unexpected RelGraph".into())); }
+            rg.validate_state()?;
+        } else if a.config.use_rel_graph {
+            return Err(CoreError::Serialization("missing RelGraph for use_rel_graph=true".into()));
+        }
         Ok(a)
     }
 
@@ -1165,6 +1337,53 @@ mod tests {
                 assert_eq!(al.step_multimodal(inp, Some(&[0, 0]), true).unwrap(), bl.step_multimodal(inp, Some(&[0, 0]), true).unwrap());
             }
             assert_eq!(al.save_bytes().unwrap(), bl.save_bytes().unwrap());
+        }
+    }
+
+    #[test] fn embodied_rel_graph_ed_parity_ro_and_checkpoint_both_modes() {
+        for mode in [Mode::SpikingBinary, Mode::SparseScalar] {
+            let mut c0 = PlayerConfig::new(12, 8, 4, 9910).with_mode(mode).with_rel_graph(true);
+            c0.use_event_driven = false;
+            let c1 = PlayerConfig::new(12, 8, 4, 9910).with_mode(mode).with_rel_graph(true);
+            let (mut a0, mut a1) = (EmbodiedAgent::new(c0).unwrap(), EmbodiedAgent::new(c1).unwrap());
+            assert!(a1.rel_graph().is_some() && a1.planner2d().is_none());
+            let (mut ax, mut ay, mut fx, mut fy) = (3i32, 4i32, 8i32, 4i32);
+            let mk = |ax: i32, ay: i32, fx: i32, fy: i32| -> Vec<u8> {
+                let mut b = vec![0u8; 12 * 8];
+                b[(ay * 12 + ax) as usize] = 1;
+                b[(fy * 12 + fx) as usize] = 1;
+                b[(fy * 12 + (fx + 1).min(11)) as usize] = 1;
+                b
+            };
+            let f0 = mk(ax, ay, fx, fy);
+            a0.reconnect(SensoryInput::new(12, 8, &f0)).unwrap();
+            a1.reconnect(SensoryInput::new(12, 8, &f0)).unwrap();
+            let (mut pa, mut u) = (None, 0.0f32);
+            for t in 0..80usize {
+                let f = mk(ax, ay, fx, fy);
+                let inp = StepInput { frame: Some(SensoryInput::new(12, 8, &f)), prev_action: pa, utility: u, effort: 0.0 };
+                let r0 = a0.step(inp, true).unwrap();
+                let r1 = a1.step(inp, true).unwrap();
+                assert_eq!(r0, r1, "Embodied RelGraph ED parity mismatch at t={t} in {mode:?}");
+                let (dx, dy) = match r1.0 { 0 => (0, -1), 1 => (0, 1), 2 => (-1, 0), _ => (1, 0) };
+                ax = (ax + dx).clamp(0, 11); ay = (ay + dy).clamp(0, 7);
+                if (ax == fx || ax == (fx + 1).min(11)) && ay == fy { u = 1.0; fx = if ax < 6 { 9 } else { 1 }; fy = ((t as i32 * 3) % 6) + 1; } else { u = 0.0; }
+                pa = Some(r1.0);
+            }
+            let snap = a1.save_bytes().unwrap();
+            let _ = a1.query_rel_plan().unwrap();
+            assert_eq!(a1.save_bytes().unwrap(), snap, "query_rel_plan mutated agent");
+            let mut ack = EmbodiedAgent::load_bytes(&snap).unwrap();
+            for _ in 0..25 {
+                let f = mk(ax, ay, fx, fy);
+                let inp = StepInput { frame: Some(SensoryInput::new(12, 8, &f)), prev_action: pa, utility: u, effort: 0.0 };
+                let r1 = a1.step(inp, true).unwrap();
+                let rck = ack.step(inp, true).unwrap();
+                assert_eq!(r1, rck);
+                let (dx, dy) = match r1.0 { 0 => (0, -1), 1 => (0, 1), 2 => (-1, 0), _ => (1, 0) };
+                ax = (ax + dx).clamp(0, 11); ay = (ay + dy).clamp(0, 7); u = 0.0; pa = Some(r1.0);
+            }
+            assert_eq!(a1.save_bytes().unwrap(), ack.save_bytes().unwrap());
         }
     }
 }

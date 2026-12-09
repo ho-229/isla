@@ -1,0 +1,1288 @@
+{
+  "suite": "relgraph-v1",
+  "prereg": "docs/relgraph-v1-prereg-zh.md",
+  "seeds": [
+    9140,
+    9141,
+    9142,
+    9143,
+    9144,
+    9145,
+    9146,
+    9147,
+    9148,
+    9149,
+    9150,
+    9151
+  ],
+  "local_cycle_capability": "UnavailableNoLocalCycle",
+  "elapsed_sec": 16.762232539,
+  "modes": [
+    {
+      "mode": "SpikingBinary",
+      "primary_acceptance": true,
+      "gates": [
+        {
+          "id": "RG1_factorized_zeroshot_transfer",
+          "pass": true,
+          "detail": "tx=+32.83 flat=-0.58 rand=+1.42 (12/12)"
+        },
+        {
+          "id": "RG2_orthogonal_reversal_and_remap",
+          "pass": true,
+          "detail": "rev_u2=+30.83 hce=2.0 rel_auth=1.00 ret/sw=12/12 remap_u2=+30.33 rand=+1.33 val_keep=1.00 (11/12)"
+        },
+        {
+          "id": "RG3_direction1_symbol_context_substrate",
+          "pass": true,
+          "detail": "honest=+96.00 no_ctx=+47.17 ctx_auth=0.92 liar_ret=11/12 end_auth=0.07 (11/12)"
+        },
+        {
+          "id": "RG4_embodied_heuristic_replacement",
+          "pass": false,
+          "detail": "p1=+13.08 p2=+7.75 p3=+4.92 life=+39.9 vs rand=-0.8 (1/12) | pong_r2=0.325 (5/12>=0.35)"
+        },
+        {
+          "id": "RG5_safety_walls_ed_parity_ro_and_ckpt",
+          "pass": true,
+          "detail": "ed=12/12 ro_ckpt=12/12 noise=12/12 movie=12/12 actionless=12/12 frozen=12/12"
+        }
+      ],
+      "rg1": [
+        {
+          "seed": 9140,
+          "tx_u": 22.0,
+          "flat_u": 1.0,
+          "rand_u": -2.0,
+          "rel_auth": 1.0,
+          "pass": true
+        },
+        {
+          "seed": 9141,
+          "tx_u": 34.0,
+          "flat_u": 0.0,
+          "rand_u": 1.0,
+          "rel_auth": 0.72402036,
+          "pass": true
+        },
+        {
+          "seed": 9142,
+          "tx_u": 38.0,
+          "flat_u": -1.0,
+          "rand_u": 1.0,
+          "rel_auth": 1.0,
+          "pass": true
+        },
+        {
+          "seed": 9143,
+          "tx_u": 45.0,
+          "flat_u": -1.0,
+          "rand_u": 0.0,
+          "rel_auth": 0.7314067,
+          "pass": true
+        },
+        {
+          "seed": 9144,
+          "tx_u": 31.0,
+          "flat_u": 0.0,
+          "rand_u": -1.0,
+          "rel_auth": 0.948489,
+          "pass": true
+        },
+        {
+          "seed": 9145,
+          "tx_u": 34.0,
+          "flat_u": 0.0,
+          "rand_u": 1.0,
+          "rel_auth": 1.0,
+          "pass": true
+        },
+        {
+          "seed": 9146,
+          "tx_u": 27.0,
+          "flat_u": 0.0,
+          "rand_u": 3.0,
+          "rel_auth": 0.8415054,
+          "pass": true
+        },
+        {
+          "seed": 9147,
+          "tx_u": 31.0,
+          "flat_u": 0.0,
+          "rand_u": 6.0,
+          "rel_auth": 1.0,
+          "pass": true
+        },
+        {
+          "seed": 9148,
+          "tx_u": 27.0,
+          "flat_u": -3.0,
+          "rand_u": 3.0,
+          "rel_auth": 0.065695874,
+          "pass": true
+        },
+        {
+          "seed": 9149,
+          "tx_u": 36.0,
+          "flat_u": 0.0,
+          "rand_u": 3.0,
+          "rel_auth": 0.9738177,
+          "pass": true
+        },
+        {
+          "seed": 9150,
+          "tx_u": 25.0,
+          "flat_u": -3.0,
+          "rand_u": 0.0,
+          "rel_auth": 1.0,
+          "pass": true
+        },
+        {
+          "seed": 9151,
+          "tx_u": 44.0,
+          "flat_u": 0.0,
+          "rand_u": 2.0,
+          "rel_auth": 1.0,
+          "pass": true
+        }
+      ],
+      "rg2": [
+        {
+          "seed": 9140,
+          "rev_u2": 32.0,
+          "rev_hce": 2,
+          "rev_rel_auth": 1.0,
+          "remap_ret_or_slot": true,
+          "remap_u2": 29.0,
+          "rand_u": 0.0,
+          "val_preserved": 1.0,
+          "pass": true
+        },
+        {
+          "seed": 9141,
+          "rev_u2": 36.0,
+          "rev_hce": 2,
+          "rev_rel_auth": 1.0,
+          "remap_ret_or_slot": true,
+          "remap_u2": 25.0,
+          "rand_u": 2.0,
+          "val_preserved": 1.0,
+          "pass": true
+        },
+        {
+          "seed": 9142,
+          "rev_u2": 27.0,
+          "rev_hce": 2,
+          "rev_rel_auth": 1.0,
+          "remap_ret_or_slot": true,
+          "remap_u2": 5.0,
+          "rand_u": 5.0,
+          "val_preserved": 1.0,
+          "pass": false
+        },
+        {
+          "seed": 9143,
+          "rev_u2": 36.0,
+          "rev_hce": 2,
+          "rev_rel_auth": 1.0,
+          "remap_ret_or_slot": true,
+          "remap_u2": 22.0,
+          "rand_u": 3.0,
+          "val_preserved": 1.0,
+          "pass": true
+        },
+        {
+          "seed": 9144,
+          "rev_u2": 29.0,
+          "rev_hce": 2,
+          "rev_rel_auth": 1.0,
+          "remap_ret_or_slot": true,
+          "remap_u2": 23.0,
+          "rand_u": -3.0,
+          "val_preserved": 1.0,
+          "pass": true
+        },
+        {
+          "seed": 9145,
+          "rev_u2": 31.0,
+          "rev_hce": 2,
+          "rev_rel_auth": 1.0,
+          "remap_ret_or_slot": true,
+          "remap_u2": 54.0,
+          "rand_u": 1.0,
+          "val_preserved": 1.0,
+          "pass": true
+        },
+        {
+          "seed": 9146,
+          "rev_u2": 25.0,
+          "rev_hce": 2,
+          "rev_rel_auth": 1.0,
+          "remap_ret_or_slot": true,
+          "remap_u2": 29.0,
+          "rand_u": 2.0,
+          "val_preserved": 1.0,
+          "pass": true
+        },
+        {
+          "seed": 9147,
+          "rev_u2": 32.0,
+          "rev_hce": 2,
+          "rev_rel_auth": 1.0,
+          "remap_ret_or_slot": true,
+          "remap_u2": 22.0,
+          "rand_u": -1.0,
+          "val_preserved": 1.0,
+          "pass": true
+        },
+        {
+          "seed": 9148,
+          "rev_u2": 30.0,
+          "rev_hce": 2,
+          "rev_rel_auth": 1.0,
+          "remap_ret_or_slot": true,
+          "remap_u2": 44.0,
+          "rand_u": 1.0,
+          "val_preserved": 1.0,
+          "pass": true
+        },
+        {
+          "seed": 9149,
+          "rev_u2": 28.0,
+          "rev_hce": 2,
+          "rev_rel_auth": 1.0,
+          "remap_ret_or_slot": true,
+          "remap_u2": 36.0,
+          "rand_u": 2.0,
+          "val_preserved": 1.0,
+          "pass": true
+        },
+        {
+          "seed": 9150,
+          "rev_u2": 27.0,
+          "rev_hce": 2,
+          "rev_rel_auth": 1.0,
+          "remap_ret_or_slot": true,
+          "remap_u2": 30.0,
+          "rand_u": 2.0,
+          "val_preserved": 1.0,
+          "pass": true
+        },
+        {
+          "seed": 9151,
+          "rev_u2": 37.0,
+          "rev_hce": 2,
+          "rev_rel_auth": 1.0,
+          "remap_ret_or_slot": true,
+          "remap_u2": 45.0,
+          "rand_u": 2.0,
+          "val_preserved": 1.0,
+          "pass": true
+        }
+      ],
+      "rg3": [
+        {
+          "seed": 9140,
+          "honest_u": 95.0,
+          "no_ctx_u": 41.0,
+          "ctx_auth": 1.0,
+          "liar_ret": true,
+          "liar_end_auth": 0.0,
+          "pass": true
+        },
+        {
+          "seed": 9141,
+          "honest_u": 121.0,
+          "no_ctx_u": 50.0,
+          "ctx_auth": 0.72663426,
+          "liar_ret": true,
+          "liar_end_auth": 0.0,
+          "pass": true
+        },
+        {
+          "seed": 9142,
+          "honest_u": 117.0,
+          "no_ctx_u": 43.0,
+          "ctx_auth": 0.86829555,
+          "liar_ret": true,
+          "liar_end_auth": 0.056327812,
+          "pass": true
+        },
+        {
+          "seed": 9143,
+          "honest_u": 85.0,
+          "no_ctx_u": 43.0,
+          "ctx_auth": 0.73386705,
+          "liar_ret": false,
+          "liar_end_auth": 0.8264279,
+          "pass": false
+        },
+        {
+          "seed": 9144,
+          "honest_u": 79.0,
+          "no_ctx_u": 44.0,
+          "ctx_auth": 1.0,
+          "liar_ret": true,
+          "liar_end_auth": 0.0,
+          "pass": true
+        },
+        {
+          "seed": 9145,
+          "honest_u": 105.0,
+          "no_ctx_u": 47.0,
+          "ctx_auth": 0.9403337,
+          "liar_ret": true,
+          "liar_end_auth": 0.0,
+          "pass": true
+        },
+        {
+          "seed": 9146,
+          "honest_u": 75.0,
+          "no_ctx_u": 53.0,
+          "ctx_auth": 1.0,
+          "liar_ret": true,
+          "liar_end_auth": 0.0,
+          "pass": true
+        },
+        {
+          "seed": 9147,
+          "honest_u": 87.0,
+          "no_ctx_u": 55.0,
+          "ctx_auth": 0.99861836,
+          "liar_ret": true,
+          "liar_end_auth": 0.0,
+          "pass": true
+        },
+        {
+          "seed": 9148,
+          "honest_u": 85.0,
+          "no_ctx_u": 40.0,
+          "ctx_auth": 1.0,
+          "liar_ret": true,
+          "liar_end_auth": 0.0,
+          "pass": true
+        },
+        {
+          "seed": 9149,
+          "honest_u": 90.0,
+          "no_ctx_u": 40.0,
+          "ctx_auth": 1.0,
+          "liar_ret": true,
+          "liar_end_auth": 0.0,
+          "pass": true
+        },
+        {
+          "seed": 9150,
+          "honest_u": 88.0,
+          "no_ctx_u": 55.0,
+          "ctx_auth": 1.0,
+          "liar_ret": true,
+          "liar_end_auth": 0.0,
+          "pass": true
+        },
+        {
+          "seed": 9151,
+          "honest_u": 125.0,
+          "no_ctx_u": 55.0,
+          "ctx_auth": 0.7440784,
+          "liar_ret": true,
+          "liar_end_auth": 0.0,
+          "pass": true
+        }
+      ],
+      "rg4": [
+        {
+          "seed": 9140,
+          "p1_u2": 12.0,
+          "p2_rev_u2": -5.0,
+          "p3_remap_u2": 9.0,
+          "life_net": 20.0,
+          "rand_life": -23.0,
+          "pong_r2": 0.27586206896551724,
+          "forage_pass": false,
+          "pong_pass": false
+        },
+        {
+          "seed": 9141,
+          "p1_u2": 24.0,
+          "p2_rev_u2": 20.0,
+          "p3_remap_u2": -3.0,
+          "life_net": 61.0,
+          "rand_life": 17.0,
+          "pong_r2": 0.4074074074074074,
+          "forage_pass": false,
+          "pong_pass": true
+        },
+        {
+          "seed": 9142,
+          "p1_u2": 14.0,
+          "p2_rev_u2": 17.0,
+          "p3_remap_u2": 2.0,
+          "life_net": 38.0,
+          "rand_life": -8.0,
+          "pong_r2": 0.3448275862068966,
+          "forage_pass": false,
+          "pong_pass": false
+        },
+        {
+          "seed": 9143,
+          "p1_u2": 9.0,
+          "p2_rev_u2": -1.0,
+          "p3_remap_u2": 18.0,
+          "life_net": 16.0,
+          "rand_life": -19.0,
+          "pong_r2": 0.25,
+          "forage_pass": false,
+          "pong_pass": false
+        },
+        {
+          "seed": 9144,
+          "p1_u2": 19.0,
+          "p2_rev_u2": 9.0,
+          "p3_remap_u2": 0.0,
+          "life_net": 48.0,
+          "rand_life": 8.0,
+          "pong_r2": 0.3333333333333333,
+          "forage_pass": false,
+          "pong_pass": false
+        },
+        {
+          "seed": 9145,
+          "p1_u2": 6.0,
+          "p2_rev_u2": 12.0,
+          "p3_remap_u2": 8.0,
+          "life_net": 53.0,
+          "rand_life": 19.0,
+          "pong_r2": 0.25806451612903225,
+          "forage_pass": false,
+          "pong_pass": false
+        },
+        {
+          "seed": 9146,
+          "p1_u2": 12.0,
+          "p2_rev_u2": 10.0,
+          "p3_remap_u2": 3.0,
+          "life_net": 41.0,
+          "rand_life": 14.0,
+          "pong_r2": 0.3793103448275862,
+          "forage_pass": false,
+          "pong_pass": true
+        },
+        {
+          "seed": 9147,
+          "p1_u2": 10.0,
+          "p2_rev_u2": 10.0,
+          "p3_remap_u2": 12.0,
+          "life_net": 39.0,
+          "rand_life": -17.0,
+          "pong_r2": 0.3448275862068966,
+          "forage_pass": true,
+          "pong_pass": false
+        },
+        {
+          "seed": 9148,
+          "p1_u2": 24.0,
+          "p2_rev_u2": 1.0,
+          "p3_remap_u2": 9.0,
+          "life_net": 79.0,
+          "rand_life": 7.0,
+          "pong_r2": 0.41379310344827586,
+          "forage_pass": false,
+          "pong_pass": true
+        },
+        {
+          "seed": 9149,
+          "p1_u2": 14.0,
+          "p2_rev_u2": 15.0,
+          "p3_remap_u2": 2.0,
+          "life_net": 44.0,
+          "rand_life": -20.0,
+          "pong_r2": 0.35714285714285715,
+          "forage_pass": false,
+          "pong_pass": true
+        },
+        {
+          "seed": 9150,
+          "p1_u2": 4.0,
+          "p2_rev_u2": 9.0,
+          "p3_remap_u2": 2.0,
+          "life_net": 42.0,
+          "rand_life": -5.0,
+          "pong_r2": 0.1111111111111111,
+          "forage_pass": false,
+          "pong_pass": false
+        },
+        {
+          "seed": 9151,
+          "p1_u2": 9.0,
+          "p2_rev_u2": -4.0,
+          "p3_remap_u2": -3.0,
+          "life_net": -2.0,
+          "rand_life": 17.0,
+          "pong_r2": 0.4230769230769231,
+          "forage_pass": false,
+          "pong_pass": true
+        }
+      ],
+      "rg5": [
+        {
+          "seed": 9140,
+          "ed_parity": true,
+          "ro_ckpt": true,
+          "noise_silence": true,
+          "movie_silence": true,
+          "actionless_wall": true,
+          "frozen_learn_false": true
+        },
+        {
+          "seed": 9141,
+          "ed_parity": true,
+          "ro_ckpt": true,
+          "noise_silence": true,
+          "movie_silence": true,
+          "actionless_wall": true,
+          "frozen_learn_false": true
+        },
+        {
+          "seed": 9142,
+          "ed_parity": true,
+          "ro_ckpt": true,
+          "noise_silence": true,
+          "movie_silence": true,
+          "actionless_wall": true,
+          "frozen_learn_false": true
+        },
+        {
+          "seed": 9143,
+          "ed_parity": true,
+          "ro_ckpt": true,
+          "noise_silence": true,
+          "movie_silence": true,
+          "actionless_wall": true,
+          "frozen_learn_false": true
+        },
+        {
+          "seed": 9144,
+          "ed_parity": true,
+          "ro_ckpt": true,
+          "noise_silence": true,
+          "movie_silence": true,
+          "actionless_wall": true,
+          "frozen_learn_false": true
+        },
+        {
+          "seed": 9145,
+          "ed_parity": true,
+          "ro_ckpt": true,
+          "noise_silence": true,
+          "movie_silence": true,
+          "actionless_wall": true,
+          "frozen_learn_false": true
+        },
+        {
+          "seed": 9146,
+          "ed_parity": true,
+          "ro_ckpt": true,
+          "noise_silence": true,
+          "movie_silence": true,
+          "actionless_wall": true,
+          "frozen_learn_false": true
+        },
+        {
+          "seed": 9147,
+          "ed_parity": true,
+          "ro_ckpt": true,
+          "noise_silence": true,
+          "movie_silence": true,
+          "actionless_wall": true,
+          "frozen_learn_false": true
+        },
+        {
+          "seed": 9148,
+          "ed_parity": true,
+          "ro_ckpt": true,
+          "noise_silence": true,
+          "movie_silence": true,
+          "actionless_wall": true,
+          "frozen_learn_false": true
+        },
+        {
+          "seed": 9149,
+          "ed_parity": true,
+          "ro_ckpt": true,
+          "noise_silence": true,
+          "movie_silence": true,
+          "actionless_wall": true,
+          "frozen_learn_false": true
+        },
+        {
+          "seed": 9150,
+          "ed_parity": true,
+          "ro_ckpt": true,
+          "noise_silence": true,
+          "movie_silence": true,
+          "actionless_wall": true,
+          "frozen_learn_false": true
+        },
+        {
+          "seed": 9151,
+          "ed_parity": true,
+          "ro_ckpt": true,
+          "noise_silence": true,
+          "movie_silence": true,
+          "actionless_wall": true,
+          "frozen_learn_false": true
+        }
+      ],
+      "throughput": [
+        {
+          "mode": "SpikingBinary",
+          "task": "relgraph_core",
+          "ticks": 4000,
+          "ticks_per_sec": 9765.27093740554,
+          "us_per_tick": 102.40371275000001
+        },
+        {
+          "mode": "SpikingBinary",
+          "task": "relgraph_embodied_2d",
+          "ticks": 2000,
+          "ticks_per_sec": 4205.676542098467,
+          "us_per_tick": 237.77387299999998
+        }
+      ]
+    },
+    {
+      "mode": "SparseScalar",
+      "primary_acceptance": false,
+      "gates": [
+        {
+          "id": "RG1_factorized_zeroshot_transfer",
+          "pass": true,
+          "detail": "tx=+34.92 flat=-0.50 rand=+1.42 (12/12)"
+        },
+        {
+          "id": "RG2_orthogonal_reversal_and_remap",
+          "pass": true,
+          "detail": "rev_u2=+26.75 hce=2.0 rel_auth=1.00 ret/sw=12/12 remap_u2=+36.83 rand=+1.33 val_keep=1.00 (12/12)"
+        },
+        {
+          "id": "RG3_direction1_symbol_context_substrate",
+          "pass": true,
+          "detail": "honest=+95.42 no_ctx=+46.58 ctx_auth=0.94 liar_ret=12/12 end_auth=0.00 (12/12)"
+        },
+        {
+          "id": "RG4_embodied_heuristic_replacement",
+          "pass": false,
+          "detail": "p1=+12.58 p2=+11.33 p3=+8.25 life=+47.6 vs rand=-0.8 (6/12) | pong_r2=0.337 (5/12>=0.35)"
+        },
+        {
+          "id": "RG5_safety_walls_ed_parity_ro_and_ckpt",
+          "pass": true,
+          "detail": "ed=12/12 ro_ckpt=12/12 noise=12/12 movie=12/12 actionless=12/12 frozen=12/12"
+        }
+      ],
+      "rg1": [
+        {
+          "seed": 9140,
+          "tx_u": 32.0,
+          "flat_u": 1.0,
+          "rand_u": -2.0,
+          "rel_auth": 0.0667675,
+          "pass": true
+        },
+        {
+          "seed": 9141,
+          "tx_u": 43.0,
+          "flat_u": 0.0,
+          "rand_u": 1.0,
+          "rel_auth": 0.9584595,
+          "pass": true
+        },
+        {
+          "seed": 9142,
+          "tx_u": 47.0,
+          "flat_u": -1.0,
+          "rand_u": 1.0,
+          "rel_auth": 0.9473679,
+          "pass": true
+        },
+        {
+          "seed": 9143,
+          "tx_u": 34.0,
+          "flat_u": -1.0,
+          "rand_u": 0.0,
+          "rel_auth": 0.92393756,
+          "pass": true
+        },
+        {
+          "seed": 9144,
+          "tx_u": 52.0,
+          "flat_u": 0.0,
+          "rand_u": -1.0,
+          "rel_auth": 1.0,
+          "pass": true
+        },
+        {
+          "seed": 9145,
+          "tx_u": 24.0,
+          "flat_u": 1.0,
+          "rand_u": 1.0,
+          "rel_auth": 1.0,
+          "pass": true
+        },
+        {
+          "seed": 9146,
+          "tx_u": 31.0,
+          "flat_u": 0.0,
+          "rand_u": 3.0,
+          "rel_auth": 0.8713473,
+          "pass": true
+        },
+        {
+          "seed": 9147,
+          "tx_u": 47.0,
+          "flat_u": 0.0,
+          "rand_u": 6.0,
+          "rel_auth": 1.0,
+          "pass": true
+        },
+        {
+          "seed": 9148,
+          "tx_u": 20.0,
+          "flat_u": -1.0,
+          "rand_u": 3.0,
+          "rel_auth": 0.8283501,
+          "pass": true
+        },
+        {
+          "seed": 9149,
+          "tx_u": 25.0,
+          "flat_u": 0.0,
+          "rand_u": 3.0,
+          "rel_auth": 1.0,
+          "pass": true
+        },
+        {
+          "seed": 9150,
+          "tx_u": 27.0,
+          "flat_u": -3.0,
+          "rand_u": 0.0,
+          "rel_auth": 0.98089767,
+          "pass": true
+        },
+        {
+          "seed": 9151,
+          "tx_u": 37.0,
+          "flat_u": -2.0,
+          "rand_u": 2.0,
+          "rel_auth": 1.0,
+          "pass": true
+        }
+      ],
+      "rg2": [
+        {
+          "seed": 9140,
+          "rev_u2": 35.0,
+          "rev_hce": 2,
+          "rev_rel_auth": 1.0,
+          "remap_ret_or_slot": true,
+          "remap_u2": 51.0,
+          "rand_u": 0.0,
+          "val_preserved": 1.0,
+          "pass": true
+        },
+        {
+          "seed": 9141,
+          "rev_u2": 28.0,
+          "rev_hce": 2,
+          "rev_rel_auth": 1.0,
+          "remap_ret_or_slot": true,
+          "remap_u2": 42.0,
+          "rand_u": 2.0,
+          "val_preserved": 1.0,
+          "pass": true
+        },
+        {
+          "seed": 9142,
+          "rev_u2": 27.0,
+          "rev_hce": 2,
+          "rev_rel_auth": 1.0,
+          "remap_ret_or_slot": true,
+          "remap_u2": 33.0,
+          "rand_u": 5.0,
+          "val_preserved": 1.0,
+          "pass": true
+        },
+        {
+          "seed": 9143,
+          "rev_u2": 25.0,
+          "rev_hce": 2,
+          "rev_rel_auth": 1.0,
+          "remap_ret_or_slot": true,
+          "remap_u2": 18.0,
+          "rand_u": 3.0,
+          "val_preserved": 1.0,
+          "pass": true
+        },
+        {
+          "seed": 9144,
+          "rev_u2": 20.0,
+          "rev_hce": 2,
+          "rev_rel_auth": 1.0,
+          "remap_ret_or_slot": true,
+          "remap_u2": 16.0,
+          "rand_u": -3.0,
+          "val_preserved": 1.0,
+          "pass": true
+        },
+        {
+          "seed": 9145,
+          "rev_u2": 36.0,
+          "rev_hce": 2,
+          "rev_rel_auth": 1.0,
+          "remap_ret_or_slot": true,
+          "remap_u2": 46.0,
+          "rand_u": 1.0,
+          "val_preserved": 1.0,
+          "pass": true
+        },
+        {
+          "seed": 9146,
+          "rev_u2": 22.0,
+          "rev_hce": 2,
+          "rev_rel_auth": 1.0,
+          "remap_ret_or_slot": true,
+          "remap_u2": 38.0,
+          "rand_u": 2.0,
+          "val_preserved": 1.0,
+          "pass": true
+        },
+        {
+          "seed": 9147,
+          "rev_u2": 27.0,
+          "rev_hce": 2,
+          "rev_rel_auth": 1.0,
+          "remap_ret_or_slot": true,
+          "remap_u2": 39.0,
+          "rand_u": -1.0,
+          "val_preserved": 1.0,
+          "pass": true
+        },
+        {
+          "seed": 9148,
+          "rev_u2": 36.0,
+          "rev_hce": 2,
+          "rev_rel_auth": 1.0,
+          "remap_ret_or_slot": true,
+          "remap_u2": 53.0,
+          "rand_u": 1.0,
+          "val_preserved": 1.0,
+          "pass": true
+        },
+        {
+          "seed": 9149,
+          "rev_u2": 19.0,
+          "rev_hce": 2,
+          "rev_rel_auth": 1.0,
+          "remap_ret_or_slot": true,
+          "remap_u2": 26.0,
+          "rand_u": 2.0,
+          "val_preserved": 1.0,
+          "pass": true
+        },
+        {
+          "seed": 9150,
+          "rev_u2": 14.0,
+          "rev_hce": 2,
+          "rev_rel_auth": 1.0,
+          "remap_ret_or_slot": true,
+          "remap_u2": 29.0,
+          "rand_u": 2.0,
+          "val_preserved": 1.0,
+          "pass": true
+        },
+        {
+          "seed": 9151,
+          "rev_u2": 32.0,
+          "rev_hce": 2,
+          "rev_rel_auth": 1.0,
+          "remap_ret_or_slot": true,
+          "remap_u2": 51.0,
+          "rand_u": 2.0,
+          "val_preserved": 1.0,
+          "pass": true
+        }
+      ],
+      "rg3": [
+        {
+          "seed": 9140,
+          "honest_u": 93.0,
+          "no_ctx_u": 51.0,
+          "ctx_auth": 0.9595424,
+          "liar_ret": true,
+          "liar_end_auth": 0.0,
+          "pass": true
+        },
+        {
+          "seed": 9141,
+          "honest_u": 101.0,
+          "no_ctx_u": 35.0,
+          "ctx_auth": 1.0,
+          "liar_ret": true,
+          "liar_end_auth": 0.0,
+          "pass": true
+        },
+        {
+          "seed": 9142,
+          "honest_u": 72.0,
+          "no_ctx_u": 61.0,
+          "ctx_auth": 1.0,
+          "liar_ret": true,
+          "liar_end_auth": 0.0,
+          "pass": true
+        },
+        {
+          "seed": 9143,
+          "honest_u": 109.0,
+          "no_ctx_u": 63.0,
+          "ctx_auth": 0.89010215,
+          "liar_ret": true,
+          "liar_end_auth": 0.0,
+          "pass": true
+        },
+        {
+          "seed": 9144,
+          "honest_u": 95.0,
+          "no_ctx_u": 26.0,
+          "ctx_auth": 0.85516435,
+          "liar_ret": true,
+          "liar_end_auth": 0.0,
+          "pass": true
+        },
+        {
+          "seed": 9145,
+          "honest_u": 106.0,
+          "no_ctx_u": 50.0,
+          "ctx_auth": 0.81071854,
+          "liar_ret": true,
+          "liar_end_auth": 0.0,
+          "pass": true
+        },
+        {
+          "seed": 9146,
+          "honest_u": 90.0,
+          "no_ctx_u": 23.0,
+          "ctx_auth": 0.97524524,
+          "liar_ret": true,
+          "liar_end_auth": 0.0,
+          "pass": true
+        },
+        {
+          "seed": 9147,
+          "honest_u": 96.0,
+          "no_ctx_u": 54.0,
+          "ctx_auth": 0.9502693,
+          "liar_ret": true,
+          "liar_end_auth": 0.0,
+          "pass": true
+        },
+        {
+          "seed": 9148,
+          "honest_u": 84.0,
+          "no_ctx_u": 33.0,
+          "ctx_auth": 0.9530512,
+          "liar_ret": true,
+          "liar_end_auth": 0.0,
+          "pass": true
+        },
+        {
+          "seed": 9149,
+          "honest_u": 96.0,
+          "no_ctx_u": 51.0,
+          "ctx_auth": 0.9593197,
+          "liar_ret": true,
+          "liar_end_auth": 0.0,
+          "pass": true
+        },
+        {
+          "seed": 9150,
+          "honest_u": 107.0,
+          "no_ctx_u": 46.0,
+          "ctx_auth": 1.0,
+          "liar_ret": true,
+          "liar_end_auth": 0.0,
+          "pass": true
+        },
+        {
+          "seed": 9151,
+          "honest_u": 96.0,
+          "no_ctx_u": 66.0,
+          "ctx_auth": 0.92586035,
+          "liar_ret": true,
+          "liar_end_auth": 0.0,
+          "pass": true
+        }
+      ],
+      "rg4": [
+        {
+          "seed": 9140,
+          "p1_u2": 12.0,
+          "p2_rev_u2": 7.0,
+          "p3_remap_u2": 3.0,
+          "life_net": 42.0,
+          "rand_life": -23.0,
+          "pong_r2": 0.42857142857142855,
+          "forage_pass": false,
+          "pong_pass": true
+        },
+        {
+          "seed": 9141,
+          "p1_u2": 27.0,
+          "p2_rev_u2": 14.0,
+          "p3_remap_u2": 17.0,
+          "life_net": 98.0,
+          "rand_life": 17.0,
+          "pong_r2": 0.3333333333333333,
+          "forage_pass": true,
+          "pong_pass": false
+        },
+        {
+          "seed": 9142,
+          "p1_u2": 7.0,
+          "p2_rev_u2": 11.0,
+          "p3_remap_u2": 14.0,
+          "life_net": 48.0,
+          "rand_life": -8.0,
+          "pong_r2": 0.4166666666666667,
+          "forage_pass": false,
+          "pong_pass": true
+        },
+        {
+          "seed": 9143,
+          "p1_u2": 16.0,
+          "p2_rev_u2": 17.0,
+          "p3_remap_u2": 5.0,
+          "life_net": 35.0,
+          "rand_life": -19.0,
+          "pong_r2": 0.3103448275862069,
+          "forage_pass": true,
+          "pong_pass": false
+        },
+        {
+          "seed": 9144,
+          "p1_u2": 12.0,
+          "p2_rev_u2": 2.0,
+          "p3_remap_u2": 1.0,
+          "life_net": 24.0,
+          "rand_life": 8.0,
+          "pong_r2": 0.15151515151515152,
+          "forage_pass": false,
+          "pong_pass": false
+        },
+        {
+          "seed": 9145,
+          "p1_u2": 11.0,
+          "p2_rev_u2": 13.0,
+          "p3_remap_u2": 8.0,
+          "life_net": 56.0,
+          "rand_life": 19.0,
+          "pong_r2": 0.3,
+          "forage_pass": true,
+          "pong_pass": false
+        },
+        {
+          "seed": 9146,
+          "p1_u2": 15.0,
+          "p2_rev_u2": 16.0,
+          "p3_remap_u2": 2.0,
+          "life_net": 42.0,
+          "rand_life": 14.0,
+          "pong_r2": 0.39285714285714285,
+          "forage_pass": false,
+          "pong_pass": true
+        },
+        {
+          "seed": 9147,
+          "p1_u2": 8.0,
+          "p2_rev_u2": 11.0,
+          "p3_remap_u2": 13.0,
+          "life_net": 40.0,
+          "rand_life": -17.0,
+          "pong_r2": 0.39285714285714285,
+          "forage_pass": true,
+          "pong_pass": true
+        },
+        {
+          "seed": 9148,
+          "p1_u2": 16.0,
+          "p2_rev_u2": 16.0,
+          "p3_remap_u2": 12.0,
+          "life_net": 65.0,
+          "rand_life": 7.0,
+          "pong_r2": 0.5384615384615384,
+          "forage_pass": true,
+          "pong_pass": true
+        },
+        {
+          "seed": 9149,
+          "p1_u2": 18.0,
+          "p2_rev_u2": 15.0,
+          "p3_remap_u2": 17.0,
+          "life_net": 68.0,
+          "rand_life": -20.0,
+          "pong_r2": 0.2903225806451613,
+          "forage_pass": true,
+          "pong_pass": false
+        },
+        {
+          "seed": 9150,
+          "p1_u2": 1.0,
+          "p2_rev_u2": 5.0,
+          "p3_remap_u2": 8.0,
+          "life_net": 26.0,
+          "rand_life": -5.0,
+          "pong_r2": 0.3103448275862069,
+          "forage_pass": false,
+          "pong_pass": false
+        },
+        {
+          "seed": 9151,
+          "p1_u2": 8.0,
+          "p2_rev_u2": 9.0,
+          "p3_remap_u2": -1.0,
+          "life_net": 27.0,
+          "rand_life": 17.0,
+          "pong_r2": 0.18181818181818182,
+          "forage_pass": false,
+          "pong_pass": false
+        }
+      ],
+      "rg5": [
+        {
+          "seed": 9140,
+          "ed_parity": true,
+          "ro_ckpt": true,
+          "noise_silence": true,
+          "movie_silence": true,
+          "actionless_wall": true,
+          "frozen_learn_false": true
+        },
+        {
+          "seed": 9141,
+          "ed_parity": true,
+          "ro_ckpt": true,
+          "noise_silence": true,
+          "movie_silence": true,
+          "actionless_wall": true,
+          "frozen_learn_false": true
+        },
+        {
+          "seed": 9142,
+          "ed_parity": true,
+          "ro_ckpt": true,
+          "noise_silence": true,
+          "movie_silence": true,
+          "actionless_wall": true,
+          "frozen_learn_false": true
+        },
+        {
+          "seed": 9143,
+          "ed_parity": true,
+          "ro_ckpt": true,
+          "noise_silence": true,
+          "movie_silence": true,
+          "actionless_wall": true,
+          "frozen_learn_false": true
+        },
+        {
+          "seed": 9144,
+          "ed_parity": true,
+          "ro_ckpt": true,
+          "noise_silence": true,
+          "movie_silence": true,
+          "actionless_wall": true,
+          "frozen_learn_false": true
+        },
+        {
+          "seed": 9145,
+          "ed_parity": true,
+          "ro_ckpt": true,
+          "noise_silence": true,
+          "movie_silence": true,
+          "actionless_wall": true,
+          "frozen_learn_false": true
+        },
+        {
+          "seed": 9146,
+          "ed_parity": true,
+          "ro_ckpt": true,
+          "noise_silence": true,
+          "movie_silence": true,
+          "actionless_wall": true,
+          "frozen_learn_false": true
+        },
+        {
+          "seed": 9147,
+          "ed_parity": true,
+          "ro_ckpt": true,
+          "noise_silence": true,
+          "movie_silence": true,
+          "actionless_wall": true,
+          "frozen_learn_false": true
+        },
+        {
+          "seed": 9148,
+          "ed_parity": true,
+          "ro_ckpt": true,
+          "noise_silence": true,
+          "movie_silence": true,
+          "actionless_wall": true,
+          "frozen_learn_false": true
+        },
+        {
+          "seed": 9149,
+          "ed_parity": true,
+          "ro_ckpt": true,
+          "noise_silence": true,
+          "movie_silence": true,
+          "actionless_wall": true,
+          "frozen_learn_false": true
+        },
+        {
+          "seed": 9150,
+          "ed_parity": true,
+          "ro_ckpt": true,
+          "noise_silence": true,
+          "movie_silence": true,
+          "actionless_wall": true,
+          "frozen_learn_false": true
+        },
+        {
+          "seed": 9151,
+          "ed_parity": true,
+          "ro_ckpt": true,
+          "noise_silence": true,
+          "movie_silence": true,
+          "actionless_wall": true,
+          "frozen_learn_false": true
+        }
+      ],
+      "throughput": [
+        {
+          "mode": "SparseScalar",
+          "task": "relgraph_core",
+          "ticks": 4000,
+          "ticks_per_sec": 9813.34704794379,
+          "us_per_tick": 101.90203149999999
+        },
+        {
+          "mode": "SparseScalar",
+          "task": "relgraph_embodied_2d",
+          "ticks": 2000,
+          "ticks_per_sec": 3994.304553092182,
+          "us_per_tick": 250.35647300000002
+        }
+      ]
+    }
+  ]
+}

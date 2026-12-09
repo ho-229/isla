@@ -19,6 +19,7 @@ pub mod latent;
 pub mod memory;
 pub mod ops;
 pub mod recruit;
+pub mod relation;
 pub mod stream;
 pub mod stream_zones;
 pub mod subgoal;

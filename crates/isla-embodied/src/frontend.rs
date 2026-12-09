@@ -14,11 +14,14 @@ use crate::SensoryInput;
 use isla_core::CoreError;
 use isla_core::graph::Mode;
 use isla_core::memory::{AppearanceValenceNet, ContextMemoryZone, EpisodicMemory, PATCH_DIM};
+use isla_core::relation::EntityObs;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
 pub const VISUAL_FEAT_DIM: usize = 6;
 pub const EPI_KEY_DIM: usize = 48;
+pub const REL_OBS_DIM: usize = 25;
+pub const PROPRIO_DIM: usize = 4;
 const MAX_TRACKS: usize = 32;
 const MATCH_MAX_L1_2X: i32 = 6;
 const VEL_LEAD_TICKS: f32 = 6.0;
@@ -114,6 +117,68 @@ impl VisualFrontend {
 
     pub fn self_found(&self) -> bool { self.self_id.is_some() }
     pub fn tracks(&self) -> &[Track] { &self.tracks }
+    /// Strictly read-only camera-compensated proprioceptive self-displacement flow (`[vx<0, vx>0, vy<0, vy>0]`).
+    pub fn self_proprio_bits(&self) -> Option<[u8; PROPRIO_DIM]> {
+        let st = self.self_track()?;
+        Some([u8::from(st.vx2 < 0), u8::from(st.vx2 > 0), u8::from(st.vy2 < 0), u8::from(st.vy2 > 0)])
+    }
+    /// Strictly read-only anonymous entity-relation observations relative to the online-discovered
+    /// `self_track` (zero object labels, zero absolute coordinates, zero velocity/action leakage).
+    pub fn extract_rel_entities(&self) -> Vec<EntityObs> {
+        let Some(st) = self.self_track() else { return Vec::new(); };
+        let mut out = Vec::new();
+        for tr in &self.tracks {
+            if tr.id == st.id || tr.blocked_hits >= 1 { continue; }
+            let dx = if tr.min_x > st.max_x {
+                i32::from(tr.min_x - st.max_x)
+            } else if st.min_x > tr.max_x {
+                -i32::from(st.min_x - tr.max_x)
+            } else {
+                0
+            };
+            let dy = if tr.min_y > st.max_y {
+                i32::from(tr.min_y - st.max_y)
+            } else if st.min_y > tr.max_y {
+                -i32::from(st.min_y - tr.max_y)
+            } else {
+                0
+            };
+            let d = dx.abs() + dy.abs();
+            // Sparse 25-bit isotropic pure relative spatial relation (~5 active bits, disjoint
+            // 1-cell X/Y magnitude rings `1..=6, >=7` + L1 distance rings, zero velocity leakage).
+            let adx = dx.abs();
+            let ady = dy.abs();
+            let rel = vec![
+                u8::from(dx < 0),
+                u8::from(dx == 0),
+                u8::from(dx > 0),
+                u8::from(dy < 0),
+                u8::from(dy == 0),
+                u8::from(dy > 0),
+                u8::from(d <= 1),
+                u8::from(d == 2),
+                u8::from((3..=4).contains(&d)),
+                u8::from((5..=7).contains(&d)),
+                u8::from(d >= 8),
+                u8::from(adx == 1),
+                u8::from(adx == 2),
+                u8::from(adx == 3),
+                u8::from(adx == 4),
+                u8::from(adx == 5),
+                u8::from(adx == 6),
+                u8::from(adx >= 7),
+                u8::from(ady == 1),
+                u8::from(ady == 2),
+                u8::from(ady == 3),
+                u8::from(ady == 4),
+                u8::from(ady == 5),
+                u8::from(ady == 6),
+                u8::from(ady >= 7),
+            ];
+            out.push(EntityObs { id: tr.id, content: tr.patch.to_vec(), rel });
+        }
+        out
+    }
     pub fn blocked_cells(&self) -> &[u8] { &self.blocked_cells }
     pub fn on_streak(&self) -> &[u16] { &self.on_streak }
     pub fn haz_mask(&self) -> &[bool] { &self.haz_mask }

@@ -1,10 +1,11 @@
-//! Unified CLI for `isla-bench`: `info | verify | regress | sandbox`.
+//! Unified CLI for `isla-bench`: `info | verify | regress | sandbox | relgraph`.
 //!
 //! Historical stage 1..9 scripts are preserved verbatim on branch `archive/stages-1-to-9`.
 
 #[allow(dead_code)]
 mod env;
 mod regress;
+mod relgraph;
 mod sandbox;
 
 use env::arcade::{ArcadeWorld, CourtKind};
@@ -97,6 +98,27 @@ fn run_verify() -> Result<(), String> {
     }
     verify_loop("async-shape-saccade", AsyncShapeGrid::new(ShapePair::BarPair, ActionMap::Identity, false, true, 2340), 2340, 256)?;
     verify_loop("continuous-sandbox", SandboxWorld::new(9900), 9900, 256)?;
+    {
+        let mut w = SandboxWorld::new(9910);
+        let cfg = PlayerConfig::new(w.width(), w.height(), w.num_actions(), 9910).with_rel_graph(true);
+        let mut ag = EmbodiedAgent::new(cfg).map_err(|e| e.to_string())?;
+        let mut buf = Vec::with_capacity(RETINA_LEN);
+        ag.reconnect(w.sensory_view(&mut buf)).map_err(|e| e.to_string())?;
+        let (mut pa, mut u, mut e) = (None, 0.0f32, 0.0f32);
+        for t in 0..128usize {
+            let fr = w.sensory_view(&mut buf);
+            let (a, _) = ag.step(StepInput { frame: Some(fr), prev_action: pa, utility: u, effort: e }, true).map_err(|err| err.to_string())?;
+            if t == 64 {
+                let snap = ag.save_bytes().map_err(|err| err.to_string())?;
+                ag.query_rel_plan().map_err(|err| err.to_string())?;
+                if ag.save_bytes().map_err(|err| err.to_string())? != snap {
+                    return Err("relgraph-sandbox: query_rel_plan mutated agent state".into());
+                }
+            }
+            let r = w.step(a)?;
+            pa = Some(r.accepted_key); u = r.utility; e = r.effort;
+        }
+    }
     for mode in [Mode::SpikingBinary, Mode::SparseScalar] {
         let cfg = GraphConfig::new(8, 2, 2340, mode);
         let mut g = SparseGraph::new(cfg).map_err(|e| e.to_string())?;
@@ -159,8 +181,8 @@ fn main() -> Result<(), String> {
             println!("isla v0.2 (3-crate workspace: isla-core + isla-embodied + isla-bench)");
             println!("  isla-core:     domain-agnostic sparse event-driven graph & cognitive primitives (0 2D coupling)");
             println!("  isla-embodied: 2D visual/motor frontend + single unified default EmbodiedAgent");
-            println!("  isla-bench:    canonical regression suite + continuous-life multi-object sandbox");
-            println!("commands: info | verify | regress [--out PATH] [--threads N] | sandbox [--out PATH] [--threads N]");
+            println!("  isla-bench:    canonical regression suite + continuous-life sandbox + relgraph suite");
+            println!("commands: info | verify | regress [--out PATH] [--threads N] | sandbox [--out PATH] [--threads N] | relgraph [--out PATH] [--threads N]");
             Ok(())
         }
         Some("verify") => run_verify(),
@@ -172,6 +194,10 @@ fn main() -> Result<(), String> {
             let (out, threads) = parse_out_threads(&args)?;
             sandbox::run_sandbox(out.as_deref(), threads)
         }
-        Some(other) => Err(format!("unknown subcommand `{other}` (expected info | verify | regress | sandbox)")),
+        Some("relgraph") => {
+            let (out, threads) = parse_out_threads(&args)?;
+            relgraph::run_relgraph(out.as_deref(), threads)
+        }
+        Some(other) => Err(format!("unknown subcommand `{other}` (expected info | verify | regress | sandbox | relgraph)")),
     }
 }

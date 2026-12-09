@@ -144,7 +144,7 @@ impl PlasticValenceNet {
 pub struct EpisodicMemory {
     key_dim: usize, out_dim: usize, feat_dim: usize, use_dg_sep: bool, mode: Mode,
     w_in: Vec<f32>, w_mem: Vec<f32>, fam: Vec<f32>, conflict: Vec<f32>,
-    #[serde(default)] writes: u64, #[serde(default)] use_event_driven: bool, #[serde(default)] enable_replay: bool,
+    #[serde(default)] writes: u64, #[serde(default)] last_write: Vec<u64>, #[serde(default)] use_event_driven: bool, #[serde(default)] enable_replay: bool,
     #[serde(default)] w_rec: Vec<f32>, #[serde(default)] replay_cd: Vec<u16>, #[serde(default)] replay_rng: u64,
     #[serde(default)] pub replay_pulses: u64, #[serde(default)] pub replay_accepted: u64, #[serde(default)] pub replay_rejected: u64,
     #[serde(default)] pub high_conf_errors: u64,
@@ -158,7 +158,7 @@ impl EpisodicMemory {
         Self {
             key_dim, out_dim, feat_dim, use_dg_sep, mode, w_in,
             w_mem: vec![0.0; out_dim * feat_dim], fam: vec![0.0; feat_dim], conflict: vec![0.0; feat_dim],
-            writes: 0, use_event_driven: false, enable_replay: false, w_rec: Vec::new(), replay_cd: Vec::new(),
+            writes: 0, last_write: vec![0; feat_dim], use_event_driven: false, enable_replay: false, w_rec: Vec::new(), replay_cd: Vec::new(),
             replay_rng: seed ^ 0x2e01_a5a5, replay_pulses: 0, replay_accepted: 0, replay_rejected: 0, high_conf_errors: 0,
         }
     }
@@ -189,6 +189,14 @@ impl EpisodicMemory {
         if hce { self.high_conf_errors += 1; } (pre_arg, pre_conf, hce)
     }
     pub fn query_signed(&self, key: &[u8]) -> (f32, f32) { if self.out_dim < 2 || key.len() != self.key_dim || (self.use_event_driven && self.writes == 0) { (0.0, 0.0) } else { let (sc, cf) = self.query(key); ((sc[1] - sc[0]).clamp(-1.0, 1.0), cf) } }
+    /// Strictly read-only staleness (writes elapsed since active DG units for `key` were last written).
+    pub fn query_staleness(&self, key: &[u8]) -> f32 {
+        if key.len() != self.key_dim || self.writes == 0 || self.last_write.len() != self.feat_dim { return 0.0; }
+        let act = self.encode(key);
+        if act.is_empty() { return 0.0; }
+        let sum: f32 = act.iter().map(|&(j, _)| self.writes.saturating_sub(self.last_write[j]).min(32) as f32).sum();
+        sum / act.len() as f32
+    }
     pub fn write_signed(&mut self, key: &[u8], value: f32) -> (f32, f32, bool) {
         if self.out_dim < 2 || key.len() != self.key_dim { return (0.0, 0.0, false); }
         let act = self.encode(key); let ((sc, pc), val) = (self.query_from(&act), value.clamp(-1.0, 1.0));
@@ -199,10 +207,12 @@ impl EpisodicMemory {
         self.writes = self.writes.saturating_add(1);
         let (norm, tgts) = (act.iter().map(|&(_, v)| v * v).sum::<f32>().max(1e-6), [(-val).max(0.0), val.max(0.0)]);
         for (o, &tgt) in tgts.iter().enumerate() { let (step, row) = ((tgt - sc[o]) / norm, o * self.feat_dim); for &(j, v) in &act { self.w_mem[row + j] = (self.w_mem[row + j] + step * v).clamp(-2.0, 2.0); } }
+        if self.last_write.len() != self.feat_dim { self.last_write = vec![0; self.feat_dim]; }
         for &(j, _) in &act {
             if ch { self.conflict[j] += 1.0; self.fam[j] *= 0.5; if self.enable_replay { self.replay_cd[j] = 1000; } }
             else { self.conflict[j] *= 0.7; if self.enable_replay { let base = j * self.key_dim; for (i, &b) in key.iter().enumerate() { self.w_rec[base + i] += 0.65 * (f32::from(b) - self.w_rec[base + i]); } } }
             self.fam[j] = (self.fam[j] + 1.0).min(100.0);
+            self.last_write[j] = self.writes;
         }
         if hce { self.high_conf_errors += 1; } (pv, pc, hce)
     }
