@@ -258,6 +258,8 @@ pub struct EmbodiedAgent {
     #[serde(default)] rel_idle_ticks: u16,
     #[serde(default)] rel_plan_hold_left: u8,
     #[serde(default)] rel_plan_held_act: u16,
+    #[serde(default)] rel_last_self_id: Option<u32>,
+    #[serde(default)] rel_last_self_hint: Option<(i32, i32)>,
     monitor: SelfMonitor,
     graph_ready: bool,
     graph_events: u64,
@@ -369,6 +371,8 @@ impl EmbodiedAgent {
             rel_idle_ticks: 0,
             rel_plan_hold_left: 0,
             rel_plan_held_act: 0,
+            rel_last_self_id: None,
+            rel_last_self_hint: None,
             monitor: SelfMonitor::default(),
             graph_ready: false, graph_events: 0, context: ContextState::ProvisionalInitial,
             ext_track_id: None, ext_sx: 1, ext_sy: 1, ext_ready: false,
@@ -407,12 +411,12 @@ impl EmbodiedAgent {
     /// Strictly read-only prospective plan from the opt-in core [`RelGraph`].
     pub fn query_rel_plan(&self) -> Result<Option<RelPlan>, CoreError> {
         let Some(rg) = self.rel_graph.as_ref() else { return Ok(None); };
-        let ents = self.vision.extract_rel_entities();
+        let (_, ents) = self.vision.extract_rel_entities_with_hint(self.rel_last_self_hint, self.rel_last_self_id);
         rg.query_plan(&ents)
     }
     pub fn query_rel_curiosity(&self) -> Result<Option<RelCuriosityPlan>, CoreError> {
         let Some(rg) = self.rel_graph.as_ref() else { return Ok(None); };
-        let ents = self.vision.extract_rel_entities();
+        let (_, ents) = self.vision.extract_rel_entities_with_hint(self.rel_last_self_hint, self.rel_last_self_id);
         rg.query_curiosity(&ents)
     }
     #[inline] pub fn agency_mode(&self) -> AgencyMode { self.agency.mode() }
@@ -502,6 +506,7 @@ impl EmbodiedAgent {
         self.verifying = false; self.verify_used_probe = false; self.verify_steps = 0;
         self.verify_hold_left = 0; self.last_was_verify = false; self.episode_verify_effort = 0.0;
         self.rel_prev_ents.clear(); self.rel_idle_ticks = 0; self.rel_plan_hold_left = 0; self.rel_plan_held_act = 0;
+        self.rel_last_self_id = None; self.rel_last_self_hint = None;
     }
 
     fn validate_stream(&self, s: &[u8]) -> Result<(), CoreError> {
@@ -706,7 +711,9 @@ impl EmbodiedAgent {
         let stay_sample = self.config.base_hold > 1 && vs.unobstructed_stay && self.since_self_move >= 22 && self.key_streak >= 22 && self.key_streak.is_multiple_of(22);
         let feed_action = ((vs.clean_self_move && !coast_ambig) || stay_sample) && eff_clean && clean_pa.is_some();
         if self.rel_graph.is_some() {
-            let ents = self.vision.extract_rel_entities();
+            let (sid, ents) = self.vision.extract_rel_entities_with_hint(self_hint, self.rel_last_self_id);
+            self.rel_last_self_id = sid;
+            self.rel_last_self_hint = self_hint;
             let rel_changed = ents != self.rel_prev_ents;
             if rel_changed || input.utility != 0.0 {
                 self.rel_idle_ticks = 0;
@@ -719,8 +726,14 @@ impl EmbodiedAgent {
             // For high-frequency inertial actuators (`base_hold > 1`, e.g. ArcadeWorld), pass
             // `eff_pa = Some(a)` on clean non-coasting movement or genuine unobstructed stay events
             // so `RelGraph` learns passive `Stay` cleanly while keeping passive ball-only ticks `None`.
+            // ALWAYS deliver non-zero `input.utility` even when `ents` is transiently empty (e.g.,
+            // ball-paddle contact merge or serve reset) so hit/miss credit is never dropped!
             let rel_stay = self.config.base_hold > 1 && vs.unobstructed_stay && self.since_self_move >= 6 && self.key_streak >= 6 && self.key_streak.is_multiple_of(6) && eff_clean && clean_pa.is_some();
-            let do_rel = !ents.is_empty() && (self.config.base_hold <= 1 || feed_action || rel_stay || rel_changed || input.utility != 0.0);
+            // On high-frequency inertial actuators (`base_hold > 1`), trigger `RelGraph` strictly on
+            // canonical relation transitions (`rel_changed`), genuine `rel_stay`, or `utility != 0.0`,
+            // guaranteeing resolution-invariant event cadence across `16x9`, `32x18`, and `64x36`!
+            let do_rel = (!ents.is_empty() && (self.config.base_hold <= 1 || rel_changed || rel_stay))
+                || input.utility != 0.0;
             if do_rel {
                 let eff_pa = if self.config.base_hold <= 1 {
                     // For 1-tick grid actuators, pass `input.prev_action` directly so `RelGraph`
@@ -732,7 +745,7 @@ impl EmbodiedAgent {
                 } else {
                     None
                 };
-                let proprio = self.vision.self_proprio_bits();
+                let proprio = self.vision.self_proprio_bits_with_hint(self_hint, self.rel_last_self_id);
                 let r_out = self.rel_graph.as_mut().unwrap().step_with_proprio(
                     Some(&ents),
                     None,
@@ -743,7 +756,9 @@ impl EmbodiedAgent {
                     learn,
                 )?;
                 out.hce = r_out.high_conf_error;
-                self.rel_prev_ents = ents;
+                if !ents.is_empty() {
+                    self.rel_prev_ents = ents;
+                }
                 self.rel_idle_ticks = 0;
             }
         }
@@ -887,7 +902,8 @@ impl EmbodiedAgent {
             // Strictly opt-in pure core `RelGraph` unified action arbitration: completely bypasses
             // `Planner2D`, `VisualFrontend::pick_focus`, `score_motion`, `wavefront_dir`, and `ext_rollout`,
             // with zero separate `VerifyMotor` hijack or duplicate stall-escape state machine.
-            let act_out = if !sf {
+            let has_rel_self = sf || self.rel_last_self_id.is_some();
+            let act_out = if !has_rel_self {
                 self.rel_plan_hold_left = 0;
                 (local_action, AuthoritySource::Exploration, 0.0)
             } else if self.config.base_hold > 1 && self.rel_plan_hold_left > 0 {
@@ -895,7 +911,7 @@ impl EmbodiedAgent {
                 let rg_auth = self.rel_graph.as_ref().map_or(0.0, RelGraph::rel_max_auth);
                 (self.rel_plan_held_act, AuthoritySource::UpperProposal, rg_auth)
             } else {
-                let ents = self.vision.extract_rel_entities();
+                let (_, ents) = self.vision.extract_rel_entities_with_hint(self.rel_last_self_hint, self.rel_last_self_id);
                 let rg_auth = self.rel_graph.as_ref().map_or(0.0, RelGraph::rel_max_auth);
                 let slot_upd = self.rel_graph.as_ref().map_or(0, RelGraph::active_slot_updates);
                 let sign_upd = self.rel_graph.as_ref().map_or(0, RelGraph::active_slot_sign_updates);
@@ -903,9 +919,9 @@ impl EmbodiedAgent {
                 let tot_ev = self.rel_graph.as_ref().map_or(0, RelGraph::total_events);
                 let epi_on = self.rel_graph.as_ref().is_some_and(RelGraph::is_verifying_motor);
                 if let Some(plan) = self.rel_graph.as_ref().and_then(|rg| rg.query_plan(&ents).ok().flatten()) {
-                    let warm_sign = has_sg && sign_upd < 35;
+                    let warm_sign = has_sg && (sign_upd < 55 || tot_ev < 8);
                     let eps_pct: u32 = if epi_on && plan.authority < 0.35 {
-                        // Unified `query_plan` already injects non-periodic epistemic info-gain; keep pure eps low.
+                        // Unified `query_plan` already injects zero-jitter epistemic info-gain; keep pure eps low.
                         4
                     } else if plan.authority < 0.50 || slot_upd < 50 || tot_ev < 4 || warm_sign {
                         if self.config.base_hold > 1 { 18 } else { 14 }

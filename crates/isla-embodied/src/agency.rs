@@ -410,7 +410,8 @@ impl ReafferenceField {
                         let d = dir_idx(ox, oy);
                         let slow_m = self.slow_inert_match(b_idx, d);
                         let ew = if slow_m { 0.0f32 } else { 1.0 };
-                        let near = prior_peak.filter(|&(px, py, _)| (px - bx).abs() + (py - by).abs() <= 2);
+                        let near_rad = 2 * self.res_scale();
+                        let near = prior_peak.filter(|&(px, py, _)| (px - bx).abs() + (py - by).abs() <= near_rad);
                         if ew > 0.5 {
                             all_lead_dirs |= 1u8 << ci;
                             if near.is_some() { near_lead_dirs |= 1u8 << ci; }
@@ -443,13 +444,14 @@ impl ReafferenceField {
         // 4. Suppress visibly empty interior cells ONLY (preserve off-screen margin & opaque occluders!).
         for y in 0..h { let r = (y + BELIEF_MARGIN) * self.pw + BELIEF_MARGIN; for x in 0..w { if curr[y * w + x] == 0 { self.belief[r + x] = 0.0; } } }
         let open_ahead = k_dir != (0, 0) && self.belief_peak().is_some_and(|(px, py, _)| { let (nx, ny) = (px + k_dir.0, py + k_dir.1); nx >= 0 && ny >= 0 && nx < w as i32 && ny < h as i32 && curr[ny as usize * w + nx as usize] == 0 });
-        let ray_open = k_dir != (0, 0) && self.belief_peak().is_some_and(|(mut cx, mut cy, _)| { let (po, qo) = (-k_dir.1, k_dir.0); for s in 1..=4 { cx += k_dir.0; cy += k_dir.1; if cx < 0 || cy < 0 || cx >= w as i32 || cy >= h as i32 { return false; } let ci = cy as usize * w + cx as usize; if curr[ci] == 0 { return true; } if s == 1 && ext_detached.is_some_and(|m| m.get(ci).copied().unwrap_or(0) != 0) { return false; } if s == 1 && [(po, qo), (-po, -qo)].iter().any(|&(ox, oy)| { let (qx, qy) = (cx + ox, cy + oy); qx >= 0 && qy >= 0 && qx < w as i32 && qy < h as i32 && curr[qy as usize * w + qx as usize] == 1 && self.prev1[qy as usize * w + qx as usize] == 1 }) { return false; } } false });
+        let ray_lim = 4 * self.res_scale();
+        let ray_open = k_dir != (0, 0) && self.belief_peak().is_some_and(|(mut cx, mut cy, _)| { let (po, qo) = (-k_dir.1, k_dir.0); for s in 1..=ray_lim { cx += k_dir.0; cy += k_dir.1; if cx < 0 || cy < 0 || cx >= w as i32 || cy >= h as i32 { return false; } let ci = cy as usize * w + cx as usize; if curr[ci] == 0 { return true; } if s == 1 && ext_detached.is_some_and(|m| m.get(ci).copied().unwrap_or(0) != 0) { return false; } if s == 1 && [(po, qo), (-po, -qo)].iter().any(|&(ox, oy)| { let (qx, qy) = (cx + ox, cy + oy); qx >= 0 && qy >= 0 && qx < w as i32 && qy < h as i32 && curr[qy as usize * w + qx as usize] == 1 && self.prev1[qy as usize * w + qx as usize] == 1 }) { return false; } } false });
         if any_pos_vis { self.stale_peak = 0; } else if !self.occluded && ray_open { self.stale_peak = self.stale_peak.saturating_add(1); }
         let bmax = self.belief.iter().copied().fold(0.0f32, f32::max);
         let stale_lim = 16u16 * u16::from(self.cfg.base_hold.min(4));
         let allow_reanchor = bmax < 0.08 || (self.occluded && self.vis_conf < 0.35) || (!self.occluded && self.stale_peak >= stale_lim);
         if allow_reanchor && let Some((sx, sy, sc)) = seed_cand && sc >= if bmax < 0.08 { 0.45 } else { 0.65 } {
-            if learn && bmax >= 0.08 && self.stale_peak >= stale_lim && self.last_anchor.is_some_and(|(lx, ly)| (lx - sx).abs() + (ly - sy).abs() > 3) { self.local_gate.reset_for_transfer(); }
+            if learn && bmax >= 0.08 && self.stale_peak >= stale_lim && self.last_anchor.is_some_and(|(lx, ly)| (lx - sx).abs() + (ly - sy).abs() > 3 * self.res_scale()) { self.local_gate.reset_for_transfer(); }
             self.belief.fill(0.0); self.belief[(sy as usize + BELIEF_MARGIN) * self.pw + (sx as usize + BELIEF_MARGIN)] = 1.0;
             self.occluded = false; self.vis_conf = 0.5; self.stale_peak = 0; self.last_anchor = Some((sx, sy));
         } else if bmax < 0.08 {
@@ -499,6 +501,14 @@ impl ReafferenceField {
         Ok(self.receipt((gx, gy), pred_ego, pre_at_onset))
     }
 
+    #[inline]
+    fn res_scale(&self) -> i32 {
+        if self.cfg.width > 24 || self.cfg.height > 24 {
+            (i32::from(self.cfg.width.max(self.cfg.height)) / 16).max(1)
+        } else {
+            1
+        }
+    }
     fn receipt(&self, gs: (i8, i8), pe: (i8, i8), pre_on: f32) -> AgencyStep {
         let pk = self.belief_peak();
         AgencyStep { tick: self.tick, global_shift: gs, pred_ego_shift: pe, exafferent_shift: (gs.0 - pe.0, gs.1 - pe.1),
@@ -521,7 +531,8 @@ impl ReafferenceField {
     }
     fn has_aligned_edge(&self, curr: &[u8], x: i32, y: i32, ox: i32, oy: i32, want_onset: bool) -> bool {
         let (w, h) = (i32::from(self.cfg.width), i32::from(self.cfg.height));
-        for s in 1..=5 {
+        let lim = 5 * self.res_scale();
+        for s in 1..=lim {
             let (nx, ny) = (x + ox * s, y + oy * s);
             if nx < 0 || ny < 0 || nx >= w || ny >= h { return false; }
             let i = ny as usize * w as usize + nx as usize;
@@ -533,7 +544,8 @@ impl ReafferenceField {
     fn edge_shifted_near(&self, curr: &[u8], x: i32, y: i32, kd: (i32, i32)) -> bool {
         if kd == (0, 0) { return false; }
         let (w, h) = (i32::from(self.cfg.width), i32::from(self.cfg.height));
-        for dir in [1, -1] { for s in 1..=3 {
+        let lim = 3 * self.res_scale();
+        for dir in [1, -1] { for s in 1..=lim {
             let (nx, ny) = (x + kd.0 * s * dir, y + kd.1 * s * dir);
             if nx < 0 || ny < 0 || nx >= w || ny >= h { break; }
             let i = ny as usize * w as usize + nx as usize;

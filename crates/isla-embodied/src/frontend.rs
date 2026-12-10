@@ -119,80 +119,130 @@ impl VisualFrontend {
     pub fn tracks(&self) -> &[Track] { &self.tracks }
     /// Strictly read-only camera-compensated proprioceptive self-displacement flow (`[vx<0, vx>0, vy<0, vy>0]`).
     pub fn self_proprio_bits(&self) -> Option<[u8; PROPRIO_DIM]> {
-        let st = self.self_track()?;
+        self.self_proprio_bits_with_hint(None, None)
+    }
+    /// Opt-in scale-tolerant proprioceptive self-displacement flow for `RelGraph` (never alters legacy `observe`).
+    pub fn self_proprio_bits_with_hint(&self, self_hint: Option<(i32, i32)>, last_self_id: Option<u32>) -> Option<[u8; PROPRIO_DIM]> {
+        let st = self.resolve_rel_self(self_hint, last_self_id)?;
         Some([u8::from(st.vx2 < 0), u8::from(st.vx2 > 0), u8::from(st.vy2 < 0), u8::from(st.vy2 > 0)])
     }
+    #[inline]
+    fn rel_scale(&self) -> f32 {
+        (f32::from(self.width.max(self.height)) / 16.0).max(1.0)
+    }
+    fn resolve_rel_self(&self, self_hint: Option<(i32, i32)>, last_self_id: Option<u32>) -> Option<&Track> {
+        if let Some(st) = self.self_track() {
+            return Some(st);
+        }
+        if let Some((hx, hy)) = self_hint {
+            let max_gap = (2.0 * self.rel_scale()).round() as i32;
+            let best = self.tracks.iter()
+                .map(|t| {
+                    let gx = if hx < i32::from(t.min_x) { i32::from(t.min_x) - hx } else if hx > i32::from(t.max_x) { hx - i32::from(t.max_x) } else { 0 };
+                    let gy = if hy < i32::from(t.min_y) { i32::from(t.min_y) - hy } else if hy > i32::from(t.max_y) { hy - i32::from(t.max_y) } else { 0 };
+                    (gx + gy, (t.cx2 - hx * 2).abs() + (t.cy2 - hy * 2).abs(), t)
+                })
+                .filter(|&(g, _, _)| g <= max_gap)
+                .min_by_key(|&(g, c, _)| (g, c))
+                .map(|(_, _, t)| t);
+            if best.is_some() { return best; }
+        }
+        last_self_id.and_then(|id| self.tracks.iter().find(|t| t.id == id))
+    }
+    /// Pure resolution-invariant 25-bit foveal log-scale spatial relation code (~5 active bits):
+    /// crisp 1-canonical-unit foveal/midfield rings (`0..6`) transitioning to logarithmic periphery,
+    /// ensuring every 1-unit motion flips a channel cleanly at `16x9`, `32x18`, `64x36`, and beyond.
+    pub fn encode_rel_log_scale(ux: f32, uy: f32, cardinal_contact: bool) -> Vec<u8> {
+        let ax = ux.abs();
+        let ay = uy.abs();
+        let r_l1 = ax + ay;
+        vec![
+            u8::from(ux < -0.85),
+            u8::from(ax <= 0.85),
+            u8::from(ux > 0.85),
+            u8::from(uy < -0.85),
+            u8::from(ay <= 0.85),
+            u8::from(uy > 0.85),
+            u8::from(cardinal_contact),
+            u8::from(!cardinal_contact && r_l1 <= 2.35),
+            u8::from(!cardinal_contact && r_l1 > 2.35 && r_l1 <= 4.35),
+            u8::from(!cardinal_contact && r_l1 > 4.35 && r_l1 <= 7.35),
+            u8::from(!cardinal_contact && r_l1 > 7.35),
+            u8::from(ax > 0.85 && ax <= 1.85),
+            u8::from(ax > 1.85 && ax <= 2.85),
+            u8::from(ax > 2.85 && ax <= 3.85),
+            u8::from(ax > 3.85 && ax <= 4.85),
+            u8::from(ax > 4.85 && ax <= 5.85),
+            u8::from(ax > 5.85 && ax <= 7.35),
+            u8::from(ax > 7.35),
+            u8::from(ay > 0.85 && ay <= 1.85),
+            u8::from(ay > 1.85 && ay <= 2.85),
+            u8::from(ay > 2.85 && ay <= 3.85),
+            u8::from(ay > 3.85 && ay <= 4.85),
+            u8::from(ay > 4.85 && ay <= 5.85),
+            u8::from(ay > 5.85 && ay <= 7.35),
+            u8::from(ay > 7.35),
+        ]
+    }
+    fn scale_norm_patch(&self, tr: &Track) -> Vec<u8> {
+        let bw = usize::from(tr.max_x - tr.min_x) + 1;
+        let bh = usize::from(tr.max_y - tr.min_y) + 1;
+        if bw <= 4 && bh <= 4 {
+            return tr.patch.to_vec();
+        }
+        let w = usize::from(self.width);
+        let span = bw.max(bh).max(4);
+        let mut patch = vec![0u8; PATCH_DIM];
+        for &c in &tr.cells {
+            let rx = (usize::from(c) % w) - usize::from(tr.min_x);
+            let ry = (usize::from(c) / w) - usize::from(tr.min_y);
+            let px = (rx * 4 / span).min(3);
+            let py = (ry * 4 / span).min(3);
+            patch[py * 4 + px] = 1;
+        }
+        patch
+    }
     /// Strictly read-only anonymous entity-relation observations relative to the online-discovered
-    /// `self_track` (zero object labels, zero absolute coordinates, zero velocity/action leakage).
+    /// `self_track` (resolution-invariant foveal log-scale coding, zero object labels/absolute coords).
     pub fn extract_rel_entities(&self) -> Vec<EntityObs> {
-        let Some(st) = self.self_track() else { return Vec::new(); };
+        self.extract_rel_entities_with_hint(None, None).1
+    }
+    /// Opt-in scale-tolerant entity-relation extraction returning `(resolved_self_id, entities)`.
+    pub fn extract_rel_entities_with_hint(&self, self_hint: Option<(i32, i32)>, last_self_id: Option<u32>) -> (Option<u32>, Vec<EntityObs>) {
+        let Some(st) = self.resolve_rel_self(self_hint, last_self_id) else {
+            return (None, Vec::new());
+        };
+        let scale = self.rel_scale();
         let mut out = Vec::new();
         for tr in &self.tracks {
             if tr.id == st.id { continue; }
-            // Pure relative geometry: boundary gap for compact contact adjacency, refined smoothly
-            // by center-of-mass offset when an elongated body extends beyond ±1 cell from center.
-            let dcx2 = i32::from(tr.cx2) - i32::from(st.cx2);
-            let dcy2 = i32::from(tr.cy2) - i32::from(st.cy2);
-            let gap_x = if tr.min_x > st.max_x {
-                i32::from(tr.min_x - st.max_x)
+            let ux_raw = (tr.cx2 - st.cx2) as f32 * 0.5 / scale;
+            let uy_raw = (tr.cy2 - st.cy2) as f32 * 0.5 / scale;
+            let sep_x = tr.min_x > st.max_x || st.min_x > tr.max_x;
+            let sep_y = tr.min_y > st.max_y || st.min_y > tr.max_y;
+            let cont_gx = if tr.min_x > st.max_x {
+                (f32::from(tr.min_x) - f32::from(st.max_x) - 1.0).max(0.0) / scale
             } else if st.min_x > tr.max_x {
-                i32::from(st.min_x - tr.max_x)
+                (f32::from(st.min_x) - f32::from(tr.max_x) - 1.0).max(0.0) / scale
             } else {
-                0
+                0.0
             };
-            let gap_y = if tr.min_y > st.max_y {
-                i32::from(tr.min_y - st.max_y)
+            let cont_gy = if tr.min_y > st.max_y {
+                (f32::from(tr.min_y) - f32::from(st.max_y) - 1.0).max(0.0) / scale
             } else if st.min_y > tr.max_y {
-                i32::from(st.min_y - tr.max_y)
+                (f32::from(st.min_y) - f32::from(tr.max_y) - 1.0).max(0.0) / scale
             } else {
-                0
+                0.0
             };
-            let dx = if gap_x == 0 {
-                if dcx2.abs() <= 2 { 0 } else { dcx2.signum() }
-            } else {
-                dcx2.signum() * (gap_x + i32::from(dcx2.abs() > 2 * gap_x + 2))
-            };
-            let dy = if gap_y == 0 {
-                if dcy2.abs() <= 2 { 0 } else { dcy2.signum() }
-            } else {
-                dcy2.signum() * (gap_y + i32::from(dcy2.abs() > 2 * gap_y + 2))
-            };
-            let d_gap = gap_x + gap_y;
-            let d = dx.abs() + dy.abs();
-            // Sparse 25-bit isotropic pure relative spatial relation (~5 active bits, disjoint
-            // 1-cell X/Y magnitude rings `1..=6, >=7` + contact-gap bit + L1 distance rings).
-            let adx = dx.abs();
-            let ady = dy.abs();
-            let rel = vec![
-                u8::from(dx < 0),
-                u8::from(dx == 0),
-                u8::from(dx > 0),
-                u8::from(dy < 0),
-                u8::from(dy == 0),
-                u8::from(dy > 0),
-                u8::from(d_gap <= 1),
-                u8::from(d_gap > 1 && d == 2),
-                u8::from(d_gap > 1 && (3..=4).contains(&d)),
-                u8::from(d_gap > 1 && (5..=7).contains(&d)),
-                u8::from(d_gap > 1 && d >= 8),
-                u8::from(adx == 1),
-                u8::from(adx == 2),
-                u8::from(adx == 3),
-                u8::from(adx == 4),
-                u8::from(adx == 5),
-                u8::from(adx == 6),
-                u8::from(adx >= 7),
-                u8::from(ady == 1),
-                u8::from(ady == 2),
-                u8::from(ady == 3),
-                u8::from(ady == 4),
-                u8::from(ady == 5),
-                u8::from(ady == 6),
-                u8::from(ady >= 7),
-            ];
-            out.push(EntityObs { id: tr.id, content: tr.patch.to_vec(), rel });
+            // Overlapping X/Y projections within ±1.05 canonical units count as aligned (`0.0`),
+            // matching both compact 2x2 body overlap and elongated paddle center alignment.
+            let ux = if !sep_x && ux_raw.abs() <= 1.05 { 0.0 } else { ux_raw };
+            let uy = if !sep_y && uy_raw.abs() <= 1.05 { 0.0 } else { uy_raw };
+            let cardinal_contact = cont_gx <= 0.15 && cont_gy <= 0.15 && !(sep_x && sep_y);
+            let rel = Self::encode_rel_log_scale(ux, uy, cardinal_contact);
+            out.push(EntityObs { id: tr.id, content: self.scale_norm_patch(tr), rel });
         }
-        out
+        (Some(st.id), out)
     }
     pub fn blocked_cells(&self) -> &[u8] { &self.blocked_cells }
     pub fn on_streak(&self) -> &[u16] { &self.on_streak }
@@ -366,11 +416,12 @@ impl VisualFrontend {
         }
         self.prev_frame.copy_from_slice(frame.cells); self.prev_self_hint = self_hint;
 
+        let match_max_l1 = if w > 24 || h > 24 { ((w.max(h) as i32) * 6 / 16).max(MATCH_MAX_L1_2X) } else { MATCH_MAX_L1_2X };
         let mut pairs = Vec::new();
         for (ti, tr) in self.tracks.iter().enumerate() {
             for (bi, bl) in blobs.iter().enumerate() {
                 let l1 = (tr.cx2 - bl.cx2).abs() + (tr.cy2 - bl.cy2).abs();
-                if l1 > MATCH_MAX_L1_2X { continue; }
+                if l1 > match_max_l1 { continue; }
                 let da = (i32::from(tr.area) - i32::from(bl.area)).abs();
                 let mut cost = l1 + 2 * da;
                 if self.self_id == Some(tr.id) {
@@ -418,11 +469,12 @@ impl VisualFrontend {
         self.tracks = next_tr; self.prev_owner = next_own;
 
         // Self binding strictly supplied by `ReafferenceField` (`ZERO` hand-coded controllability heuristic).
+        let hint_rad2 = if w > 24 || h > 24 { ((w.max(h) as i32) * 2 / 16).max(2) * 2 } else { 2 };
         self.self_id = self_hint.and_then(|(hx, hy)| {
             if hx < 0 || hy < 0 || hx >= w as i32 || hy >= h as i32 { return None; }
             let hi = (hy as usize * w + hx as usize) as u16;
             self.tracks.iter().find(|t| t.cells.contains(&hi))
-                .or_else(|| self.tracks.iter().filter(|t| (t.cx2 - hx * 2).abs() + (t.cy2 - hy * 2).abs() <= 2)
+                .or_else(|| self.tracks.iter().filter(|t| (t.cx2 - hx * 2).abs() + (t.cy2 - hy * 2).abs() <= hint_rad2)
                     .min_by_key(|t| (t.cx2 - hx * 2).abs() + (t.cy2 - hy * 2).abs()))
                 .map(|t| t.id)
         });
@@ -496,7 +548,12 @@ impl VisualFrontend {
         let ext = self.extract_ext(frame.cells);
         (self.focus_id, self.focus_cell) = self.pick_focus(frame.cells);
         if self.use_value_wave || self.td_trace_only { self.relax_value_field(); }
-        let clean_self_move = self.self_id.is_some() && self_moved && sda == 0 && (sdx2.abs() + sdy2.abs()) <= 4;
+        let clean_self_move = if w > 24 || h > 24 {
+            let sc = ((w.max(h) as i32) / 16).max(1);
+            self.self_id.is_some() && self_moved && sda <= sc * 2 && (sdx2.abs() + sdy2.abs()) <= 4 * sc
+        } else {
+            self.self_id.is_some() && self_moved && sda == 0 && (sdx2.abs() + sdy2.abs()) <= 4
+        };
         let unobstructed_stay = self.self_track().is_some_and(|st| {
             !self_moved && sda == 0 && (self.ever_moved_x || self.ever_moved_y)
                 && !(self.ever_moved_x && (self.is_blocked_dir(st, -1, 0) || self.is_blocked_dir(st, 1, 0)))

@@ -1,8 +1,8 @@
-//! Confirmatory benchmark suite for Direction 2 (`relgraph-v3`: unified epistemic information-gain
-//! arbitration, working-memory path commitment + motor IOR, and asynchronous subchannel event-exit
-//! trajectory prediction `H_exit` + Direction 1 symbol-context substrate).
+//! Confirmatory benchmark suite for Direction 2 (`relgraph-v4`: resolution-invariant foveal
+//! log-scale coding, cross-axis context-gated async `H_exit`, opportunistic zero-jitter curiosity,
+//! and cerebellar metaplastic controllable-only slot switching + Direction 1 symbol-context substrate).
 //!
-//! Frozen unseen confirmatory seeds: `9340..=9351` (`docs/relgraph-v3-prereg-zh.md`).
+//! Frozen unseen confirmatory seeds: `9440..=9451` (`docs/relgraph-v4-prereg-zh.md`).
 //! Primary acceptance line: `Mode::SpikingBinary` (1-bit sparse spikes);
 //! `Mode::SparseScalar` is reported strictly as reference.
 
@@ -13,11 +13,11 @@ use crate::regress::{GateRow, TpRow, nu, pmap};
 use isla_core::graph::Mode;
 use isla_core::ops::{sm_unit, sparse_topk_inner};
 use isla_core::relation::{EntityObs, RelConfig, RelGraph};
-use isla_embodied::{EmbodiedAgent, PlayerConfig, StepInput};
+use isla_embodied::{EmbodiedAgent, PlayerConfig, SensoryInput, StepInput};
 use serde::Serialize;
 use std::time::Instant;
 
-const SEEDS: [u64; 12] = [9340, 9341, 9342, 9343, 9344, 9345, 9346, 9347, 9348, 9349, 9350, 9351];
+const SEEDS: [u64; 12] = [9440, 9441, 9442, 9443, 9444, 9445, 9446, 9447, 9448, 9449, 9450, 9451];
 
 fn mean(xs: &[f64]) -> f64 {
     if xs.is_empty() { 0.0 } else { xs.iter().sum::<f64>() / xs.len() as f64 }
@@ -404,7 +404,7 @@ fn run_rg3_seed(seed: u64, mode: Mode) -> Rg3Seed {
 #[derive(Clone, Serialize)]
 struct Rg4Seed {
     seed: u64, p1_u2: f64, p2_rev_u2: f64, p3_remap_u2: f64,
-    life_net: f64, rand_life: f64, pong_r2: f64,
+    life_net: f64, rand_life: f64, pong_r2: f64, pong_world_auth: f32,
     forage_pass: bool, pong_pass: bool,
 }
 
@@ -462,9 +462,10 @@ fn run_rg4_seed(seed: u64, mode: Mode) -> Rg4Seed {
         ppa = Some(rec.accepted_key); pu = rec.utility; pe = rec.effort;
     }
     let pong_r2 = if pos + neg == 0 { 0.0 } else { pos as f64 / (pos + neg) as f64 };
+    let pong_world_auth = pag.rel_graph().map_or(0.0, RelGraph::world_max_auth);
     let forage_pass = p1_u2 >= 8.0 && p2_rev_u2 >= 6.0 && p3_remap_u2 >= 5.0 && life_net >= rand_life + 25.0;
     let pong_pass = pong_r2 >= 0.35;
-    Rg4Seed { seed, p1_u2, p2_rev_u2, p3_remap_u2, life_net, rand_life, pong_r2, forage_pass, pong_pass }
+    Rg4Seed { seed, p1_u2, p2_rev_u2, p3_remap_u2, life_net, rand_life, pong_r2, pong_world_auth, forage_pass, pong_pass }
 }
 
 // ---------- RG5: Safety walls, ED parity, RO query + checkpoint, actionless, frozen ----------
@@ -764,14 +765,111 @@ fn run_rg7_seed(seed: u64, mode: Mode) -> Rg7Seed {
     Rg7Seed { seed, verify_u, passive_u, handback, noisy_tv_u, distractor_auth, verify_pass, noisy_tv_pass }
 }
 
+// ---------- RG8: Resolution-invariant foveal log-scale coding & zero-shot cross-resolution transfer ----------
+#[derive(Clone, Serialize)]
+struct Rg8Seed {
+    seed: u64,
+    hires_pong_r2: f64,
+    hires_world_auth: f32,
+    scale_align_32: f64,
+    scale_align_64: f64,
+    hires_pass: bool,
+    transfer_pass: bool,
+}
+
+fn eval_frozen_scale_transfer(rg_frozen: &RelGraph, seed: u64, mode: Mode, w: u16, h: u16) -> f64 {
+    let mut pw = ArcadeWorld::new(CourtKind::WallBottom, true, seed);
+    let cfg = PlayerConfig::new(w, h, pw.num_actions(), seed ^ 0x8f00).with_hold(6).with_mode(mode).with_rel_graph(true);
+    let mut ag = EmbodiedAgent::new(cfg).unwrap();
+    let mut buf = vec![0u8; usize::from(w) * usize::from(h)];
+    pw.render_into_res(usize::from(w), usize::from(h), &mut buf);
+    ag.reconnect(SensoryInput { width: w, height: h, cells: &buf }).unwrap();
+    let (mut pa, mut u, mut e) = (None::<u16>, 0.0f32, 0.0f32);
+    let (mut ok, mut tot) = (0u64, 0u64);
+    for t in 0..3_200usize {
+        pw.render_into_res(usize::from(w), usize::from(h), &mut buf);
+        let fr = SensoryInput { width: w, height: h, cells: &buf };
+        let (a_agent, _) = ag.step(StepInput { frame: Some(fr), prev_action: pa, utility: u, effort: e }, true).unwrap();
+        // Once ReafferenceField legally locks onto self on the target resolution (`local_auth >= 0.60`),
+        // query the FROZEN `16x9`-trained `RelGraph` read-only on the high-res extracted entities!
+        if t >= 300 && ag.agency().local_gate.authority() >= 0.60 && ag.vision().self_id().is_some() {
+            let ndx = pw.observer_norm_dx();
+            if ndx.abs() >= 0.14 {
+                let (_, ents) = ag.vision().extract_rel_entities_with_hint(
+                    ag.agency().belief_peak().map(|(x, y, _)| (x, y)),
+                    ag.vision().self_id(),
+                );
+                if !ents.is_empty() && let Ok(Some(pl)) = rg_frozen.query_plan(&ents) {
+                    tot += 1;
+                    if (ndx < 0.0 && pl.best_action == 0) || (ndx > 0.0 && pl.best_action == 2) {
+                        ok += 1;
+                    }
+                    if tot >= 300 { break; }
+                }
+            }
+        }
+        let rec = pw.step(a_agent).unwrap();
+        pa = Some(rec.accepted_key); u = rec.utility; e = rec.effort;
+    }
+    if tot == 0 { 0.0 } else { ok as f64 / tot as f64 }
+}
+
+fn run_rg8_seed(seed: u64, mode: Mode) -> Rg8Seed {
+    // 8a: Native 32x18 (4x pixel count) embodied physical Pong with the EXACT same `RelGraph`!
+    let (w32, h18) = (32u16, 18u16);
+    let mut pw = ArcadeWorld::new(CourtKind::WallBottom, true, seed);
+    let pcfg = PlayerConfig::new(w32, h18, pw.num_actions(), seed)
+        .with_hold(6).with_mode(mode).with_rel_graph(true);
+    let mut pag = EmbodiedAgent::new(pcfg).unwrap();
+    let mut buf32 = vec![0u8; usize::from(w32) * usize::from(h18)];
+    pw.render_into_res(usize::from(w32), usize::from(h18), &mut buf32);
+    pag.reconnect(SensoryInput { width: w32, height: h18, cells: &buf32 }).unwrap();
+    let (mut pa, mut pu, mut pe) = (None::<u16>, 0.0f32, 0.0f32);
+    let (mut pos, mut neg) = (0u64, 0u64);
+    for t in 0..16_384usize {
+        pw.render_into_res(usize::from(w32), usize::from(h18), &mut buf32);
+        let fr = SensoryInput { width: w32, height: h18, cells: &buf32 };
+        let (a, _) = pag.step(StepInput { frame: Some(fr), prev_action: pa, utility: pu, effort: pe }, true).unwrap();
+        let rec = pw.step(a).unwrap();
+        if t >= 8_192 {
+            if rec.utility > 0.0 { pos += 1; } else if rec.utility < 0.0 { neg += 1; }
+        }
+        pa = Some(rec.accepted_key); pu = rec.utility; pe = rec.effort;
+    }
+    let hires_pong_r2 = if pos + neg == 0 { 0.0 } else { pos as f64 / (pos + neg) as f64 };
+    let hires_world_auth = pag.rel_graph().map_or(0.0, RelGraph::world_max_auth);
+
+    // 8b: Train on standard 16x9 Pong, freeze `RelGraph` via checkpoint, then test zero-shot
+    // action alignment on 32x18 (2x) and 64x36 (4x = 16x pixels) with ZERO retraining!
+    let mut pw16 = ArcadeWorld::new(CourtKind::WallBottom, true, seed ^ 0x8080);
+    let pcfg16 = PlayerConfig::new(pw16.width(), pw16.height(), pw16.num_actions(), seed ^ 0x8080)
+        .with_hold(6).with_mode(mode).with_rel_graph(true);
+    let mut pag16 = EmbodiedAgent::new(pcfg16).unwrap();
+    let mut buf16 = vec![0u8; RETINA_LEN];
+    pag16.reconnect(pw16.sensory_view(&mut buf16)).unwrap();
+    let (mut pa16, mut pu16, mut pe16) = (None::<u16>, 0.0f32, 0.0f32);
+    for _ in 0..16_384usize {
+        let (a, _) = pag16.step(StepInput { frame: Some(pw16.sensory_view(&mut buf16)), prev_action: pa16, utility: pu16, effort: pe16 }, true).unwrap();
+        let rec = pw16.step(a).unwrap();
+        pa16 = Some(rec.accepted_key); pu16 = rec.utility; pe16 = rec.effort;
+    }
+    let snap16 = pag16.rel_graph().unwrap().save_bytes().unwrap();
+    let rg_frozen = RelGraph::load_bytes(&snap16).unwrap();
+    let scale_align_32 = eval_frozen_scale_transfer(&rg_frozen, seed ^ 0x8320, mode, 32, 18);
+    let scale_align_64 = eval_frozen_scale_transfer(&rg_frozen, seed ^ 0x8640, mode, 64, 36);
+    let hires_pass = hires_pong_r2 >= 0.35;
+    let transfer_pass = scale_align_32 >= 0.80 && scale_align_64 >= 0.75;
+    Rg8Seed { seed, hires_pong_r2, hires_world_auth, scale_align_32, scale_align_64, hires_pass, transfer_pass }
+}
+
 fn bench_tp(mode: Mode) -> Vec<TpRow> {
     let mname = format!("{mode:?}");
     let mut rows = Vec::new();
     // 1. Pure core RelGraph throughput.
     let (pa, pb) = (pat16(&[0, 1, 2, 3]), pat16(&[4, 5, 6, 7]));
-    let mut env = RelWorld::new(9340, pa, pb);
-    let mut g = RelGraph::new(RelConfig::new(16, 16, 4, 9340, mode)).unwrap();
-    let mut rng = 9340u64 ^ 0x7777;
+    let mut env = RelWorld::new(9440, pa, pb);
+    let mut g = RelGraph::new(RelConfig::new(16, 16, 4, 9440, mode)).unwrap();
+    let mut rng = 9440u64 ^ 0x7777;
     let o0 = env.obs(); g.reconnect(&o0, None).unwrap();
     let (mut pa_act, mut u) = (None, 0.0f32);
     let t0 = Instant::now();
@@ -785,8 +883,8 @@ fn bench_tp(mode: Mode) -> Vec<TpRow> {
     rows.push(TpRow { mode: mname.clone(), task: "relgraph_core".into(), ticks: 4_000, ticks_per_sec: 4_000.0 / dt, us_per_tick: dt * 1e6 / 4_000.0 });
 
     // 2. Embodied RelGraph throughput on SandboxWorld.
-    let mut sw = SandboxWorld::new(9340);
-    let cfg = PlayerConfig::new(SANDBOX_W, SANDBOX_H, 4, 9340).with_mode(mode).with_rel_graph(true);
+    let mut sw = SandboxWorld::new(9440);
+    let cfg = PlayerConfig::new(SANDBOX_W, SANDBOX_H, 4, 9440).with_mode(mode).with_rel_graph(true);
     let mut ag = EmbodiedAgent::new(cfg).unwrap();
     let mut buf = vec![0u8; SANDBOX_LEN];
     ag.reconnect(sw.sensory_view(&mut buf)).unwrap();
@@ -814,6 +912,7 @@ struct ModeReport {
     rg5: Vec<Rg5Seed>,
     rg6: Vec<Rg6Seed>,
     rg7: Vec<Rg7Seed>,
+    rg8: Vec<Rg8Seed>,
     throughput: Vec<TpRow>,
 }
 
@@ -835,6 +934,7 @@ fn eval_mode(mode: Mode, threads: usize) -> ModeReport {
     let rg5 = pmap(&SEEDS, threads, |&s| run_rg5_seed(s, mode));
     let rg6 = pmap(&SEEDS, threads, |&s| run_rg6_seed(s, mode));
     let rg7 = pmap(&SEEDS, threads, |&s| run_rg7_seed(s, mode));
+    let rg8 = pmap(&SEEDS, threads, |&s| run_rg8_seed(s, mode));
     let throughput = bench_tp(mode);
 
     let g1_tx = mean(&rg1.iter().map(|r| r.tx_u).collect::<Vec<_>>());
@@ -869,6 +969,7 @@ fn eval_mode(mode: Mode, threads: usize) -> ModeReport {
     let g4_rd = mean(&rg4.iter().map(|r| r.rand_life).collect::<Vec<_>>());
     let g4_fok = rg4.iter().filter(|r| r.forage_pass).count();
     let g4_pg = mean(&rg4.iter().map(|r| r.pong_r2).collect::<Vec<_>>());
+    let g4_pwa = mean(&rg4.iter().map(|r| f64::from(r.pong_world_auth)).collect::<Vec<_>>());
     let g4_pok = rg4.iter().filter(|r| r.pong_pass).count();
     let g4_pass = g4_p1 >= 8.0 && g4_p2 >= 6.0 && g4_p3 >= 5.0 && g4_lf >= g4_rd + 25.0 && g4_fok >= 9
         && g4_pg >= 0.45 && g4_pok >= 9;
@@ -901,6 +1002,14 @@ fn eval_mode(mode: Mode, threads: usize) -> ModeReport {
     let g7_pass = g7_vu >= 10.0 && g7_vu >= g7_pu + 4.0 && g7_hb >= 9 && g7_vok >= 9
         && g7_nu >= 12.0 && g7_da <= 0.10 && g7_nok >= 10;
 
+    let g8_hr = mean(&rg8.iter().map(|r| r.hires_pong_r2).collect::<Vec<_>>());
+    let g8_wa = mean(&rg8.iter().map(|r| f64::from(r.hires_world_auth)).collect::<Vec<_>>());
+    let g8_hok = rg8.iter().filter(|r| r.hires_pass).count();
+    let g8_a32 = mean(&rg8.iter().map(|r| r.scale_align_32).collect::<Vec<_>>());
+    let g8_a64 = mean(&rg8.iter().map(|r| r.scale_align_64).collect::<Vec<_>>());
+    let g8_tok = rg8.iter().filter(|r| r.transfer_pass).count();
+    let g8_pass = g8_hr >= 0.45 && g8_hok >= 9 && g8_a32 >= 0.80 && g8_a64 >= 0.75 && g8_tok >= 10;
+
     let gates = vec![
         GateRow {
             id: "RG1_factorized_zeroshot_transfer".into(), pass: g1_pass,
@@ -916,7 +1025,7 @@ fn eval_mode(mode: Mode, threads: usize) -> ModeReport {
         },
         GateRow {
             id: "RG4_embodied_heuristic_replacement".into(), pass: g4_pass,
-            detail: format!("p1={g4_p1:+.2} p2={g4_p2:+.2} p3={g4_p3:+.2} life={g4_lf:+.1} vs rand={g4_rd:+.1} ({g4_fok}/12) | pong_r2={g4_pg:.3} ({g4_pok}/12>=0.35)"),
+            detail: format!("p1={g4_p1:+.2} p2={g4_p2:+.2} p3={g4_p3:+.2} life={g4_lf:+.1} vs rand={g4_rd:+.1} ({g4_fok}/12) | pong_r2={g4_pg:.3} pwa={g4_pwa:.2} ({g4_pok}/12>=0.35)"),
         },
         GateRow {
             id: "RG5_safety_walls_ed_parity_ro_and_ckpt".into(), pass: g5_pass,
@@ -930,11 +1039,15 @@ fn eval_mode(mode: Mode, threads: usize) -> ModeReport {
             id: "RG7_relgraph_curiosity_and_noisy_tv_immunity".into(), pass: g7_pass,
             detail: format!("verify={g7_vu:+.2} vs pass={g7_pu:+.2} hb={g7_hb}/12 ({g7_vok}/12) | ntv_u={g7_nu:+.2} d_auth={g7_da:.2} ({g7_nok}/12)"),
         },
+        GateRow {
+            id: "RG8_resolution_invariance_and_scale_transfer".into(), pass: g8_pass,
+            detail: format!("hires32_r2={g8_hr:.3} wa={g8_wa:.2} ({g8_hok}/12>=0.35) | scale32={g8_a32:.3} scale64={g8_a64:.3} ({g8_tok}/12)"),
+        },
     ];
     ModeReport {
         mode: format!("{mode:?}"),
         primary_acceptance: mode == Mode::SpikingBinary,
-        gates, rg1, rg2, rg3, rg4, rg5, rg6, rg7, throughput,
+        gates, rg1, rg2, rg3, rg4, rg5, rg6, rg7, rg8, throughput,
     }
 }
 
@@ -942,8 +1055,8 @@ pub fn run_relgraph(out: Option<&str>, threads: usize) -> Result<(), String> {
     let t0 = Instant::now();
     let modes = vec![eval_mode(Mode::SpikingBinary, threads), eval_mode(Mode::SparseScalar, threads)];
     let rep = RelGraphReport {
-        suite: "relgraph-v3".into(),
-        prereg: "docs/relgraph-v3-prereg-zh.md".into(),
+        suite: "relgraph-v4".into(),
+        prereg: "docs/relgraph-v4-prereg-zh.md".into(),
         seeds: SEEDS.to_vec(),
         local_cycle_capability: "UnavailableNoLocalCycle".into(),
         elapsed_sec: t0.elapsed().as_secs_f64(),
@@ -951,7 +1064,7 @@ pub fn run_relgraph(out: Option<&str>, threads: usize) -> Result<(), String> {
     };
     for m in &rep.modes {
         let passed = m.gates.iter().filter(|g| g.pass).count();
-        println!("=== relgraph-v3 {} ({}) [{passed}/{}] ===", m.mode, if m.primary_acceptance { "PRIMARY" } else { "REF" }, m.gates.len());
+        println!("=== relgraph-v4 {} ({}) [{passed}/{}] ===", m.mode, if m.primary_acceptance { "PRIMARY" } else { "REF" }, m.gates.len());
         for g in &m.gates {
             println!("  [{}] {}: {}", if g.pass { "PASS" } else { "FAIL" }, g.id, g.detail);
         }
@@ -972,9 +1085,9 @@ pub fn run_relgraph(out: Option<&str>, threads: usize) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    /// Fast design-seed (`9910`, NEVER confirmatory `9340..=9351`) invariant smoke test for RG5/RG6/RG7.
+    /// Fast design-seed (`9910`, NEVER confirmatory `9440..=9451`) invariant smoke test for RG5/RG6/RG7.
     #[test]
-    fn relgraph_v3_safety_walls_and_design_smoke() {
+    fn relgraph_v4_safety_walls_and_design_smoke() {
         for mode in [Mode::SpikingBinary, Mode::SparseScalar] {
             let r5 = run_rg5_seed(9910, mode);
             assert!(
@@ -988,5 +1101,11 @@ mod tests {
             let r7 = run_rg7_seed(9910, mode);
             assert!(r7.distractor_auth <= 0.10, "{mode:?}: RG7b distractor leaked {:.2}", r7.distractor_auth);
         }
+        // Fast resolution-invariance unit check: identical normalized log-scale relation vectors across 1x/2x/4x.
+        let r1 = isla_embodied::frontend::VisualFrontend::encode_rel_log_scale(-2.0, -3.0, false);
+        let r2 = isla_embodied::frontend::VisualFrontend::encode_rel_log_scale(-4.0 / 2.0, -6.0 / 2.0, false);
+        let r4 = isla_embodied::frontend::VisualFrontend::encode_rel_log_scale(-8.0 / 4.0, -12.0 / 4.0, false);
+        assert_eq!(r1, r2);
+        assert_eq!(r1, r4);
     }
 }

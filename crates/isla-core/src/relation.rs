@@ -24,6 +24,8 @@ use serde::{Deserialize, Serialize};
 const H_WORLD: usize = 128;
 const K_WORLD: usize = 8;
 const H_EXIT_MAX: usize = 1024;
+const H_EXIT_CTX: usize = 384;
+const K_EXIT_CTX: usize = 12;
 const H_ACT: usize = 128;
 const K_ACT: usize = 6;
 const H_VAL: usize = 128;
@@ -223,7 +225,13 @@ impl TrackedPrev {
     }
 
     fn is_chaotic(&self) -> bool {
-        self.age >= 16 && (self.content_flip_ema >= 0.45 || (self.age >= 24 && self.chaos_ema >= 0.21 && self.rel_flip_ema >= 0.40))
+        // Require genuine spatial unpredictability (`chaos_ema`) so coarse raster aliasing of
+        // moving physical objects never triggers false Noisy-TV quarantine while high-entropy
+        // distractors (`content_flip_ema >= 0.28` Hamming fraction + `chaos_ema >= 0.10`) stay blocked.
+        self.age >= 16 && (
+            (self.content_flip_ema >= 0.28 && self.chaos_ema >= 0.10)
+            || (self.age >= 24 && self.chaos_ema >= 0.18 && self.rel_flip_ema >= 0.35)
+        )
     }
 }
 
@@ -283,6 +291,9 @@ struct MotorSlot {
     act_bit_samples: u32,
     #[serde(default)]
     peak_max_auth: f32,
+    /// Cerebellar consecutive high-confidence controllable/proprioceptive contradiction streak.
+    #[serde(default)]
+    ctrl_hce_streak: u8,
     rel_err_ema: f32,
     last_used_tick: u64,
     updates: u64,
@@ -322,6 +333,7 @@ impl MotorSlot {
             pas_bit_flip_ema: vec![0.0; r],
             act_bit_samples: 0,
             peak_max_auth: 0.0,
+            ctrl_hce_streak: 0,
             rel_err_ema: 0.0,
             last_used_tick: 0,
             updates: 0,
@@ -501,9 +513,17 @@ impl MotorSlot {
         }
     }
 
+    fn rel_only_auth(&self) -> f32 {
+        self.rel_gates.iter().map(AuthorityGate::authority).fold(0.0f32, f32::max)
+    }
+
     fn max_auth(&self) -> f32 {
-        let rm = self.rel_gates.iter().map(AuthorityGate::authority).fold(0.0f32, f32::max);
+        let rm = self.rel_only_auth();
         self.proprio_gates.iter().map(AuthorityGate::authority).fold(rm, f32::max)
+    }
+
+    fn total_act_visits(&self) -> u32 {
+        self.act_visits.iter().map(|&v| u32::from(v)).sum()
     }
 
     fn mature_max_volatility(&self) -> f32 {
@@ -572,6 +592,12 @@ pub struct RelGraph {
     exit_m_off: Vec<usize>,       // [R + 1] CSR offsets into `exit_synapses`
     #[serde(default)]
     w_exit_delta: Vec<f32>,       // [R * H_EXIT]
+    /// Compact apical-context pattern-separated assembly `[r_cur || off_bits || bwd_union]`
+    /// providing cross-axis & sign-context gating on top of asynchronous `H_exit` pair chains.
+    #[serde(default)]
+    w_in_exit_ctx: Vec<f32>,      // [H_EXIT_CTX * (3 * R)]
+    #[serde(default)]
+    w_out_exit_ctx: Vec<f32>,     // [R * H_EXIT_CTX]
     #[serde(default)]
     world_gates: Vec<AuthorityGate>,
     #[serde(default)]
@@ -642,6 +668,11 @@ pub struct RelGraph {
     wm_prev2_state_hash: u64,
     #[serde(default)]
     wm_prev_act: Option<u16>,
+    /// Short-horizon cold-start motor persistence (LC-NE exploratory heading before any reward is found).
+    #[serde(default)]
+    wm_explore_act: Option<u16>,
+    #[serde(default)]
+    wm_explore_ttl: u8,
 }
 
 impl RelGraph {
@@ -691,6 +722,9 @@ impl RelGraph {
             exit_m_off[k + 1] += exit_m_off[k];
         }
         let w_exit_delta = vec![0.0f32; r * h_exit];
+        let mut sctx = config.seed ^ 0x3c6e_f372_fe94_f82b;
+        let w_in_exit_ctx = (0..H_EXIT_CTX * 3 * r).map(|_| 2.0 * sm_unit(&mut sctx) - 1.0).collect();
+        let w_out_exit_ctx = vec![0.0f32; r * H_EXIT_CTX];
         let world_gates = (0..r).map(|_| AuthorityGate::with_window(2, 0.97, 4.0)).collect();
         let mut sv = config.seed ^ 0x1319_8a2e_0370_7344;
         let w_in_v = (0..H_VAL * r).map(|_| 2.0 * sm_unit(&mut sv) - 1.0).collect();
@@ -727,6 +761,8 @@ impl RelGraph {
             exit_synapses,
             exit_m_off,
             w_exit_delta,
+            w_in_exit_ctx,
+            w_out_exit_ctx,
             world_gates,
             proprio_base_p: vec![0.5; p_dim],
             w_in_v,
@@ -768,6 +804,8 @@ impl RelGraph {
             wm_prev_state_hash: 0,
             wm_prev2_state_hash: 0,
             wm_prev_act: None,
+            wm_explore_act: None,
+            wm_explore_ttl: 0,
         })
     }
 
@@ -777,8 +815,12 @@ impl RelGraph {
     #[inline] pub fn active_slot(&self) -> usize { self.active_slot }
     #[inline] pub fn active_slot_updates(&self) -> u64 { self.slots[self.active_slot].updates }
     #[inline] pub fn active_slot_sign_updates(&self) -> u64 { self.slots[self.active_slot].sign_updates }
-    #[inline] pub fn has_signed_mode(&self) -> bool { self.pos_events >= 1 && self.pos_events >= self.vanish_pos_events && self.neg_events > 0 }
-    #[inline] pub fn total_events(&self) -> u64 { self.vanish_events.saturating_add(self.pos_events) }
+    #[inline] pub fn has_signed_mode(&self) -> bool { self.pos_events >= 1 && self.pos_events >= self.vanish_pos_events && self.neg_events >= 1 }
+    /// Developmental action-authority maturation for relational signed mode: learns silently from
+    /// the very first hit/miss (`has_signed_mode()`), but only grants motor bias authority after
+    /// `>= 2` independent positive and `>= 2` negative outcomes confirm the alignment contrast!
+    #[inline] fn signed_mode_ready(&self) -> bool { self.pos_events >= 2 && self.pos_events >= self.vanish_pos_events && self.neg_events >= 2 }
+    #[inline] pub fn total_events(&self) -> u64 { self.vanish_events.saturating_add(self.pos_events).saturating_add(self.neg_events) }
     #[inline] pub fn num_slots(&self) -> usize { self.slots.len() }
     #[inline] pub fn slot_switches(&self) -> u64 { self.slot_switches }
     #[inline] pub fn rel_max_auth(&self) -> f32 { self.slots[self.active_slot].max_auth() }
@@ -830,6 +872,8 @@ impl RelGraph {
         self.wm_prev_state_hash = 0;
         self.wm_prev2_state_hash = 0;
         self.wm_prev_act = None;
+        self.wm_explore_act = None;
+        self.wm_explore_ttl = 0;
         if let Some(wm) = self.wm_ctx.as_mut() { wm.clear(); }
     }
 
@@ -861,10 +905,14 @@ impl RelGraph {
                 let af = slot.act_bit_flip_ema[k];
                 let pf = slot.pas_bit_flip_ema.get(k).copied().unwrap_or(0.0);
                 let g_auth = slot.rel_gates.get(k).map_or(0.0, AuthorityGate::authority);
-                let ratio = af / (af + pf + 0.015);
+                let ratio = af / (af + pf + 0.001);
                 let rel_act = (af / (0.18 * max_af)).clamp(0.0, 1.0);
-                let caus = if ratio >= 0.22 { rel_act } else { 0.0 };
-                return (g_auth / 0.25).clamp(0.0, 1.0).max(caus);
+                // Smooth causal dominance gate: isolates pure controllable channels (`ratio >= 0.44`)
+                // while suppressing both autonomous (`ratio ~ 0`) and passively-coupled mixed channels
+                // (e.g. L1 distance rings whose flips are dominated by autonomous falling motion).
+                let dom = ((ratio - 0.32) / 0.12).clamp(0.0, 1.0);
+                let base = (g_auth / 0.25).clamp(0.0, 1.0).max(rel_act);
+                return dom * base;
             }
         }
         if slot.rel_gates.iter().any(|g| g.authority() >= 0.45) {
@@ -1063,11 +1111,44 @@ impl RelGraph {
         (act, m_list)
     }
 
-    /// Predict next relation probabilities `p_exit` given currently exiting bits `off_mask`.
-    fn predict_exit(&self, r_cur: &[u8], off_mask: u64, bwd_masks: &[u64]) -> (Vec<f32>, Vec<(usize, f32)>, Vec<usize>) {
+    /// Compact apical-context encoding over `[r_cur || valid_off_bits || bwd_union]` (bit-exact ED parity).
+    /// Masks `off_mask` strictly to bits `m` that carry `bwd_masks[m] != 0` so training and read-only
+    /// asynchronous rollout receive identical input distributions (zero train/rollout mismatch!).
+    fn encode_exit_ctx(&self, r_cur: &[u8], off_mask: u64, bwd_masks: &[u64]) -> Vec<(usize, f32)> {
+        let r = usize::from(self.config.rel_dim);
+        if self.w_in_exit_ctx.len() != H_EXIT_CTX * 3 * r { return Vec::new(); }
+        let mut valid_off = 0u64;
+        let mut bwd_union = 0u64;
+        let mut mm = off_mask;
+        while mm != 0 {
+            let m = mm.trailing_zeros() as usize;
+            mm &= mm - 1;
+            if m < r {
+                let bm = bwd_masks.get(m).copied().unwrap_or(0);
+                if bm != 0 {
+                    valid_off |= 1u64 << m;
+                    bwd_union |= bm;
+                }
+            }
+        }
+        if valid_off == 0 || bwd_union == 0 { return Vec::new(); }
+        let mut x = vec![0u8; 3 * r];
+        x[..r].copy_from_slice(&r_cur[..r]);
+        for k in 0..r.min(64) {
+            if (valid_off >> k) & 1 != 0 { x[r + k] = 1; }
+            if (bwd_union >> k) & 1 != 0 { x[2 * r + k] = 1; }
+        }
+        sparse_topk_inner(&self.w_in_exit_ctx, None, &x, H_EXIT_CTX, 3 * r, K_EXIT_CTX, self.config.mode, true, self.config.use_event_driven)
+    }
+
+    /// Predict next relation probabilities `p_exit` combining zero-shot pair chains `(m_exit ∧ bwd_src)`
+    /// with apical cross-axis context gating `(r_cur || off_bits || bwd_union)`.
+    fn predict_exit(&self, r_cur: &[u8], off_mask: u64, bwd_masks: &[u64]) -> (Vec<f32>, Vec<(usize, f32)>, Vec<(usize, f32)>, Vec<usize>) {
         let r = usize::from(self.config.rel_dim);
         let h_exit = self.exit_synapses.len();
         let (act, m_list) = self.encode_exit(off_mask, bwd_masks);
+        let act_ctx = if act.is_empty() { Vec::new() } else { self.encode_exit_ctx(r_cur, off_mask, bwd_masks) };
+        let has_ctx = !act_ctx.is_empty() && self.w_out_exit_ctx.len() == r * H_EXIT_CTX;
         let mut p_exit = vec![0.0f32; r];
         for (k, dst) in p_exit.iter_mut().enumerate() {
             let base = f32::from(r_cur[k]);
@@ -1077,30 +1158,35 @@ impl RelGraph {
                 let hrow = k * h_exit;
                 act.iter().map(|&(j, v)| self.w_exit_delta[hrow + j] * v).sum()
             };
-            *dst = (base + de).clamp(0.0, 1.0);
+            let dc: f32 = if has_ctx {
+                let crow = k * H_EXIT_CTX;
+                act_ctx.iter().map(|&(j, v)| self.w_out_exit_ctx[crow + j] * v).sum()
+            } else {
+                0.0
+            };
+            *dst = (base + de + dc).clamp(0.0, 1.0);
         }
-        (p_exit, act, m_list)
+        (p_exit, act, act_ctx, m_list)
     }
 
     /// Predict which bit(s) would turn ON if single bit `m` exited with entry bitmask `bm`
-    /// (used strictly for reafference momentum transport across own-body actions).
-    fn predict_exit_single_on_mask(&self, m: usize, bm: u64) -> u64 {
+    /// (uses max-over-predecessor Tier-1 pair weights to avoid dilution when `bm` spans multiple axes).
+    fn predict_exit_single_on_mask(&self, r_cur: &[u8], m: usize, bm: u64) -> u64 {
         let r = usize::from(self.config.rel_dim);
         if m >= r || bm == 0 { return 0; }
         let h_exit = self.exit_synapses.len();
         let (lo, hi) = (self.exit_m_off[m], self.exit_m_off[m + 1]);
-        let mut hits: Vec<usize> = Vec::new();
-        for (h, &[_, b]) in self.exit_synapses[lo..hi].iter().enumerate() {
-            if (bm >> usize::from(b)) & 1 != 0 { hits.push(lo + h); }
-        }
-        if hits.is_empty() { return 0; }
-        let inv = 1.0 / hits.len() as f32;
         let mut on_m = 0u64;
         for k in 0..r.min(64) {
-            if k == m { continue; }
+            if k == m || r_cur.get(k).copied().unwrap_or(0) != 0 { continue; }
             let hrow = k * h_exit;
-            let d: f32 = hits.iter().map(|&j| self.w_exit_delta[hrow + j]).sum::<f32>() * inv;
-            if d >= 0.35 { on_m |= 1u64 << k; }
+            let mut mx = 0.0f32;
+            for (h, &[_, b]) in self.exit_synapses[lo..hi].iter().enumerate() {
+                if ((bm >> usize::from(b)) & 1 != 0) && self.w_exit_delta[hrow + lo + h] > mx {
+                    mx = self.w_exit_delta[hrow + lo + h];
+                }
+            }
+            if mx >= 0.25 { on_m |= 1u64 << k; }
         }
         on_m
     }
@@ -1108,12 +1194,11 @@ impl RelGraph {
     fn update_exit(&mut self, pe_rel: &[u8], y: &[u8], off_mask: u64, bwd_masks: &[u64]) {
         let r = usize::from(self.config.rel_dim);
         let h_exit = self.exit_synapses.len();
-        let (p_exit, act, m_list) = self.predict_exit(pe_rel, off_mask, bwd_masks);
+        let (p_exit, act, act_ctx, m_list) = self.predict_exit(pe_rel, off_mask, bwd_masks);
         if act.is_empty() || m_list.is_empty() { return; }
 
-        // Evaluate `H_exit(m, bwd)` strictly on non-exiting channels that turned ON or were predicted
-        // to flip, competing against the exact persistence / marginal base-rate baseline `min(ep, eb)`
-        // (handles BOTH 1-way ballistic motion like falling `dy` AND 2-way motion while staying 0 on white noise!).
+        // Evaluate `H_exit(m, bwd, r_cur)` strictly on non-exiting channels that turned ON or were predicted
+        // to flip, competing against persistence / marginal base-rate baseline `min(ep, eb)`.
         let (mut ee_sum, mut ea_sum, mut mse_sum, mut conf_sum, mut n_cmp, mut any_delta) = (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0u32, false);
         for (k, &yk_b) in y.iter().enumerate().take(r) {
             if k < 64 && ((off_mask >> k) & 1 != 0) { continue; }
@@ -1130,7 +1215,6 @@ impl RelGraph {
             ee_sum += ee;
             ea_sum += ep.min(eb);
             mse_sum += (p_exit[k] - yk).powi(2);
-            // Residual confidence is zero when untrained (`d_mag == 0`), preventing spurious cold-start HCEs!
             conf_sum += d_mag.min(1.0) * (2.0 * p_exit[k] - 1.0).abs();
             n_cmp += 1;
         }
@@ -1142,13 +1226,24 @@ impl RelGraph {
                 self.world_gates[m].observe(self.tick, ee, ea, conf, wrong_exit, Some(f64::from(mse)));
             }
         }
+        let has_ctx = !act_ctx.is_empty() && self.w_out_exit_ctx.len() == r * H_EXIT_CTX;
         let norm_e = act.iter().map(|&(_, v)| v * v).sum::<f32>().max(1e-6);
+        let norm_c = if has_ctx { act_ctx.iter().map(|&(_, v)| v * v).sum::<f32>().max(1e-6) } else { 1.0 };
+        let lr_e = if has_ctx { 0.44 } else { LR_EXIT };
+        let lr_c = 0.44f32;
         for (k, &yk_b) in y.iter().enumerate().take(r) {
-            let yk = f32::from(yk_b);
-            let sw_e = (LR_EXIT / norm_e) * (yk - p_exit[k]);
+            let err = f32::from(yk_b) - p_exit[k];
+            let sw_e = (lr_e / norm_e) * err;
             let hrow = k * h_exit;
             for &(j, v) in &act {
-                self.w_exit_delta[hrow + j] = (self.w_exit_delta[hrow + j] * 0.996 + sw_e * v).clamp(-2.0, 2.0);
+                self.w_exit_delta[hrow + j] = (self.w_exit_delta[hrow + j] * 0.998 + sw_e * v).clamp(-2.0, 2.0);
+            }
+            if has_ctx {
+                let sw_c = (lr_c / norm_c) * err;
+                let crow = k * H_EXIT_CTX;
+                for &(j, v) in &act_ctx {
+                    self.w_out_exit_ctx[crow + j] = (self.w_out_exit_ctx[crow + j] * 0.998 + sw_c * v).clamp(-2.0, 2.0);
+                }
             }
         }
     }
@@ -1225,7 +1320,7 @@ impl RelGraph {
                 bwd[m] = 0;
                 fwd[m] = 0;
                 if old_bm == 0 && old_fh == 0 { continue; }
-                let pred_fwd = if old_fh != 0 { old_fh } else { self.predict_exit_single_on_mask(m, old_bm) };
+                let pred_fwd = if old_fh != 0 { old_fh } else { self.predict_exit_single_on_mask(&old.rel, m, old_bm) };
                 let fwd_hit = on_m & pred_fwd;
                 let bwd_hit = on_m & old_bm;
                 if fwd_hit != 0 {
@@ -1248,7 +1343,7 @@ impl RelGraph {
                     while hh != 0 {
                         let k = hh.trailing_zeros() as usize;
                         hh &= hh - 1;
-                        if k < r && (self.predict_exit_single_on_mask(m, 1u64 << k) & old_fh) != 0 {
+                        if k < r && (self.predict_exit_single_on_mask(&old.rel, m, 1u64 << k) & old_fh) != 0 {
                             fwd[k] |= 1u64 << m;
                             bwd[k] = 0;
                             onset[k] = old_on;
@@ -1493,8 +1588,9 @@ impl RelGraph {
         if any { h } else { 0 }
     }
 
-    /// Strictly read-only per-action epistemic information gain on non-chaotic entities
-    /// (under-sampling + predictive uncertainty + cross-slot disagreement + non-periodic decorrelation).
+    /// Strictly read-only deterministic zero-jitter per-action epistemic information gain on
+    /// non-chaotic entities (strict priority for under-sampled actions + predictive uncertainty +
+    /// tiny non-periodic tie-break `< 0.04` so `H_world` never memorizes a fixed cycle).
     fn compute_info_gain(&self, entities: &[EntityObs]) -> Vec<f32> {
         let (r, na) = (usize::from(self.config.rel_dim), usize::from(self.config.num_actions));
         let mut ig = vec![0.0f32; na];
@@ -1502,26 +1598,28 @@ impl RelGraph {
             return ig;
         };
         let slot = &self.slots[self.active_slot];
-        let min_v = slot.min_act_visits();
         for (a, dst) in ig.iter_mut().enumerate() {
             let v_cnt = slot.act_visits.get(a).copied().unwrap_or(0);
-            // Under-sampling bonus strictly bounded below non-periodic hash jitter so
-            // `H_world` can NEVER memorize a periodic probe cycle while still mapping all actions quickly!
-            let visit_term = if v_cnt < 3 {
-                0.58 * f32::from(min_v.saturating_add(1).saturating_sub(v_cnt).min(1))
+            let visit_term = match v_cnt {
+                0 => 1.15,
+                1 => 0.45,
+                _ => 0.0,
+            };
+            let unc = if v_cnt < 4 {
+                let act_cur = slot.encode_sep(&e0.rel, a, r, self.config.mode, self.config.use_event_driven);
+                let p_cur = slot.predict_rel_from(&act_cur, &e0.rel, a, r);
+                let mean_conf = p_cur.iter().map(|&p| (2.0 * p - 1.0).abs()).sum::<f32>() / r.max(1) as f32;
+                let learned_flips = p_cur.iter().zip(&e0.rel).filter(|&(&p, &b)| (p - f32::from(b)).abs() > 0.15).count();
+                if learned_flips == 0 { 0.45 } else { 1.0 - mean_conf }
             } else {
                 0.0
             };
-            let act_cur = slot.encode_sep(&e0.rel, a, r, self.config.mode, self.config.use_event_driven);
-            let p_cur = slot.predict_rel_from(&act_cur, &e0.rel, a, r);
-            let mean_conf = p_cur.iter().map(|&p| (2.0 * p - 1.0).abs()).sum::<f32>() / r.max(1) as f32;
-            let learned_flips = p_cur.iter().zip(&e0.rel).filter(|&(&p, &b)| (p - f32::from(b)).abs() > 0.15).count();
-            let unc = if learned_flips == 0 { 0.45 } else { 1.0 - mean_conf };
             let mut h = self.tick.wrapping_mul(0x9e37_79b9_7f4a_7c15)
                 ^ ((a as u64).wrapping_add(1)).wrapping_mul(0xbf58_476d_1ce4_e5b9)
                 ^ self.config.seed;
-            let jitter = 0.95 * sm_unit(&mut h);
-            *dst = visit_term + 0.45 * unc + jitter;
+            let tie_break = 0.15 * sm_unit(&mut h);
+            let inh = 0.60 * self.wm_inhibit.get(a).copied().unwrap_or(0.0);
+            *dst = (visit_term + 0.50 * unc + tie_break - inh).max(0.0);
         }
         ig
     }
@@ -1547,23 +1645,35 @@ impl RelGraph {
             return Ok(None);
         }
         let slot = &self.slots[self.active_slot];
-        let rel_auth = slot.max_auth();
         let has_ev = self.vanish_events >= 1;
-        let has_sg = self.has_signed_mode();
+        let has_sg = self.signed_mode_ready();
+        // In vanishing/foraging mode (`!has_sg`), require true entity-relation authority (`rel_only_auth`)
+        // so fast 4-bit proprioception never masks unlearned `H_act`/`A_event` right after a slot switch;
+        // in relational signed mode (Pong), proprioceptive body authority unlocks alignment immediately.
+        let rel_auth = if has_sg || self.has_signed_mode() { slot.max_auth() } else { slot.rel_only_auth() };
         let can_util = rel_auth >= 0.25 && (has_ev || has_sg);
-        // On a mature established slot (`slot.updates >= 80 && can_util`), let high-confidence utility
-        // execute directly so genuine remaps falsify & switch slots rapidly instead of being masked!
-        // On a fresh/unestablished slot (`!can_util`), unified info-gain drives rapid non-periodic mapping!
-        let beta = if !self.config.use_active_verify {
+        // Opportunistic zero-jitter curiosity: active when `!can_util` (fresh/unmapped slot),
+        // or strictly when `can_util` has NO clear positive winner and an action remains under-visited.
+        let min_v_slot = slot.min_act_visits();
+        let beta_cold = if !self.config.use_active_verify {
             0.0
         } else if !can_util {
-            0.95 * self.epistemic_drive
-        } else if slot.updates < 80 {
-            0.12 * self.epistemic_drive
+            0.90 * self.epistemic_drive
+        } else if min_v_slot < 2 && self.epistemic_drive >= 0.15 {
+            0.35 * self.epistemic_drive
         } else {
             0.0
         };
-        if !can_util && beta < 0.08 {
+        if !can_util && beta_cold < 0.08 {
+            // Cold-start LC-NE motor persistence when no reward has been discovered yet.
+            if apply_wm && self.config.use_multistep_block && !has_sg && self.vanish_events == 0
+                && self.wm_explore_ttl > 0 && let Some(ae) = self.wm_explore_act
+                && usize::from(ae) < na && self.wm_inhibit.get(usize::from(ae)).copied().unwrap_or(0.0) < 0.30
+            {
+                let mut sc = vec![0.0f32; na];
+                sc[usize::from(ae)] = 0.20;
+                return Ok(Some((RelPlan { best_action: ae, scores: sc, authority: rel_auth }, Vec::new())));
+            }
             return Ok(None);
         }
 
@@ -1592,7 +1702,7 @@ impl RelGraph {
         // Under-explored value frontier escape: if the proximity critic has NEVER found a positive
         // entity yet and has been starving for >= 60 ticks, abstain so exploratory steps discover
         // positive utility rather than locking onto a sparse negative-only critic.
-        if !has_sg && !any_known_pos && self.vanish_pos_events == 0 && self.ticks_since_pos >= 60 && beta < 0.08 {
+        if !has_sg && !any_known_pos && self.vanish_pos_events == 0 && self.ticks_since_pos >= 60 && beta_cold < 0.08 {
             return Ok(None);
         }
         let no_pos_ever = self.pos_events == 0 && self.vanish_pos_events == 0;
@@ -1619,13 +1729,14 @@ impl RelGraph {
                 0.0
             }
         }).collect();
-        let ig_scores = if beta >= 0.05 { self.compute_info_gain(entities) } else { vec![0.0; na] };
+        let ig_scores = if beta_cold >= 0.05 { self.compute_info_gain(entities) } else { vec![0.0; na] };
         let w_u = if can_util {
             (rel_auth / 0.35).clamp(0.0, 1.0)
         } else {
             0.0
         };
 
+        let mut util_only = vec![0.0f32; na];
         let mut scores = vec![0.0f32; na];
         let mut sum_neg_per_a = vec![0.0f32; na];
         let mut p_blk1 = vec![0.0f32; na];
@@ -1635,7 +1746,7 @@ impl RelGraph {
             Vec::new()
         };
         let mut r1_buf = vec![0u8; r];
-        for (a, sc_dst) in scores.iter_mut().enumerate() {
+        for (a, sc_dst) in util_only.iter_mut().enumerate() {
             let mut best_pos = f32::NEG_INFINITY;
             let mut sum_neg = 0.0f32;
             let mut best_sign = f32::NEG_INFINITY;
@@ -1723,7 +1834,20 @@ impl RelGraph {
             let pos_term = if best_pos.is_finite() { best_pos } else { 0.0 };
             let sg_term = if has_sg && best_sign.is_finite() { best_sign } else { 0.0 };
             let ior_pen = if apply_wm { 0.75 * self.wm_inhibit.get(a).copied().unwrap_or(0.0) } else { 0.0 };
-            *sc_dst = w_u * (pos_term + sg_term) + sum_neg + beta * ig_scores[a] - self.act_effort[a] - ior_pen;
+            *sc_dst = w_u * (pos_term + sg_term) + sum_neg - self.act_effort[a] - ior_pen;
+        }
+        // Opportunistic arbitration: yield completely (`beta = 0`) whenever utility already offers a
+        // clear positive action; otherwise allow zero-jitter info-gain to map under-visited actions.
+        let (u_max, u_min) = util_only.iter().fold((f32::NEG_INFINITY, f32::INFINITY), |(mx, mn), &s| (mx.max(s), mn.min(s)));
+        let beta = if !can_util {
+            beta_cold
+        } else if u_max >= 0.10 && (u_max - u_min) >= 0.08 {
+            0.0
+        } else {
+            beta_cold
+        };
+        for a in 0..na {
+            scores[a] = util_only[a] + beta * ig_scores[a];
         }
 
         // Strictly read-only Depth-2/3 multi-entity relational imagination through `H_act` with
@@ -1907,6 +2031,15 @@ impl RelGraph {
             if s < mn { mn = s; }
         }
         if mx - mn <= 0.015 {
+            if apply_wm && self.config.use_multistep_block && !has_sg && self.vanish_events == 0
+                && self.wm_explore_ttl > 0 && let Some(ae) = self.wm_explore_act
+                && usize::from(ae) < na && self.wm_inhibit.get(usize::from(ae)).copied().unwrap_or(0.0) < 0.30
+                && p_blk1[usize::from(ae)] < 0.35 && sum_neg_per_a[usize::from(ae)] > -0.25
+            {
+                let mut sc = vec![0.0f32; na];
+                sc[usize::from(ae)] = 0.20;
+                return Ok(Some((RelPlan { best_action: ae, scores: sc, authority: rel_auth }, Vec::new())));
+            }
             return Ok(None);
         }
         let suf = if used_d2 { best_suffix[bi].clone() } else { Vec::new() };
@@ -2044,6 +2177,7 @@ impl RelGraph {
         }
 
         // 2. Utility & Content / Event-Relation learning (strictly when `utility != 0.0`).
+        let mut is_vanish_pickup_event = false;
         let mut attributed_prev_idx: Option<usize> = None;
         if utility != 0.0 {
             let vanished_hit = if !vanished.is_empty() {
@@ -2068,7 +2202,10 @@ impl RelGraph {
             if let Some(pi) = target_pi {
                 let pe_content = self.prev_entities[pi].content.clone();
                 let pe_rel = self.prev_entities[pi].rel.clone();
-                let is_vanished = vanished_hit.is_some();
+                // Distinguish genuine multi-entity item pickup (`vanished_hit && !ents.is_empty()`)
+                // from non-vanishing bounce OR transient single-entity contact merge (`ents.is_empty()`).
+                let is_vanished = vanished_hit.is_some() && !ents.is_empty();
+                is_vanish_pickup_event = is_vanished;
                 let (plain_pre, plain_conf) = self.plain_content_val(&pe_content);
 
                 // Context-bound & plain content valence strictly belong to vanishing-contact events
@@ -2145,20 +2282,20 @@ impl RelGraph {
                         // non-vanishing positive interaction (bounce) unlocks signed relation contrast.
                         if u_cl < 0.0 {
                             self.neg_events = self.neg_events.saturating_add(1);
-                            let a_neg = if self.neg_events == 1 { 1.0 } else { EV_ALPHA };
+                            let a_neg = (1.0 / self.neg_events as f32).max(EV_ALPHA);
                             for (dst, &b) in self.neg_rel.iter_mut().zip(&pe_rel) {
                                 *dst = (1.0 - a_neg) * *dst + a_neg * f32::from(b);
                             }
                         }
                     } else if u_cl > 0.0 {
                         self.pos_events = self.pos_events.saturating_add(1);
-                        let a = if self.pos_events == 1 { 1.0 } else { EV_ALPHA };
+                        let a = (1.0 / self.pos_events as f32).max(EV_ALPHA);
                         for (dst, &b) in self.pos_rel.iter_mut().zip(&pe_rel) {
                             *dst = (1.0 - a) * *dst + a * f32::from(b);
                         }
                     } else if u_cl < 0.0 {
                         self.neg_events = self.neg_events.saturating_add(1);
-                        let a = if self.neg_events == 1 { 1.0 } else { EV_ALPHA };
+                        let a = (1.0 / self.neg_events as f32).max(EV_ALPHA);
                         for (dst, &b) in self.neg_rel.iter_mut().zip(&pe_rel) {
                             *dst = (1.0 - a) * *dst + a * f32::from(b);
                         }
@@ -2185,7 +2322,7 @@ impl RelGraph {
                 let (mut disc, mut lam) = (1.0f32, 1.0f32);
                 for spikes in &v_chain {
                     let norm = spikes.iter().map(|&(_, v)| v * v).sum::<f32>().max(1e-6);
-                    if !vanished.is_empty() {
+                    if is_vanish_pickup_event {
                         let pred = self.predict_v_from(spikes);
                         let step = (LR_V * 1.4 * lam / norm) * (disc - pred);
                         for &(j, v) in spikes { self.w_out_v[j] = (self.w_out_v[j] + step * v).clamp(-0.2, 1.5); }
@@ -2202,7 +2339,7 @@ impl RelGraph {
                 let ai = usize::from(a);
                 self.action_updates = self.action_updates.saturating_add(1);
                 self.act_effort[ai] = 0.85 * self.act_effort[ai] + 0.15 * effort.max(0.0);
-                if let Some(pi) = attributed_prev_idx && !vanished.is_empty() {
+                if let Some(pi) = attributed_prev_idx && is_vanish_pickup_event {
                     let pe_rel = self.prev_entities[pi].rel.clone();
                     let slot = &mut self.slots[self.active_slot];
                     let act_v = slot.encode_val(&pe_rel, ai, r, mode, ed);
@@ -2325,6 +2462,8 @@ impl RelGraph {
                 self.wm_prev_state_hash = cur_state_hash;
                 self.wm_prev2_state_hash = 0;
                 self.wm_prev_act = None;
+                self.wm_explore_act = None;
+                self.wm_explore_ttl = 0;
             } else if let Some(a) = prev_action {
                 let ai = usize::from(a);
                 for x in &mut self.wm_inhibit { *x *= 0.45; }
@@ -2334,7 +2473,21 @@ impl RelGraph {
                     }
                     self.wm_plan.clear();
                     self.wm_plan_ttl = 0;
+                    self.wm_explore_act = None;
+                    self.wm_explore_ttl = 0;
                 } else {
+                    if !self.has_signed_mode() && self.vanish_events == 0 {
+                        if self.wm_explore_act == Some(a) && self.wm_explore_ttl > 0 {
+                            self.wm_explore_ttl = self.wm_explore_ttl.saturating_sub(1);
+                            if self.wm_explore_ttl == 0 { self.wm_explore_act = None; }
+                        } else if self.wm_explore_ttl == 0 {
+                            self.wm_explore_act = Some(a);
+                            self.wm_explore_ttl = 2;
+                        }
+                    } else {
+                        self.wm_explore_act = None;
+                        self.wm_explore_ttl = 0;
+                    }
                     if !self.wm_plan.is_empty() {
                         if self.wm_plan[0] == a {
                             self.wm_plan.remove(0);
@@ -2415,7 +2568,7 @@ impl RelGraph {
                         slot.act_change_ema[ai] = 0.90 * slot.act_change_ema[ai] + 0.10 * diff_frac;
                         slot.act_change_n[ai] = slot.act_change_n[ai].saturating_add(1);
                         if diff_frac > 0.0 { slot.act_moved_cnt[ai] = slot.act_moved_cnt[ai].saturating_add(1); }
-                        if !pass_m_step[ai] && !jumped && slot.act_bit_flip_ema.len() == r {
+                        if !pass_m_step[ai] && !jumped && cur_rel.as_slice() != pe_rel.as_slice() && slot.act_bit_flip_ema.len() == r {
                             slot.act_bit_samples = slot.act_bit_samples.saturating_add(1);
                             for k in 0..r {
                                 slot.act_bit_flip_ema[k] = 0.96 * slot.act_bit_flip_ema[k] + 0.04 * f32::from(u8::from(cur_rel[k] != pe_rel[k]));
@@ -2457,7 +2610,9 @@ impl RelGraph {
                     // Metaplasticity: fast acquisition (`0.75`) on fresh/immature slots, consolidated slow drift (`0.25`)
                     // once mature so silent motor remaps produce crisp falsification instead of in-place smearing!
                     if !act_sep.is_empty() && !self_stalled {
-                        let lr_rel = if slot.peak_max_auth >= 0.65 && slot.updates >= 80 { 0.25 } else { LR_ACT_REL };
+                        let consolidated = slot.peak_max_auth >= 0.65 && slot.updates >= 80
+                            && (self.config.proprio_dim == 0 || slot.total_act_visits() >= 45);
+                        let lr_rel = if consolidated { 0.25 } else { LR_ACT_REL };
                         let norm = act_sep.iter().map(|&(_, v)| v * v).sum::<f32>().max(1e-6);
                         let ab = ai * r * H_ACT;
                         for (k, &ck) in cur_rel.iter().enumerate().take(r) {
@@ -2479,7 +2634,8 @@ impl RelGraph {
                             let row = ai * H_ACT;
                             let hid = act_val.iter().map(|&(j, v)| slot.w_out_succ[row + j] * v).sum::<f32>().clamp(-1.0, 1.0);
                             if !self_stalled && dv.abs() > 0.012 {
-                                let fresh_mul = if slot.updates < 120 { 1.6 } else { 1.0 };
+                                let is_fresh = slot.updates < 120 || (self.config.proprio_dim > 0 && slot.total_act_visits() < 45);
+                                let fresh_mul = if is_fresh { 1.6 } else { 1.0 };
                                 let tgt_adv = (dv * 9.0).clamp(-1.0, 1.0);
                                 let step = (LR_ADV * fresh_mul / norm) * (tgt_adv - hid);
                                 for &(j, v) in &act_val {
@@ -2493,7 +2649,7 @@ impl RelGraph {
                                 }
                             }
                         }
-                        if !self_stalled && !pass_m_step[ai] && self.pos_events >= 1 && self.pos_events >= self.vanish_pos_events && self.neg_events > 0 {
+                        if !self_stalled && !pass_m_step[ai] && self.pos_events >= 1 && self.pos_events >= self.vanish_pos_events && self.neg_events >= 1 {
                             let dvs = vs_cur - vs_prev;
                             let row = ai * H_ACT;
                             let hid = act_val.iter().map(|&(j, v)| slot.w_out_sign[row + j] * v).sum::<f32>().clamp(-1.0, 1.0);
@@ -2554,7 +2710,8 @@ impl RelGraph {
                 self.update_world(&pe_rel, cur_rel, &pw_hist, &w_act);
             }
 
-            // Detect genuine systemic actuator remap via `rel_gates` / `proprio_gates` Page-CUSUM collapse -> multi-slot switch!
+            // Detect genuine systemic actuator remap via cerebellar metaplastic `proprio_gates` &
+            // controllable-subspace `rel_gates` collapse -> fast multi-slot switch!
             let slot_before_switch = self.active_slot;
             let prev_p_rets: Vec<u64> = self.slots[self.active_slot].proprio_gates.iter().map(|g| g.retractions).collect();
             if let (Some(a), Some(pr)) = (prev_action, proprio) && !self_stalled {
@@ -2562,6 +2719,8 @@ impl RelGraph {
                 let slot = &mut self.slots[self.active_slot];
                 slot.last_used_tick = self.tick;
                 slot.updates = slot.updates.saturating_add(1);
+                let mut any_p_hce = false;
+                let mut any_p_ok = false;
                 for (k, &yk_b) in pr.iter().enumerate().take(pd) {
                     let y = f32::from(yk_b);
                     let idx = ai * pd + k;
@@ -2571,10 +2730,21 @@ impl RelGraph {
                     let ew = brier_scaled(pb_p, y);
                     let conf = (2.0 * pa_p - 1.0).abs();
                     let wrong = (pa_p >= 0.5) != (yk_b == 1);
+                    if slot.proprio_ever_mature[k] && conf >= 0.45 {
+                        if wrong { any_p_hce = true; } else { any_p_ok = true; }
+                    }
                     slot.proprio_gates[k].observe(self.tick, ea, ew, conf, wrong, Some(f64::from((pa_p - y).powi(2))));
                     if slot.proprio_gates[k].authority() >= 0.50 { slot.proprio_ever_mature[k] = true; }
-                    slot.w_proprio[idx] = (pa_p + 0.40 * (y - pa_p)).clamp(0.0, 1.0);
+                    // Cerebellar metaplasticity: slow consolidated drift (`0.08`) once mature so
+                    // genuine motor remaps produce crisp falsification instead of in-place smearing!
+                    let lr_p = if slot.proprio_ever_mature[k] && slot.updates >= 80 { 0.08 } else { 0.40 };
+                    slot.w_proprio[idx] = (pa_p + lr_p * (y - pa_p)).clamp(0.0, 1.0);
                     self.proprio_base_p[k] = (pb_p + 0.05 * (y - pb_p)).clamp(0.0, 1.0);
+                }
+                if any_p_hce {
+                    slot.ctrl_hce_streak = slot.ctrl_hce_streak.saturating_add(1).min(32);
+                } else if any_p_ok {
+                    slot.ctrl_hce_streak = slot.ctrl_hce_streak.saturating_sub(2);
                 }
             } else if let Some(pr) = proprio {
                 for (k, &yk_b) in pr.iter().enumerate().take(usize::from(self.config.proprio_dim)) {
@@ -2587,7 +2757,11 @@ impl RelGraph {
                     let av = &mut self.slots[self.active_slot].act_visits[ai];
                     *av = av.saturating_add(1);
                 }
-                let any_rel_ret = self.slots[self.active_slot].rel_gates.iter().zip(&prev_rets).any(|(g, &pr)| g.retractions > pr);
+                let ctrl_ok: Vec<bool> = (0..r)
+                    .map(|k| self.slots[self.active_slot].act_bit_samples < 20 || self.ctrl_weight(k) >= 0.35)
+                    .collect();
+                let any_rel_ret = self.slots[self.active_slot].rel_gates.iter().zip(&prev_rets).enumerate()
+                    .any(|(k, (g, &pr))| ctrl_ok[k] && g.retractions > pr);
                 let any_p_ret = self.slots[self.active_slot].proprio_gates.iter().zip(&prev_p_rets).any(|(g, &pr)| g.retractions > pr);
                 let any_ret = any_rel_ret || any_p_ret;
                 let cur_max = self.slots[self.active_slot].max_auth();
@@ -2599,12 +2773,18 @@ impl RelGraph {
                     let slot = &mut self.slots[self.active_slot];
                     slot.rel_err_ema = 0.85 * slot.rel_err_ema + 0.15 * avg;
                 }
-                if any_ret {
-                    rel_retracted = true;
+                let p_ever = self.slots[self.active_slot].proprio_ever_mature.iter().filter(|&&b| b).count();
+                let p_cur_max = self.slots[self.active_slot].proprio_gates.iter().map(AuthorityGate::authority).fold(0.0f32, f32::max);
+                let cerebellar_contradiction = p_ever >= 2
+                    && self.slots[self.active_slot].updates >= 80
+                    && self.slots[self.active_slot].ctrl_hce_streak >= 6
+                    && p_cur_max < 0.72;
+                if any_ret || cerebellar_contradiction {
+                    if any_ret { rel_retracted = true; }
                     let now_t = self.tick;
                     let slot = &mut self.slots[self.active_slot];
                     for (k, (g, &pr)) in slot.rel_gates.iter().zip(&prev_rets).enumerate() {
-                        if g.retractions > pr {
+                        if ctrl_ok[k] && g.retractions > pr {
                             slot.recent_ret_bits.push((now_t, k));
                         }
                     }
@@ -2625,28 +2805,26 @@ impl RelGraph {
                         if !seen_p_bits.contains(&k) { seen_p_bits.push(k); }
                     }
                     let distinct_p_rets = seen_p_bits.len();
-                    let p_ever = slot.proprio_ever_mature.iter().filter(|&&b| b).count();
-                    let p_cur_max = slot.proprio_gates.iter().map(AuthorityGate::authority).fold(0.0f32, f32::max);
-                    // When proprioception is established, calm, and has ZERO recent retractions,
-                    // external autonomous surprises (e.g. Pong ball bounces) must NOT wipe the motor slot!
-                    let proprio_healthy = p_ever >= 1 && p_cur_max >= 0.65 && distinct_p_rets == 0;
+                    // Cerebellar reafference protection: when proprioception is mature, calm, and
+                    // uncontradicted, autonomous external motion (e.g. Pong ball) has ZERO vote!
+                    let proprio_healthy = p_ever >= 1 && p_cur_max >= 0.65 && distinct_p_rets == 0 && slot.ctrl_hce_streak < 3;
                     let proprio_collapse = p_ever >= 2 && slot.updates >= 80 && (p_cur_max < 0.25 || distinct_p_rets >= 2);
                     let rel_collapse = !proprio_healthy && slot.peak_max_auth >= 0.65 && slot.updates >= 80
                         && (cur_max < 0.25 || (distinct_rets >= 3 && slot.rel_err_ema >= 0.085) || (distinct_rets >= 2 && slot.rel_err_ema >= 0.10));
-                    if (proprio_collapse || rel_collapse) && self.slot_switch_cd == 0 && self.config.max_motor_slots > 1 {
+                    if (cerebellar_contradiction || proprio_collapse || rel_collapse) && self.slot_switch_cd == 0 && self.config.max_motor_slots > 1 {
                         self.switch_or_allocate_slot();
                     }
                 }
             }
 
-            // Continuous epistemic neuromodulator (`epistemic_drive`) + Noisy-TV habituation (`epistemic_habit`):
-            // unified directly inside `query_plan` (zero hard motor lock, zero `VERIFY_BUDGET`/`ABORT_CD` state machine!).
+            // Continuous opportunistic epistemic neuromodulator (`epistemic_drive`) + Noisy-TV habituation:
             if self.config.use_active_verify {
                 if prev_action.is_some() {
                     let slot = &self.slots[self.active_slot];
-                    let auth_now = slot.max_auth();
+                    let auth_now = if self.has_signed_mode() { slot.max_auth() } else { slot.rel_only_auth() };
                     let vol_now = slot.mature_max_volatility();
-                    let need_auth = ((0.38 - auth_now) / 0.38).clamp(0.0, 1.0);
+                    let auth_tgt = if slot.min_act_visits() >= 2 { 0.30 } else { 0.36 };
+                    let need_auth = ((auth_tgt - auth_now) / auth_tgt).clamp(0.0, 1.0);
                     let need_vol = if vol_now >= 0.38 { ((vol_now - 0.32) / 0.35).clamp(0.0, 1.0) } else { 0.0 };
                     let need = need_auth.max(need_vol);
                     if auth_now > self.epistemic_peak_auth + 0.04 {
@@ -2722,7 +2900,12 @@ impl RelGraph {
                     let chaos_ema = 0.85 * old.chaos_ema + 0.15 * err_e;
                     let rel_flip = e.rel.iter().zip(&old.rel).filter(|&(&a, &b)| a != b).count() as f32 / r.max(1) as f32;
                     let rel_flip_ema = 0.85 * old.rel_flip_ema + 0.15 * rel_flip;
-                    let content_flip_ema = 0.85 * old.content_flip_ema + 0.15 * f32::from(u8::from(e.content != old.content));
+                    let c_flip = if e.content.is_empty() {
+                        0.0
+                    } else {
+                        e.content.iter().zip(&old.content).filter(|&(&a, &b)| a != b).count() as f32 / e.content.len() as f32
+                    };
+                    let content_flip_ema = 0.85 * old.content_flip_ema + 0.15 * c_flip;
                     next_prev.push(TrackedPrev {
                         id: e.id,
                         content: e.content.clone(),
@@ -2832,12 +3015,14 @@ impl RelGraph {
         self.wm_plan.clear();
         self.wm_plan_ttl = 0;
         self.wm_inhibit.fill(0.0);
+        self.wm_explore_act = None;
+        self.wm_explore_ttl = 0;
     }
 
     /// Read-only snapshot of learned weights, gates, and counters for frozen `learn=false` checks.
     pub fn learned_fingerprint_bytes(&self) -> Result<Vec<u8>, CoreError> {
         serde_json::to_vec(&(
-            (&self.action_updates, &self.w_out_world, &self.w_exit_delta, &self.world_gates, &self.w_out_v, &self.w_out_vs, &self.w_lin_vs),
+            (&self.action_updates, &self.w_out_world, &self.w_exit_delta, &self.w_out_exit_ctx, &self.world_gates, &self.w_out_v, &self.w_out_vs, &self.w_lin_vs),
             (&self.slots, &self.active_slot, &self.slot_switches, &self.bg_rel, &self.vanish_rel, &self.pos_rel, &self.neg_rel),
             (&self.epi_plain, &self.epi_ctx, &self.solid_mem, &self.cortex, &self.valence_gate, &self.context_gate, &self.act_effort, &self.epistemic_active, &self.verify_episodes, &self.verify_handbacks, &self.verify_aborts),
         ))
@@ -2848,7 +3033,7 @@ impl RelGraph {
         self.config.validate()?;
         let (r, p, na) = (usize::from(self.config.rel_dim), usize::from(self.config.proprio_dim), usize::from(self.config.num_actions));
         let h_exit = r.saturating_mul(r.saturating_sub(1)).min(H_EXIT_MAX);
-        if self.w_in_world.len() != H_WORLD * 2 * r || self.w_out_world.len() != r * H_WORLD || self.exit_synapses.len() != h_exit || self.exit_m_off.len() != r + 1 || self.w_exit_delta.len() != r * h_exit || self.world_gates.len() != r || self.w_in_v.len() != H_VAL * r || self.w_out_v.len() != H_VAL || self.w_out_vs.len() != H_VAL || self.w_lin_vs.len() != r || self.proprio_base_p.len() != p || self.slots.is_empty() || self.active_slot >= self.slots.len() || self.act_effort.len() != na || self.wm_inhibit.len() != na {
+        if self.w_in_world.len() != H_WORLD * 2 * r || self.w_out_world.len() != r * H_WORLD || self.exit_synapses.len() != h_exit || self.exit_m_off.len() != r + 1 || self.w_exit_delta.len() != r * h_exit || self.w_in_exit_ctx.len() != H_EXIT_CTX * 3 * r || self.w_out_exit_ctx.len() != r * H_EXIT_CTX || self.world_gates.len() != r || self.w_in_v.len() != H_VAL * r || self.w_out_v.len() != H_VAL || self.w_out_vs.len() != H_VAL || self.w_lin_vs.len() != r || self.proprio_base_p.len() != p || self.slots.is_empty() || self.active_slot >= self.slots.len() || self.act_effort.len() != na || self.wm_inhibit.len() != na {
             return Err(CoreError::Serialization("RelGraph dimension mismatch".into()));
         }
         for sl in &self.slots {
