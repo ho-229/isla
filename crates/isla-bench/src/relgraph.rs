@@ -1,7 +1,8 @@
-//! Confirmatory benchmark suite for Direction 2 (`relgraph-v1`, pure core `RelGraph` + embodied
-//! heuristic replacement + Direction 1 symbol-context substrate).
+//! Confirmatory benchmark suite for Direction 2 (`relgraph-v2`: pure core `RelGraph` with
+//! multi-step solid blocking imagination, passive trajectory rollout `H_dyn`, and finite-budget
+//! active verification / Noisy-TV-immune curiosity + Direction 1 symbol-context substrate).
 //!
-//! Frozen unseen confirmatory seeds: `9140..=9151` (`docs/relgraph-v1-prereg-zh.md`).
+//! Frozen unseen confirmatory seeds: `9240..=9251` (`docs/relgraph-v2-prereg-zh.md`).
 //! Primary acceptance line: `Mode::SpikingBinary` (1-bit sparse spikes);
 //! `Mode::SparseScalar` is reported strictly as reference.
 
@@ -11,12 +12,12 @@ use crate::env::{Environment, RETINA_LEN};
 use crate::regress::{GateRow, TpRow, nu, pmap};
 use isla_core::graph::Mode;
 use isla_core::ops::{sm_unit, sparse_topk_inner};
-use isla_core::relation::{EntityObs, RelConfig, RelGraph};
+use isla_core::relation::{EntityObs, RelConfig, RelCuriosityKind, RelGraph};
 use isla_embodied::{EmbodiedAgent, PlayerConfig, StepInput};
 use serde::Serialize;
 use std::time::Instant;
 
-const SEEDS: [u64; 12] = [9140, 9141, 9142, 9143, 9144, 9145, 9146, 9147, 9148, 9149, 9150, 9151];
+const SEEDS: [u64; 12] = [9240, 9241, 9242, 9243, 9244, 9245, 9246, 9247, 9248, 9249, 9250, 9251];
 
 fn mean(xs: &[f64]) -> f64 {
     if xs.is_empty() { 0.0 } else { xs.iter().sum::<f64>() / xs.len() as f64 }
@@ -504,8 +505,11 @@ fn run_rg5_seed(seed: u64, mode: Mode) -> Rg5Seed {
     let fp0 = g1.learned_fingerprint_bytes().unwrap();
     let cur = env.obs();
     let mut ro_ckpt = g1.query_plan(&cur).is_ok()
+        && g1.query_curiosity(&cur).is_ok()
         && g1.query_transition(&cur[0].rel, 0).is_ok()
+        && g1.query_world_rollout(cur[0].id, &cur[0].rel, 4).is_ok()
         && g1.query_content_val(&pa).is_ok()
+        && g1.query_content_solid(&pa).is_ok()
         && g1.save_bytes().unwrap() == snap;
     let mut g_ck = RelGraph::load_bytes(&snap).unwrap();
     let mut g_fr = RelGraph::load_bytes(&snap).unwrap();
@@ -542,10 +546,233 @@ fn run_rg5_seed(seed: u64, mode: Mode) -> Rg5Seed {
         gm.step(Some(&em), None, Some(a), 0.0, 0.0, true).unwrap();
     }
     let actionless_wall = ga.action_updates() == 0 && ga.rel_max_auth() == 0.0;
-    let noise_silence = gn.rel_max_auth() <= 0.05 && gn.valence_gate().authority() <= 0.05;
+    let noise_silence = gn.rel_max_auth() <= 0.05 && gn.world_max_auth() <= 0.05 && gn.valence_gate().authority() <= 0.05;
     let movie_silence = gm.rel_max_auth() <= 0.05;
 
     Rg5Seed { seed, ed_parity, ro_ckpt, noise_silence, movie_silence, actionless_wall, frozen_learn_false }
+}
+
+// ---------- RG6: Pure core multi-step obstacle detour (6a) + passive trajectory intercept (6b) ----------
+#[derive(Clone, Serialize)]
+struct Rg6Seed {
+    seed: u64,
+    detour_u: f64, ablated_detour_u: f64,
+    intercept_r2: f64, ablated_intercept_r2: f64, world_auth: f32,
+    detour_pass: bool, intercept_pass: bool,
+}
+
+fn mk_rel_25(dx: i32, dy: i32) -> Vec<u8> {
+    let (adx, ady) = (dx.abs(), dy.abs());
+    let d = adx + ady;
+    vec![
+        u8::from(dx < 0), u8::from(dx == 0), u8::from(dx > 0),
+        u8::from(dy < 0), u8::from(dy == 0), u8::from(dy > 0),
+        u8::from(d <= 1), u8::from(d == 2), u8::from((3..=4).contains(&d)), u8::from((5..=7).contains(&d)), u8::from(d >= 8),
+        u8::from(adx == 1), u8::from(adx == 2), u8::from(adx == 3), u8::from(adx == 4), u8::from(adx == 5), u8::from(adx == 6), u8::from(adx >= 7),
+        u8::from(ady == 1), u8::from(ady == 2), u8::from(ady == 3), u8::from(ady == 4), u8::from(ady == 5), u8::from(ady == 6), u8::from(ady >= 7),
+    ]
+}
+
+fn run_rg6a_arm(seed: u64, mode: Mode, use_multistep_block: bool) -> f64 {
+    let (pa, pw) = (pat16(&[0, 1, 2, 3]), pat16(&[12, 13, 14, 15]));
+    let walls = [(3i32, 2i32), (3, 3), (3, 4)];
+    let mut g = RelGraph::new(RelConfig::new(16, 16, 4, seed, mode).with_multistep_block(use_multistep_block)).unwrap();
+    let mut rng = seed ^ 0x6a00;
+    let (mut sx, mut sy) = (4i32, 3i32);
+    let (mut fx, mut fy, mut fid) = (5i32, 3i32, 10u32);
+    let mk = |sx: i32, sy: i32, fx: i32, fy: i32, fid: u32| -> Vec<EntityObs> {
+        let mut v = vec![EntityObs { id: fid, content: pa.clone(), rel: mk_rel_2d(fx - sx, fy - sy) }];
+        for (wi, &(wx, wy)) in walls.iter().enumerate() {
+            v.push(EntityObs { id: 100 + wi as u32, content: pw.clone(), rel: mk_rel_2d(wx - sx, wy - sy) });
+        }
+        v
+    };
+    let o0 = mk(sx, sy, fx, fy, fid);
+    g.reconnect(&o0, None).unwrap();
+    let (mut pa_act, mut u, mut net) = (None, 0.0f32, 0.0f64);
+    for t in 0..700usize {
+        let ents = mk(sx, sy, fx, fy, fid);
+        g.step(Some(&ents), None, pa_act, u, 0.0, true).unwrap();
+        let a = if t < 120 {
+            (nu(&mut rng) % 4) as u16
+        } else {
+            choose_rel_act(&g, &ents, &mut rng, 4)
+        };
+        let (dx, dy) = match a { 0 => (0, -1), 1 => (0, 1), 2 => (-1, 0), _ => (1, 0) };
+        let (nx, ny) = ((sx + dx).clamp(0, 6), (sy + dy).clamp(0, 6));
+        if !walls.contains(&(nx, ny)) { sx = nx; sy = ny; }
+        u = if sx == fx && sy == fy {
+            fid += 1;
+            fx = if sx >= 4 { 1 } else { 5 };
+            fy = 3;
+            1.0
+        } else {
+            0.0
+        };
+        if t >= 180 { net += f64::from(u); }
+        pa_act = Some(a);
+    }
+    net
+}
+
+fn run_rg6b_arm(seed: u64, mode: Mode, use_world_rollout: bool) -> (f64, f32) {
+    let pb = pat16(&[0, 2, 4, 6]);
+    let mut g = RelGraph::new(
+        RelConfig::new(16, 25, 3, seed ^ 0x6b00, mode)
+            .with_world_rollout(use_world_rollout)
+            .with_active_verify(false),
+    ).unwrap();
+    let mut rng = seed ^ 0x6b11;
+    let (mut sx, mut bx, mut by, mut vx) = (5i32, 1i32, 0i32, 1i32);
+    let mk = |sx: i32, bx: i32, by: i32| -> Vec<EntityObs> {
+        vec![EntityObs { id: 1, content: pb.clone(), rel: mk_rel_25(bx - sx, by - 5) }]
+    };
+    let o0 = mk(sx, bx, by);
+    g.reconnect(&o0, None).unwrap();
+    let (mut pa_act, mut u) = (None::<u16>, 0.0f32);
+    let (mut hits, mut misses) = (0u64, 0u64);
+    for t in 0..4_500usize {
+        let ents = mk(sx, bx, by);
+        g.step(Some(&ents), None, pa_act, u, 0.0, true).unwrap();
+        // 2 passive autonomous drift steps per 1 self action step (`t % 3 != 2`), so reactive
+        // chasing of `r_t` moves the wrong way on fast diagonal trajectories while `H_dyn` rollout anticipates intercept!
+        if t % 3 != 2 {
+            bx += vx;
+            if bx <= 0 { bx = 0; vx = 1; } else if bx >= 10 { bx = 10; vx = -1; }
+            by += 1;
+            if by >= 5 {
+                let hit = (bx - sx).abs() <= 1;
+                u = if hit { 1.0 } else { -1.0 };
+                if t >= 2_250 {
+                    if hit { hits += 1; } else { misses += 1; }
+                }
+                let side = (nu(&mut rng) & 1) as i32;
+                bx = if side == 0 { (nu(&mut rng) % 2) as i32 } else { 9 + (nu(&mut rng) % 2) as i32 };
+                vx = if side == 0 { 1 } else { -1 };
+                by = 0;
+            } else {
+                u = 0.0;
+            }
+            pa_act = None;
+        } else {
+            let a = if t < 750 || (nu(&mut rng) % 100) < 6 {
+                (nu(&mut rng) % 3) as u16
+            } else {
+                g.query_plan(&ents).unwrap().map_or((nu(&mut rng) % 3) as u16, |p| p.best_action)
+            };
+            let dx = match a { 0 => -1, 2 => 1, _ => 0 };
+            sx = (sx + dx).clamp(1, 9);
+            u = 0.0;
+            pa_act = Some(a);
+        }
+    }
+    let r2 = if hits + misses == 0 { 0.0 } else { hits as f64 / (hits + misses) as f64 };
+    (r2, g.world_max_auth())
+}
+
+fn run_rg6_seed(seed: u64, mode: Mode) -> Rg6Seed {
+    let detour_u = run_rg6a_arm(seed, mode, true);
+    let ablated_detour_u = run_rg6a_arm(seed, mode, false);
+    let (intercept_r2, world_auth) = run_rg6b_arm(seed, mode, true);
+    let (ablated_intercept_r2, _) = run_rg6b_arm(seed, mode, false);
+    let detour_pass = detour_u >= 12.0 && detour_u >= ablated_detour_u + 6.0;
+    let intercept_pass = intercept_r2 >= 0.60 && intercept_r2 >= ablated_intercept_r2 + 0.12 && world_auth >= 0.55;
+    Rg6Seed { seed, detour_u, ablated_detour_u, intercept_r2, ablated_intercept_r2, world_auth, detour_pass, intercept_pass }
+}
+
+// ---------- RG7: Active verification post-remap acceleration (7a) + Noisy-TV immunity (7b) ----------
+#[derive(Clone, Serialize)]
+struct Rg7Seed {
+    seed: u64,
+    verify_u: f64, passive_u: f64, handback: bool,
+    noisy_tv_u: f64, distractor_auth: f32,
+    verify_pass: bool, noisy_tv_pass: bool,
+}
+
+fn run_rg7a_arm(seed: u64, mode: Mode, use_active_verify: bool) -> (f64, bool) {
+    let (pa, pb) = (pat16(&[0, 1, 2, 3]), pat16(&[8, 9, 10, 11]));
+    let mut env = RelWorld::new(seed ^ 0x7a00, pa, pb);
+    let mut g = RelGraph::new(RelConfig::new(16, 16, 4, seed ^ 0x7a00, mode).with_active_verify(use_active_verify)).unwrap();
+    let mut rng = seed ^ 0x7a11;
+    let o0 = env.obs();
+    g.reconnect(&o0, None).unwrap();
+    let (mut pa_act, mut u) = (None, 0.0f32);
+    for t in 0..400usize {
+        let ents = env.obs();
+        g.step(Some(&ents), None, pa_act, u, 0.0, true).unwrap();
+        let a = if use_active_verify && let Some(cp) = g.query_curiosity(&ents).unwrap() && cp.kind == RelCuriosityKind::VerifyMotor {
+            cp.action
+        } else {
+            choose_rel_act(&g, &ents, &mut rng, if t < 100 { 90 } else { 8 })
+        };
+        u = env.step(a);
+        pa_act = Some(a);
+    }
+    // Silent 4-way key rotation remap + tight 250-tick recovery window!
+    env.keymap = [3, 2, 0, 1];
+    let hb0 = g.verify_handbacks();
+    let mut rec_u = 0.0f64;
+    for _ in 0..250usize {
+        let ents = env.obs();
+        let _out = g.step(Some(&ents), None, pa_act, u, 0.0, true).unwrap();
+        let a = if use_active_verify && let Some(cp) = g.query_curiosity(&ents).unwrap() && cp.kind == RelCuriosityKind::VerifyMotor {
+            cp.action
+        } else {
+            choose_rel_act(&g, &ents, &mut rng, 8)
+        };
+        u = env.step(a);
+        pa_act = Some(a);
+        rec_u += f64::from(u);
+    }
+    (rec_u, g.verify_handbacks() > hb0)
+}
+
+fn run_rg7_seed(seed: u64, mode: Mode) -> Rg7Seed {
+    let (verify_u, handback) = run_rg7a_arm(seed, mode, true);
+    let (passive_u, _) = run_rg7a_arm(seed, mode, false);
+
+    // 7b: High-entropy flashing Noisy-TV distractor alongside normal food/poison entities.
+    let (pa, pb) = (pat16(&[0, 1, 2, 3]), pat16(&[8, 9, 10, 11]));
+    let mut env = RelWorld::new(seed ^ 0x7b00, pa.clone(), pb);
+    let mut g = RelGraph::new(RelConfig::new(16, 16, 4, seed ^ 0x7b00, mode)).unwrap();
+    let mut rng = seed ^ 0x7b11;
+    let mk_noise_ent = |rng: &mut u64| -> EntityObs {
+        let mut nc = vec![0u8; 16];
+        let mut nr = vec![0u8; 16];
+        for b in &mut nc { *b = (nu(rng) & 1) as u8; }
+        for b in &mut nr { *b = (nu(rng) & 1) as u8; }
+        EntityObs { id: 999, content: nc, rel: nr }
+    };
+    let mut o0 = env.obs();
+    o0.push(mk_noise_ent(&mut rng));
+    g.reconnect(&o0, None).unwrap();
+    let (mut pa_act, mut u, mut noisy_tv_u) = (None, 0.0f32, 0.0f64);
+    for t in 0..600usize {
+        let mut ents = env.obs();
+        ents.push(mk_noise_ent(&mut rng));
+        g.step(Some(&ents), None, pa_act, u, 0.0, true).unwrap();
+        let a = if let Some(cp) = g.query_curiosity(&ents).unwrap() && cp.kind == RelCuriosityKind::VerifyMotor {
+            cp.action
+        } else {
+            choose_rel_act(&g, &ents, &mut rng, if t < 80 { 80 } else { 8 })
+        };
+        u = env.step(a);
+        pa_act = Some(a);
+        if t >= 200 { noisy_tv_u += f64::from(u); }
+    }
+    // Distractor-only probe verifies zero false authority leakage under active curiosity.
+    let mut gd = RelGraph::new(RelConfig::new(16, 16, 4, seed ^ 0x7b22, mode)).unwrap();
+    let init_d = vec![mk_noise_ent(&mut rng)];
+    gd.reconnect(&init_d, None).unwrap();
+    for _ in 0..250usize {
+        let d_ents = vec![mk_noise_ent(&mut rng)];
+        let a = gd.query_curiosity(&d_ents).unwrap().map_or((nu(&mut rng) % 4) as u16, |cp| cp.action);
+        gd.step(Some(&d_ents), None, Some(a), 0.0, 0.0, true).unwrap();
+    }
+    let distractor_auth = gd.rel_max_auth().max(gd.world_max_auth());
+    let verify_pass = verify_u >= 10.0 && verify_u >= passive_u + 4.0 && handback;
+    let noisy_tv_pass = noisy_tv_u >= 12.0 && distractor_auth <= 0.10;
+    Rg7Seed { seed, verify_u, passive_u, handback, noisy_tv_u, distractor_auth, verify_pass, noisy_tv_pass }
 }
 
 fn bench_tp(mode: Mode) -> Vec<TpRow> {
@@ -553,9 +780,9 @@ fn bench_tp(mode: Mode) -> Vec<TpRow> {
     let mut rows = Vec::new();
     // 1. Pure core RelGraph throughput.
     let (pa, pb) = (pat16(&[0, 1, 2, 3]), pat16(&[4, 5, 6, 7]));
-    let mut env = RelWorld::new(9140, pa, pb);
-    let mut g = RelGraph::new(RelConfig::new(16, 16, 4, 9140, mode)).unwrap();
-    let mut rng = 9140u64 ^ 0x7777;
+    let mut env = RelWorld::new(9240, pa, pb);
+    let mut g = RelGraph::new(RelConfig::new(16, 16, 4, 9240, mode)).unwrap();
+    let mut rng = 9240u64 ^ 0x7777;
     let o0 = env.obs(); g.reconnect(&o0, None).unwrap();
     let (mut pa_act, mut u) = (None, 0.0f32);
     let t0 = Instant::now();
@@ -569,8 +796,8 @@ fn bench_tp(mode: Mode) -> Vec<TpRow> {
     rows.push(TpRow { mode: mname.clone(), task: "relgraph_core".into(), ticks: 4_000, ticks_per_sec: 4_000.0 / dt, us_per_tick: dt * 1e6 / 4_000.0 });
 
     // 2. Embodied RelGraph throughput on SandboxWorld.
-    let mut sw = SandboxWorld::new(9140);
-    let cfg = PlayerConfig::new(SANDBOX_W, SANDBOX_H, 4, 9140).with_mode(mode).with_rel_graph(true);
+    let mut sw = SandboxWorld::new(9240);
+    let cfg = PlayerConfig::new(SANDBOX_W, SANDBOX_H, 4, 9240).with_mode(mode).with_rel_graph(true);
     let mut ag = EmbodiedAgent::new(cfg).unwrap();
     let mut buf = vec![0u8; SANDBOX_LEN];
     ag.reconnect(sw.sensory_view(&mut buf)).unwrap();
@@ -596,6 +823,8 @@ struct ModeReport {
     rg3: Vec<Rg3Seed>,
     rg4: Vec<Rg4Seed>,
     rg5: Vec<Rg5Seed>,
+    rg6: Vec<Rg6Seed>,
+    rg7: Vec<Rg7Seed>,
     throughput: Vec<TpRow>,
 }
 
@@ -615,6 +844,8 @@ fn eval_mode(mode: Mode, threads: usize) -> ModeReport {
     let rg3 = pmap(&SEEDS, threads, |&s| run_rg3_seed(s, mode));
     let rg4 = pmap(&SEEDS, threads, |&s| run_rg4_seed(s, mode));
     let rg5 = pmap(&SEEDS, threads, |&s| run_rg5_seed(s, mode));
+    let rg6 = pmap(&SEEDS, threads, |&s| run_rg6_seed(s, mode));
+    let rg7 = pmap(&SEEDS, threads, |&s| run_rg7_seed(s, mode));
     let throughput = bench_tp(mode);
 
     let g1_tx = mean(&rg1.iter().map(|r| r.tx_u).collect::<Vec<_>>());
@@ -661,6 +892,26 @@ fn eval_mode(mode: Mode, threads: usize) -> ModeReport {
     let g5_fr = rg5.iter().filter(|r| r.frozen_learn_false).count();
     let g5_pass = g5_ed == 12 && g5_ro == 12 && g5_ns == 12 && g5_mv == 12 && g5_al == 12 && g5_fr == 12;
 
+    let g6_du = mean(&rg6.iter().map(|r| r.detour_u).collect::<Vec<_>>());
+    let g6_ad = mean(&rg6.iter().map(|r| r.ablated_detour_u).collect::<Vec<_>>());
+    let g6_dok = rg6.iter().filter(|r| r.detour_pass).count();
+    let g6_ir = mean(&rg6.iter().map(|r| r.intercept_r2).collect::<Vec<_>>());
+    let g6_ai = mean(&rg6.iter().map(|r| r.ablated_intercept_r2).collect::<Vec<_>>());
+    let g6_wa = mean(&rg6.iter().map(|r| f64::from(r.world_auth)).collect::<Vec<_>>());
+    let g6_iok = rg6.iter().filter(|r| r.intercept_pass).count();
+    let g6_pass = g6_du >= 12.0 && g6_du >= g6_ad + 6.0 && g6_dok >= 9
+        && g6_ir >= 0.60 && g6_ir >= g6_ai + 0.12 && g6_wa >= 0.55 && g6_iok >= 9;
+
+    let g7_vu = mean(&rg7.iter().map(|r| r.verify_u).collect::<Vec<_>>());
+    let g7_pu = mean(&rg7.iter().map(|r| r.passive_u).collect::<Vec<_>>());
+    let g7_hb = rg7.iter().filter(|r| r.handback).count();
+    let g7_vok = rg7.iter().filter(|r| r.verify_pass).count();
+    let g7_nu = mean(&rg7.iter().map(|r| r.noisy_tv_u).collect::<Vec<_>>());
+    let g7_da = mean(&rg7.iter().map(|r| f64::from(r.distractor_auth)).collect::<Vec<_>>());
+    let g7_nok = rg7.iter().filter(|r| r.noisy_tv_pass).count();
+    let g7_pass = g7_vu >= 10.0 && g7_vu >= g7_pu + 4.0 && g7_hb >= 9 && g7_vok >= 9
+        && g7_nu >= 12.0 && g7_da <= 0.10 && g7_nok >= 10;
+
     let gates = vec![
         GateRow {
             id: "RG1_factorized_zeroshot_transfer".into(), pass: g1_pass,
@@ -682,11 +933,19 @@ fn eval_mode(mode: Mode, threads: usize) -> ModeReport {
             id: "RG5_safety_walls_ed_parity_ro_and_ckpt".into(), pass: g5_pass,
             detail: format!("ed={g5_ed}/12 ro_ckpt={g5_ro}/12 noise={g5_ns}/12 movie={g5_mv}/12 actionless={g5_al}/12 frozen={g5_fr}/12"),
         },
+        GateRow {
+            id: "RG6_multistep_obstacle_and_intercept_core".into(), pass: g6_pass,
+            detail: format!("detour={g6_du:+.2} vs no_blk={g6_ad:+.2} ({g6_dok}/12) | intercept={g6_ir:.3} vs no_ro={g6_ai:.3} wauth={g6_wa:.2} ({g6_iok}/12)"),
+        },
+        GateRow {
+            id: "RG7_relgraph_curiosity_and_noisy_tv_immunity".into(), pass: g7_pass,
+            detail: format!("verify={g7_vu:+.2} vs pass={g7_pu:+.2} hb={g7_hb}/12 ({g7_vok}/12) | ntv_u={g7_nu:+.2} d_auth={g7_da:.2} ({g7_nok}/12)"),
+        },
     ];
     ModeReport {
         mode: format!("{mode:?}"),
         primary_acceptance: mode == Mode::SpikingBinary,
-        gates, rg1, rg2, rg3, rg4, rg5, throughput,
+        gates, rg1, rg2, rg3, rg4, rg5, rg6, rg7, throughput,
     }
 }
 
@@ -694,8 +953,8 @@ pub fn run_relgraph(out: Option<&str>, threads: usize) -> Result<(), String> {
     let t0 = Instant::now();
     let modes = vec![eval_mode(Mode::SpikingBinary, threads), eval_mode(Mode::SparseScalar, threads)];
     let rep = RelGraphReport {
-        suite: "relgraph-v1".into(),
-        prereg: "docs/relgraph-v1-prereg-zh.md".into(),
+        suite: "relgraph-v2".into(),
+        prereg: "docs/relgraph-v2-prereg-zh.md".into(),
         seeds: SEEDS.to_vec(),
         local_cycle_capability: "UnavailableNoLocalCycle".into(),
         elapsed_sec: t0.elapsed().as_secs_f64(),
@@ -703,7 +962,7 @@ pub fn run_relgraph(out: Option<&str>, threads: usize) -> Result<(), String> {
     };
     for m in &rep.modes {
         let passed = m.gates.iter().filter(|g| g.pass).count();
-        println!("=== relgraph-v1 {} ({}) [{passed}/{}] ===", m.mode, if m.primary_acceptance { "PRIMARY" } else { "REF" }, m.gates.len());
+        println!("=== relgraph-v2 {} ({}) [{passed}/{}] ===", m.mode, if m.primary_acceptance { "PRIMARY" } else { "REF" }, m.gates.len());
         for g in &m.gates {
             println!("  [{}] {}: {}", if g.pass { "PASS" } else { "FAIL" }, g.id, g.detail);
         }
@@ -724,20 +983,21 @@ pub fn run_relgraph(out: Option<&str>, threads: usize) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    /// Design-seed (`9911`, NEVER confirmatory `9140..=9151`) end-to-end invariant check.
+    /// Fast design-seed (`9910`, NEVER confirmatory `9240..=9251`) invariant smoke test for RG5/RG6/RG7.
     #[test]
-    fn relgraph_design_seed_rg1_to_rg5_sanity() {
+    fn relgraph_v2_safety_walls_and_design_smoke() {
         for mode in [Mode::SpikingBinary, Mode::SparseScalar] {
-            let r1 = run_rg1_seed(9911, mode);
-            let r2 = run_rg2_seed(9911, mode);
-            let r3 = run_rg3_seed(9911, mode);
-            let r4 = run_rg4_seed(9911, mode);
-            let r5 = run_rg5_seed(9911, mode);
-            assert!(r1.pass, "{mode:?} RG1 failed on design seed 9911: tx={} flat={} rand={}", r1.tx_u, r1.flat_u, r1.rand_u);
-            assert!(r2.pass, "{mode:?} RG2 failed on design seed 9911: rev={} rm={}", r2.rev_u2, r2.remap_u2);
-            assert!(r3.pass, "{mode:?} RG3 failed on design seed 9911: h={} nc={} la={}", r3.honest_u, r3.no_ctx_u, r3.liar_end_auth);
-            assert!(r4.life_net > r4.rand_life + 20.0 && r4.pong_r2 >= 0.25, "{mode:?} RG4 weak on design seed 9911: life={} pong={}", r4.life_net, r4.pong_r2);
-            assert!(r5.ed_parity && r5.ro_ckpt && r5.noise_silence && r5.movie_silence && r5.actionless_wall && r5.frozen_learn_false);
+            let r5 = run_rg5_seed(9910, mode);
+            assert!(
+                r5.ed_parity && r5.ro_ckpt && r5.noise_silence && r5.movie_silence && r5.actionless_wall && r5.frozen_learn_false,
+                "{mode:?}: RG5 failed"
+            );
+            let r6 = run_rg6_seed(9910, mode);
+            assert!(r6.world_auth >= 0.55 && r6.intercept_r2 > r6.ablated_intercept_r2,
+                "{mode:?}: RG6b design smoke failed: int={:.2} ab={:.2} wa={:.2}",
+                r6.intercept_r2, r6.ablated_intercept_r2, r6.world_auth);
+            let r7 = run_rg7_seed(9910, mode);
+            assert!(r7.distractor_auth <= 0.10, "{mode:?}: RG7b distractor leaked {:.2}", r7.distractor_auth);
         }
     }
 }

@@ -18,7 +18,7 @@ use isla_core::latent::{LatentAssemblyZone, LatentConfig};
 use isla_core::memory::{ContextMemoryZone, EpisodicMemory, PATCH_DIM, PlasticValenceNet};
 use isla_core::ops::argmax;
 use isla_core::recruit::ResidualRecruitZone;
-use isla_core::relation::{EntityObs, RelConfig, RelGraph, RelPlan};
+use isla_core::relation::{EntityObs, RelConfig, RelCuriosityKind, RelCuriosityPlan, RelGraph, RelPlan};
 use isla_core::stream::ChannelAgency;
 use isla_core::stream_zones::{
     ConjunctiveDelayZone, CrossChannelConjZone, StreamGoalZone, StreamStack, StreamStackConfig,
@@ -416,6 +416,11 @@ impl EmbodiedAgent {
         let ents = self.vision.extract_rel_entities();
         rg.query_plan(&ents)
     }
+    pub fn query_rel_curiosity(&self) -> Result<Option<RelCuriosityPlan>, CoreError> {
+        let Some(rg) = self.rel_graph.as_ref() else { return Ok(None); };
+        let ents = self.vision.extract_rel_entities();
+        rg.query_curiosity(&ents)
+    }
     #[inline] pub fn agency_mode(&self) -> AgencyMode { self.agency.mode() }
     #[inline] pub fn graph(&self) -> &SparseGraph { &self.graph }
     #[inline] pub fn ext_graph(&self) -> &SparseGraph { &self.ext_graph }
@@ -732,10 +737,10 @@ impl EmbodiedAgent {
             let do_rel = !ents.is_empty() && (self.config.base_hold <= 1 || feed_action || rel_changed || input.utility != 0.0);
             if do_rel {
                 let eff_pa = if self.config.base_hold <= 1 {
-                    // For 1-tick grid actuators, treat static wall-blocked no-move ticks as passive
-                    // observations (`None`) so wall collisions never trigger false motor-remap switches,
-                    // while all actual movements (including 90° remapped moves) pass `Some(a)`.
-                    if !vs.self_moved && input.utility == 0.0 && vs.self_found { None } else { input.prev_action }
+                    // For 1-tick grid actuators, pass `input.prev_action` directly so `RelGraph`
+                    // detects `self_stalled` from `proprio == 0`, learns factorized blocking
+                    // (`solid_mem` × `w_block`), and protects `rel_gates`/`proprio_gates` internally.
+                    input.prev_action
                 } else if feed_action {
                     clean_pa
                 } else {
@@ -914,11 +919,22 @@ impl EmbodiedAgent {
                 let tot_ev = self.rel_graph.as_ref().map_or(0, RelGraph::total_events);
                 let stall_lim = if self.config.base_hold > 1 { u16::from(self.config.base_hold).saturating_mul(3) } else { 2 };
                 let stalled = rg_auth >= 0.30 && self.rel_stall_ticks >= stall_lim;
-                if let Some(plan) = self.rel_graph.as_ref().and_then(|rg| rg.query_plan(&ents).ok().flatten()) {
+                let cur_prop = if learn {
+                    self.rel_graph.as_ref().and_then(|rg| rg.query_curiosity(&ents).ok().flatten())
+                } else {
+                    None
+                };
+                if let Some(cp) = cur_prop && cp.kind == RelCuriosityKind::VerifyMotor && !stalled {
+                    if self.config.base_hold > 1 {
+                        self.rel_plan_held_act = cp.action;
+                        self.rel_plan_hold_left = self.config.base_hold.saturating_sub(1);
+                    }
+                    (cp.action, AuthoritySource::Verification, rg_auth)
+                } else if let Some(plan) = self.rel_graph.as_ref().and_then(|rg| rg.query_plan(&ents).ok().flatten()) {
                     if stalled {
                         // Mask out only the immediately blocked action and pick the best remaining
-                        // action from `RelGraph::query_plan` (steers around walls & unsticks court edges
-                        // without jumping off aligned `Stay` or walking blindly into hazards).
+                        // action from `RelGraph::query_plan` (steers around invisible outer borders & unsticks
+                        // court edges without jumping off aligned `Stay` or walking blindly into hazards).
                         self.rel_stall_ticks = 0;
                         let blocked = self.last_exec_action;
                         let alt = plan.scores.iter().enumerate()
@@ -932,12 +948,12 @@ impl EmbodiedAgent {
                         (alt, AuthoritySource::UpperProposal, plan.authority)
                     } else {
                         let warm_sign = has_sg && sign_upd < 35;
-                        let eps_pct: u32 = if plan.authority < 0.50 || slot_upd < 80 || tot_ev < 6 || warm_sign {
-                            if self.config.base_hold > 1 { 20 } else { 25 }
+                        let eps_pct: u32 = if plan.authority < 0.50 || slot_upd < 50 || tot_ev < 4 || warm_sign {
+                            if self.config.base_hold > 1 { 20 } else { 18 }
                         } else if self.config.base_hold > 1 {
                             1
                         } else {
-                            6
+                            4
                         };
                         if (self.next_u32() % 100) < eps_pct {
                             if self.config.base_hold > 1 {
@@ -1372,7 +1388,8 @@ mod tests {
             }
             let snap = a1.save_bytes().unwrap();
             let _ = a1.query_rel_plan().unwrap();
-            assert_eq!(a1.save_bytes().unwrap(), snap, "query_rel_plan mutated agent");
+            let _ = a1.query_rel_curiosity().unwrap();
+            assert_eq!(a1.save_bytes().unwrap(), snap, "query_rel_plan/curiosity mutated agent");
             let mut ack = EmbodiedAgent::load_bytes(&snap).unwrap();
             for _ in 0..25 {
                 let f = mk(ax, ay, fx, fy);

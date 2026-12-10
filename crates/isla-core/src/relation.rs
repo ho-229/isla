@@ -23,13 +23,17 @@ use serde::{Deserialize, Serialize};
 
 const H_WORLD: usize = 128;
 const K_WORLD: usize = 8;
+const H_DYN_MAX_PAIRS: usize = 1408;
+const H_DYN_TRIPLES: usize = 256;
+const TREND_TTL: u8 = 2;
 const H_ACT: usize = 128;
 const K_ACT: usize = 6;
 const H_VAL: usize = 128;
 const K_VAL: usize = 8;
 const ELIG_LEN: usize = 12;
 const LR_WORLD: f32 = 0.25;
-const LR_ACT_REL: f32 = 0.30;
+const LR_DYN: f32 = 0.90;
+const LR_ACT_REL: f32 = 0.75;
 const LR_V: f32 = 0.28;
 const LR_ADV: f32 = 0.28;
 const LR_SIGNED: f32 = 0.32;
@@ -39,6 +43,10 @@ const ELIG_LAMBDA: f32 = 0.84;
 const ERR_ALPHA: f32 = 0.04;
 const BG_ALPHA: f32 = 0.015;
 const EV_ALPHA: f32 = 0.18;
+const VERIFY_BUDGET: u16 = 72;
+const VERIFY_ABORT_CD: u16 = 96;
+
+fn default_true() -> bool { true }
 
 /// Configuration for [`RelGraph`] (100% domain-agnostic; `context_dim > 0` activates the
 /// Direction-1 sparse symbolic/language context-binding substrate).
@@ -54,6 +62,12 @@ pub struct RelConfig {
     pub mode: Mode,
     pub use_event_driven: bool,
     pub max_motor_slots: u8,
+    #[serde(default = "default_true")]
+    pub use_multistep_block: bool,
+    #[serde(default = "default_true")]
+    pub use_world_rollout: bool,
+    #[serde(default = "default_true")]
+    pub use_active_verify: bool,
 }
 
 impl RelConfig {
@@ -68,12 +82,18 @@ impl RelConfig {
             mode,
             use_event_driven: true,
             max_motor_slots: 4,
+            use_multistep_block: true,
+            use_world_rollout: true,
+            use_active_verify: true,
         }
     }
     #[inline] pub fn with_context(mut self, context_dim: u16) -> Self { self.context_dim = context_dim; self }
     #[inline] pub fn with_proprio(mut self, proprio_dim: u16) -> Self { self.proprio_dim = proprio_dim; self }
     #[inline] pub fn with_event_driven(mut self, ed: bool) -> Self { self.use_event_driven = ed; self }
     #[inline] pub fn with_max_slots(mut self, max_slots: u8) -> Self { self.max_motor_slots = max_slots; self }
+    #[inline] pub fn with_multistep_block(mut self, enabled: bool) -> Self { self.use_multistep_block = enabled; self }
+    #[inline] pub fn with_world_rollout(mut self, enabled: bool) -> Self { self.use_world_rollout = enabled; self }
+    #[inline] pub fn with_active_verify(mut self, enabled: bool) -> Self { self.use_active_verify = enabled; self }
 
     pub fn validate(&self) -> Result<(), CoreError> {
         if !(2..=64).contains(&self.content_dim) || !(2..=64).contains(&self.rel_dim) {
@@ -123,6 +143,22 @@ pub struct RelPlan {
     pub authority: f32,
 }
 
+/// Active epistemic curiosity / verification kind in [`RelGraph::query_curiosity`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RelCuriosityKind {
+    VerifyMotor,
+    ProbeEntity,
+}
+
+/// Strictly read-only active curiosity or verification proposal returned by [`RelGraph::query_curiosity`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RelCuriosityPlan {
+    pub kind: RelCuriosityKind,
+    pub action: u16,
+    pub target_entity_id: Option<u32>,
+    pub score: f32,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct TrackedPrev {
     id: u32,
@@ -132,12 +168,90 @@ struct TrackedPrev {
     has_prev_rel: bool,
     age: u16,
     moved_recently: bool,
+    /// Decaying passive onset/offset spike trace (`[R]` each) capturing autonomous entity trend
+    /// across alternating sub-axis transitions (zero 2D velocity floats, pure binary relation diffs).
+    #[serde(default)]
+    trend_on_ttl: Vec<u8>,
+    #[serde(default)]
+    trend_off_ttl: Vec<u8>,
+    /// Online residual unpredictability (`min(err_act, err_world)`) & content instability for Noisy-TV immunity.
+    #[serde(default)]
+    chaos_ema: f32,
+    #[serde(default)]
+    rel_flip_ema: f32,
+    #[serde(default)]
+    content_flip_ema: f32,
     /// Local synaptic eligibility trace over recent state-value spikes (`V(rel)`).
     #[serde(default)]
     v_elig: Vec<Vec<(usize, f32)>>,
+    /// Distinct recent relation vectors visited by this entity for fast `V_signed(rel)` traces.
+    #[serde(default)]
+    vs_elig: Vec<Vec<u8>>,
     /// Local synaptic eligibility trace over recent actually-executed `(slot_idx, action, active_val_spikes)`.
     #[serde(default)]
     elig: Vec<(usize, u16, Vec<(usize, f32)>)>,
+}
+
+impl TrackedPrev {
+    fn fresh(e: &EntityObs, r: usize) -> Self {
+        Self {
+            id: e.id,
+            content: e.content.clone(),
+            rel: e.rel.clone(),
+            prev_rel: vec![0; r],
+            has_prev_rel: false,
+            age: 1,
+            moved_recently: false,
+            trend_on_ttl: vec![0; r],
+            trend_off_ttl: vec![0; r],
+            chaos_ema: 0.0,
+            rel_flip_ema: 0.0,
+            content_flip_ema: 0.0,
+            v_elig: Vec::new(),
+            vs_elig: Vec::new(),
+            elig: Vec::new(),
+        }
+    }
+
+    fn is_chaotic(&self) -> bool {
+        self.age >= 16 && (self.content_flip_ema >= 0.45 || (self.age >= 24 && self.chaos_ema >= 0.21 && self.rel_flip_ema >= 0.40))
+    }
+
+    fn has_active_trend(&self) -> bool {
+        self.trend_on_ttl.iter().any(|&v| v > 0) || self.trend_off_ttl.iter().any(|&v| v > 0)
+    }
+
+    fn next_trend_ttls(&self, cur_rel: &[u8], record_passive: bool, clear_on_jump: bool, r: usize) -> (Vec<u8>, Vec<u8>) {
+        if clear_on_jump {
+            return (vec![0; r], vec![0; r]);
+        }
+        let mut on = if self.trend_on_ttl.len() == r {
+            self.trend_on_ttl.clone()
+        } else {
+            vec![0; r]
+        };
+        let mut off = if self.trend_off_ttl.len() == r {
+            self.trend_off_ttl.clone()
+        } else {
+            vec![0; r]
+        };
+        // Only advance/decay autonomous passive trend on actual passive entity transitions
+        // so intervening own-body actions (e.g. Pong paddle moves) never erase ball momentum!
+        if record_passive && cur_rel != self.rel.as_slice() {
+            for k in 0..r {
+                on[k] = on[k].saturating_sub(1);
+                off[k] = off[k].saturating_sub(1);
+                if cur_rel[k] == 1 && self.rel[k] == 0 {
+                    on[k] = TREND_TTL;
+                    off[k] = 0;
+                } else if cur_rel[k] == 0 && self.rel[k] == 1 {
+                    off[k] = TREND_TTL;
+                    on[k] = 0;
+                }
+            }
+        }
+        (on, off)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -151,13 +265,34 @@ struct MotorSlot {
     w_lin_adv: Vec<f32>,
     #[serde(default)]
     w_lin_sign: Vec<f32>,
+    /// Monosynaptic residual transition fallback `[A * R * R]` for zero-shot cross-axis
+    /// generalization in read-only multi-step imagination when `encode_sep` has not yet seen `(rel, a)`.
+    #[serde(default)]
+    w_lin_rel: Vec<f32>,
+    /// Per-slot pattern-separated conjunctive blocking predictor `[A * H_ACT]` sharing `encode_sep`.
+    #[serde(default)]
+    w_out_block: Vec<f32>,
     /// Optional action -> proprioceptive self-change predictions `[A * P]` (separate from `V(rel)`!).
     #[serde(default)]
     w_proprio: Vec<f32>,
     #[serde(default)]
     proprio_gates: Vec<AuthorityGate>,
+    #[serde(default)]
+    proprio_ever_mature: Vec<bool>,
     rel_gates: Vec<AuthorityGate>,
     ever_mature: Vec<bool>,
+    #[serde(default)]
+    rel_last_obs_tick: Vec<u64>,
+    #[serde(default)]
+    act_visits: Vec<u16>,
+    #[serde(default)]
+    recent_ret_bits: Vec<(u64, usize)>,
+    #[serde(default)]
+    act_change_ema: Vec<f32>,
+    #[serde(default)]
+    act_change_n: Vec<u32>,
+    #[serde(default)]
+    act_moved_cnt: Vec<u32>,
     #[serde(default)]
     peak_max_auth: f32,
     rel_err_ema: f32,
@@ -168,23 +303,31 @@ struct MotorSlot {
 }
 
 impl MotorSlot {
-    fn new(na: usize, r: usize, p: usize, seed: u64, mode: Mode) -> Self {
+    fn new(na: usize, r: usize, p: usize, seed: u64, _mode: Mode) -> Self {
         let mut s = seed.wrapping_add(0x6a09_e667_f3bc_c908);
         let w_in_act = (0..na * H_ACT * r).map(|_| 2.0 * sm_unit(&mut s) - 1.0).collect();
         let rel_gates = (0..r).map(|_| AuthorityGate::with_window(2, 0.97, 10.0)).collect();
         let proprio_gates = (0..p).map(|_| AuthorityGate::with_window(2, 0.97, 12.0)).collect();
-        let w0 = 0.5 / (K_ACT as f32 * if mode == Mode::SpikingBinary { 1.0 } else { 0.72 });
         Self {
             w_in_act,
-            w_out_rel: vec![w0; na * r * H_ACT],
+            w_out_rel: vec![0.0; na * r * H_ACT],
             w_out_succ: vec![0.0; na * H_ACT],
             w_out_sign: vec![0.0; na * H_ACT],
             w_lin_adv: vec![0.0; na * r],
             w_lin_sign: vec![0.0; na * r],
+            w_lin_rel: vec![0.0; na * r * r],
+            w_out_block: vec![0.0; na * H_ACT],
             w_proprio: vec![0.5; na * p],
             proprio_gates,
+            proprio_ever_mature: vec![false; p],
             rel_gates,
             ever_mature: vec![false; r],
+            rel_last_obs_tick: vec![0; r],
+            act_visits: vec![0; na],
+            recent_ret_bits: Vec::new(),
+            act_change_ema: vec![0.0; na],
+            act_change_n: vec![0; na],
+            act_moved_cnt: vec![0; na],
             peak_max_auth: 0.0,
             rel_err_ema: 0.0,
             last_used_tick: 0,
@@ -206,16 +349,58 @@ impl MotorSlot {
         sparse_topk_inner(&self.w_in_act[base..base + H_ACT * r], None, rel, H_ACT, r, K_ACT, mode, false, ed)
     }
 
-    fn predict_rel_from(&self, act: &[(usize, f32)], action: usize, r: usize) -> Vec<f32> {
+    /// Residual pattern-separated next-relation prediction: `clamp(pe_rel[k] + Δ_act(pe_rel, a), 0, 1)`.
+    /// Starts at identity persistence (`w_out_rel = 0.0`) so unchanged bits incur zero cold-start penalty
+    /// and `H_act` competes strictly on genuine action-caused bit flips against persistence/history `H_world`.
+    fn predict_rel_from(&self, act: &[(usize, f32)], pe_rel: &[u8], action: usize, r: usize) -> Vec<f32> {
         let mut out = vec![0.0f32; r];
-        if act.is_empty() { return out; }
-        let ab = action * r * H_ACT;
         for (k, dst) in out.iter_mut().enumerate() {
-            let row = ab + k * H_ACT;
-            let s: f32 = act.iter().map(|&(j, v)| self.w_out_rel[row + j] * v).sum();
-            *dst = s.clamp(0.0, 1.0);
+            let base = f32::from(pe_rel.get(k).copied().unwrap_or(0));
+            if act.is_empty() {
+                *dst = base;
+            } else {
+                let row = action * r * H_ACT + k * H_ACT;
+                let delta: f32 = act.iter().map(|&(j, v)| self.w_out_rel[row + j] * v).sum();
+                *dst = (base + delta).clamp(0.0, 1.0);
+            }
         }
         out
+    }
+
+    fn predict_rel_lin(&self, pe_rel: &[u8], action: usize, r: usize) -> Vec<f32> {
+        let mut out = vec![0.0f32; r];
+        if self.w_lin_rel.len() != self.act_visits.len() * r * r {
+            for k in 0..r { out[k] = f32::from(pe_rel.get(k).copied().unwrap_or(0)); }
+            return out;
+        }
+        let active: Vec<usize> = pe_rel.iter().enumerate().take(r).filter_map(|(m, &b)| (b != 0).then_some(m)).collect();
+        let inv = if active.is_empty() { 0.0 } else { 1.0 / (active.len() as f32).sqrt() };
+        let ab = action * r * r;
+        for (k, dst) in out.iter_mut().enumerate() {
+            let base = f32::from(pe_rel.get(k).copied().unwrap_or(0));
+            let row = ab + k * r;
+            let delta: f32 = active.iter().map(|&m| self.w_lin_rel[row + m]).sum::<f32>() * inv;
+            *dst = (base + delta).clamp(0.0, 1.0);
+        }
+        out
+    }
+
+    fn update_rel_lin(&mut self, pe_rel: &[u8], cur_rel: &[u8], action: usize, r: usize, lr: f32) {
+        if self.w_lin_rel.len() != self.act_visits.len() * r * r { return; }
+        let active: Vec<usize> = pe_rel.iter().enumerate().take(r).filter_map(|(m, &b)| (b != 0).then_some(m)).collect();
+        if active.is_empty() { return; }
+        let inv = 1.0 / (active.len() as f32).sqrt();
+        let ab = action * r * r;
+        for (k, &ck) in cur_rel.iter().enumerate().take(r) {
+            let base = f32::from(pe_rel[k]);
+            let row = ab + k * r;
+            let delta: f32 = active.iter().map(|&m| self.w_lin_rel[row + m]).sum::<f32>() * inv;
+            let pred = (base + delta).clamp(0.0, 1.0);
+            let step = (lr * inv) * (f32::from(ck) - pred);
+            for &m in &active {
+                self.w_lin_rel[row + m] = (self.w_lin_rel[row + m] + step).clamp(-1.5, 1.5);
+            }
+        }
     }
 
     fn predict_lin(w: &[f32], rel: &[u8], action: usize, r: usize) -> f32 {
@@ -269,9 +454,50 @@ impl MotorSlot {
         (0.20 * hid + 0.80 * lin).clamp(-1.0, 1.0)
     }
 
+    fn predict_block_from(&self, act_sep: &[(usize, f32)], action: usize) -> f32 {
+        if act_sep.is_empty() { return 0.0; }
+        let row = action * H_ACT;
+        act_sep.iter().map(|&(j, v)| self.w_out_block[row + j] * v).sum::<f32>().clamp(0.0, 1.0)
+    }
+
+    fn update_block_from(&mut self, act_sep: &[(usize, f32)], action: usize, target: f32, lr: f32) {
+        if act_sep.is_empty() { return; }
+        let norm = act_sep.iter().map(|&(_, v)| v * v).sum::<f32>().max(1e-6);
+        let pred = self.predict_block_from(act_sep, action);
+        let step = (lr / norm) * (target - pred);
+        let row = action * H_ACT;
+        for &(j, v) in act_sep {
+            self.w_out_block[row + j] = (self.w_out_block[row + j] + step * v).clamp(-0.2, 1.5);
+        }
+    }
+
     fn max_auth(&self) -> f32 {
         let rm = self.rel_gates.iter().map(AuthorityGate::authority).fold(0.0f32, f32::max);
         self.proprio_gates.iter().map(AuthorityGate::authority).fold(rm, f32::max)
+    }
+
+    fn mature_max_volatility(&self) -> f32 {
+        let rv = self.rel_gates.iter().enumerate()
+            .filter(|&(k, g)| self.ever_mature[k] || g.authority() >= 0.30)
+            .map(|(_, g)| g.volatility())
+            .fold(0.0f32, f32::max);
+        let pv = self.proprio_gates.iter().enumerate()
+            .filter(|&(k, g)| self.proprio_ever_mature[k] || g.authority() >= 0.30)
+            .map(|(_, g)| g.volatility())
+            .fold(0.0f32, f32::max);
+        rv.max(pv)
+    }
+
+    fn min_act_visits(&self) -> u16 {
+        self.act_visits.iter().copied().min().unwrap_or(0)
+    }
+
+    fn is_passive_action(&self, ai: usize) -> bool {
+        if ai >= self.act_change_ema.len() || self.updates < 30 || self.act_change_n.iter().any(|&c| c < 4) {
+            return false;
+        }
+        let max_c = self.act_change_ema.iter().copied().fold(0.0f32, f32::max);
+        max_c >= 0.04 && self.act_change_ema[ai] <= 0.68 * max_c
     }
 }
 
@@ -289,6 +515,19 @@ pub struct RelGraph {
     world_base_p: Vec<f32>,
     world_ew_hist: Vec<f32>,
     world_ew_base: Vec<f32>,
+    #[serde(default)]
+    world_ew_pers: Vec<f32>,
+    // Autonomous passive trajectory predictor `H_dyn(r_t || trend_on || trend_off) -> r_{t+1}`
+    // using sparse 2-/3-synapse NMDA dendritic coincidence detectors sorted by `s0` (CSR inverted index
+    // for bit-exact event-driven parity and axis-invariant generalization), gated strictly by `world_gates`:
+    #[serde(default)]
+    dyn_synapses: Vec<[u16; 3]>, // [H_DYN] sorted by s0 in `0..R`; s1 in `R..3R`; s2 = u16::MAX (pair) or `0..R` (triple)
+    #[serde(default)]
+    dyn_s0_off: Vec<usize>,      // [R + 1] CSR offsets into `dyn_synapses`
+    #[serde(default)]
+    w_out_dyn: Vec<f32>,         // [R * H_DYN]
+    #[serde(default)]
+    world_gates: Vec<AuthorityGate>,
     #[serde(default)]
     proprio_base_p: Vec<f32>,
     // Action-independent state-proximity critic `V(rel) in [0,1]` & `V_signed(rel) in [-1,1]`
@@ -320,12 +559,32 @@ pub struct RelGraph {
     wm_ctx: Option<ContextMemoryZone>,
     epi_plain: EpisodicMemory,
     epi_ctx: Option<EpisodicMemory>,
+    /// Factorized content-solidity memory (`content -> +1 solid / -1 passable`, shared across motor slots).
+    #[serde(default)]
+    solid_mem: Option<EpisodicMemory>,
     cortex: Option<PlasticValenceNet>,
     valence_gate: AuthorityGate,
     context_gate: AuthorityGate,
     act_effort: Vec<f32>,
     #[serde(default)]
     ticks_since_pos: u32,
+    // Finite-budget active verification & epistemic curiosity ledger (graph-owned, zero mutation in query!):
+    #[serde(default)]
+    verifying_motor: bool,
+    #[serde(default)]
+    verify_steps_used: u16,
+    #[serde(default)]
+    verify_cooldown: u16,
+    #[serde(default)]
+    verify_episodes: u64,
+    #[serde(default)]
+    verify_handbacks: u64,
+    #[serde(default)]
+    verify_aborts: u64,
+    #[serde(default)]
+    last_stalled_act: Option<u16>,
+    #[serde(default)]
+    last_stalled_border: Option<u16>,
 }
 
 impl RelGraph {
@@ -338,11 +597,55 @@ impl RelGraph {
             usize::from(config.proprio_dim),
             usize::from(config.num_actions),
         );
-        let mut s = config.seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let w_in_world = (0..H_WORLD * (2 * r)).map(|_| 2.0 * sm_unit(&mut s) - 1.0).collect();
+        let mut sw = config.seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let w_in_world = (0..H_WORLD * (2 * r)).map(|_| 2.0 * sm_unit(&mut sw) - 1.0).collect();
         let ww0 = 0.5 / (K_WORLD as f32 * if config.mode == Mode::SpikingBinary { 1.0 } else { 0.72 });
         let w_out_world = vec![ww0; r * H_WORLD];
-        let w_in_v = (0..H_VAL * r).map(|_| 2.0 * sm_unit(&mut s) - 1.0).collect();
+        let mut sd = config.seed ^ 0x243f_6a88_85a3_08d3;
+        let pair_tot = r * 2 * r;
+        let pair_cap = pair_tot.min(H_DYN_MAX_PAIRS);
+        let h_dyn = pair_cap + H_DYN_TRIPLES;
+        let mut dyn_synapses: Vec<[u16; 3]> = Vec::with_capacity(h_dyn);
+        if pair_tot <= H_DYN_MAX_PAIRS {
+            for s0 in 0..r {
+                for s1 in r..(3 * r) {
+                    dyn_synapses.push([s0 as u16, s1 as u16, u16::MAX]);
+                }
+            }
+        } else {
+            let mut all_pairs: Vec<[u16; 3]> = Vec::with_capacity(pair_tot);
+            for s0 in 0..r {
+                for s1 in r..(3 * r) {
+                    all_pairs.push([s0 as u16, s1 as u16, u16::MAX]);
+                }
+            }
+            for i in 0..pair_cap {
+                let rem = all_pairs.len() - i;
+                let j = i + ((sm_unit(&mut sd) * rem as f32) as usize).min(rem - 1);
+                all_pairs.swap(i, j);
+                dyn_synapses.push(all_pairs[i]);
+            }
+        }
+        while dyn_synapses.len() < h_dyn {
+            let s0 = ((sm_unit(&mut sd) * r as f32) as usize).min(r - 1);
+            let mut s2 = ((sm_unit(&mut sd) * r as f32) as usize).min(r - 1);
+            if r > 1 && s2 == s0 { s2 = (s2 + 1) % r; }
+            let (a, c) = if s0 <= s2 { (s0, s2) } else { (s2, s0) };
+            let s1 = r + ((sm_unit(&mut sd) * (2 * r) as f32) as usize).min(2 * r - 1);
+            dyn_synapses.push([a as u16, s1 as u16, c as u16]);
+        }
+        dyn_synapses.sort_unstable();
+        let mut dyn_s0_off = vec![0usize; r + 1];
+        for &[s0, _, _] in &dyn_synapses {
+            dyn_s0_off[usize::from(s0) + 1] += 1;
+        }
+        for k in 0..r {
+            dyn_s0_off[k + 1] += dyn_s0_off[k];
+        }
+        let w_out_dyn = vec![0.0f32; r * h_dyn];
+        let world_gates = (0..r).map(|_| AuthorityGate::with_window(2, 0.97, 8.0)).collect();
+        let mut sv = config.seed ^ 0x1319_8a2e_0370_7344;
+        let w_in_v = (0..H_VAL * r).map(|_| 2.0 * sm_unit(&mut sv) - 1.0).collect();
         let slot0 = MotorSlot::new(na, r, p_dim, config.seed ^ 0x51a7_0000, config.mode);
         let wm_ctx = (k_ctx > 0).then(|| ContextMemoryZone::new(k_ctx, 0.975, 0.25, config.mode).with_event_gate(true));
         let epi_plain = EpisodicMemory::new(c, 2, config.seed ^ 0x4301_0001, config.mode, true)
@@ -352,6 +655,10 @@ impl RelGraph {
             EpisodicMemory::new(k_ctx + c, 2, config.seed ^ 0x4301_0002, config.mode, true)
                 .with_event_driven(config.use_event_driven)
         });
+        let solid_mem = Some(
+            EpisodicMemory::new(c, 2, config.seed ^ 0x4301_0004, config.mode, true)
+                .with_event_driven(config.use_event_driven),
+        );
         let cortex = (c == PATCH_DIM).then(|| {
             PlasticValenceNet::new(config.seed ^ 0x4301_0003, config.mode)
                 .with_event_driven(config.use_event_driven)
@@ -368,6 +675,11 @@ impl RelGraph {
             world_base_p: vec![0.5; r],
             world_ew_hist: vec![0.25; r],
             world_ew_base: vec![0.25; r],
+            world_ew_pers: vec![0.15; r],
+            dyn_synapses,
+            dyn_s0_off,
+            w_out_dyn,
+            world_gates,
             proprio_base_p: vec![0.5; p_dim],
             w_in_v,
             w_out_v: vec![0.0; H_VAL],
@@ -389,11 +701,20 @@ impl RelGraph {
             wm_ctx,
             epi_plain,
             epi_ctx,
+            solid_mem,
             cortex,
             valence_gate: AuthorityGate::new(1),
             context_gate: AuthorityGate::with_window(1, 0.95, 3.5),
             act_effort: vec![0.0; na],
             ticks_since_pos: 0,
+            verifying_motor: false,
+            verify_steps_used: 0,
+            verify_cooldown: 0,
+            verify_episodes: 0,
+            verify_handbacks: 0,
+            verify_aborts: 0,
+            last_stalled_act: None,
+            last_stalled_border: None,
         })
     }
 
@@ -408,6 +729,13 @@ impl RelGraph {
     #[inline] pub fn num_slots(&self) -> usize { self.slots.len() }
     #[inline] pub fn slot_switches(&self) -> u64 { self.slot_switches }
     #[inline] pub fn rel_max_auth(&self) -> f32 { self.slots[self.active_slot].max_auth() }
+    #[inline] pub fn active_slot_volatility(&self) -> f32 { self.slots[self.active_slot].mature_max_volatility() }
+    #[inline] pub fn world_max_auth(&self) -> f32 { self.world_gates.iter().map(AuthorityGate::authority).fold(0.0f32, f32::max) }
+    #[inline] pub fn is_verifying_motor(&self) -> bool { self.verifying_motor }
+    #[inline] pub fn verify_episodes(&self) -> u64 { self.verify_episodes }
+    #[inline] pub fn verify_handbacks(&self) -> u64 { self.verify_handbacks }
+    #[inline] pub fn verify_aborts(&self) -> u64 { self.verify_aborts }
+    #[inline] pub fn is_entity_chaotic(&self, entity_id: u32) -> bool { self.prev_entities.iter().find(|p| p.id == entity_id).is_some_and(TrackedPrev::is_chaotic) }
     #[inline] pub fn rel_gate(&self, bit: usize) -> Option<&AuthorityGate> { self.slots[self.active_slot].rel_gates.get(bit) }
     #[inline] pub fn valence_gate(&self) -> &AuthorityGate { &self.valence_gate }
     #[inline] pub fn context_gate(&self) -> &AuthorityGate { &self.context_gate }
@@ -442,6 +770,8 @@ impl RelGraph {
     pub fn clear_continuity(&mut self) {
         self.has_prev = false;
         self.prev_entities.clear();
+        self.last_stalled_act = None;
+        self.last_stalled_border = None;
         if let Some(wm) = self.wm_ctx.as_mut() { wm.clear(); }
     }
 
@@ -450,17 +780,7 @@ impl RelGraph {
         self.clear_continuity();
         if let (Some(wm), Some(ctx)) = (self.wm_ctx.as_mut(), context) { wm.step(ctx); }
         let r = usize::from(self.config.rel_dim);
-        self.prev_entities = entities.iter().map(|e| TrackedPrev {
-            id: e.id,
-            content: e.content.clone(),
-            rel: e.rel.clone(),
-            prev_rel: vec![0; r],
-            has_prev_rel: false,
-            age: 1,
-            moved_recently: false,
-            v_elig: Vec::new(),
-            elig: Vec::new(),
-        }).collect();
+        self.prev_entities = entities.iter().map(|e| TrackedPrev::fresh(e, r)).collect();
         self.has_prev = true;
         Ok(())
     }
@@ -499,6 +819,22 @@ impl RelGraph {
             }
         }
         if den <= 1e-4 { 0.0 } else { (num / den).clamp(-1.0, 1.0) }
+    }
+
+    /// Emergent impact-horizon score shared by BOTH positive and negative utility events
+    /// (`0.5 * (pos_rel + neg_rel) - bg_rel`): identifies when an autonomous target reaches
+    /// the interaction/impact boundary (independent of whether alignment succeeded or missed!).
+    fn impact_horizon_score(&self, rel: &[u8]) -> f32 {
+        if self.pos_events == 0 || self.neg_events == 0 { return 0.0; }
+        let (mut num, mut den) = (0.0f32, 0.0f32);
+        for (k, &b) in rel.iter().enumerate().take(usize::from(self.config.rel_dim)) {
+            let wk = (0.5 * (self.pos_rel[k] + self.neg_rel[k]) - self.bg_rel[k]).max(0.0);
+            if wk > 0.18 {
+                den += wk;
+                if b != 0 { num += wk; }
+            }
+        }
+        if den <= 1e-4 { 0.0 } else { (num / den).clamp(0.0, 1.0) }
     }
 
     fn encode_v(&self, rel: &[u8]) -> Vec<(usize, f32)> {
@@ -561,18 +897,160 @@ impl RelGraph {
                 act.iter().map(|&(j, v)| self.w_out_world[row + j] * v).sum::<f32>().clamp(0.0, 1.0)
             };
             p_hist[k] = ph;
-            p_best[k] = if self.world_ew_hist[k] <= self.world_ew_base[k] { ph } else { self.world_base_p[k] };
+            let pe = f32::from(rel[k]);
+            let (eh, eb, ep) = (self.world_ew_hist[k], self.world_ew_base[k], self.world_ew_pers.get(k).copied().unwrap_or(0.25));
+            p_best[k] = if ep <= eh && ep <= eb { pe } else if eh <= eb { ph } else { self.world_base_p[k] };
         }
         (p_best, p_hist, act)
     }
 
-    fn update_world(&mut self, y: &[u8], p_hist: &[f32], act: &[(usize, f32)]) {
+    fn dyn_input(rel: &[u8], trend_on: &[u8], trend_off: &[u8], r: usize) -> Vec<u8> {
+        let mut x = vec![0u8; 3 * r];
+        x[..r].copy_from_slice(&rel[..r]);
+        for k in 0..r {
+            x[r + k] = u8::from(trend_on.get(k).copied().unwrap_or(0) > 0);
+            x[2 * r + k] = u8::from(trend_off.get(k).copied().unwrap_or(0) > 0);
+        }
+        x
+    }
+
+    /// Sparse 2-/3-synapse NMDA coincidence-detector encoding with bit-exact ED parity:
+    /// a unit spikes (`1.0`) iff all its binary input synapses (`rel` ∧ `trend`) are simultaneously active.
+    fn encode_dyn(&self, x: &[u8]) -> Vec<(usize, f32)> {
         let r = usize::from(self.config.rel_dim);
+        let mut act = Vec::with_capacity(32);
+        if self.config.use_event_driven {
+            for m in 0..r {
+                if x[m] == 0 { continue; }
+                let (lo, hi) = (self.dyn_s0_off[m], self.dyn_s0_off[m + 1]);
+                for (h, &[_, s1, s2]) in self.dyn_synapses[lo..hi].iter().enumerate() {
+                    if x[usize::from(s1)] != 0 && (s2 == u16::MAX || x[usize::from(s2)] != 0) {
+                        act.push((lo + h, 1.0));
+                    }
+                }
+            }
+        } else {
+            for (h, &[s0, s1, s2]) in self.dyn_synapses.iter().enumerate() {
+                if x[usize::from(s0)] != 0 && x[usize::from(s1)] != 0 && (s2 == u16::MAX || x[usize::from(s2)] != 0) {
+                    act.push((h, 1.0));
+                }
+            }
+        }
+        act
+    }
+
+    /// Pure residual sparse-coincidence spiking passive trajectory predictor:
+    /// `p_dyn[k] = clamp(rel[k] + Δ_dyn(rel ∧ trend), 0, 1)`.
+    fn predict_dyn(&self, rel: &[u8], trend_on: &[u8], trend_off: &[u8]) -> (Vec<f32>, Vec<(usize, f32)>) {
+        let r = usize::from(self.config.rel_dim);
+        let h_dyn = self.dyn_synapses.len();
+        let x = Self::dyn_input(rel, trend_on, trend_off, r);
+        let act = self.encode_dyn(&x);
+        let mut p_dyn = vec![0.0f32; r];
+        for (k, dst) in p_dyn.iter_mut().enumerate() {
+            let base = f32::from(rel[k]);
+            if act.is_empty() {
+                *dst = base;
+            } else {
+                let hrow = k * h_dyn;
+                let delta: f32 = act.iter().map(|&(j, v)| self.w_out_dyn[hrow + j] * v).sum();
+                *dst = (base + delta).clamp(0.0, 1.0);
+            }
+        }
+        (p_dyn, act)
+    }
+
+    fn update_dyn(&mut self, pe_rel: &[u8], y: &[u8], p_dyn: &[f32], act: &[(usize, f32)], pe_has_trend: bool) {
+        let r = usize::from(self.config.rel_dim);
+        let h_dyn = self.dyn_synapses.len();
+        let norm_h = act.iter().map(|&(_, v)| v * v).sum::<f32>().max(1e-6);
+        for (k, &yk_b) in y.iter().enumerate().take(r) {
+            let yk = f32::from(yk_b);
+            if pe_has_trend {
+                let ed = brier_scaled(p_dyn[k], yk);
+                let ep = brier_scaled(f32::from(pe_rel[k]), yk);
+                let eb = brier_scaled(self.world_base_p[k], yk);
+                let alt = ep.min(eb);
+                let conf = (2.0 * p_dyn[k] - 1.0).abs();
+                let wrong = (p_dyn[k] >= 0.5) != (yk_b == 1);
+                self.world_gates[k].observe(self.tick, ed, alt, conf, wrong, Some(f64::from((p_dyn[k] - yk).powi(2))));
+            }
+            if !act.is_empty() {
+                let sw = (LR_DYN / norm_h) * (yk - p_dyn[k]);
+                let hrow = k * h_dyn;
+                for &(j, v) in act {
+                    self.w_out_dyn[hrow + j] = (self.w_out_dyn[hrow + j] * 0.996 + sw * v).clamp(-2.0, 2.0);
+                }
+            }
+        }
+    }
+
+    /// Strictly read-only multi-step passive trajectory rollout `r_t -> r_{t+H}^{world}` using
+    /// learned `H_dyn` (gated strictly on matured `world_gates` so static/noisy entities never roll out).
+    pub fn query_world_rollout(&self, entity_id: u32, rel: &[u8], steps: usize) -> Result<Option<(Vec<u8>, f32)>, CoreError> {
+        let r = usize::from(self.config.rel_dim);
+        val_bin_obs(rel, r)?;
+        if !self.config.use_world_rollout || steps == 0 || self.world_max_auth() < 0.45 {
+            return Ok(None);
+        }
+        let Some(prev) = self.prev_entities.iter().find(|p| p.id == entity_id) else {
+            return Ok(None);
+        };
+        if !prev.has_active_trend() {
+            return Ok(None);
+        }
+        let mut r_cur = rel.to_vec();
+        let mut tr_on_ttl = prev.trend_on_ttl.clone();
+        let mut tr_off_ttl = prev.trend_off_ttl.clone();
+        if tr_on_ttl.len() != r { tr_on_ttl.resize(r, 0); }
+        if tr_off_ttl.len() != r { tr_off_ttl.resize(r, 0); }
+        let mut min_conf = 1.0f32;
+        let mut rolled = 0usize;
+        // When already at the emergent impact boundary (`impact_horizon_score >= 0.45`), take at
+        // most 1 final impact-crossing extrapolation step; otherwise roll to the impact boundary + 1!
+        let mut hit_horizon = self.has_signed_mode() && self.impact_horizon_score(&r_cur) >= 0.45;
+        for _ in 0..steps.min(5) {
+            let (p_next, _) = self.predict_dyn(&r_cur, &tr_on_ttl, &tr_off_ttl);
+            let step_conf = p_next.iter().map(|&p| (2.0 * p - 1.0).abs()).sum::<f32>() / r.max(1) as f32;
+            if step_conf < 0.50 { break; }
+            let r_next: Vec<u8> = p_next.iter().map(|&p| u8::from(p >= 0.5)).collect();
+            let active_next = r_next.iter().filter(|&&b| b != 0).count();
+            let hamming = r_next.iter().zip(&r_cur).filter(|&(&a, &b)| a != b).count();
+            if r_next == r_cur || active_next < 3 || hamming > 10 { break; }
+            min_conf = min_conf.min(step_conf);
+            for k in 0..r {
+                tr_on_ttl[k] = tr_on_ttl[k].saturating_sub(1);
+                tr_off_ttl[k] = tr_off_ttl[k].saturating_sub(1);
+                if r_next[k] == 1 && r_cur[k] == 0 {
+                    tr_on_ttl[k] = TREND_TTL;
+                    tr_off_ttl[k] = 0;
+                } else if r_next[k] == 0 && r_cur[k] == 1 {
+                    tr_off_ttl[k] = TREND_TTL;
+                    tr_on_ttl[k] = 0;
+                }
+            }
+            r_cur = r_next;
+            rolled += 1;
+            if hit_horizon || self.event_score(&r_cur) >= 0.55 {
+                break;
+            }
+            if self.has_signed_mode() && self.impact_horizon_score(&r_cur) >= 0.45 {
+                hit_horizon = true;
+            }
+        }
+        if rolled == 0 || r_cur == rel { Ok(None) } else { Ok(Some((r_cur, min_conf))) }
+    }
+
+    fn update_world(&mut self, pe_rel: &[u8], y: &[u8], p_hist: &[f32], act: &[(usize, f32)]) {
+        let r = usize::from(self.config.rel_dim);
+        if self.world_ew_pers.len() != r { self.world_ew_pers = vec![0.15; r]; }
         let norm = act.iter().map(|&(_, v)| v * v).sum::<f32>().max(1e-6);
         for (k, &yk_b) in y.iter().enumerate().take(r) {
             let yk = f32::from(yk_b);
+            let pk = f32::from(pe_rel.get(k).copied().unwrap_or(0));
             self.world_ew_hist[k] = (1.0 - ERR_ALPHA) * self.world_ew_hist[k] + ERR_ALPHA * (p_hist[k] - yk).powi(2);
             self.world_ew_base[k] = (1.0 - ERR_ALPHA) * self.world_ew_base[k] + ERR_ALPHA * (self.world_base_p[k] - yk).powi(2);
+            self.world_ew_pers[k] = (1.0 - ERR_ALPHA) * self.world_ew_pers[k] + ERR_ALPHA * (pk - yk).powi(2);
             self.world_base_p[k] = (1.0 - 0.05) * self.world_base_p[k] + 0.05 * yk;
             if !act.is_empty() {
                 let sw = (LR_WORLD / norm) * (yk - p_hist[k]);
@@ -635,6 +1113,17 @@ impl RelGraph {
         Ok((pv, pc, p_stale))
     }
 
+    /// Strictly read-only solidity belief `(score in [-1, 1], confidence in [0, 1])` for `content`.
+    pub fn query_content_solid(&self, content: &[u8]) -> Result<(f32, f32), CoreError> {
+        val_bin_obs(content, usize::from(self.config.content_dim))?;
+        Ok(self.solid_mem.as_ref().map_or((0.0, 0.0), |sm| sm.query_signed(content)))
+    }
+
+    fn entity_solid_prob(&self, content: &[u8]) -> f32 {
+        let (sv, sc) = self.solid_mem.as_ref().map_or((0.0, 0.0), |sm| sm.query_signed(content));
+        if sc >= 0.15 && sv > 0.25 { (sv * sc).clamp(0.0, 1.0) } else { 0.0 }
+    }
+
     /// Strictly read-only predicted next relation probabilities `r_{t+1}` under candidate `action`.
     pub fn query_transition(&self, rel: &[u8], action: u16) -> Result<Vec<f32>, CoreError> {
         val_bin_obs(rel, usize::from(self.config.rel_dim))?;
@@ -642,7 +1131,7 @@ impl RelGraph {
         let r = usize::from(self.config.rel_dim);
         let slot = &self.slots[self.active_slot];
         let act = slot.encode_sep(rel, usize::from(action), r, self.config.mode, self.config.use_event_driven);
-        Ok(slot.predict_rel_from(&act, usize::from(action), r))
+        Ok(slot.predict_rel_from(&act, rel, usize::from(action), r))
     }
 
     /// Strictly read-only prospective action selection over anonymous `entities` (zero state mutation).
@@ -667,24 +1156,75 @@ impl RelGraph {
             return Ok(None);
         }
 
-        // Precompute read-only content valences, staleness, and current state proximities once per entity.
+        // Precompute read-only content valences, solidity, staleness, current state proximities, and optional passive rollouts.
         let vals: Vec<(f32, f32, f32)> = entities.iter().map(|e| self.query_content_val_stale(&e.content).unwrap_or((0.0, 0.0, 0.0))).collect();
+        let solids: Vec<f32> = if self.config.use_multistep_block {
+            entities.iter().map(|e| self.entity_solid_prob(&e.content)).collect()
+        } else {
+            vec![0.0; entities.len()]
+        };
         let v_nows: Vec<f32> = entities.iter().map(|e| self.predict_v(&e.rel)).collect();
         let vs_nows: Vec<f32> = entities.iter().map(|e| self.predict_vs(&e.rel)).collect();
+        let w_auth = self.world_max_auth();
+        let rollouts: Vec<Option<(Vec<u8>, f32, f32, f32)>> = if self.config.use_world_rollout && has_sg && w_auth >= 0.45 {
+            entities.iter().map(|e| {
+                self.query_world_rollout(e.id, &e.rel, 5).ok().flatten().map(|(rf, rc)| {
+                    let vf = self.predict_v(&rf);
+                    let vsf = self.predict_vs(&rf);
+                    (rf, rc, vf, vsf)
+                })
+            }).collect()
+        } else {
+            vec![None; entities.len()]
+        };
         let any_known_pos = vals.iter().any(|&(v, cf, _)| v >= 0.15 && cf >= 0.15);
         let starving = !any_known_pos && self.ticks_since_pos >= 10;
         let max_neg_stale = vals.iter().filter(|&&(v, _, _)| v <= -0.15).map(|&(_, _, st)| st).fold(0.0f32, f32::max);
+        let eff_vals: Vec<f32> = (0..entities.len()).map(|ei| {
+            let (v, cf, stale) = vals[ei];
+            if v >= 0.10 {
+                v
+            } else if v <= -0.15 {
+                if starving && !has_sg && max_neg_stale >= 0.75 && stale >= max_neg_stale - 0.15 { 0.38 } else { v }
+            } else if !any_known_pos && solids[ei] < 0.25 && !self.is_entity_chaotic(entities[ei].id) {
+                0.40 * (1.0 - cf)
+            } else {
+                0.0
+            }
+        }).collect();
         let mut scores = vec![0.0f32; na];
+        let mut p_blk1 = vec![0.0f32; na];
+        let mut pred_r_cache: Vec<Vec<Vec<u8>>> = if self.config.use_multistep_block && has_ev && !has_sg {
+            vec![vec![Vec::new(); entities.len()]; na]
+        } else {
+            Vec::new()
+        };
         let mut r1_buf = vec![0u8; r];
         for (a, sc_dst) in scores.iter_mut().enumerate() {
             let mut best_pos = f32::NEG_INFINITY;
             let mut sum_neg = 0.0f32;
             let mut best_sign = f32::NEG_INFINITY;
+            let mut max_blk = 0.0f32;
             for (ei, e) in entities.iter().enumerate() {
+                if self.is_entity_chaotic(e.id) { continue; }
                 let act_sep = slot.encode_sep(&e.rel, a, r, self.config.mode, self.config.use_event_driven);
                 let act_val = slot.encode_val(&e.rel, a, r, self.config.mode, self.config.use_event_driven);
-                let pred_r = slot.predict_rel_from(&act_sep, a, r);
+                if self.config.use_multistep_block && solids[ei] >= 0.25 {
+                    let prox_g = (self.event_score(&e.rel) / 0.30).clamp(0.0, 1.0);
+                    let pb = solids[ei] * prox_g * slot.predict_block_from(&act_sep, a);
+                    if pb >= 0.35 && pb > max_blk { max_blk = pb; }
+                }
+                let pred_r = slot.predict_rel_from(&act_sep, &e.rel, a, r);
                 for k in 0..r { r1_buf[k] = u8::from(pred_r[k] >= 0.5); }
+                // If `encode_sep` has never seen `(e.rel, a)` (predicted identity on an active moving action),
+                // use the learned cross-axis monosynaptic residual `w_lin_rel` for multi-step imagination!
+                if r1_buf == e.rel && !slot.is_passive_action(a) {
+                    let pl = slot.predict_rel_lin(&e.rel, a, r);
+                    for k in 0..r { r1_buf[k] = u8::from(pl[k] >= 0.5); }
+                }
+                if !pred_r_cache.is_empty() {
+                    pred_r_cache[a][ei] = r1_buf.clone();
+                }
                 if has_ev {
                     let adv_direct = slot.predict_adv_from(&act_val, &e.rel, a, r);
                     // Strictly read-only 1-step forward lookahead through learned `H_act` into `V(rel)`,
@@ -693,22 +1233,10 @@ impl RelGraph {
                     let mod_conf = pred_r.iter().map(|&p| (2.0 * p - 1.0).abs()).sum::<f32>() / r.max(1) as f32;
                     let v_next = self.predict_v(&r1_buf);
                     let adv_model = ((v_next - v_nows[ei]) * 5.0).clamp(-1.0, 1.0);
-                    let w_mod = if v_nows[ei] >= 0.78 && adv_direct > 0.25 { 0.0 } else { 0.30 * mod_conf };
+                    let w_mod_base = if slot.updates < 200 { 0.45 } else { 0.30 };
+                    let w_mod = if v_nows[ei] >= 0.78 && adv_direct > 0.25 { 0.0 } else { w_mod_base * rel_auth * mod_conf };
                     let prog = ((1.0 - w_mod) * adv_direct + w_mod * adv_model).clamp(-1.0, 1.0);
-                    let (v, cf, stale) = vals[ei];
-                    let eff_v = if v >= 0.10 {
-                        v
-                    } else if v <= -0.15 {
-                        // When starving with zero known positive target, re-verify the stalest
-                        // negative belief (strictly excluding `stale == 0` just-confirmed negative)
-                        // rather than hiding in a corner after a valence reversal.
-                        if starving && !has_sg && max_neg_stale >= 0.75 && stale >= max_neg_stale - 0.15 { 0.38 } else { v }
-                    } else if !any_known_pos {
-                        // Gentle curiosity pull toward unfamiliar anonymous entities when no positive target is known yet.
-                        0.40 * (1.0 - cf)
-                    } else {
-                        0.0
-                    };
+                    let eff_v = eff_vals[ei];
                     if eff_v > 0.0 {
                         let prox_w = 0.35 + 0.65 * v_nows[ei];
                         let sc = eff_v * prox_w * prog;
@@ -721,18 +1249,191 @@ impl RelGraph {
                     }
                 }
                 if has_sg {
-                    let sg_direct = slot.predict_sign_from(&act_val, &e.rel, a, r);
+                    let is_pass = slot.is_passive_action(a);
+                    let sg_direct = if is_pass { 0.0 } else { slot.predict_sign_from(&act_val, &e.rel, a, r) };
                     let mod_conf = pred_r.iter().map(|&p| (2.0 * p - 1.0).abs()).sum::<f32>() / r.max(1) as f32;
                     let vs_next = self.predict_vs_probs(&pred_r);
-                    let sg_model = ((vs_next - vs_nows[ei]) * 8.0).clamp(-1.0, 1.0);
-                    let w_mod = 0.50 * mod_conf;
-                    let sg = ((1.0 - w_mod) * sg_direct + w_mod * sg_model).clamp(-1.0, 1.0);
+                    let sg_model = if is_pass { 0.0 } else { ((vs_next - vs_nows[ei]) * 8.0).clamp(-1.0, 1.0) };
+                    let w_mod = 0.50 * rel_auth * mod_conf;
+                    let mut sg = ((1.0 - w_mod) * sg_direct + w_mod * sg_model).clamp(-1.0, 1.0);
+                    if let Some((rf, rc, _, vsf)) = &rollouts[ei] {
+                        let sg_f = if is_pass {
+                            0.0
+                        } else {
+                            let act_sf = slot.encode_sep(rf, a, r, self.config.mode, self.config.use_event_driven);
+                            let act_vf = slot.encode_val(rf, a, r, self.config.mode, self.config.use_event_driven);
+                            let pr_f = slot.predict_rel_from(&act_sf, rf, a, r);
+                            let mc_f = pr_f.iter().map(|&p| (2.0 * p - 1.0).abs()).sum::<f32>() / r.max(1) as f32;
+                            let sg_df = slot.predict_sign_from(&act_vf, rf, a, r);
+                            let sg_mf = ((self.predict_vs_probs(&pr_f) - vsf) * 8.0).clamp(-1.0, 1.0);
+                            let wm_f = 0.50 * rel_auth * mc_f;
+                            ((1.0 - wm_f) * sg_df + wm_f * sg_mf).clamp(-1.0, 1.0)
+                        };
+                        let alpha = (1.10 * w_auth * rc).clamp(0.0, 0.92);
+                        sg = ((1.0 - alpha) * sg + alpha * sg_f).clamp(-1.0, 1.0);
+                    }
                     if sg > best_sign { best_sign = sg; }
                 }
             }
+            p_blk1[a] = max_blk;
             let pos_term = if best_pos.is_finite() { best_pos } else { 0.0 };
             let sg_term = if has_sg && best_sign.is_finite() { best_sign } else { 0.0 };
-            *sc_dst = pos_term + sum_neg + sg_term - self.act_effort[a];
+            let border_pen = if self.last_stalled_border == Some(a as u16) { 0.35 } else { 0.0 };
+            *sc_dst = pos_term + sum_neg + sg_term - self.act_effort[a] - border_pen;
+        }
+        // Strictly read-only Depth-2/3 multi-entity relational imagination through `H_act` ONLY when
+        // an action is predicted blocked OR a confirmed solid obstacle is within 2 steps (so the
+        // agent never steps around a wall corner `(4,4)->(4,5)` only to bounce back into `(4,4)`!).
+        if !pred_r_cache.is_empty() {
+            let need_d2 = p_blk1.iter().any(|&b| b >= 0.35);
+            if need_d2 {
+                // Select top relevant subset: best positive target + up to 3 nearest solid/negative entities.
+                let mut subset: Vec<usize> = Vec::with_capacity(4);
+                if let Some((best_ti, _)) = (0..entities.len())
+                    .filter(|&ei| eff_vals[ei] > 0.0)
+                    .map(|ei| (ei, eff_vals[ei] * (0.35 + 0.65 * v_nows[ei])))
+                    .max_by(|a, b| a.1.total_cmp(&b.1))
+                {
+                    subset.push(best_ti);
+                }
+                let mut obs_ids: Vec<(usize, f32)> = (0..entities.len())
+                    .filter(|&ei| !subset.contains(&ei) && (solids[ei] >= 0.25 || eff_vals[ei] < -0.15))
+                    .map(|ei| (ei, v_nows[ei]))
+                    .collect();
+                obs_ids.sort_by(|a, b| b.1.total_cmp(&a.1));
+                for (ei, _) in obs_ids.into_iter().take(3) { subset.push(ei); }
+
+                if !subset.is_empty() {
+                    let imm1 = scores.clone();
+                    let best_ti = subset.first().copied().filter(|&ei| eff_vals[ei] > 0.0);
+                    let mut r2_buf = vec![0u8; r];
+                    let mut r2_cont: Vec<Vec<u8>> = vec![Vec::new(); entities.len()];
+                    let mut r3_buf = vec![0u8; r];
+                    for a1 in 0..na {
+                        if p_blk1[a1] >= 0.45 {
+                            scores[a1] = -1.25 * p_blk1[a1] - self.act_effort[a1];
+                            continue;
+                        }
+                        // Anti-backtrack depth-2 + persistent-detour depth-3 (`a1 -> a1 -> a3`)
+                        // relational imagination: filters exact `r_2 == r_0` oscillation while
+                        // letting multi-cell wall detours clear corners cleanly without 2D BFS!
+                        let mut best_d2 = f32::NEG_INFINITY;
+                        let mut cont_ok = false;
+                        for a2 in 0..na {
+                            let mut pos2 = f32::NEG_INFINITY;
+                            let mut neg2 = 0.0f32;
+                            let mut blk2 = 0.0f32;
+                            let mut is_backtrack = false;
+                            for &ei in &subset {
+                                let r1 = &pred_r_cache[a1][ei];
+                                if solids[ei] >= 0.25 {
+                                    let prox_g2 = (self.event_score(r1) / 0.30).clamp(0.0, 1.0);
+                                    if prox_g2 > 0.0 {
+                                        let act_s2 = slot.encode_sep(r1, a2, r, self.config.mode, self.config.use_event_driven);
+                                        let pb = solids[ei] * prox_g2 * slot.predict_block_from(&act_s2, a2);
+                                        if pb >= 0.35 && pb > blk2 { blk2 = pb; }
+                                    }
+                                }
+                                let act_s2 = slot.encode_sep(r1, a2, r, self.config.mode, self.config.use_event_driven);
+                                let pr2 = slot.predict_rel_from(&act_s2, r1, a2, r);
+                                for k in 0..r { r2_buf[k] = u8::from(pr2[k] >= 0.5); }
+                                if r2_buf.as_slice() == r1.as_slice() && !slot.is_passive_action(a2) {
+                                    let pl2 = slot.predict_rel_lin(r1, a2, r);
+                                    for k in 0..r { r2_buf[k] = u8::from(pl2[k] >= 0.5); }
+                                }
+                                if a2 == a1 { r2_cont[ei] = r2_buf.clone(); }
+                                if best_ti == Some(ei) && r2_buf == entities[ei].rel {
+                                    is_backtrack = true;
+                                }
+                                let eff_v = eff_vals[ei];
+                                if eff_v != 0.0 {
+                                    let v1 = self.predict_v(r1);
+                                    let act_v2 = slot.encode_val(r1, a2, r, self.config.mode, self.config.use_event_driven);
+                                    let prog2 = slot.predict_adv_from(&act_v2, r1, a2, r);
+                                    if eff_v > 0.0 {
+                                        let sc2 = eff_v * (0.35 + 0.65 * v1) * prog2;
+                                        if sc2 > pos2 { pos2 = sc2; }
+                                    } else {
+                                        let risk2 = (v1 * v1 * v1) * (prog2 + 0.35).max(0.0);
+                                        neg2 += 1.8 * eff_v * risk2;
+                                    }
+                                }
+                            }
+                            if a2 == a1 && blk2 < 0.45 && !is_backtrack { cont_ok = true; }
+                            if is_backtrack { continue; }
+                            let p2 = if pos2.is_finite() { pos2 } else { 0.0 };
+                            // Detour-unlock bonus: if `a1` unblocks a previously blocked desired action `a2`
+                            // (`p_blk1[a2] >= 0.35 && imm1[a2] > 0.0`) without backtracking (`r2 != r0`),
+                            // strongly prefer genuine wall-clearing corners over receding retreats!
+                            let unlock2 = if blk2 < 0.35 && p_blk1[a2] >= 0.35 && imm1[a2] > 0.0 && p2 > 0.0 {
+                                0.35 + 0.50 * imm1[a2]
+                            } else {
+                                0.0
+                            };
+                            let s2 = if blk2 >= 0.45 { -1.10 * blk2 } else { p2 + unlock2 + neg2 - 1.10 * blk2 };
+                            if s2 > best_d2 { best_d2 = s2; }
+                        }
+                        // Persistent 2-step sidestep (`a1 -> a1 -> a3`) clears 3-cell obstacles even from wall center
+                        // without letting direct receding moves (`imm1[a1] < -0.15`) beat orthogonal detours.
+                        if cont_ok && imm1[a1] >= -0.15 {
+                            for a3 in 0..na {
+                                let mut pos3 = f32::NEG_INFINITY;
+                                let mut neg3 = 0.0f32;
+                                let mut blk3 = 0.0f32;
+                                let mut bt3 = false;
+                                for &ei in &subset {
+                                    let r2 = &r2_cont[ei];
+                                    if r2.is_empty() { continue; }
+                                    if solids[ei] >= 0.25 {
+                                        let prox_g3 = (self.event_score(r2) / 0.30).clamp(0.0, 1.0);
+                                        if prox_g3 > 0.0 {
+                                            let act_s3 = slot.encode_sep(r2, a3, r, self.config.mode, self.config.use_event_driven);
+                                            let pb = solids[ei] * prox_g3 * slot.predict_block_from(&act_s3, a3);
+                                            if pb >= 0.35 && pb > blk3 { blk3 = pb; }
+                                        }
+                                    }
+                                    let eff_v = eff_vals[ei];
+                                    if eff_v != 0.0 {
+                                        if best_ti == Some(ei) {
+                                            let act_s3 = slot.encode_sep(r2, a3, r, self.config.mode, self.config.use_event_driven);
+                                            let pr3 = slot.predict_rel_from(&act_s3, r2, a3, r);
+                                            for k in 0..r { r3_buf[k] = u8::from(pr3[k] >= 0.5); }
+                                            if r3_buf.as_slice() == r2.as_slice() && !slot.is_passive_action(a3) {
+                                                let pl3 = slot.predict_rel_lin(r2, a3, r);
+                                                for k in 0..r { r3_buf[k] = u8::from(pl3[k] >= 0.5); }
+                                            }
+                                            if r3_buf == pred_r_cache[a1][ei] || r3_buf == entities[ei].rel { bt3 = true; }
+                                        }
+                                        let v2 = self.predict_v(r2);
+                                        let act_v3 = slot.encode_val(r2, a3, r, self.config.mode, self.config.use_event_driven);
+                                        let prog3 = slot.predict_adv_from(&act_v3, r2, a3, r);
+                                        if eff_v > 0.0 {
+                                            let sc3 = eff_v * (0.35 + 0.65 * v2) * prog3;
+                                            if sc3 > pos3 { pos3 = sc3; }
+                                        } else {
+                                            let risk3 = (v2 * v2 * v2) * (prog3 + 0.35).max(0.0);
+                                            neg3 += 1.8 * eff_v * risk3;
+                                        }
+                                    }
+                                }
+                                if bt3 || blk3 >= 0.45 { continue; }
+                                let p3 = if pos3.is_finite() { pos3 } else { 0.0 };
+                                let unlock3 = if blk3 < 0.35 && p_blk1[a3] >= 0.35 && imm1[a3] > 0.0 && p3 > 0.0 {
+                                    0.30 + 0.45 * imm1[a3]
+                                } else {
+                                    0.0
+                                };
+                                let s3 = 0.85 * (p3 + unlock3 + neg3 - 1.10 * blk3);
+                                if s3 > best_d2 { best_d2 = s3; }
+                            }
+                        }
+                        let d2_term = if best_d2.is_finite() { best_d2 } else { 0.0 };
+                        scores[a1] = 0.45 * imm1[a1] + 0.90 * d2_term - 1.25 * p_blk1[a1];
+                    }
+                }
+            } else {
+                for a in 0..na { scores[a] -= 1.25 * p_blk1[a]; }
+            }
         }
         let (mut bi, mut mx, mut mn) = (0usize, f32::NEG_INFINITY, f32::INFINITY);
         for (i, &s) in scores.iter().enumerate() {
@@ -743,6 +1444,126 @@ impl RelGraph {
             return Ok(None);
         }
         Ok(Some(RelPlan { best_action: bi as u16, scores, authority: rel_auth }))
+    }
+
+    /// Strictly read-only active motor verification & Noisy-TV-immune entity curiosity query.
+    /// Zero state mutation; respects finite per-episode verification budgets and hands back
+    /// immediately once motor authority matures and volatility settles.
+    pub fn query_curiosity(&self, entities: &[EntityObs]) -> Result<Option<RelCuriosityPlan>, CoreError> {
+        let (c, r, na) = (
+            usize::from(self.config.content_dim),
+            usize::from(self.config.rel_dim),
+            usize::from(self.config.num_actions),
+        );
+        for e in entities {
+            val_bin_obs(&e.content, c)?;
+            val_bin_obs(&e.rel, r)?;
+        }
+        if !self.config.use_active_verify || entities.is_empty() {
+            return Ok(None);
+        }
+        let slot = &self.slots[self.active_slot];
+        if self.verifying_motor {
+            let solids: Vec<f32> = if self.config.use_multistep_block {
+                entities.iter().map(|e| self.entity_solid_prob(&e.content)).collect()
+            } else {
+                vec![0.0; entities.len()]
+            };
+            let min_v = slot.min_act_visits();
+            let probe_ent = entities.iter().find(|e| !self.is_entity_chaotic(e.id));
+            let vals: Vec<(f32, f32)> = entities.iter().map(|e| self.query_content_val(&e.content).unwrap_or((0.0, 0.0))).collect();
+            let (mut best_a, mut best_s) = (0u16, f32::NEG_INFINITY);
+            for a in 0..na {
+                let v_cnt = slot.act_visits.get(a).copied().unwrap_or(0);
+                // Soft under-visit bonus ONLY early in a verification episode (`verify_steps_used < 4*A`)
+                // so unlogged passive actions (e.g. inertial Pong `Stay`) can never lock up VerifyMotor!
+                let visit_bonus = if v_cnt < 4 && self.verify_steps_used < (na as u16).saturating_mul(4) {
+                    0.50 * f32::from(min_v.saturating_add(2).saturating_sub(v_cnt).min(2))
+                } else {
+                    0.0
+                };
+                // Predictive uncertainty + cross-slot disagreement bonus on a non-chaotic entity.
+                let (mut unc, mut disag) = (0.0f32, 0.0f32);
+                if let Some(e0) = probe_ent {
+                    let act_cur = slot.encode_sep(&e0.rel, a, r, self.config.mode, self.config.use_event_driven);
+                    let p_cur = slot.predict_rel_from(&act_cur, &e0.rel, a, r);
+                    let mean_conf = p_cur.iter().map(|&p| (2.0 * p - 1.0).abs()).sum::<f32>() / r.max(1) as f32;
+                    let learned_flips = p_cur.iter().zip(&e0.rel).filter(|&(&p, &b)| (p - f32::from(b)).abs() > 0.15).count();
+                    unc = if learned_flips == 0 { 0.55 } else { 1.0 - mean_conf };
+                    if self.slots.len() >= 2 {
+                        for (si, other) in self.slots.iter().enumerate() {
+                            if si == self.active_slot { continue; }
+                            let act_o = other.encode_sep(&e0.rel, a, r, self.config.mode, self.config.use_event_driven);
+                            let p_o = other.predict_rel_from(&act_o, &e0.rel, a, r);
+                            let d: f32 = p_cur.iter().zip(&p_o).map(|(x, y)| (x - y).abs()).sum::<f32>() / r.max(1) as f32;
+                            if d > disag { disag = d; }
+                        }
+                    }
+                }
+                // Avoid stepping directly onto known negative-valence hazards once `slot` knows `a`'s effect.
+                let mut haz_pen = 0.0f32;
+                if self.vanish_events > 0 && v_cnt >= 2 {
+                    for (ei, e) in entities.iter().enumerate() {
+                        if self.is_entity_chaotic(e.id) { continue; }
+                        let (v, cf) = vals[ei];
+                        if v <= -0.25 && cf >= 0.25 {
+                            let vn = self.predict_v(&e.rel);
+                            if vn >= 0.65 {
+                                let act_v = slot.encode_val(&e.rel, a, r, self.config.mode, self.config.use_event_driven);
+                                let prog = slot.predict_adv_from(&act_v, &e.rel, a, r);
+                                if prog > 0.20 { haz_pen = haz_pen.max(0.95 * vn * prog); }
+                            }
+                        }
+                    }
+                }
+                let blk = entities.iter().enumerate()
+                    .filter(|&(ei, e)| !self.is_entity_chaotic(e.id) && solids[ei] >= 0.25)
+                    .map(|(ei, e)| {
+                        let pg = (self.event_score(&e.rel) / 0.30).clamp(0.0, 1.0);
+                        if pg <= 0.0 { 0.0 } else {
+                            let act_s = slot.encode_sep(&e.rel, a, r, self.config.mode, self.config.use_event_driven);
+                            solids[ei] * pg * slot.predict_block_from(&act_s, a)
+                        }
+                    })
+                    .fold(0.0f32, f32::max);
+                let stall_pen = if self.last_stalled_act == Some(a as u16) { 1.15 } else { 0.0 };
+                // Strong decorrelated pseudo-random ordering ensures active experiments are strictly
+                // non-periodic (unpredictable to passive `H_world`), giving clean causal contrast!
+                let mut h = self.tick.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ ((a as u64).wrapping_add(1)).wrapping_mul(0xbf58_476d_1ce4_e5b9) ^ self.config.seed;
+                let jitter = 0.95 * sm_unit(&mut h);
+                let sc = visit_bonus + 0.60 * unc + 0.75 * disag + jitter - 1.2 * blk - stall_pen - haz_pen;
+                if sc > best_s { best_s = sc; best_a = a as u16; }
+            }
+            return Ok(Some(RelCuriosityPlan {
+                kind: RelCuriosityKind::VerifyMotor,
+                action: best_a,
+                target_entity_id: None,
+                score: best_s,
+            }));
+        }
+        // Priority 2: Finite entity-level frontier curiosity when no known positive target exists
+        // (strictly skips chaotic Noisy-TV distractors and confirmed solid walls).
+        if slot.max_auth() >= 0.50 && self.vanish_events >= 1 && !self.has_signed_mode() {
+            let vals: Vec<(f32, f32, f32)> = entities.iter().map(|e| self.query_content_val_stale(&e.content).unwrap_or((0.0, 0.0, 0.0))).collect();
+            let any_known_pos = vals.iter().any(|&(v, cf, _)| v >= 0.15 && cf >= 0.15);
+            if !any_known_pos {
+                let probe_ent = entities.iter().enumerate()
+                    .filter(|&(ei, e)| {
+                        let (v, cf, _) = vals[ei];
+                        v.abs() < 0.15 && cf < 0.20 && self.entity_solid_prob(&e.content) < 0.25 && !self.is_entity_chaotic(e.id)
+                    })
+                    .max_by(|&(i, _), &(j, _)| self.predict_v(&entities[i].rel).total_cmp(&self.predict_v(&entities[j].rel)));
+                if let Some((_, tgt)) = probe_ent && let Some(plan) = self.query_plan(entities)? {
+                    return Ok(Some(RelCuriosityPlan {
+                        kind: RelCuriosityKind::ProbeEntity,
+                        action: plan.best_action,
+                        target_entity_id: Some(tgt.id),
+                        score: plan.scores[usize::from(plan.best_action)],
+                    }));
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// Advance `RelGraph` by one physical step with strictly legal learner inputs.
@@ -780,6 +1601,7 @@ impl RelGraph {
         }
         self.tick = self.tick.saturating_add(1);
         self.slot_switch_cd = self.slot_switch_cd.saturating_sub(1);
+        self.verify_cooldown = self.verify_cooldown.saturating_sub(1);
         if utility > 0.0 { self.ticks_since_pos = 0; } else { self.ticks_since_pos = self.ticks_since_pos.saturating_add(1); }
         let Some(ents) = entities else {
             self.clear_continuity();
@@ -873,8 +1695,16 @@ impl RelGraph {
                             let wrong_ctx = ctx_conf >= 0.45 && ctx_pre.abs() >= 0.25 && ctx_pre * u_cl < 0.0;
                             if ctx_conf >= 0.20 || (self.context_gate.authority() >= 0.30 && err_ctx > err_plain + 0.05) {
                                 self.context_gate.observe(self.tick, err_ctx, err_plain, ctx_conf.max(0.50), wrong_ctx, Some(f64::from(err_ctx)));
+                                // On high-confidence direct falsification where plain baseline also missed,
+                                // decay stale context authority rather than staying frozen at high trust.
+                                if wrong_ctx && err_ctx >= 0.65 && (err_plain - err_ctx).abs() <= 0.05 && self.context_gate.authority() >= 0.30 {
+                                    self.context_gate.decay_absent(0.75);
+                                }
                             } else {
                                 self.context_gate.observe_uncomparable(ctx_conf, wrong_ctx, Some(f64::from(err_ctx)));
+                                if self.context_gate.authority() >= 0.30 && ctx_conf < 0.15 && err_ctx >= 0.35 {
+                                    self.context_gate.decay_absent(0.82);
+                                }
                             }
                             let (_, _, c_hce) = ec_mem.write_signed(&key, u_cl);
                             hce |= c_hce;
@@ -909,6 +1739,9 @@ impl RelGraph {
                 if learn {
                     let u_cl = utility.clamp(-1.0, 1.0);
                     if is_vanished {
+                        if let Some(sm) = self.solid_mem.as_mut() {
+                            sm.write_signed(&pe_content, -1.0);
+                        }
                         self.vanish_events = self.vanish_events.saturating_add(1);
                         if u_cl > 0.0 { self.vanish_pos_events = self.vanish_pos_events.saturating_add(1); }
                         let a = if self.vanish_events == 1 { 1.0 } else { EV_ALPHA };
@@ -967,6 +1800,8 @@ impl RelGraph {
                     disc *= SUCC_GAMMA;
                     lam *= ELIG_LAMBDA;
                 }
+                // `w_lin_vs` is maintained strictly by balanced Bellman TD-0 from emergent `pos_rel - neg_rel`
+                // contrast below (avoiding uncontrasted hit-only sweeps that flatten shared axis bits like `dy < 0`).
             }
 
             // 3b. Action-conditioned terminal advantage credit (strictly on actually-executed actions!).
@@ -1000,11 +1835,101 @@ impl RelGraph {
             let prev_rets: Vec<u64> = self.slots[self.active_slot].rel_gates.iter().map(|g| g.retractions).collect();
             let mut matched_v_spikes: Vec<(usize, Vec<(usize, f32)>)> = Vec::new();
             let mut matched_val_spikes: Vec<(usize, u16, Vec<(usize, f32)>)> = Vec::new();
+            let mut matched_err_e: Vec<(usize, f32)> = Vec::new();
+            let self_stalled = if let Some(a) = prev_action && utility == 0.0 {
+                let ai = usize::from(a);
+                let pd = usize::from(self.config.proprio_dim);
+                let slot = &self.slots[self.active_slot];
+                if pd > 0 {
+                    let exp_move = slot.w_proprio[ai * pd..(ai + 1) * pd].iter().any(|&w| w >= 0.40);
+                    exp_move && proprio.is_some_and(|pr| pr.iter().all(|&b| b == 0))
+                } else {
+                    let exp_move = slot.act_moved_cnt[ai] >= 2;
+                    let any_non_chaotic = matched.iter().any(|&(pi, _)| !self.prev_entities[pi].is_chaotic());
+                    let all_unchanged = !matched.is_empty() && matched.iter()
+                        .filter(|&&(pi, _)| !any_non_chaotic || !self.prev_entities[pi].is_chaotic())
+                        .all(|&(pi, ci)| self.prev_entities[pi].rel == ents[ci].rel);
+                    exp_move && all_unchanged
+                }
+            } else {
+                false
+            };
+            self.last_stalled_act = if self_stalled { prev_action } else { None };
+            // Factorized blocking discovery: when an expected-move action stalls with `utility == 0.0`,
+            // credit proximal non-collectible entity content (`solid_mem`) & per-slot blocking relation (`w_block`);
+            // when the action succeeds cleanly (`!self_stalled`), contrastively clear non-blocking relations to `0.0`.
+            let mut blocked_by_entity = false;
+            if let Some(a) = prev_action && self.config.use_multistep_block {
+                let ai = usize::from(a);
+                if self_stalled {
+                    let mut cands: Vec<(usize, f32)> = Vec::new();
+                    let slot_ref = &self.slots[self.active_slot];
+                    for &(pi, _) in &matched {
+                        let pe = &self.prev_entities[pi];
+                        if pe.is_chaotic() || pe.content_flip_ema >= 0.20 { continue; }
+                        let (pv, pc) = self.plain_content_val(&pe.content);
+                        if pc >= 0.25 && pv.abs() >= 0.25 { continue; }
+                        let (sv, sc) = self.solid_mem.as_ref().map_or((0.0, 0.0), |sm| sm.query_signed(&pe.content));
+                        if sc >= 0.30 && sv < -0.25 { continue; }
+                        if self.vanish_events == 0 { continue; }
+                        let ev = self.event_score(&pe.rel);
+                        let vp = self.predict_v(&pe.rel);
+                        // Require true contact adjacency (`d == 1`) so diagonal neighbors (`d == 2`)
+                        // never acquire phantom blocking around open wall corners!
+                        if ev < 0.40 && vp < 0.88 { continue; }
+                        let act_v = slot_ref.encode_val(&pe.rel, ai, r, mode, ed);
+                        let adv_toward = slot_ref.predict_adv_from(&act_v, &pe.rel, ai, r);
+                        // Reject adjacent entities clearly behind the direction of motion (`adv_toward < -0.10`),
+                        // without falsely rejecting direct contact collisions (`d == 1 -> d == 0`).
+                        if adv_toward < -0.10 { continue; }
+                        let prox = ev + vp + 0.35 * adv_toward;
+                        cands.push((pi, prox));
+                    }
+                    // Credit ONLY the single closest adjacent entity in the direction of motion.
+                    if let Some((best_pi, _)) = cands.into_iter().max_by(|a, b| a.1.total_cmp(&b.1)) {
+                        blocked_by_entity = true;
+                        let ct = self.prev_entities[best_pi].content.clone();
+                        let rl = self.prev_entities[best_pi].rel.clone();
+                        if let Some(sm) = self.solid_mem.as_mut() { sm.write_signed(&ct, 1.0); }
+                        let slot = &mut self.slots[self.active_slot];
+                        let act_s = slot.encode_sep(&rl, ai, r, mode, ed);
+                        slot.update_block_from(&act_s, ai, 1.0, 0.70);
+                    }
+                } else {
+                    for &(pi, _) in &matched {
+                        if self.entity_solid_prob(&self.prev_entities[pi].content) < 0.25 { continue; }
+                        let pe_rel = self.prev_entities[pi].rel.clone();
+                        let slot = &mut self.slots[self.active_slot];
+                        let act_s = slot.encode_sep(&pe_rel, ai, r, mode, ed);
+                        slot.update_block_from(&act_s, ai, 0.0, 0.25);
+                    }
+                }
+            }
+            self.last_stalled_border = if self_stalled && !blocked_by_entity { prev_action } else { None };
+            let proprio_moved = proprio.is_some_and(|pr| pr.iter().any(|&b| b != 0));
+            let passive_step = !proprio_moved && (prev_action.is_none()
+                || self_stalled
+                || prev_action.is_some_and(|a| self.slots[self.active_slot].is_passive_action(usize::from(a)))
+                || proprio.is_some_and(|pr| pr.iter().all(|&b| b == 0)));
             for &(pi, ci) in &matched {
                 let pe_rel = self.prev_entities[pi].rel.clone();
                 let pe_prev_rel = self.prev_entities[pi].prev_rel.clone();
                 let pe_has_prev = self.prev_entities[pi].has_prev_rel;
+                let pe_tr_on = self.prev_entities[pi].trend_on_ttl.clone();
+                let pe_tr_off = self.prev_entities[pi].trend_off_ttl.clone();
+                let pe_has_trend = self.prev_entities[pi].has_active_trend();
+                let is_chaotic = self.prev_entities[pi].is_chaotic();
                 let cur_rel = &ents[ci].rel;
+                let hamming = pe_rel.iter().zip(cur_rel).filter(|&(&x, &y)| x != y).count();
+                let jumped = utility != 0.0 || hamming > 10;
+                let (pw_best, pw_hist, w_act) = self.predict_world(&pe_prev_rel, &pe_rel, pe_has_prev);
+                // Quarantine confirmed chaotic Noisy-TV distractors from corrupting motor/world models
+                // while still tracking residual error so recovery remains possible if chaos ceases.
+                if is_chaotic {
+                    let mse_w: f32 = cur_rel.iter().enumerate().take(r).map(|(k, &b)| (pw_best[k] - f32::from(b)).powi(2)).sum::<f32>() / r.max(1) as f32;
+                    matched_err_e.push((ci, mse_w));
+                    continue;
+                }
                 let v_act_prev = self.encode_v(&pe_rel);
                 let v_act_cur = self.encode_v(cur_rel);
                 let v_prev = self.predict_v_from(&v_act_prev);
@@ -1012,21 +1937,34 @@ impl RelGraph {
                 let vs_prev = self.predict_vs_lin(&pe_rel);
                 let vs_cur = self.predict_vs_lin(cur_rel);
                 if !v_act_prev.is_empty() { matched_v_spikes.push((ci, v_act_prev.clone())); }
-                let (pw_best, pw_hist, w_act) = self.predict_world(&pe_prev_rel, &pe_rel, pe_has_prev);
+                if passive_step && !jumped && cur_rel.as_slice() != pe_rel.as_slice() {
+                    let (p_dyn, dyn_act) = self.predict_dyn(&pe_rel, &pe_tr_on, &pe_tr_off);
+                    self.update_dyn(&pe_rel, cur_rel, &p_dyn, &dyn_act, pe_has_trend);
+                }
                 if let Some(a) = prev_action {
                     let ai = usize::from(a);
                     let slot = &mut self.slots[self.active_slot];
                     slot.last_used_tick = self.tick;
                     slot.updates = slot.updates.saturating_add(1);
+                    let diff_frac = cur_rel.iter().zip(&pe_rel).filter(|&(&x, &y)| x != y).count() as f32 / r.max(1) as f32;
+                    if !self_stalled {
+                        slot.act_change_ema[ai] = 0.90 * slot.act_change_ema[ai] + 0.10 * diff_frac;
+                        slot.act_change_n[ai] = slot.act_change_n[ai].saturating_add(1);
+                        if diff_frac > 0.0 { slot.act_moved_cnt[ai] = slot.act_moved_cnt[ai].saturating_add(1); }
+                    }
                     let act_sep = slot.encode_sep(&pe_rel, ai, r, mode, ed);
                     let act_val = slot.encode_val(&pe_rel, ai, r, mode, ed);
                     if !act_val.is_empty() { matched_val_spikes.push((ci, a, act_val.clone())); }
-                    let pa_pred = slot.predict_rel_from(&act_sep, ai, r);
-                    // Repeated identical stalled frames (e.g. pushing into the same static boundary wall)
-                    // are one correlated stall event and must not accumulate spurious remap losses.
-                    let repeated_stall = cur_rel.as_slice() == pe_rel.as_slice() && pe_has_prev && pe_rel == pe_prev_rel;
+                    let pa_pred = slot.predict_rel_from(&act_sep, &pe_rel, ai, r);
+                    let mut mse_a = 0.0f32;
+                    let mut mse_w = 0.0f32;
+                    // Repeated identical stalled frames (or solid obstacle stalls) must not accumulate
+                    // spurious remap losses or corrupt free-space `H_act` transition dynamics.
+                    let repeated_stall = self_stalled || (cur_rel.as_slice() == pe_rel.as_slice() && pe_has_prev && pe_rel == pe_prev_rel);
                     for k in 0..r {
                         let y = f32::from(cur_rel[k]);
+                        mse_a += (pa_pred[k] - y).powi(2);
+                        mse_w += (pw_best[k] - y).powi(2);
                         let ea = brier_scaled(pa_pred[k], y);
                         let ew = brier_scaled(pw_best[k], y);
                         let conf = (2.0 * pa_pred[k] - 1.0).abs();
@@ -1036,47 +1974,56 @@ impl RelGraph {
                                 slot_loss_sum += (pa_pred[k] - y).powi(2);
                                 slot_loss_n += 1;
                             }
+                            let pre_obs = slot.rel_gates[k].distinguishable;
                             slot.rel_gates[k].observe(self.tick, ea, ew, conf, wrong, Some(f64::from((pa_pred[k] - y).powi(2))));
+                            if slot.rel_gates[k].distinguishable > pre_obs {
+                                slot.rel_last_obs_tick[k] = self.tick;
+                            }
                             if slot.rel_gates[k].authority() >= 0.50 { slot.ever_mature[k] = true; }
                         }
                     }
-                    // Update `H_act` relation transition weights (pattern-separated assembly).
-                    if !act_sep.is_empty() {
+                    matched_err_e.push((ci, mse_a.min(mse_w) / r.max(1) as f32));
+                    // Update `H_act` relation transition weights (pattern-separated assembly) on clean non-stalled moves.
+                    // Metaplasticity: fast acquisition (`0.75`) on fresh/immature slots, consolidated slow drift (`0.25`)
+                    // once mature so silent motor remaps produce crisp falsification instead of in-place smearing!
+                    if !act_sep.is_empty() && !self_stalled {
+                        let lr_rel = if slot.peak_max_auth >= 0.65 && slot.updates >= 80 { 0.25 } else { LR_ACT_REL };
                         let norm = act_sep.iter().map(|&(_, v)| v * v).sum::<f32>().max(1e-6);
                         let ab = ai * r * H_ACT;
                         for (k, &ck) in cur_rel.iter().enumerate().take(r) {
-                            let step = (LR_ACT_REL / norm) * (f32::from(ck) - pa_pred[k]);
+                            let step = (lr_rel / norm) * (f32::from(ck) - pa_pred[k]);
                             let row = ab + k * H_ACT;
                             for &(j, v) in &act_sep {
-                                slot.w_out_rel[row + j] = (slot.w_out_rel[row + j] + step * v).clamp(-0.5, 1.5);
+                                slot.w_out_rel[row + j] = (slot.w_out_rel[row + j] + step * v).clamp(-1.5, 1.5);
                             }
                         }
+                        slot.update_rel_lin(&pe_rel, cur_rel, ai, r, 0.25);
                     }
                     // Zero-mean potential-based action advantage `A(rel, a)` from `ΔV = V(cur) - V(prev)`!
-                    // Moving closer => `+1`, moving farther => `-1`; on identical stalled relation
-                    // (`cur_rel == pe_rel`) gently extinguish stale advantage toward `0` so wall pushes self-unstick.
-                    if !act_val.is_empty() {
+                    // Solid entity stalls (`blocked_by_entity`) are handled cleanly by `w_out_block` without
+                    // corrupting free-space `w_lin_adv`; invisible outer-border stalls gently clear local `w_out_succ`.
+                    if !act_val.is_empty() && !blocked_by_entity {
                         let norm = act_val.iter().map(|&(_, v)| v * v).sum::<f32>().max(1e-6);
                         if self.vanish_events > 0 {
                             let dv = v_cur - v_prev;
                             let row = ai * H_ACT;
                             let hid = act_val.iter().map(|&(j, v)| slot.w_out_succ[row + j] * v).sum::<f32>().clamp(-1.0, 1.0);
-                            if dv.abs() > 0.012 {
+                            if !self_stalled && dv.abs() > 0.012 {
+                                let fresh_mul = if slot.updates < 120 { 1.6 } else { 1.0 };
                                 let tgt_adv = (dv * 9.0).clamp(-1.0, 1.0);
-                                let step = (LR_ADV / norm) * (tgt_adv - hid);
+                                let step = (LR_ADV * fresh_mul / norm) * (tgt_adv - hid);
                                 for &(j, v) in &act_val {
                                     slot.w_out_succ[row + j] = (slot.w_out_succ[row + j] + step * v).clamp(-1.5, 1.5);
                                 }
-                                MotorSlot::update_lin(&mut slot.w_lin_adv, &pe_rel, ai, na, r, tgt_adv, LR_LIN);
-                            } else if repeated_stall {
-                                let step = (LR_ADV * 0.12 / norm) * (0.0 - hid);
+                                MotorSlot::update_lin(&mut slot.w_lin_adv, &pe_rel, ai, na, r, tgt_adv, LR_LIN * fresh_mul);
+                            } else if self_stalled {
+                                let step = (LR_ADV * 0.25 / norm) * (0.0 - hid);
                                 for &(j, v) in &act_val {
                                     slot.w_out_succ[row + j] = (slot.w_out_succ[row + j] + step * v).clamp(-1.5, 1.5);
                                 }
-                                MotorSlot::update_lin(&mut slot.w_lin_adv, &pe_rel, ai, na, r, 0.0, LR_LIN * 0.12);
                             }
                         }
-                        if self.pos_events >= 1 && self.pos_events >= self.vanish_pos_events && self.neg_events > 0 {
+                        if !self_stalled && self.pos_events >= 1 && self.pos_events >= self.vanish_pos_events && self.neg_events > 0 {
                             let dvs = vs_cur - vs_prev;
                             let row = ai * H_ACT;
                             let hid = act_val.iter().map(|&(j, v)| slot.w_out_sign[row + j] * v).sum::<f32>().clamp(-1.0, 1.0);
@@ -1088,17 +2035,17 @@ impl RelGraph {
                                     slot.w_out_sign[row + j] = (slot.w_out_sign[row + j] + step * v).clamp(-1.5, 1.5);
                                 }
                                 MotorSlot::update_lin(&mut slot.w_lin_sign, &pe_rel, ai, na, r, tgt_s, 0.08);
-                            } else if repeated_stall {
-                                let step = (LR_SIGNED * 0.10 / norm) * (0.0 - hid);
-                                for &(j, v) in &act_val {
-                                    slot.w_out_sign[row + j] = (slot.w_out_sign[row + j] + step * v).clamp(-1.5, 1.5);
-                                }
-                                MotorSlot::update_lin(&mut slot.w_lin_sign, &pe_rel, ai, na, r, 0.0, 0.04);
                             }
                         }
                     }
+                } else {
+                    let mse_w: f32 = cur_rel.iter().enumerate().take(r).map(|(k, &b)| (pw_best[k] - f32::from(b)).powi(2)).sum::<f32>() / r.max(1) as f32;
+                    matched_err_e.push((ci, mse_w));
                 }
-                // Gentle TD-0 maintenance on action-independent `V(rel)` and `V_signed(rel)`.
+                // Gentle TD-0 maintenance on action-independent `V(rel)` and `V_signed(rel)`
+                // strictly across genuine state transitions (`cur_rel != pe_rel`, never self-loop
+                // `V(s) <- γ V(s)` decay when stalled against walls or borders!).
+                let rel_moved = cur_rel.as_slice() != pe_rel.as_slice();
                 if !v_act_prev.is_empty() {
                     let norm = v_act_prev.iter().map(|&(_, v)| v * v).sum::<f32>().max(1e-6);
                     if self.vanish_events > 0 {
@@ -1114,31 +2061,33 @@ impl RelGraph {
                         // + Bellman propagation `SUCC_GAMMA * vs_cur` across disjoint distance rings.
                         let sg_prev = self.signed_event_score(&pe_rel);
                         let sg_cur = self.signed_event_score(cur_rel);
-                        let tgt = if sg_prev >= 0.20 {
-                            1.0
-                        } else if sg_cur >= 0.20 {
-                            SUCC_GAMMA
-                        } else {
-                            SUCC_GAMMA * vs_cur.max(0.0)
-                        };
-                        let n_on: u32 = pe_rel.iter().take(r).map(|&b| u32::from(b != 0)).sum();
-                        if n_on > 0 {
-                            let step = 0.15 * (tgt - vs_prev);
-                            for (k, &b) in pe_rel.iter().enumerate().take(r) {
-                                if b != 0 {
-                                    self.w_lin_vs[k] = (self.w_lin_vs[k] + step).clamp(-0.2, 1.5);
+                        if sg_prev >= 0.20 || (!self_stalled && rel_moved) {
+                            let tgt = if sg_prev >= 0.20 {
+                                1.0
+                            } else if sg_cur >= 0.20 {
+                                SUCC_GAMMA
+                            } else {
+                                SUCC_GAMMA * vs_cur.max(0.0)
+                            };
+                            let n_on: u32 = pe_rel.iter().take(r).map(|&b| u32::from(b != 0)).sum();
+                            if n_on > 0 {
+                                let step = 0.22 * (tgt - vs_prev);
+                                for (k, &b) in pe_rel.iter().enumerate().take(r) {
+                                    if b != 0 {
+                                        self.w_lin_vs[k] = (self.w_lin_vs[k] + step).clamp(-0.2, 1.5);
+                                    }
                                 }
                             }
                         }
                     }
                 }
-                self.update_world(cur_rel, &pw_hist, &w_act);
+                self.update_world(&pe_rel, cur_rel, &pw_hist, &w_act);
             }
 
             // Detect genuine systemic actuator remap via `rel_gates` / `proprio_gates` Page-CUSUM collapse -> multi-slot switch!
             let slot_before_switch = self.active_slot;
             let prev_p_rets: Vec<u64> = self.slots[self.active_slot].proprio_gates.iter().map(|g| g.retractions).collect();
-            if let (Some(a), Some(pr)) = (prev_action, proprio) {
+            if let (Some(a), Some(pr)) = (prev_action, proprio) && !self_stalled {
                 let (ai, pd) = (usize::from(a), usize::from(self.config.proprio_dim));
                 let slot = &mut self.slots[self.active_slot];
                 slot.last_used_tick = self.tick;
@@ -1153,6 +2102,7 @@ impl RelGraph {
                     let conf = (2.0 * pa_p - 1.0).abs();
                     let wrong = (pa_p >= 0.5) != (yk_b == 1);
                     slot.proprio_gates[k].observe(self.tick, ea, ew, conf, wrong, Some(f64::from((pa_p - y).powi(2))));
+                    if slot.proprio_gates[k].authority() >= 0.50 { slot.proprio_ever_mature[k] = true; }
                     slot.w_proprio[idx] = (pa_p + 0.25 * (y - pa_p)).clamp(0.0, 1.0);
                     self.proprio_base_p[k] = (pb_p + 0.05 * (y - pb_p)).clamp(0.0, 1.0);
                 }
@@ -1161,7 +2111,12 @@ impl RelGraph {
                     self.proprio_base_p[k] = (self.proprio_base_p[k] + 0.05 * (f32::from(yk_b) - self.proprio_base_p[k])).clamp(0.0, 1.0);
                 }
             }
-            if prev_action.is_some() {
+            if let Some(a) = prev_action {
+                let ai = usize::from(a);
+                if !self_stalled {
+                    let av = &mut self.slots[self.active_slot].act_visits[ai];
+                    *av = av.saturating_add(1);
+                }
                 let any_rel_ret = self.slots[self.active_slot].rel_gates.iter().zip(&prev_rets).any(|(g, &pr)| g.retractions > pr);
                 let any_p_ret = self.slots[self.active_slot].proprio_gates.iter().zip(&prev_p_rets).any(|(g, &pr)| g.retractions > pr);
                 let any_ret = any_rel_ret || any_p_ret;
@@ -1176,14 +2131,62 @@ impl RelGraph {
                 }
                 if any_ret {
                     rel_retracted = true;
-                    // Only switch motor slots on genuine systemic collapse of a seasoned mature slot
-                    // (prevents false thrashing from isolated wall bumps or moving objects).
-                    let slot = &self.slots[self.active_slot];
-                    let systemic_collapse = slot.peak_max_auth >= 0.65 && cur_max < 0.25 && slot.updates >= 100;
-                    if systemic_collapse && self.slot_switch_cd == 0 && self.config.max_motor_slots > 1 {
+                    let now_t = self.tick;
+                    let slot = &mut self.slots[self.active_slot];
+                    for (k, (g, &pr)) in slot.rel_gates.iter().zip(&prev_rets).enumerate() {
+                        if g.retractions > pr {
+                            slot.recent_ret_bits.push((now_t, k));
+                        }
+                    }
+                    slot.recent_ret_bits.retain(|&(t, _)| now_t.saturating_sub(t) <= 48);
+                    let mut seen_bits: Vec<usize> = Vec::new();
+                    for &(_, k) in &slot.recent_ret_bits {
+                        if !seen_bits.contains(&k) { seen_bits.push(k); }
+                    }
+                    let distinct_rets = seen_bits.len();
+                    let p_ever = slot.proprio_ever_mature.iter().filter(|&&b| b).count();
+                    let p_cur_max = slot.proprio_gates.iter().map(AuthorityGate::authority).fold(0.0f32, f32::max);
+                    let proprio_collapse = p_ever >= 2 && p_cur_max < 0.25 && slot.updates >= 80;
+                    let rel_collapse = slot.peak_max_auth >= 0.65 && slot.updates >= 80
+                        && (cur_max < 0.25 || (distinct_rets >= 3 && slot.rel_err_ema >= 0.085) || (distinct_rets >= 2 && slot.rel_err_ema >= 0.10));
+                    if (proprio_collapse || rel_collapse) && self.slot_switch_cd == 0 && self.config.max_motor_slots > 1 {
                         self.switch_or_allocate_slot();
                     }
                 }
+            }
+
+            // Finite-budget active motor verification state machine (strictly when `learn == true` & `use_active_verify`).
+            // Activates ONLY when motor authority is unestablished (`auth_now < 0.45`) or surging with
+            // high Page-CUSUM volatility (`vol_now >= 0.55`), never hijacking mature steady slots (e.g. Pong).
+            if self.config.use_active_verify {
+                let slot = &self.slots[self.active_slot];
+                let auth_now = slot.max_auth();
+                let vol_now = slot.mature_max_volatility();
+                let min_v = slot.min_act_visits();
+                let needs_v = auth_now < 0.36 || vol_now >= 0.72;
+                let resolved_v = auth_now >= 0.36 && vol_now < 0.35 && (min_v >= 4 || self.verify_steps_used >= 24);
+                if self.verifying_motor {
+                    if resolved_v {
+                        self.verifying_motor = false;
+                        self.verify_steps_used = 0;
+                        self.verify_handbacks = self.verify_handbacks.saturating_add(1);
+                        self.verify_cooldown = 8;
+                    } else if self.verify_steps_used >= VERIFY_BUDGET {
+                        self.verifying_motor = false;
+                        self.verify_steps_used = 0;
+                        self.verify_aborts = self.verify_aborts.saturating_add(1);
+                        self.verify_cooldown = VERIFY_ABORT_CD;
+                    } else {
+                        self.verify_steps_used = self.verify_steps_used.saturating_add(1);
+                    }
+                } else if needs_v && self.verify_cooldown == 0 {
+                    self.verifying_motor = true;
+                    self.verify_steps_used = 0;
+                    self.verify_episodes = self.verify_episodes.saturating_add(1);
+                }
+            } else {
+                self.verifying_motor = false;
+                self.verify_steps_used = 0;
             }
 
             // Quiet-tick spontaneous hippocampal neural replay into plastic cortex (zero host history!).
@@ -1203,10 +2206,17 @@ impl RelGraph {
             for (ci, e) in ents.iter().enumerate() {
                 if let Some(old) = self.prev_entities.iter().find(|p| p.id == e.id) {
                     let moved = old.rel != e.rel;
+                    let jumped = utility != 0.0 || old.rel.iter().zip(&e.rel).filter(|&(&x, &y)| x != y).count() > 10;
+                    let (trend_on_ttl, trend_off_ttl) = old.next_trend_ttls(&e.rel, passive_step, jumped, r);
                     let mut v_elig = old.v_elig.clone();
                     if let Some((_, sp)) = matched_v_spikes.iter().find(|(idx, _)| *idx == ci) {
                         if v_elig.len() >= ELIG_LEN { v_elig.remove(0); }
                         v_elig.push(sp.clone());
+                    }
+                    let mut vs_elig = old.vs_elig.clone();
+                    if moved {
+                        if vs_elig.len() >= ELIG_LEN { vs_elig.remove(0); }
+                        vs_elig.push(old.rel.clone());
                     }
                     let mut elig = if self.active_slot == slot_before_switch { old.elig.clone() } else { Vec::new() };
                     if self.active_slot == slot_before_switch
@@ -1215,6 +2225,11 @@ impl RelGraph {
                         if elig.len() >= ELIG_LEN { elig.remove(0); }
                         elig.push((slot_before_switch, *a_exec, sp.clone()));
                     }
+                    let err_e = matched_err_e.iter().find(|(idx, _)| *idx == ci).map_or(old.chaos_ema, |&(_, v)| v);
+                    let chaos_ema = 0.85 * old.chaos_ema + 0.15 * err_e;
+                    let rel_flip = e.rel.iter().zip(&old.rel).filter(|&(&a, &b)| a != b).count() as f32 / r.max(1) as f32;
+                    let rel_flip_ema = 0.85 * old.rel_flip_ema + 0.15 * rel_flip;
+                    let content_flip_ema = 0.85 * old.content_flip_ema + 0.15 * f32::from(u8::from(e.content != old.content));
                     next_prev.push(TrackedPrev {
                         id: e.id,
                         content: e.content.clone(),
@@ -1223,32 +2238,34 @@ impl RelGraph {
                         has_prev_rel: true,
                         age: old.age.saturating_add(1),
                         moved_recently: moved,
+                        trend_on_ttl,
+                        trend_off_ttl,
+                        chaos_ema,
+                        rel_flip_ema,
+                        content_flip_ema,
                         v_elig,
+                        vs_elig,
                         elig,
                     });
                 } else {
-                    next_prev.push(TrackedPrev {
-                        id: e.id,
-                        content: e.content.clone(),
-                        rel: e.rel.clone(),
-                        prev_rel: vec![0; r],
-                        has_prev_rel: false,
-                        age: 1,
-                        moved_recently: false,
-                        v_elig: Vec::new(),
-                        elig: Vec::new(),
-                    });
+                    next_prev.push(TrackedPrev::fresh(e, r));
                 }
             }
             self.prev_entities = next_prev;
         } else {
             // Frozen (`learn == false`): advance only transient sensory continuity & WM, zero weight/trace drift.
+            let proprio_moved_fr = proprio.is_some_and(|pr| pr.iter().any(|&b| b != 0));
+            let passive_fr = !proprio_moved_fr && (prev_action.is_none()
+                || prev_action.is_some_and(|a| self.slots[self.active_slot].is_passive_action(usize::from(a)))
+                || proprio.is_some_and(|pr| pr.iter().all(|&b| b == 0)));
             if let (Some(wm), Some(ctx)) = (self.wm_ctx.as_mut(), context) {
                 wm.step(ctx);
             }
             let mut next_prev = Vec::with_capacity(ents.len());
             for e in ents {
                 if let Some(old) = self.prev_entities.iter().find(|p| p.id == e.id) {
+                    let jumped = utility != 0.0 || old.rel.iter().zip(&e.rel).filter(|&(&x, &y)| x != y).count() > 10;
+                    let (trend_on_ttl, trend_off_ttl) = old.next_trend_ttls(&e.rel, passive_fr, jumped, r);
                     next_prev.push(TrackedPrev {
                         id: e.id,
                         content: e.content.clone(),
@@ -1257,21 +2274,17 @@ impl RelGraph {
                         has_prev_rel: true,
                         age: old.age.saturating_add(1),
                         moved_recently: old.rel != e.rel,
+                        trend_on_ttl,
+                        trend_off_ttl,
+                        chaos_ema: old.chaos_ema,
+                        rel_flip_ema: old.rel_flip_ema,
+                        content_flip_ema: old.content_flip_ema,
                         v_elig: Vec::new(),
+                        vs_elig: Vec::new(),
                         elig: Vec::new(),
                     });
                 } else {
-                    next_prev.push(TrackedPrev {
-                        id: e.id,
-                        content: e.content.clone(),
-                        rel: e.rel.clone(),
-                        prev_rel: vec![0; r],
-                        has_prev_rel: false,
-                        age: 1,
-                        moved_recently: false,
-                        v_elig: Vec::new(),
-                        elig: Vec::new(),
-                    });
+                    next_prev.push(TrackedPrev::fresh(e, r));
                 }
             }
             self.prev_entities = next_prev;
@@ -1314,14 +2327,18 @@ impl RelGraph {
         }
         self.slot_switches = self.slot_switches.saturating_add(1);
         self.slot_switch_cd = 64;
+        self.verify_cooldown = 0;
+        self.verify_steps_used = 0;
+        self.last_stalled_act = None;
+        self.last_stalled_border = None;
     }
 
     /// Read-only snapshot of learned weights, gates, and counters for frozen `learn=false` checks.
     pub fn learned_fingerprint_bytes(&self) -> Result<Vec<u8>, CoreError> {
         serde_json::to_vec(&(
-            (&self.action_updates, &self.w_out_world, &self.w_out_v, &self.w_out_vs, &self.w_lin_vs, &self.slots, &self.active_slot, &self.slot_switches),
-            (&self.bg_rel, &self.vanish_rel, &self.pos_rel, &self.neg_rel),
-            (&self.epi_plain, &self.epi_ctx, &self.cortex, &self.valence_gate, &self.context_gate, &self.act_effort),
+            (&self.action_updates, &self.w_out_world, &self.w_out_dyn, &self.world_gates, &self.w_out_v, &self.w_out_vs, &self.w_lin_vs),
+            (&self.slots, &self.active_slot, &self.slot_switches, &self.bg_rel, &self.vanish_rel, &self.pos_rel, &self.neg_rel),
+            (&self.epi_plain, &self.epi_ctx, &self.solid_mem, &self.cortex, &self.valence_gate, &self.context_gate, &self.act_effort, &self.verifying_motor, &self.verify_episodes, &self.verify_handbacks, &self.verify_aborts),
         ))
         .map_err(|e| CoreError::Serialization(e.to_string()))
     }
@@ -1329,11 +2346,12 @@ impl RelGraph {
     pub fn validate_state(&self) -> Result<(), CoreError> {
         self.config.validate()?;
         let (r, p, na) = (usize::from(self.config.rel_dim), usize::from(self.config.proprio_dim), usize::from(self.config.num_actions));
-        if self.w_in_world.len() != H_WORLD * 2 * r || self.w_out_world.len() != r * H_WORLD || self.w_in_v.len() != H_VAL * r || self.w_out_v.len() != H_VAL || self.w_out_vs.len() != H_VAL || self.w_lin_vs.len() != r || self.proprio_base_p.len() != p || self.slots.is_empty() || self.active_slot >= self.slots.len() || self.act_effort.len() != na {
+        let h_dyn = (r * 2 * r).min(H_DYN_MAX_PAIRS) + H_DYN_TRIPLES;
+        if self.w_in_world.len() != H_WORLD * 2 * r || self.w_out_world.len() != r * H_WORLD || self.dyn_synapses.len() != h_dyn || self.dyn_s0_off.len() != r + 1 || self.w_out_dyn.len() != r * h_dyn || self.world_gates.len() != r || self.w_in_v.len() != H_VAL * r || self.w_out_v.len() != H_VAL || self.w_out_vs.len() != H_VAL || self.w_lin_vs.len() != r || self.proprio_base_p.len() != p || self.slots.is_empty() || self.active_slot >= self.slots.len() || self.act_effort.len() != na {
             return Err(CoreError::Serialization("RelGraph dimension mismatch".into()));
         }
         for sl in &self.slots {
-            if sl.w_in_act.len() != na * H_ACT * r || sl.w_out_rel.len() != na * r * H_ACT || sl.w_out_succ.len() != na * H_ACT || sl.w_out_sign.len() != na * H_ACT || sl.w_lin_adv.len() != na * r || sl.w_lin_sign.len() != na * r || sl.w_proprio.len() != na * p || sl.proprio_gates.len() != p || sl.rel_gates.len() != r {
+            if sl.w_in_act.len() != na * H_ACT * r || sl.w_out_rel.len() != na * r * H_ACT || sl.w_out_succ.len() != na * H_ACT || sl.w_out_sign.len() != na * H_ACT || sl.w_lin_adv.len() != na * r || sl.w_lin_sign.len() != na * r || sl.w_lin_rel.len() != na * r * r || sl.w_out_block.len() != na * H_ACT || sl.w_proprio.len() != na * p || sl.proprio_gates.len() != p || sl.proprio_ever_mature.len() != p || sl.rel_gates.len() != r || sl.rel_last_obs_tick.len() != r || sl.act_visits.len() != na || sl.act_change_ema.len() != na || sl.act_change_n.len() != na || sl.act_moved_cnt.len() != na {
                 return Err(CoreError::Serialization("RelGraph MotorSlot dimension mismatch".into()));
             }
         }
@@ -1411,8 +2429,11 @@ mod tests {
             let fp0 = g1.learned_fingerprint_bytes().unwrap();
             let cur = mk_ents(x_self, x_a, x_b);
             let _ = g1.query_plan(&cur).unwrap();
+            let _ = g1.query_curiosity(&cur).unwrap();
             let _ = g1.query_transition(&cur[0].rel, 0).unwrap();
+            let _ = g1.query_world_rollout(cur[0].id, &cur[0].rel, 4).unwrap();
             let _ = g1.query_content_val(&p1).unwrap();
+            let _ = g1.query_content_solid(&p1).unwrap();
             assert_eq!(g1.save_bytes().unwrap(), snap, "RO query mutated RelGraph");
             let mut g_ck = RelGraph::load_bytes(&snap).unwrap();
             let mut g_fr = RelGraph::load_bytes(&snap).unwrap();
@@ -1443,7 +2464,8 @@ mod tests {
                 gm.step(Some(&em), None, Some((nu() % 4) as u16), 0.0, 0.0, true).unwrap();
             }
             assert_eq!((ga.action_updates(), ga.rel_max_auth()), (0, 0.0));
-            assert!(gn.rel_max_auth() <= 0.05 && gn.valence_gate().authority() <= 0.05, "noise leaked: {}", gn.rel_max_auth());
+            assert!(gn.rel_max_auth() <= 0.05 && gn.world_max_auth() <= 0.05 && gn.valence_gate().authority() <= 0.05,
+                "noise leaked: rel={} world={}", gn.rel_max_auth(), gn.world_max_auth());
             assert!(gm.rel_max_auth() <= 0.05, "movie leaked: {}", gm.rel_max_auth());
         }
     }
@@ -1654,6 +2676,116 @@ mod tests {
             assert!(g.context_gate().retractions > rets_before && g.context_gate().authority() <= 0.25,
                 "{mode:?}: liar failed to retract! rets={}->{}, end_auth={:.2}, losses={}",
                 rets_before, g.context_gate().retractions, g.context_gate().authority(), g.context_gate().losses);
+        }
+    }
+
+    #[test]
+    fn relgraph_v2_blocking_and_world_rollout_both_modes() {
+        let (pa, pb, pw) = (pat16(&[0, 1, 2, 3]), pat16(&[4, 5, 6, 7]), pat16(&[12, 13, 14, 15]));
+        for mode in [Mode::SpikingBinary, Mode::SparseScalar] {
+            // 1. Solid blocking discovery & depth-2 detour awareness with a 3-cell barrier wall.
+            let mut g = RelGraph::new(RelConfig::new(16, 16, 4, 9910, mode)).unwrap();
+            let (mut sx, mut sy) = (3i32, 3i32);
+            let walls = [(2i32, 2i32), (2, 3), (2, 4)];
+            let (mut fx, mut fy, mut fid) = (5i32, 3i32, 10u32);
+            let mk = |sx: i32, sy: i32, fx: i32, fy: i32, fid: u32| -> Vec<EntityObs> {
+                let mut v = vec![
+                    EntityObs { id: fid, content: pa.clone(), rel: mk_rel_2d(fx - sx, fy - sy) },
+                    EntityObs { id: 3, content: pb.clone(), rel: mk_rel_2d(6 - sx, 6 - sy) },
+                ];
+                for (wi, &(wx, wy)) in walls.iter().enumerate() {
+                    v.push(EntityObs { id: 100 + wi as u32, content: pw.clone(), rel: mk_rel_2d(wx - sx, wy - sy) });
+                }
+                v
+            };
+            let o0 = mk(sx, sy, fx, fy, fid);
+            g.reconnect(&o0, None).unwrap();
+            let mut rng = 9910u64 ^ 0x9999;
+            let (mut pa_act, mut u) = (None, 0.0f32);
+            for t in 0..420usize {
+                let ents = mk(sx, sy, fx, fy, fid);
+                g.step(Some(&ents), None, pa_act, u, 0.0, true).unwrap();
+                let a = if t < 120 {
+                    rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                    ((rng >> 32) % 4) as u16
+                } else {
+                    choose_act(&g, &ents, &mut rng, 8)
+                };
+                let (dx, dy) = match a { 0 => (0, -1), 1 => (0, 1), 2 => (-1, 0), _ => (1, 0) };
+                let (nx, ny) = ((sx + dx).clamp(0, 6), (sy + dy).clamp(0, 6));
+                if !walls.contains(&(nx, ny)) { sx = nx; sy = ny; }
+                u = if sx == fx && sy == fy { fid += 1; fx = if sx < 3 { 5 } else { 1 }; fy = 3; 1.0 } else { 0.0 };
+                pa_act = Some(a);
+            }
+            let (sv, sc) = g.query_content_solid(&pw).unwrap();
+            assert!(sv > 0.2 && sc > 0.2,
+                "{mode:?}: wall not discovered solid: sv={sv:.2} sc={sc:.2} van={} auth={:.2}",
+                g.total_events(), g.rel_max_auth());
+            let (fv, _) = g.query_content_solid(&pa).unwrap();
+            assert!(fv < 0.0, "{mode:?}: food falsely marked solid: fv={fv:.2}");
+
+            // 2. Passive ballistic drift learning (`H_dyn` + `world_gates`) & read-only rollout.
+            let mut gd = RelGraph::new(RelConfig::new(16, 12, 3, 9911, mode)).unwrap();
+            let (mut bx, mut vx) = (-3i32, 1i32);
+            let o_init = vec![EntityObs { id: 1, content: pa.clone(), rel: mk_rel_1d(bx) }];
+            gd.reconnect(&o_init, None).unwrap();
+            for _ in 0..242usize {
+                bx += vx;
+                if bx >= 3 { vx = -1; } else if bx <= -3 { vx = 1; }
+                let ents = vec![EntityObs { id: 1, content: pa.clone(), rel: mk_rel_1d(bx) }];
+                gd.step(Some(&ents), None, None, 0.0, 0.0, true).unwrap();
+            }
+            assert!(gd.world_max_auth() >= 0.55, "{mode:?}: world_max_auth={:.2} < 0.55", gd.world_max_auth());
+            let snap = gd.save_bytes().unwrap();
+            let ro = gd.query_world_rollout(1, &mk_rel_1d(bx), 3).unwrap();
+            assert_eq!(gd.save_bytes().unwrap(), snap, "query_world_rollout mutated state");
+            assert!(ro.is_some(), "{mode:?}: passive rollout returned None on ballistic motion");
+        }
+    }
+
+    #[test]
+    fn relgraph_v2_active_verify_and_noisy_tv_immunity_both_modes() {
+        let (pa, pb) = (pat16(&[0, 1, 2, 3]), pat16(&[8, 9, 10, 11]));
+        for mode in [Mode::SpikingBinary, Mode::SparseScalar] {
+            // 1. Active verification matures and hands back cleanly on controllable env.
+            let mut env = ToyRelEnv::new(9910, pa.clone(), pb.clone());
+            let mut g = RelGraph::new(RelConfig::new(16, 16, 4, 9910, mode)).unwrap();
+            let mut rng = 9910u64 ^ 0x5555;
+            let o0 = env.obs(); g.reconnect(&o0, None).unwrap();
+            let (mut pa_act, mut u) = (None, 0.0f32);
+            for _ in 0..160usize {
+                let ents = env.obs();
+                g.step(Some(&ents), None, pa_act, u, 0.0, true).unwrap();
+                let a = if let Some(cp) = g.query_curiosity(&ents).unwrap() && cp.kind == RelCuriosityKind::VerifyMotor {
+                    cp.action
+                } else {
+                    choose_act(&g, &ents, &mut rng, 10)
+                };
+                u = env.step(a); pa_act = Some(a);
+            }
+            let gstats: Vec<(usize, u64, u64, f32)> = g.slots[g.active_slot].rel_gates.iter().enumerate()
+                .map(|(k, rg)| (k, rg.wins, rg.losses, rg.authority())).collect();
+            assert!(g.verify_episodes() >= 1 && g.verify_handbacks() >= 1,
+                "{mode:?}: verify ep={} hb={} aborts={} auth={:.2} vol={:.2} min_v={} slots={} gstats={gstats:?}",
+                g.verify_episodes(), g.verify_handbacks(), g.verify_aborts(),
+                g.rel_max_auth(), g.slots[g.active_slot].mature_max_volatility(), g.slots[g.active_slot].min_act_visits(), g.num_slots());
+
+            // 2. Pure white-noise Noisy-TV triggers finite abort and flags chaotic entity.
+            let mut gn = RelGraph::new(RelConfig::new(16, 12, 4, 9912, mode)).unwrap();
+            let mut nr = vec![0u8; 12];
+            let o_n = vec![EntityObs { id: 7, content: pa.clone(), rel: nr.clone() }];
+            gn.reconnect(&o_n, None).unwrap();
+            for _ in 0..90usize {
+                for b in &mut nr {
+                    rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                    *b = ((rng >> 32) & 1) as u8;
+                }
+                let ents = vec![EntityObs { id: 7, content: pa.clone(), rel: nr.clone() }];
+                let a = gn.query_curiosity(&ents).unwrap().map_or(0, |cp| cp.action);
+                gn.step(Some(&ents), None, Some(a), 0.0, 0.0, true).unwrap();
+            }
+            assert!(gn.verify_aborts() >= 1 && gn.is_entity_chaotic(7) && gn.rel_max_auth() <= 0.05,
+                "{mode:?}: aborts={} chaotic={} auth={:.2}", gn.verify_aborts(), gn.is_entity_chaotic(7), gn.rel_max_auth());
         }
     }
 }

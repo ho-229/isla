@@ -128,7 +128,7 @@ impl VisualFrontend {
         let Some(st) = self.self_track() else { return Vec::new(); };
         let mut out = Vec::new();
         for tr in &self.tracks {
-            if tr.id == st.id || tr.blocked_hits >= 1 { continue; }
+            if tr.id == st.id { continue; }
             let dx = if tr.min_x > st.max_x {
                 i32::from(tr.min_x - st.max_x)
             } else if st.min_x > tr.max_x {
