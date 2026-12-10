@@ -1,8 +1,8 @@
-//! Confirmatory benchmark suite for Direction 2 (`relgraph-v2`: pure core `RelGraph` with
-//! multi-step solid blocking imagination, passive trajectory rollout `H_dyn`, and finite-budget
-//! active verification / Noisy-TV-immune curiosity + Direction 1 symbol-context substrate).
+//! Confirmatory benchmark suite for Direction 2 (`relgraph-v3`: unified epistemic information-gain
+//! arbitration, working-memory path commitment + motor IOR, and asynchronous subchannel event-exit
+//! trajectory prediction `H_exit` + Direction 1 symbol-context substrate).
 //!
-//! Frozen unseen confirmatory seeds: `9240..=9251` (`docs/relgraph-v2-prereg-zh.md`).
+//! Frozen unseen confirmatory seeds: `9340..=9351` (`docs/relgraph-v3-prereg-zh.md`).
 //! Primary acceptance line: `Mode::SpikingBinary` (1-bit sparse spikes);
 //! `Mode::SparseScalar` is reported strictly as reference.
 
@@ -12,12 +12,12 @@ use crate::env::{Environment, RETINA_LEN};
 use crate::regress::{GateRow, TpRow, nu, pmap};
 use isla_core::graph::Mode;
 use isla_core::ops::{sm_unit, sparse_topk_inner};
-use isla_core::relation::{EntityObs, RelConfig, RelCuriosityKind, RelGraph};
+use isla_core::relation::{EntityObs, RelConfig, RelGraph};
 use isla_embodied::{EmbodiedAgent, PlayerConfig, StepInput};
 use serde::Serialize;
 use std::time::Instant;
 
-const SEEDS: [u64; 12] = [9240, 9241, 9242, 9243, 9244, 9245, 9246, 9247, 9248, 9249, 9250, 9251];
+const SEEDS: [u64; 12] = [9340, 9341, 9342, 9343, 9344, 9345, 9346, 9347, 9348, 9349, 9350, 9351];
 
 fn mean(xs: &[f64]) -> f64 {
     if xs.is_empty() { 0.0 } else { xs.iter().sum::<f64>() / xs.len() as f64 }
@@ -700,26 +700,19 @@ fn run_rg7a_arm(seed: u64, mode: Mode, use_active_verify: bool) -> (f64, bool) {
     for t in 0..400usize {
         let ents = env.obs();
         g.step(Some(&ents), None, pa_act, u, 0.0, true).unwrap();
-        let a = if use_active_verify && let Some(cp) = g.query_curiosity(&ents).unwrap() && cp.kind == RelCuriosityKind::VerifyMotor {
-            cp.action
-        } else {
-            choose_rel_act(&g, &ents, &mut rng, if t < 100 { 90 } else { 8 })
-        };
+        let a = choose_rel_act(&g, &ents, &mut rng, if t < 100 { 90 } else { 8 });
         u = env.step(a);
         pa_act = Some(a);
     }
     // Silent 4-way key rotation remap + tight 250-tick recovery window!
+    // Pure causal ablation: both arms call `query_plan` directly (`use_active_verify = true` vs `false`).
     env.keymap = [3, 2, 0, 1];
     let hb0 = g.verify_handbacks();
     let mut rec_u = 0.0f64;
     for _ in 0..250usize {
         let ents = env.obs();
         let _out = g.step(Some(&ents), None, pa_act, u, 0.0, true).unwrap();
-        let a = if use_active_verify && let Some(cp) = g.query_curiosity(&ents).unwrap() && cp.kind == RelCuriosityKind::VerifyMotor {
-            cp.action
-        } else {
-            choose_rel_act(&g, &ents, &mut rng, 8)
-        };
+        let a = choose_rel_act(&g, &ents, &mut rng, 8);
         u = env.step(a);
         pa_act = Some(a);
         rec_u += f64::from(u);
@@ -751,11 +744,7 @@ fn run_rg7_seed(seed: u64, mode: Mode) -> Rg7Seed {
         let mut ents = env.obs();
         ents.push(mk_noise_ent(&mut rng));
         g.step(Some(&ents), None, pa_act, u, 0.0, true).unwrap();
-        let a = if let Some(cp) = g.query_curiosity(&ents).unwrap() && cp.kind == RelCuriosityKind::VerifyMotor {
-            cp.action
-        } else {
-            choose_rel_act(&g, &ents, &mut rng, if t < 80 { 80 } else { 8 })
-        };
+        let a = choose_rel_act(&g, &ents, &mut rng, if t < 80 { 80 } else { 8 });
         u = env.step(a);
         pa_act = Some(a);
         if t >= 200 { noisy_tv_u += f64::from(u); }
@@ -780,9 +769,9 @@ fn bench_tp(mode: Mode) -> Vec<TpRow> {
     let mut rows = Vec::new();
     // 1. Pure core RelGraph throughput.
     let (pa, pb) = (pat16(&[0, 1, 2, 3]), pat16(&[4, 5, 6, 7]));
-    let mut env = RelWorld::new(9240, pa, pb);
-    let mut g = RelGraph::new(RelConfig::new(16, 16, 4, 9240, mode)).unwrap();
-    let mut rng = 9240u64 ^ 0x7777;
+    let mut env = RelWorld::new(9340, pa, pb);
+    let mut g = RelGraph::new(RelConfig::new(16, 16, 4, 9340, mode)).unwrap();
+    let mut rng = 9340u64 ^ 0x7777;
     let o0 = env.obs(); g.reconnect(&o0, None).unwrap();
     let (mut pa_act, mut u) = (None, 0.0f32);
     let t0 = Instant::now();
@@ -796,8 +785,8 @@ fn bench_tp(mode: Mode) -> Vec<TpRow> {
     rows.push(TpRow { mode: mname.clone(), task: "relgraph_core".into(), ticks: 4_000, ticks_per_sec: 4_000.0 / dt, us_per_tick: dt * 1e6 / 4_000.0 });
 
     // 2. Embodied RelGraph throughput on SandboxWorld.
-    let mut sw = SandboxWorld::new(9240);
-    let cfg = PlayerConfig::new(SANDBOX_W, SANDBOX_H, 4, 9240).with_mode(mode).with_rel_graph(true);
+    let mut sw = SandboxWorld::new(9340);
+    let cfg = PlayerConfig::new(SANDBOX_W, SANDBOX_H, 4, 9340).with_mode(mode).with_rel_graph(true);
     let mut ag = EmbodiedAgent::new(cfg).unwrap();
     let mut buf = vec![0u8; SANDBOX_LEN];
     ag.reconnect(sw.sensory_view(&mut buf)).unwrap();
@@ -953,8 +942,8 @@ pub fn run_relgraph(out: Option<&str>, threads: usize) -> Result<(), String> {
     let t0 = Instant::now();
     let modes = vec![eval_mode(Mode::SpikingBinary, threads), eval_mode(Mode::SparseScalar, threads)];
     let rep = RelGraphReport {
-        suite: "relgraph-v2".into(),
-        prereg: "docs/relgraph-v2-prereg-zh.md".into(),
+        suite: "relgraph-v3".into(),
+        prereg: "docs/relgraph-v3-prereg-zh.md".into(),
         seeds: SEEDS.to_vec(),
         local_cycle_capability: "UnavailableNoLocalCycle".into(),
         elapsed_sec: t0.elapsed().as_secs_f64(),
@@ -962,7 +951,7 @@ pub fn run_relgraph(out: Option<&str>, threads: usize) -> Result<(), String> {
     };
     for m in &rep.modes {
         let passed = m.gates.iter().filter(|g| g.pass).count();
-        println!("=== relgraph-v2 {} ({}) [{passed}/{}] ===", m.mode, if m.primary_acceptance { "PRIMARY" } else { "REF" }, m.gates.len());
+        println!("=== relgraph-v3 {} ({}) [{passed}/{}] ===", m.mode, if m.primary_acceptance { "PRIMARY" } else { "REF" }, m.gates.len());
         for g in &m.gates {
             println!("  [{}] {}: {}", if g.pass { "PASS" } else { "FAIL" }, g.id, g.detail);
         }
@@ -983,9 +972,9 @@ pub fn run_relgraph(out: Option<&str>, threads: usize) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    /// Fast design-seed (`9910`, NEVER confirmatory `9240..=9251`) invariant smoke test for RG5/RG6/RG7.
+    /// Fast design-seed (`9910`, NEVER confirmatory `9340..=9351`) invariant smoke test for RG5/RG6/RG7.
     #[test]
-    fn relgraph_v2_safety_walls_and_design_smoke() {
+    fn relgraph_v3_safety_walls_and_design_smoke() {
         for mode in [Mode::SpikingBinary, Mode::SparseScalar] {
             let r5 = run_rg5_seed(9910, mode);
             assert!(

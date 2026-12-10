@@ -129,23 +129,38 @@ impl VisualFrontend {
         let mut out = Vec::new();
         for tr in &self.tracks {
             if tr.id == st.id { continue; }
-            let dx = if tr.min_x > st.max_x {
+            // Pure relative geometry: boundary gap for compact contact adjacency, refined smoothly
+            // by center-of-mass offset when an elongated body extends beyond ±1 cell from center.
+            let dcx2 = i32::from(tr.cx2) - i32::from(st.cx2);
+            let dcy2 = i32::from(tr.cy2) - i32::from(st.cy2);
+            let gap_x = if tr.min_x > st.max_x {
                 i32::from(tr.min_x - st.max_x)
             } else if st.min_x > tr.max_x {
-                -i32::from(st.min_x - tr.max_x)
+                i32::from(st.min_x - tr.max_x)
             } else {
                 0
             };
-            let dy = if tr.min_y > st.max_y {
+            let gap_y = if tr.min_y > st.max_y {
                 i32::from(tr.min_y - st.max_y)
             } else if st.min_y > tr.max_y {
-                -i32::from(st.min_y - tr.max_y)
+                i32::from(st.min_y - tr.max_y)
             } else {
                 0
             };
+            let dx = if gap_x == 0 {
+                if dcx2.abs() <= 2 { 0 } else { dcx2.signum() }
+            } else {
+                dcx2.signum() * (gap_x + i32::from(dcx2.abs() > 2 * gap_x + 2))
+            };
+            let dy = if gap_y == 0 {
+                if dcy2.abs() <= 2 { 0 } else { dcy2.signum() }
+            } else {
+                dcy2.signum() * (gap_y + i32::from(dcy2.abs() > 2 * gap_y + 2))
+            };
+            let d_gap = gap_x + gap_y;
             let d = dx.abs() + dy.abs();
             // Sparse 25-bit isotropic pure relative spatial relation (~5 active bits, disjoint
-            // 1-cell X/Y magnitude rings `1..=6, >=7` + L1 distance rings, zero velocity leakage).
+            // 1-cell X/Y magnitude rings `1..=6, >=7` + contact-gap bit + L1 distance rings).
             let adx = dx.abs();
             let ady = dy.abs();
             let rel = vec![
@@ -155,11 +170,11 @@ impl VisualFrontend {
                 u8::from(dy < 0),
                 u8::from(dy == 0),
                 u8::from(dy > 0),
-                u8::from(d <= 1),
-                u8::from(d == 2),
-                u8::from((3..=4).contains(&d)),
-                u8::from((5..=7).contains(&d)),
-                u8::from(d >= 8),
+                u8::from(d_gap <= 1),
+                u8::from(d_gap > 1 && d == 2),
+                u8::from(d_gap > 1 && (3..=4).contains(&d)),
+                u8::from(d_gap > 1 && (5..=7).contains(&d)),
+                u8::from(d_gap > 1 && d >= 8),
                 u8::from(adx == 1),
                 u8::from(adx == 2),
                 u8::from(adx == 3),

@@ -18,7 +18,7 @@ use isla_core::latent::{LatentAssemblyZone, LatentConfig};
 use isla_core::memory::{ContextMemoryZone, EpisodicMemory, PATCH_DIM, PlasticValenceNet};
 use isla_core::ops::argmax;
 use isla_core::recruit::ResidualRecruitZone;
-use isla_core::relation::{EntityObs, RelConfig, RelCuriosityKind, RelCuriosityPlan, RelGraph, RelPlan};
+use isla_core::relation::{EntityObs, RelConfig, RelCuriosityPlan, RelGraph, RelPlan};
 use isla_core::stream::ChannelAgency;
 use isla_core::stream_zones::{
     ConjunctiveDelayZone, CrossChannelConjZone, StreamGoalZone, StreamStack, StreamStackConfig,
@@ -256,9 +256,6 @@ pub struct EmbodiedAgent {
     #[serde(default)] rel_graph: Option<RelGraph>,
     #[serde(default)] rel_prev_ents: Vec<EntityObs>,
     #[serde(default)] rel_idle_ticks: u16,
-    #[serde(default)] rel_stall_ticks: u16,
-    #[serde(default)] rel_escape_left: u8,
-    #[serde(default)] rel_escape_act: u16,
     #[serde(default)] rel_plan_hold_left: u8,
     #[serde(default)] rel_plan_held_act: u16,
     monitor: SelfMonitor,
@@ -370,9 +367,6 @@ impl EmbodiedAgent {
             rel_graph,
             rel_prev_ents: Vec::new(),
             rel_idle_ticks: 0,
-            rel_stall_ticks: 0,
-            rel_escape_left: 0,
-            rel_escape_act: 0,
             rel_plan_hold_left: 0,
             rel_plan_held_act: 0,
             monitor: SelfMonitor::default(),
@@ -507,7 +501,7 @@ impl EmbodiedAgent {
         self.ext_track_id = None; self.ext_ready = false;
         self.verifying = false; self.verify_used_probe = false; self.verify_steps = 0;
         self.verify_hold_left = 0; self.last_was_verify = false; self.episode_verify_effort = 0.0;
-        self.rel_prev_ents.clear(); self.rel_idle_ticks = 0; self.rel_stall_ticks = 0; self.rel_escape_left = 0; self.rel_escape_act = 0; self.rel_plan_hold_left = 0; self.rel_plan_held_act = 0;
+        self.rel_prev_ents.clear(); self.rel_idle_ticks = 0; self.rel_plan_hold_left = 0; self.rel_plan_held_act = 0;
     }
 
     fn validate_stream(&self, s: &[u8]) -> Result<(), CoreError> {
@@ -712,36 +706,28 @@ impl EmbodiedAgent {
         let stay_sample = self.config.base_hold > 1 && vs.unobstructed_stay && self.since_self_move >= 22 && self.key_streak >= 22 && self.key_streak.is_multiple_of(22);
         let feed_action = ((vs.clean_self_move && !coast_ambig) || stay_sample) && eff_clean && clean_pa.is_some();
         if self.rel_graph.is_some() {
-            // Only count stall when the previously executed action was EXPECTED to move the body
-            // (so deliberately holding an aligned `Stay` action in Pong never triggers a false stall!).
-            let expected_move = self.config.base_hold <= 1
-                || input.prev_action.and_then(|a| self.agency.cardinal_dir(a)).is_some();
-            if vs.self_moved || !expected_move {
-                self.rel_stall_ticks = 0;
-            } else if vs.self_found {
-                self.rel_stall_ticks = self.rel_stall_ticks.saturating_add(1);
-            }
             let ents = self.vision.extract_rel_entities();
             let rel_changed = ents != self.rel_prev_ents;
             if rel_changed || input.utility != 0.0 {
                 self.rel_idle_ticks = 0;
-                // Only cancel the short 3-tick mechanical hold on utility or own-body move (not on
+                // Only cancel the short mechanical hold on utility or own-body move (not on
                 // external ball-only pixel shifts that would interrupt inertial acceleration & `key_streak`).
                 if input.utility != 0.0 || vs.self_moved { self.rel_plan_hold_left = 0; }
             } else {
                 self.rel_idle_ticks = self.rel_idle_ticks.saturating_add(1);
             }
-            // For high-frequency inertial actuators (`base_hold > 1`, e.g. ArcadeWorld), only pass
-            // `eff_pa = Some(a)` on clean non-coasting movement/stay events (`feed_action`), keeping
-            // passive ball-only ticks as `prev_action = None` so braking lag never pollutes `H_act`!
-            let do_rel = !ents.is_empty() && (self.config.base_hold <= 1 || feed_action || rel_changed || input.utility != 0.0);
+            // For high-frequency inertial actuators (`base_hold > 1`, e.g. ArcadeWorld), pass
+            // `eff_pa = Some(a)` on clean non-coasting movement or genuine unobstructed stay events
+            // so `RelGraph` learns passive `Stay` cleanly while keeping passive ball-only ticks `None`.
+            let rel_stay = self.config.base_hold > 1 && vs.unobstructed_stay && self.since_self_move >= 6 && self.key_streak >= 6 && self.key_streak.is_multiple_of(6) && eff_clean && clean_pa.is_some();
+            let do_rel = !ents.is_empty() && (self.config.base_hold <= 1 || feed_action || rel_stay || rel_changed || input.utility != 0.0);
             if do_rel {
                 let eff_pa = if self.config.base_hold <= 1 {
                     // For 1-tick grid actuators, pass `input.prev_action` directly so `RelGraph`
                     // detects `self_stalled` from `proprio == 0`, learns factorized blocking
                     // (`solid_mem` × `w_block`), and protects `rel_gates`/`proprio_gates` internally.
                     input.prev_action
-                } else if feed_action {
+                } else if feed_action || rel_stay {
                     clean_pa
                 } else {
                     None
@@ -898,12 +884,10 @@ impl EmbodiedAgent {
             }).unwrap_or(local_action);
             (act, AuthoritySource::UpperProposal, self.agency.local_gate.authority())
         } else if self.config.use_rel_graph && use_graph {
-            // Strictly opt-in pure core `RelGraph` action arbitration: completely bypasses
-            // `Planner2D`, `VisualFrontend::pick_focus`, `score_motion`, `wavefront_dir`, and `ext_rollout`.
-            let act_out = if self.rel_escape_left > 0 {
-                self.rel_escape_left -= 1;
-                (self.rel_escape_act, AuthoritySource::Exploration, 0.0)
-            } else if !sf {
+            // Strictly opt-in pure core `RelGraph` unified action arbitration: completely bypasses
+            // `Planner2D`, `VisualFrontend::pick_focus`, `score_motion`, `wavefront_dir`, and `ext_rollout`,
+            // with zero separate `VerifyMotor` hijack or duplicate stall-escape state machine.
+            let act_out = if !sf {
                 self.rel_plan_hold_left = 0;
                 (local_action, AuthoritySource::Exploration, 0.0)
             } else if self.config.base_hold > 1 && self.rel_plan_hold_left > 0 {
@@ -917,59 +901,32 @@ impl EmbodiedAgent {
                 let sign_upd = self.rel_graph.as_ref().map_or(0, RelGraph::active_slot_sign_updates);
                 let has_sg = self.rel_graph.as_ref().is_some_and(RelGraph::has_signed_mode);
                 let tot_ev = self.rel_graph.as_ref().map_or(0, RelGraph::total_events);
-                let stall_lim = if self.config.base_hold > 1 { u16::from(self.config.base_hold).saturating_mul(3) } else { 2 };
-                let stalled = rg_auth >= 0.30 && self.rel_stall_ticks >= stall_lim;
-                let cur_prop = if learn {
-                    self.rel_graph.as_ref().and_then(|rg| rg.query_curiosity(&ents).ok().flatten())
-                } else {
-                    None
-                };
-                if let Some(cp) = cur_prop && cp.kind == RelCuriosityKind::VerifyMotor && !stalled {
-                    if self.config.base_hold > 1 {
-                        self.rel_plan_held_act = cp.action;
-                        self.rel_plan_hold_left = self.config.base_hold.saturating_sub(1);
-                    }
-                    (cp.action, AuthoritySource::Verification, rg_auth)
-                } else if let Some(plan) = self.rel_graph.as_ref().and_then(|rg| rg.query_plan(&ents).ok().flatten()) {
-                    if stalled {
-                        // Mask out only the immediately blocked action and pick the best remaining
-                        // action from `RelGraph::query_plan` (steers around invisible outer borders & unsticks
-                        // court edges without jumping off aligned `Stay` or walking blindly into hazards).
-                        self.rel_stall_ticks = 0;
-                        let blocked = self.last_exec_action;
-                        let alt = plan.scores.iter().enumerate()
-                            .filter(|&(i, _)| Some(i as u16) != blocked)
-                            .max_by(|a, b| a.1.total_cmp(b.1))
-                            .map_or(local_action, |(i, _)| i as u16);
-                        if self.config.base_hold > 1 {
-                            self.rel_escape_act = alt;
-                            self.rel_escape_left = self.config.base_hold.saturating_sub(1);
-                        }
-                        (alt, AuthoritySource::UpperProposal, plan.authority)
+                let epi_on = self.rel_graph.as_ref().is_some_and(RelGraph::is_verifying_motor);
+                if let Some(plan) = self.rel_graph.as_ref().and_then(|rg| rg.query_plan(&ents).ok().flatten()) {
+                    let warm_sign = has_sg && sign_upd < 35;
+                    let eps_pct: u32 = if epi_on && plan.authority < 0.35 {
+                        // Unified `query_plan` already injects non-periodic epistemic info-gain; keep pure eps low.
+                        4
+                    } else if plan.authority < 0.50 || slot_upd < 50 || tot_ev < 4 || warm_sign {
+                        if self.config.base_hold > 1 { 18 } else { 14 }
+                    } else if self.config.base_hold > 1 {
+                        1
                     } else {
-                        let warm_sign = has_sg && sign_upd < 35;
-                        let eps_pct: u32 = if plan.authority < 0.50 || slot_upd < 50 || tot_ev < 4 || warm_sign {
-                            if self.config.base_hold > 1 { 20 } else { 18 }
-                        } else if self.config.base_hold > 1 {
-                            1
-                        } else {
-                            4
-                        };
-                        if (self.next_u32() % 100) < eps_pct {
-                            if self.config.base_hold > 1 {
-                                self.rel_escape_act = local_action;
-                                self.rel_escape_left = self.config.base_hold.saturating_sub(1);
-                            }
-                            (local_action, AuthoritySource::Exploration, plan.authority)
-                        } else {
-                            // Commit across mechanical acceleration ticks (`vs.self_moved` cancels hold
-                            // immediately on every pixel step so alignment crossing never overshoots!).
-                            if self.config.base_hold > 1 {
-                                self.rel_plan_held_act = plan.best_action;
-                                self.rel_plan_hold_left = (self.config.base_hold / 2).max(3).saturating_sub(1);
-                            }
-                            (plan.best_action, AuthoritySource::UpperProposal, plan.authority)
+                        4
+                    };
+                    if (self.next_u32() % 100) < eps_pct {
+                        if self.config.base_hold > 1 {
+                            self.rel_plan_held_act = local_action;
+                            self.rel_plan_hold_left = self.config.base_hold.saturating_sub(1);
                         }
+                        (local_action, AuthoritySource::Exploration, plan.authority)
+                    } else {
+                        if self.config.base_hold > 1 {
+                            self.rel_plan_held_act = plan.best_action;
+                            self.rel_plan_hold_left = (self.config.base_hold / 2).max(3).saturating_sub(1);
+                        }
+                        let src = if epi_on && plan.authority < 0.35 { AuthoritySource::Verification } else { AuthoritySource::UpperProposal };
+                        (plan.best_action, src, plan.authority)
                     }
                 } else {
                     (local_action, AuthoritySource::Exploration, rg_auth)
