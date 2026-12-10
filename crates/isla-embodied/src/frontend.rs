@@ -77,7 +77,7 @@ pub struct VisualFrontend {
     val_net: AppearanceValenceNet, epi_mem: EpisodicMemory, ctx_rel: EpisodicMemory, wm_zone: ContextMemoryZone,
     #[serde(default)] wm_cand: [u8; 32], #[serde(default)] wm_cand_active: bool, #[serde(default)] wm_rejected: u64, #[serde(default)] wm_promotions: u64,
     #[serde(default)] mem_auth: f32, #[serde(default)] mem_distrust: bool,
-    #[serde(default)] use_event_driven: bool, #[serde(default)] use_neural_replay: bool,
+    #[serde(default)] use_event_driven: bool, #[serde(default)] use_neural_replay: bool, #[serde(default)] no_shatter_blobs: bool,
     #[serde(default)] prev_frame: Vec<u8>, #[serde(default)] prev_self_hint: Option<(i32, i32)>, #[serde(default)] quiet_val_ticks: u8, #[serde(default)] sham_rng: u64,
     has_prev: bool, next_id: u32,
     on_streak: Vec<u16>, prev_owner: Vec<u32>, blocked_cells: Vec<u8>,
@@ -106,7 +106,7 @@ impl VisualFrontend {
             ctx_rel: EpisodicMemory::new(32, 2, seed ^ 0x41e0_c7e1, mode, use_dg_sep),
             wm_zone: ContextMemoryZone::new(32, 0.975, 0.25, mode).with_event_gate(wm_event_gated),
             wm_cand: [0u8; 32], wm_cand_active: false, wm_rejected: 0, wm_promotions: 0,
-            mem_auth: 0.0, mem_distrust: false, use_event_driven: false, use_neural_replay: false, prev_frame: vec![0; n], prev_self_hint: None, quiet_val_ticks: 0, sham_rng: seed ^ 0x54a0_1234, has_prev: false, next_id: 1,
+            mem_auth: 0.0, mem_distrust: false, use_event_driven: false, use_neural_replay: false, no_shatter_blobs: false, prev_frame: vec![0; n], prev_self_hint: None, quiet_val_ticks: 0, sham_rng: seed ^ 0x54a0_1234, has_prev: false, next_id: 1,
             on_streak: vec![0; n], prev_owner: vec![0; n], blocked_cells: vec![0; n],
             val_field: vec![0.0; n], cell_effort: vec![0.0; n], haz_mask: vec![false; n], visit_adapt: vec![0.0; n], td_val: vec![0.0; n], td_elig: vec![0.0; n],
             last_static: vec![0; n], tracks: Vec::new(), self_id: None, self_ctrl: 0.0,
@@ -150,38 +150,38 @@ impl VisualFrontend {
         last_self_id.and_then(|id| self.tracks.iter().find(|t| t.id == id))
     }
     /// Pure resolution-invariant 25-bit foveal log-scale spatial relation code (~5 active bits):
-    /// crisp 1-canonical-unit foveal/midfield rings (`0..6`) transitioning to logarithmic periphery,
-    /// ensuring every 1-unit motion flips a channel cleanly at `16x9`, `32x18`, `64x36`, and beyond.
+    /// crisp foveal center (`|u| <= 0.55`) + 1-canonical-unit midfield rings transitioning to
+    /// logarithmic periphery, ensuring sharp centering across `16x9`, `32x18`, `64x36`, and beyond.
     pub fn encode_rel_log_scale(ux: f32, uy: f32, cardinal_contact: bool) -> Vec<u8> {
         let ax = ux.abs();
         let ay = uy.abs();
         let r_l1 = ax + ay;
         vec![
-            u8::from(ux < -0.85),
-            u8::from(ax <= 0.85),
-            u8::from(ux > 0.85),
-            u8::from(uy < -0.85),
-            u8::from(ay <= 0.85),
-            u8::from(uy > 0.85),
+            u8::from(ux < -0.55),
+            u8::from(ax <= 0.55),
+            u8::from(ux > 0.55),
+            u8::from(uy < -0.55),
+            u8::from(ay <= 0.55),
+            u8::from(uy > 0.55),
             u8::from(cardinal_contact),
-            u8::from(!cardinal_contact && r_l1 <= 2.35),
-            u8::from(!cardinal_contact && r_l1 > 2.35 && r_l1 <= 4.35),
-            u8::from(!cardinal_contact && r_l1 > 4.35 && r_l1 <= 7.35),
-            u8::from(!cardinal_contact && r_l1 > 7.35),
-            u8::from(ax > 0.85 && ax <= 1.85),
-            u8::from(ax > 1.85 && ax <= 2.85),
-            u8::from(ax > 2.85 && ax <= 3.85),
-            u8::from(ax > 3.85 && ax <= 4.85),
-            u8::from(ax > 4.85 && ax <= 5.85),
-            u8::from(ax > 5.85 && ax <= 7.35),
-            u8::from(ax > 7.35),
-            u8::from(ay > 0.85 && ay <= 1.85),
-            u8::from(ay > 1.85 && ay <= 2.85),
-            u8::from(ay > 2.85 && ay <= 3.85),
-            u8::from(ay > 3.85 && ay <= 4.85),
-            u8::from(ay > 4.85 && ay <= 5.85),
-            u8::from(ay > 5.85 && ay <= 7.35),
-            u8::from(ay > 7.35),
+            u8::from(!cardinal_contact && r_l1 <= 2.10),
+            u8::from(!cardinal_contact && r_l1 > 2.10 && r_l1 <= 4.10),
+            u8::from(!cardinal_contact && r_l1 > 4.10 && r_l1 <= 7.10),
+            u8::from(!cardinal_contact && r_l1 > 7.10),
+            u8::from(ax > 0.55 && ax <= 1.55),
+            u8::from(ax > 1.55 && ax <= 2.55),
+            u8::from(ax > 2.55 && ax <= 3.55),
+            u8::from(ax > 3.55 && ax <= 4.55),
+            u8::from(ax > 4.55 && ax <= 5.55),
+            u8::from(ax > 5.55 && ax <= 7.10),
+            u8::from(ax > 7.10),
+            u8::from(ay > 0.55 && ay <= 1.55),
+            u8::from(ay > 1.55 && ay <= 2.55),
+            u8::from(ay > 2.55 && ay <= 3.55),
+            u8::from(ay > 3.55 && ay <= 4.55),
+            u8::from(ay > 4.55 && ay <= 5.55),
+            u8::from(ay > 5.55 && ay <= 7.10),
+            u8::from(ay > 7.10),
         ]
     }
     fn scale_norm_patch(&self, tr: &Track) -> Vec<u8> {
@@ -207,7 +207,7 @@ impl VisualFrontend {
     pub fn extract_rel_entities(&self) -> Vec<EntityObs> {
         self.extract_rel_entities_with_hint(None, None).1
     }
-    /// Opt-in scale-tolerant entity-relation extraction returning `(resolved_self_id, entities)`.
+    /// Opt-in scale-tolerant entity-relation extraction returning `(resolved_self_id, resolved_self_hint, entities)`.
     pub fn extract_rel_entities_with_hint(&self, self_hint: Option<(i32, i32)>, last_self_id: Option<u32>) -> (Option<u32>, Vec<EntityObs>) {
         let Some(st) = self.resolve_rel_self(self_hint, last_self_id) else {
             return (None, Vec::new());
@@ -234,12 +234,8 @@ impl VisualFrontend {
             } else {
                 0.0
             };
-            // Overlapping X/Y projections within ±1.05 canonical units count as aligned (`0.0`),
-            // matching both compact 2x2 body overlap and elongated paddle center alignment.
-            let ux = if !sep_x && ux_raw.abs() <= 1.05 { 0.0 } else { ux_raw };
-            let uy = if !sep_y && uy_raw.abs() <= 1.05 { 0.0 } else { uy_raw };
             let cardinal_contact = cont_gx <= 0.15 && cont_gy <= 0.15 && !(sep_x && sep_y);
-            let rel = Self::encode_rel_log_scale(ux, uy, cardinal_contact);
+            let rel = Self::encode_rel_log_scale(ux_raw, uy_raw, cardinal_contact);
             out.push(EntityObs { id: tr.id, content: self.scale_norm_patch(tr), rel });
         }
         (Some(st.id), out)
@@ -248,6 +244,18 @@ impl VisualFrontend {
     pub fn on_streak(&self) -> &[u16] { &self.on_streak }
     pub fn haz_mask(&self) -> &[bool] { &self.haz_mask }
     pub fn cell_effort(&self) -> &[f32] { &self.cell_effort }
+    pub fn track_center_cell(&self, id: u32) -> Option<(i32, i32)> {
+        self.tracks.iter().find(|t| t.id == id).map(|t| (t.cx2 / 2, t.cy2 / 2))
+    }
+    /// True when the resolved self body is unobstructed along `pred_dir` (always true when
+    /// `pred_dir` is `None`, e.g., a passive/stay action that exerts no directional thrust).
+    pub fn rel_action_unobstructed(&self, self_hint: Option<(i32, i32)>, last_self_id: Option<u32>, pred_dir: Option<(i32, i32)>) -> bool {
+        let Some(st) = self.resolve_rel_self(self_hint, last_self_id) else { return false; };
+        match pred_dir {
+            Some((dx, dy)) if dx != 0 || dy != 0 => !self.is_blocked_dir(st, dx, dy),
+            _ => true,
+        }
+    }
     pub fn self_id(&self) -> Option<u32> { self.self_id }
     pub fn track_valence(&self, t: &Track) -> (f32, f32, f32) { self.track_val(t) }
     pub fn has_focus(&self) -> bool { self.focus_cell.is_some() || self.tracks.iter().any(|t| Some(t.id) != self.self_id && t.blocked_hits == 0) }
@@ -258,6 +266,7 @@ impl VisualFrontend {
     pub fn set_memory_gate(&mut self, auth: f32, distrust: bool) { self.mem_auth = auth; self.mem_distrust = distrust; }
     pub fn with_stage64(mut self, event_driven: bool, neural_replay: bool) -> Self { self.use_event_driven = event_driven; self.use_neural_replay = neural_replay; self.val_net = self.val_net.with_event_driven(event_driven); self.epi_mem = self.epi_mem.with_event_driven(event_driven).with_replay(neural_replay); self.ctx_rel = self.ctx_rel.with_event_driven(event_driven); self }
     pub fn with_stage65(mut self, plastic: bool, no_homeo: bool, no_third: bool) -> Self { self.val_net = self.val_net.with_plastic_cortex(plastic, no_homeo, no_third); self }
+    pub fn with_no_shatter_blobs(mut self, enabled: bool) -> Self { self.no_shatter_blobs = enabled; self }
     pub fn episodic(&self) -> &EpisodicMemory { &self.epi_mem }
     pub fn val_net(&self) -> &AppearanceValenceNet { &self.val_net }
     pub fn val_net_predict(&self, patch: &[u8; PATCH_DIM]) -> (f32, f32, f32) { self.val_net.predict(patch) }
@@ -776,8 +785,190 @@ impl VisualFrontend {
         Track { id, cx2: b.cx2, cy2: b.cy2, min_x: b.min_x, max_x: b.max_x, min_y: b.min_y, max_y: b.max_y, area: b.area, patch: b.patch, cells: b.cells.clone(), vx2: 0, vy2: 0, vx_ema: 0.0, vy_ema: 0.0, motion_ema: 0.0, total_moves: 0, age: 1, valence: 0.0, blocked_hits: 0 }
     }
 
+    fn make_blob(&self, pix: Vec<u16>) -> Blob {
+        let w = usize::from(self.width);
+        let (mut sx, mut sy, mut x0, mut x1, mut y0, mut y1) =
+            (0u32, 0u32, self.width, 0u16, self.height, 0u16);
+        for &c in &pix {
+            let (x, y) = (usize::from(c) % w, usize::from(c) / w);
+            sx += x as u32;
+            sy += y as u32;
+            x0 = x0.min(x as u16);
+            x1 = x1.max(x as u16);
+            y0 = y0.min(y as u16);
+            y1 = y1.max(y as u16);
+        }
+        let mut patch = [0u8; PATCH_DIM];
+        for &c in &pix {
+            let (rx, ry) = ((usize::from(c) % w) - usize::from(x0), (usize::from(c) / w) - usize::from(y0));
+            if rx < 4 && ry < 4 {
+                patch[ry * 4 + rx] = 1;
+            }
+        }
+        let a = pix.len() as u32;
+        Blob {
+            cx2: ((sx * 2 + a / 2) / a) as i32,
+            cy2: ((sy * 2 + a / 2) / a) as i32,
+            min_x: x0, max_x: x1, min_y: y0, max_y: y1,
+            area: a as u16, patch, cells: pix,
+        }
+    }
+
+    /// Topological anti-shatter 4-connected contour extractor (`no_shatter_blobs == true`):
+    /// preserves any 4-connected region containing <= 1 prior owner as ONE intact body (eliminating
+    /// all moving-edge `1x1` splinter artifacts across resolutions), and partitions multi-owner
+    /// physical contacts cleanly via multi-source Voronoi BFS strictly among prior owners.
+    fn extract_blobs_no_shatter(&self, cells: &[u8]) -> Vec<Blob> {
+        let (w, h) = (usize::from(self.width), usize::from(self.height));
+        let n = w * h;
+        let mut seed = vec![0u32; n];
+        if let Some(st) = self.self_track() && st.cells.iter().any(|&c| cells[usize::from(c)] == 0) {
+            let mut dirs = Vec::with_capacity(5);
+            if let Some(pd) = self.last_pred_dir && pd != (0, 0) { dirs.push(pd); }
+            for d in [(-1, 0), (1, 0), (0, -1), (0, 1)] { if !dirs.contains(&d) { dirs.push(d); } }
+            for (dx, dy) in dirs {
+                let mut shifted = Vec::with_capacity(st.cells.len());
+                let mut ok = true;
+                for &c in &st.cells {
+                    let (nx, ny) = ((usize::from(c) % w) as i32 + dx, (usize::from(c) / w) as i32 + dy);
+                    if nx < 0 || ny < 0 || nx >= w as i32 || ny >= h as i32 { ok = false; break; }
+                    let ni = ny as usize * w + nx as usize;
+                    if cells[ni] == 0 || self.blocked_cells[ni] >= 1 { ok = false; break; }
+                    shifted.push(ni);
+                }
+                if ok {
+                    for ni in shifted { seed[ni] = st.id; }
+                    break;
+                }
+            }
+        }
+        for i in 0..n {
+            if cells[i] == 1 && seed[i] == 0 && self.on_streak[i] >= 2 {
+                seed[i] = self.prev_owner[i];
+            }
+        }
+        for i in 0..n {
+            if cells[i] == 0 || seed[i] != 0 { continue; }
+            let (x, y) = (i % w, i / w);
+            let off_best = [(x > 0).then(|| i - 1), (x + 1 < w).then(|| i + 1), (y > 0).then(|| i - w), (y + 1 < h).then(|| i + w)]
+                .into_iter()
+                .flatten()
+                .filter(|&ni| cells[ni] == 0 && self.prev_owner[ni] != 0)
+                .map(|ni| self.prev_owner[ni])
+                .min()
+                .unwrap_or(0);
+            if off_best != 0 { seed[i] = off_best; }
+        }
+        let mut seen = vec![false; n];
+        let mut owner_map = vec![0u32; n];
+        let mut stack = Vec::with_capacity(64);
+        let mut q = VecDeque::with_capacity(64);
+        let mut out = Vec::new();
+        for s in 0..n {
+            if cells[s] == 0 || seen[s] { continue; }
+            seen[s] = true;
+            stack.push(s);
+            let mut comp = Vec::new();
+            let mut owners: Vec<u32> = Vec::new();
+            while let Some(i) = stack.pop() {
+                comp.push(i);
+                let sd = seed[i];
+                if sd != 0 && !owners.contains(&sd) { owners.push(sd); }
+                let (x, y) = (i % w, i / w);
+                for ni in [(x > 0).then(|| i - 1), (x + 1 < w).then(|| i + 1), (y > 0).then(|| i - w), (y + 1 < h).then(|| i + w)].into_iter().flatten() {
+                    if cells[ni] == 1 && !seen[ni] {
+                        seen[ni] = true;
+                        stack.push(ni);
+                    }
+                }
+            }
+            if owners.len() <= 1 {
+                out.push(self.make_blob(comp.into_iter().map(|i| i as u16).collect()));
+                continue;
+            }
+            owners.sort_unstable();
+            // Gestalt law of common fate: inside a single 4-connected region, stale vanished-track
+            // tattoos or co-moving rigid fragments sharing identical non-zero velocity heal back
+            // into one intact body (never merges a moving object with a static wall or colliding body).
+            let mut remap: Vec<u32> = owners.clone();
+            let tr_of = |id: u32| self.tracks.iter().find(|t| t.id == id);
+            for i in 0..owners.len() {
+                if tr_of(owners[i]).is_none()
+                    && let Some(&live) = owners.iter().find(|&&id| tr_of(id).is_some())
+                {
+                    remap[i] = live;
+                }
+            }
+            for i in 0..owners.len() {
+                let Some(ti) = tr_of(owners[i]) else { continue; };
+                let inst_mv = ti.vx2 != 0 || ti.vy2 != 0;
+                let ema_spd = ti.vx_ema.hypot(ti.vy_ema);
+                if !inst_mv && ema_spd < 0.08 { continue; }
+                for j in (i + 1)..owners.len() {
+                    let Some(tj) = tr_of(owners[j]) else { continue; };
+                    let same_inst = inst_mv && ti.vx2 == tj.vx2 && ti.vy2 == tj.vy2;
+                    let same_ema = ema_spd >= 0.08
+                        && tj.vx_ema.hypot(tj.vy_ema) >= 0.08
+                        && (ti.vx_ema - tj.vx_ema).abs() <= 0.06
+                        && (ti.vy_ema - tj.vy_ema).abs() <= 0.06;
+                    if same_inst || same_ema {
+                        let dst = remap[i];
+                        let src = remap[j];
+                        for r in &mut remap { if *r == src { *r = dst; } }
+                    }
+                }
+            }
+            let mut uniq_owners: Vec<u32> = remap.clone();
+            uniq_owners.sort_unstable();
+            uniq_owners.dedup();
+            if uniq_owners.len() <= 1 {
+                out.push(self.make_blob(comp.into_iter().map(|i| i as u16).collect()));
+                continue;
+            }
+            let map_owner = |id: u32| -> u32 {
+                if id == 0 { 0 } else { owners.binary_search(&id).map_or(id, |idx| remap[idx]) }
+            };
+            let mut seeds_in: Vec<(u32, usize)> = Vec::new();
+            for &i in &comp {
+                let mo = map_owner(seed[i]);
+                owner_map[i] = mo;
+                if mo != 0 { seeds_in.push((mo, i)); }
+            }
+            seeds_in.sort_unstable();
+            q.clear();
+            for (_, i) in seeds_in { q.push_back(i); }
+            while let Some(u) = q.pop_front() {
+                let own = owner_map[u];
+                let (x, y) = (u % w, u / w);
+                for ni in [(x > 0).then(|| u - 1), (x + 1 < w).then(|| u + 1), (y > 0).then(|| u - w), (y + 1 < h).then(|| u + w)].into_iter().flatten() {
+                    if cells[ni] == 1 && owner_map[ni] == 0 {
+                        owner_map[ni] = own;
+                        q.push_back(ni);
+                    }
+                }
+            }
+            let mut parts: Vec<Vec<u16>> = vec![Vec::new(); uniq_owners.len()];
+            for &i in &comp {
+                let own = owner_map[i];
+                if let Ok(pi) = uniq_owners.binary_search(&own) {
+                    parts[pi].push(i as u16);
+                }
+                owner_map[i] = 0;
+            }
+            for pix in parts {
+                if !pix.is_empty() {
+                    out.push(self.make_blob(pix));
+                }
+            }
+        }
+        out
+    }
+
     /// Single canonical pixel-owner 4-connected contour extractor across the entire crate.
     fn extract_blobs(&self, cells: &[u8]) -> Vec<Blob> {
+        if self.no_shatter_blobs {
+            return self.extract_blobs_no_shatter(cells);
+        }
         let (w, h) = (usize::from(self.width), usize::from(self.height));
         let (n, mut offset_ids) = (w * h, Vec::new());
         for i in 0..n { if cells[i] == 0 && self.prev_owner[i] != 0 && !offset_ids.contains(&self.prev_owner[i]) { offset_ids.push(self.prev_owner[i]); } }

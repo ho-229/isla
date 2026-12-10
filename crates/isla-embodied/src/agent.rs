@@ -260,6 +260,8 @@ pub struct EmbodiedAgent {
     #[serde(default)] rel_plan_held_act: u16,
     #[serde(default)] rel_last_self_id: Option<u32>,
     #[serde(default)] rel_last_self_hint: Option<(i32, i32)>,
+    #[serde(default)] rel_prev_key_dir: (i8, i8),
+    #[serde(default)] rel_last_move_act: Option<u16>,
     monitor: SelfMonitor,
     graph_ready: bool,
     graph_events: u64,
@@ -317,7 +319,8 @@ impl EmbodiedAgent {
             use_epi, true, true, config.use_wm_zone, true, true,
         )?
         .with_stage64(config.use_event_driven, config.use_neural_replay && use_epi)
-        .with_stage65(config.use_plastic_cortex && use_app, false, false);
+        .with_stage65(config.use_plastic_cortex && use_app, false, false)
+        .with_no_shatter_blobs(config.use_rel_graph);
         let graph = SparseGraph::new(GraphConfig::new(VISUAL_FEAT_DIM, config.num_actions, config.seed, config.graph_mode))?;
         let ext_graph = SparseGraph::new(
             GraphConfig::new(12, 2, config.seed.wrapping_add(0x5a5a), config.graph_mode)
@@ -373,6 +376,8 @@ impl EmbodiedAgent {
             rel_plan_held_act: 0,
             rel_last_self_id: None,
             rel_last_self_hint: None,
+            rel_prev_key_dir: (0, 0),
+            rel_last_move_act: None,
             monitor: SelfMonitor::default(),
             graph_ready: false, graph_events: 0, context: ContextState::ProvisionalInitial,
             ext_track_id: None, ext_sx: 1, ext_sy: 1, ext_ready: false,
@@ -506,7 +511,7 @@ impl EmbodiedAgent {
         self.verifying = false; self.verify_used_probe = false; self.verify_steps = 0;
         self.verify_hold_left = 0; self.last_was_verify = false; self.episode_verify_effort = 0.0;
         self.rel_prev_ents.clear(); self.rel_idle_ticks = 0; self.rel_plan_hold_left = 0; self.rel_plan_held_act = 0;
-        self.rel_last_self_id = None; self.rel_last_self_hint = None;
+        self.rel_last_self_id = None; self.rel_last_self_hint = None; self.rel_prev_key_dir = (0, 0); self.rel_last_move_act = None;
     }
 
     fn validate_stream(&self, s: &[u8]) -> Result<(), CoreError> {
@@ -653,9 +658,15 @@ impl EmbodiedAgent {
             Some(a) if self.last_exec_action == Some(a) => self.key_streak = self.key_streak.saturating_add(1),
             Some(a) => {
                 self.prev_key_dir = if self.since_self_move <= 6 { self.last_move_dir } else { (0, 0) };
+                if self.since_self_move <= 18 && self.last_move_dir != (0, 0) {
+                    self.rel_prev_key_dir = self.last_move_dir;
+                } else {
+                    self.rel_prev_key_dir = (0, 0);
+                    self.rel_last_move_act = None;
+                }
                 self.last_exec_action = Some(a); self.key_streak = 1; self.key_moves = 0;
             }
-            None => { self.last_exec_action = None; self.key_streak = 0; self.key_moves = 0; self.prev_key_dir = (0, 0); }
+            None => { self.last_exec_action = None; self.key_streak = 0; self.key_moves = 0; self.prev_key_dir = (0, 0); self.rel_prev_key_dir = (0, 0); self.rel_last_move_act = None; }
         }
         let eff_clean = self.key_streak >= u16::from(self.config.base_hold.min(3));
         let clean_pa = if eff_clean { input.prev_action } else { None };
@@ -711,9 +722,20 @@ impl EmbodiedAgent {
         let stay_sample = self.config.base_hold > 1 && vs.unobstructed_stay && self.since_self_move >= 22 && self.key_streak >= 22 && self.key_streak.is_multiple_of(22);
         let feed_action = ((vs.clean_self_move && !coast_ambig) || stay_sample) && eff_clean && clean_pa.is_some();
         if self.rel_graph.is_some() {
-            let (sid, ents) = self.vision.extract_rel_entities_with_hint(self_hint, self.rel_last_self_id);
-            self.rel_last_self_id = sid;
-            self.rel_last_self_hint = self_hint;
+            if ast.local_auth < 0.15 {
+                self.rel_last_self_id = None;
+                self.rel_last_self_hint = None;
+            }
+            let eff_hint = self_hint.or(self.rel_last_self_hint);
+            let (sid, ents) = self.vision.extract_rel_entities_with_hint(eff_hint, self.rel_last_self_id);
+            if let Some(id) = sid {
+                self.rel_last_self_id = Some(id);
+                if let Some(pos) = self.vision.track_center_cell(id) {
+                    self.rel_last_self_hint = Some(pos);
+                }
+            } else if let Some(h) = self_hint {
+                self.rel_last_self_hint = Some(h);
+            }
             let rel_changed = ents != self.rel_prev_ents;
             if rel_changed || input.utility != 0.0 {
                 self.rel_idle_ticks = 0;
@@ -723,12 +745,24 @@ impl EmbodiedAgent {
             } else {
                 self.rel_idle_ticks = self.rel_idle_ticks.saturating_add(1);
             }
-            // For high-frequency inertial actuators (`base_hold > 1`, e.g. ArcadeWorld), pass
-            // `eff_pa = Some(a)` on clean non-coasting movement or genuine unobstructed stay events
-            // so `RelGraph` learns passive `Stay` cleanly while keeping passive ball-only ticks `None`.
+            // For high-frequency inertial actuators (`base_hold > 1`, e.g. ArcadeWorld), mask
+            // inertial coasting/braking moves continuing along `prev_key_dir` (`key_streak < 14`)
+            // so released `Stay` actions never inherit coast velocity into `w_proprio` or `H_act`,
+            // while clean active motion and true stationary `rel_stay` frames learn cleanly.
             // ALWAYS deliver non-zero `input.utility` even when `ents` is transiently empty (e.g.,
             // ball-paddle contact merge or serve reset) so hit/miss credit is never dropped!
-            let rel_stay = self.config.base_hold > 1 && vs.unobstructed_stay && self.since_self_move >= 6 && self.key_streak >= 6 && self.key_streak.is_multiple_of(6) && eff_clean && clean_pa.is_some();
+            let rel_coast_ambig = self.config.base_hold > 1
+                && self.key_streak < 16
+                && self.rel_prev_key_dir != (0, 0)
+                && move_dir == self.rel_prev_key_dir
+                && clean_pa != self.rel_last_move_act;
+            let rel_feed_action = ((vs.clean_self_move && !rel_coast_ambig) || stay_sample) && eff_clean && clean_pa.is_some();
+            if vs.clean_self_move && !rel_coast_ambig && eff_clean && let Some(ca) = clean_pa {
+                self.rel_last_move_act = Some(ca);
+            }
+            let rel_stay_unob = !vs.self_moved
+                && self.vision.rel_action_unobstructed(eff_hint, self.rel_last_self_id, clean_pa.and_then(|a| self.agency.cardinal_dir(a)));
+            let rel_stay = self.config.base_hold > 1 && rel_stay_unob && self.since_self_move >= 12 && self.key_streak >= 12 && self.key_streak.is_multiple_of(6) && eff_clean && clean_pa.is_some();
             // On high-frequency inertial actuators (`base_hold > 1`), trigger `RelGraph` strictly on
             // canonical relation transitions (`rel_changed`), genuine `rel_stay`, or `utility != 0.0`,
             // guaranteeing resolution-invariant event cadence across `16x9`, `32x18`, and `64x36`!
@@ -740,7 +774,7 @@ impl EmbodiedAgent {
                     // detects `self_stalled` from `proprio == 0`, learns factorized blocking
                     // (`solid_mem` × `w_block`), and protects `rel_gates`/`proprio_gates` internally.
                     input.prev_action
-                } else if feed_action || rel_stay {
+                } else if rel_feed_action || rel_stay {
                     clean_pa
                 } else {
                     None
@@ -1375,5 +1409,30 @@ mod tests {
             }
             assert_eq!(a1.save_bytes().unwrap(), ack.save_bytes().unwrap());
         }
+    }
+
+    #[test] fn no_shatter_blobs_keeps_moving_bar_intact_and_separates_contact() {
+        let mut vf = VisualFrontend::new(16, 9, 9910, Mode::SpikingBinary, false, false, false, false, false, false, false, false, false, false)
+            .unwrap()
+            .with_no_shatter_blobs(true);
+        let mk = |px: usize, pw: usize, bx: usize, by: usize| -> Vec<u8> {
+            let mut b = vec![0u8; 16 * 9];
+            for x in px..(px + pw) { b[8 * 16 + x] = 1; }
+            b[by * 16 + bx] = 1;
+            b
+        };
+        let f0 = mk(4, 4, 2, 2);
+        vf.reconnect(SensoryInput::new(16, 9, &f0)).unwrap();
+        assert_eq!(vf.tracks().len(), 2);
+        // Moving and width-jittering multi-pixel bar must never shatter into splinter blobs.
+        for &(px, pw, by) in &[(4, 4, 2), (5, 3, 3), (5, 4, 4), (6, 4, 5), (7, 3, 6), (8, 4, 7)] {
+            let f = mk(px, pw, 2, by);
+            vf.observe(SensoryInput::new(16, 9, &f), (0, 0), Some((px as i32 + 1, 8)), 0.9, 0.0, 0.0, true, false).unwrap();
+            assert_eq!(vf.tracks().len(), 2, "bar shattered at px={px}, pw={pw}: {:?}", vf.tracks().iter().map(|t| t.area).collect::<Vec<_>>());
+        }
+        // Contact between two distinct tracks splits into 2 (never 3 splinters).
+        let f_touch = mk(8, 4, 8, 7);
+        vf.observe(SensoryInput::new(16, 9, &f_touch), (0, 0), Some((9, 8)), 0.9, 0.0, 0.0, true, false).unwrap();
+        assert!(vf.tracks().len() <= 2, "contact spawned splinter: {}", vf.tracks().len());
     }
 }

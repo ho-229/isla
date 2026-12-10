@@ -1,8 +1,8 @@
-//! Confirmatory benchmark suite for Direction 2 (`relgraph-v4`: resolution-invariant foveal
-//! log-scale coding, cross-axis context-gated async `H_exit`, opportunistic zero-jitter curiosity,
-//! and cerebellar metaplastic controllable-only slot switching + Direction 1 symbol-context substrate).
+//! Confirmatory benchmark suite for Direction 2 (`relgraph-v5`: topological anti-shatter
+//! connected components, inertial coasting isolation, controllable-subspace peak-preserving
+//! Rescorla-Wagner LMS, and modular `RelGraph` core + Direction 1 symbol-context substrate).
 //!
-//! Frozen unseen confirmatory seeds: `9440..=9451` (`docs/relgraph-v4-prereg-zh.md`).
+//! Frozen unseen confirmatory seeds: `9540..=9551` (`docs/relgraph-v5-prereg-zh.md`).
 //! Primary acceptance line: `Mode::SpikingBinary` (1-bit sparse spikes);
 //! `Mode::SparseScalar` is reported strictly as reference.
 
@@ -17,7 +17,7 @@ use isla_embodied::{EmbodiedAgent, PlayerConfig, SensoryInput, StepInput};
 use serde::Serialize;
 use std::time::Instant;
 
-const SEEDS: [u64; 12] = [9440, 9441, 9442, 9443, 9444, 9445, 9446, 9447, 9448, 9449, 9450, 9451];
+const SEEDS: [u64; 12] = [9540, 9541, 9542, 9543, 9544, 9545, 9546, 9547, 9548, 9549, 9550, 9551];
 
 fn mean(xs: &[f64]) -> f64 {
     if xs.is_empty() { 0.0 } else { xs.iter().sum::<f64>() / xs.len() as f64 }
@@ -867,9 +867,9 @@ fn bench_tp(mode: Mode) -> Vec<TpRow> {
     let mut rows = Vec::new();
     // 1. Pure core RelGraph throughput.
     let (pa, pb) = (pat16(&[0, 1, 2, 3]), pat16(&[4, 5, 6, 7]));
-    let mut env = RelWorld::new(9440, pa, pb);
-    let mut g = RelGraph::new(RelConfig::new(16, 16, 4, 9440, mode)).unwrap();
-    let mut rng = 9440u64 ^ 0x7777;
+    let mut env = RelWorld::new(9540, pa, pb);
+    let mut g = RelGraph::new(RelConfig::new(16, 16, 4, 9540, mode)).unwrap();
+    let mut rng = 9540u64 ^ 0x7777;
     let o0 = env.obs(); g.reconnect(&o0, None).unwrap();
     let (mut pa_act, mut u) = (None, 0.0f32);
     let t0 = Instant::now();
@@ -883,8 +883,8 @@ fn bench_tp(mode: Mode) -> Vec<TpRow> {
     rows.push(TpRow { mode: mname.clone(), task: "relgraph_core".into(), ticks: 4_000, ticks_per_sec: 4_000.0 / dt, us_per_tick: dt * 1e6 / 4_000.0 });
 
     // 2. Embodied RelGraph throughput on SandboxWorld.
-    let mut sw = SandboxWorld::new(9440);
-    let cfg = PlayerConfig::new(SANDBOX_W, SANDBOX_H, 4, 9440).with_mode(mode).with_rel_graph(true);
+    let mut sw = SandboxWorld::new(9540);
+    let cfg = PlayerConfig::new(SANDBOX_W, SANDBOX_H, 4, 9540).with_mode(mode).with_rel_graph(true);
     let mut ag = EmbodiedAgent::new(cfg).unwrap();
     let mut buf = vec![0u8; SANDBOX_LEN];
     ag.reconnect(sw.sensory_view(&mut buf)).unwrap();
@@ -1055,8 +1055,8 @@ pub fn run_relgraph(out: Option<&str>, threads: usize) -> Result<(), String> {
     let t0 = Instant::now();
     let modes = vec![eval_mode(Mode::SpikingBinary, threads), eval_mode(Mode::SparseScalar, threads)];
     let rep = RelGraphReport {
-        suite: "relgraph-v4".into(),
-        prereg: "docs/relgraph-v4-prereg-zh.md".into(),
+        suite: "relgraph-v5".into(),
+        prereg: "docs/relgraph-v5-prereg-zh.md".into(),
         seeds: SEEDS.to_vec(),
         local_cycle_capability: "UnavailableNoLocalCycle".into(),
         elapsed_sec: t0.elapsed().as_secs_f64(),
@@ -1064,7 +1064,7 @@ pub fn run_relgraph(out: Option<&str>, threads: usize) -> Result<(), String> {
     };
     for m in &rep.modes {
         let passed = m.gates.iter().filter(|g| g.pass).count();
-        println!("=== relgraph-v4 {} ({}) [{passed}/{}] ===", m.mode, if m.primary_acceptance { "PRIMARY" } else { "REF" }, m.gates.len());
+        println!("=== relgraph-v5 {} ({}) [{passed}/{}] ===", m.mode, if m.primary_acceptance { "PRIMARY" } else { "REF" }, m.gates.len());
         for g in &m.gates {
             println!("  [{}] {}: {}", if g.pass { "PASS" } else { "FAIL" }, g.id, g.detail);
         }
@@ -1085,9 +1085,9 @@ pub fn run_relgraph(out: Option<&str>, threads: usize) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    /// Fast design-seed (`9910`, NEVER confirmatory `9440..=9451`) invariant smoke test for RG5/RG6/RG7.
+    /// Fast design-seed (`9910`, NEVER confirmatory `9540..=9551`) invariant smoke test for RG5/RG6/RG7.
     #[test]
-    fn relgraph_v4_safety_walls_and_design_smoke() {
+    fn relgraph_v5_safety_walls_and_design_smoke() {
         for mode in [Mode::SpikingBinary, Mode::SparseScalar] {
             let r5 = run_rg5_seed(9910, mode);
             assert!(
