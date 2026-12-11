@@ -13,7 +13,7 @@ pub mod frontend;
 pub mod motion;
 
 pub use agent::{EmbodiedAgent, PlayerConfig, StepStats};
-pub use isla_core::{AuthoritySource, CoreError, Mode};
+pub use isla_core::{AuthoritySource, CoreError, Mode, SymbolCall, SymbolConfig, SymbolReadout};
 
 /// Borrowed binary 2D retina frame (`0` or `1` per cell, row-major `width * height`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,6 +52,7 @@ impl<'a> SensoryInput<'a> {
 pub struct StepInput<'a> {
     pub frame: Option<SensoryInput<'a>>,
     pub context: Option<&'a [u8]>,
+    pub symbol: Option<SymbolCall>,
     pub prev_action: Option<u16>,
     pub utility: f32,
     pub effort: f32,
@@ -60,12 +61,18 @@ pub struct StepInput<'a> {
 impl<'a> StepInput<'a> {
     #[inline]
     pub const fn new(frame: Option<SensoryInput<'a>>, prev_action: Option<u16>, utility: f32, effort: f32) -> Self {
-        Self { frame, context: None, prev_action, utility, effort }
+        Self { frame, context: None, symbol: None, prev_action, utility, effort }
     }
 
     #[inline]
     pub const fn with_context(mut self, context: Option<&'a [u8]>) -> Self {
         self.context = context;
+        self
+    }
+
+    #[inline]
+    pub const fn with_symbol(mut self, symbol: Option<SymbolCall>) -> Self {
+        self.symbol = symbol;
         self
     }
 }

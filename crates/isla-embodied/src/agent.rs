@@ -11,7 +11,7 @@ use crate::frontend::{PROPRIO_DIM, REL_OBS_DIM, VisualFrontend};
 use crate::{SensoryInput, StepInput};
 use isla_core::memory::PATCH_DIM;
 use isla_core::relation::{EntityObs, PairRelObs, RelConfig, RelCuriosityPlan, RelGraph, RelPlan};
-use isla_core::{AuthoritySource, CoreError, Mode};
+use isla_core::{AuthoritySource, CoreError, Mode, SymbolCall, SymbolConfig, SymbolReadout};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -56,6 +56,8 @@ pub struct PlayerConfig {
     pub use_active_verify: bool,
     #[serde(default)]
     pub context_dim: u16,
+    #[serde(default)]
+    pub symbol: SymbolConfig,
 }
 
 impl PlayerConfig {
@@ -74,6 +76,7 @@ impl PlayerConfig {
             use_tool_rollout: true,
             use_active_verify: true,
             context_dim: 0,
+            symbol: SymbolConfig::disabled(),
         }
     }
     #[inline] pub fn with_hold(mut self, base_hold: u8) -> Self { self.base_hold = base_hold; self }
@@ -85,6 +88,7 @@ impl PlayerConfig {
     #[inline] pub fn with_tool_rollout(mut self, enabled: bool) -> Self { self.use_tool_rollout = enabled; self }
     #[inline] pub fn with_active_verify(mut self, enabled: bool) -> Self { self.use_active_verify = enabled; self }
     #[inline] pub fn with_context(mut self, context_dim: u16) -> Self { self.context_dim = context_dim; self }
+    #[inline] pub fn with_symbol(mut self, symbol: SymbolConfig) -> Self { self.symbol = symbol; self }
 
     pub fn validate(&self) -> Result<(), CoreError> {
         let n = usize::from(self.width) * usize::from(self.height);
@@ -100,6 +104,7 @@ impl PlayerConfig {
         if self.context_dim > 64 {
             return Err(CoreError::InvalidDimensions { width: self.context_dim, height: 64 });
         }
+        self.symbol.validate(self.num_actions)?;
         Ok(())
     }
 }
@@ -159,6 +164,7 @@ impl EmbodiedAgent {
         )
         .with_proprio(PROPRIO_DIM as u16)
         .with_context(config.context_dim)
+        .with_symbol(config.symbol)
         .with_event_driven(config.use_event_driven)
         .with_subgoal(config.use_subgoal)
         .with_indirect_tool(config.use_indirect_tool)
@@ -234,6 +240,12 @@ impl EmbodiedAgent {
         self.rel_graph.query_curiosity(&ents)
     }
 
+    /// Strictly read-only diagnostic projection of the core [`isla_core::SymbolCortex`].
+    pub fn query_symbol_readout(&self) -> Result<Option<SymbolReadout>, CoreError> {
+        let (_, ents) = self.vision.extract_rel_entities_with_hint(self.rel_last_self_hint, self.rel_last_self_id);
+        self.rel_graph.query_symbol_readout(&ents)
+    }
+
     fn clear_transient(&mut self) {
         self.hold_left = 0;
         self.since_self_move = 0;
@@ -256,17 +268,35 @@ impl EmbodiedAgent {
     }
 
     pub fn reconnect_with_context(&mut self, opening: SensoryInput<'_>, context: Option<&[u8]>) -> Result<(), CoreError> {
+        self.reconnect_multimodal(opening, context, None)
+    }
+
+    pub fn reconnect_multimodal(
+        &mut self,
+        opening: SensoryInput<'_>,
+        context: Option<&[u8]>,
+        symbol: Option<SymbolCall>,
+    ) -> Result<(), CoreError> {
         opening.validate(self.config.width, self.config.height)?;
         if let Some(ctx) = context {
             let k = usize::from(self.config.context_dim);
             if k == 0 { return Err(CoreError::LengthMismatch { expected: 0, got: ctx.len() }); }
             isla_core::ops::val_bin_obs(ctx, k)?;
         }
+        if let Some(call) = symbol {
+            let Some(sym) = self.rel_graph.symbol() else {
+                return Err(CoreError::InvalidAction { action: call.primary, num_actions: 0 });
+            };
+            sym.validate_call(call)?;
+        }
         self.agency.reconnect(opening)?;
         self.vision.reconnect(opening)?;
         self.rel_graph.clear_continuity();
         if let Some(ctx) = context {
             self.rel_graph.seed_context(ctx)?;
+        }
+        if let Some(call) = symbol {
+            self.rel_graph.seed_symbol_call(call)?;
         }
         self.clear_transient();
         self.reconnect_count += 1;
@@ -294,6 +324,12 @@ impl EmbodiedAgent {
             let k = usize::from(self.config.context_dim);
             if k == 0 { return Err(CoreError::LengthMismatch { expected: 0, got: ctx.len() }); }
             isla_core::ops::val_bin_obs(ctx, k)?;
+        }
+        if let Some(call) = input.symbol {
+            let Some(sym) = self.rel_graph.symbol() else {
+                return Err(CoreError::InvalidAction { action: call.primary, num_actions: 0 });
+            };
+            sym.validate_call(call)?;
         }
 
         self.tick += 1;
@@ -403,7 +439,8 @@ impl EmbodiedAgent {
             let has_ctx_pulse = input.context.is_some_and(|c| c.iter().any(|&b| b != 0));
             let do_rel = (!ents.is_empty() && (self.config.base_hold <= 1 || rel_changed || rel_stay))
                 || input.utility != 0.0
-                || has_ctx_pulse;
+                || has_ctx_pulse
+                || input.symbol.is_some();
             if do_rel {
                 let eff_pa = if self.config.base_hold <= 1 {
                     input.prev_action
@@ -414,11 +451,12 @@ impl EmbodiedAgent {
                 };
                 let proprio = self.vision.self_proprio_bits_with_hint(self_hint, self.rel_last_self_id);
                 let pairs = self.extract_pairs(eff_hint, &ents);
-                let r_out = self.rel_graph.step_relational(
+                let r_out = self.rel_graph.step_with_symbol(
                     Some(&ents),
                     pairs.as_deref(),
                     input.context,
                     proprio.as_ref().map(|p| p.as_slice()),
+                    input.symbol,
                     eff_pa,
                     input.utility,
                     input.effort,
@@ -761,6 +799,57 @@ mod tests {
             let snap = a1.save_bytes().unwrap();
             let _ = a1.query_rel_plan().unwrap();
             assert_eq!(a1.save_bytes().unwrap(), snap, "query_rel_plan with pairs mutated state");
+        }
+    }
+
+    #[test] fn embodied_multimodal_symbol_ed_ro_ckpt_and_validation_both_modes() {
+        let mk = |ax: i32, ay: i32, fx: i32, fy: i32| -> Vec<u8> {
+            let mut c = vec![0u8; 10 * 8];
+            c[ay as usize * 10 + ax as usize] = 1;
+            c[fy as usize * 10 + fx as usize] = 1;
+            c
+        };
+        for mode in [Mode::SpikingBinary, Mode::SparseScalar] {
+            let scfg = SymbolConfig::new(6);
+            let c0 = PlayerConfig::new(10, 8, 4, 9914).with_mode(mode).with_symbol(scfg).with_event_driven(false);
+            let c1 = c0.with_event_driven(true);
+            let (mut a0, mut a1) = (EmbodiedAgent::new(c0).unwrap(), EmbodiedAgent::new(c1).unwrap());
+            let f0 = mk(2, 3, 7, 3);
+            a0.reconnect_multimodal(SensoryInput::new(10, 8, &f0), None, Some(SymbolCall::single(0, 1))).unwrap();
+            a1.reconnect_multimodal(SensoryInput::new(10, 8, &f0), None, Some(SymbolCall::single(0, 1))).unwrap();
+
+            // Invalid out-of-range symbol call must fail atomically without mutating state.
+            let pre_err = a1.save_bytes().unwrap();
+            assert!(a1.step(StepInput::new(Some(SensoryInput::new(10, 8, &f0)), None, 0.0, 0.0).with_symbol(Some(SymbolCall::single(0, 99))), true).is_err());
+            assert_eq!(a1.save_bytes().unwrap(), pre_err);
+
+            let (mut ax, mut ay, mut pa) = (2i32, 3i32, None::<u16>);
+            for t in 0..45usize {
+                let f = mk(ax, ay, 7, 3);
+                let miss = t == 20;
+                let sym = if miss { None } else if t % 5 == 0 { Some(SymbolCall::composed(0, 0, 2)) } else { None };
+                let inp = StepInput::new((!miss).then_some(SensoryInput::new(10, 8, &f)), pa, 0.0, 0.0).with_symbol(sym);
+                let r0 = a0.step(inp, true).unwrap();
+                let r1 = a1.step(inp, true).unwrap();
+                assert_eq!(r0, r1, "embodied multimodal symbol ED mismatch at tick {t} in {mode:?}");
+                assert_eq!(a0.query_symbol_readout().unwrap(), a1.query_symbol_readout().unwrap());
+                if miss {
+                    assert_eq!(a1.rel_graph().symbol().unwrap().active_call(), None);
+                }
+                let (dx, dy) = match r1.0 { 0 => (0, -1), 1 => (0, 1), 2 => (-1, 0), _ => (1, 0) };
+                ax = (ax + dx).clamp(0, 9);
+                ay = (ay + dy).clamp(0, 7);
+                pa = (!miss).then_some(r1.0);
+            }
+            let snap = a1.save_bytes().unwrap();
+            let _ = a1.query_symbol_readout().unwrap();
+            let _ = a1.query_rel_plan().unwrap();
+            assert_eq!(a1.save_bytes().unwrap(), snap, "query_symbol_readout mutated EmbodiedAgent");
+            let mut ack = EmbodiedAgent::load_bytes(&snap).unwrap();
+            let f = mk(ax, ay, 7, 3);
+            let inp = StepInput::new(Some(SensoryInput::new(10, 8, &f)), pa, 0.0, 0.0).with_symbol(Some(SymbolCall::single(1, 3)));
+            assert_eq!(a1.step(inp, true).unwrap(), ack.step(inp, true).unwrap());
+            assert_eq!(a1.save_bytes().unwrap(), ack.save_bytes().unwrap());
         }
     }
 }

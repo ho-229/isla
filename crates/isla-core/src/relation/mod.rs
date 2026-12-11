@@ -18,6 +18,7 @@ use crate::authority::AuthorityGate;
 use crate::{CoreError, Mode};
 use crate::memory::{ContextChannel, ContextMemoryZone, EpisodicMemory, PlasticValenceNet};
 use crate::ops::{brier_scaled, check_bin, sm_unit, val_act_id, val_bin_obs};
+use crate::symbol::{SymbolCall, SymbolConfig, SymbolCortex, SymbolReadout};
 use serde::{Deserialize, Serialize};
 
 mod indirect;
@@ -78,6 +79,8 @@ pub struct RelConfig {
     pub use_indirect_tool: bool,
     #[serde(default = "default_true", alias = "use_orbit_bfs")]
     pub use_tool_rollout: bool,
+    #[serde(default)]
+    pub symbol: SymbolConfig,
 }
 
 impl RelConfig {
@@ -98,6 +101,7 @@ impl RelConfig {
             use_subgoal: true,
             use_indirect_tool: true,
             use_tool_rollout: true,
+            symbol: SymbolConfig::disabled(),
         }
     }
     #[inline] pub fn with_context(mut self, context_dim: u16) -> Self { self.context_dim = context_dim; self }
@@ -110,6 +114,7 @@ impl RelConfig {
     #[inline] pub fn with_subgoal(mut self, enabled: bool) -> Self { self.use_subgoal = enabled; self }
     #[inline] pub fn with_indirect_tool(mut self, enabled: bool) -> Self { self.use_indirect_tool = enabled; self }
     #[inline] pub fn with_tool_rollout(mut self, enabled: bool) -> Self { self.use_tool_rollout = enabled; self }
+    #[inline] pub fn with_symbol(mut self, symbol: SymbolConfig) -> Self { self.symbol = symbol; self }
 
     pub fn validate(&self) -> Result<(), CoreError> {
         if !(2..=64).contains(&self.content_dim) || !(2..=64).contains(&self.rel_dim) {
@@ -124,6 +129,7 @@ impl RelConfig {
         if self.max_motor_slots == 0 || self.max_motor_slots > 8 {
             return Err(CoreError::InvalidHoldLength);
         }
+        self.symbol.validate(self.num_actions)?;
         Ok(())
     }
 }
@@ -362,6 +368,9 @@ pub struct RelGraph {
     // M2 + E3: Optional pairwise conditional tool causality subsystem (flattened for JSON/RG5 compatibility).
     #[serde(flatten)]
     tool: ToolCausalityState,
+    // Ecological bidirectional symbol cortex (omitted when `config.symbol.vocab_size == 0` -> zero RG5/non-symbol impact).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) symbol: Option<SymbolCortex>,
 }
 
 impl RelGraph {
@@ -435,6 +444,14 @@ impl RelGraph {
         );
         let subgoal = SubgoalState::new(c, config.seed, config.mode, config.use_event_driven);
         let tool = ToolCausalityState::new(c, config.seed, config.mode, config.use_event_driven);
+        let symbol = if config.symbol.is_enabled() {
+            Some(SymbolCortex::new(
+                config.symbol, c, config.num_actions,
+                config.seed ^ 0x4301_0005, config.mode, config.use_event_driven,
+            )?)
+        } else {
+            None
+        };
         Ok(Self {
             config,
             tick: 0,
@@ -493,6 +510,7 @@ impl RelGraph {
             wm_explore_ttl: 0,
             subgoal,
             tool,
+            symbol,
         })
     }
 
@@ -536,6 +554,19 @@ impl RelGraph {
     #[inline] pub fn wm_ctx(&self) -> Option<&ContextMemoryZone> { self.ctx_channel.as_ref().map(|c| &c.wm) }
     #[inline] pub fn wm_evt(&self) -> &ContextMemoryZone { &self.subgoal.wm_evt }
     #[inline] pub fn episodic(&self) -> &EpisodicMemory { &self.epi_plain }
+    #[inline] pub fn symbol(&self) -> Option<&SymbolCortex> { self.symbol.as_ref() }
+
+    /// Strictly read-only diagnostic projection of [`SymbolCortex`] state (never written back).
+    pub fn query_symbol_readout(&self, entities: &[EntityObs]) -> Result<Option<SymbolReadout>, CoreError> {
+        let (c, r) = (usize::from(self.config.content_dim), usize::from(self.config.rel_dim));
+        for e in entities {
+            val_bin_obs(&e.content, c)?;
+            val_bin_obs(&e.rel, r)?;
+        }
+        let Some(sym) = self.symbol.as_ref() else { return Ok(None); };
+        let pairs: Vec<(u32, &[u8])> = entities.iter().map(|e| (e.id, e.content.as_slice())).collect();
+        Ok(Some(sym.query_readout(&pairs)))
+    }
     #[inline] pub fn total_rel_retractions(&self) -> u64 {
         self.slots.iter()
             .flat_map(|s| s.rel_gates.iter().chain(s.proprio_gates.iter()))
@@ -576,6 +607,7 @@ impl RelGraph {
         if let Some(ch) = self.ctx_channel.as_mut() { ch.clear(); }
         self.subgoal.clear_continuity();
         self.tool.clear_continuity();
+        if let Some(sym) = self.symbol.as_mut() { sym.clear_continuity(); }
     }
 
     /// Seed the event-gated context working memory without prematurely setting `has_prev = true`.
@@ -585,14 +617,62 @@ impl RelGraph {
         Ok(())
     }
 
+    /// Seed the symbolic call working memory without prematurely setting `has_prev = true`.
+    pub fn seed_symbol_call(&mut self, call: SymbolCall) -> Result<(), CoreError> {
+        let Some(sym) = self.symbol.as_mut() else {
+            return Err(CoreError::InvalidAction { action: call.primary, num_actions: 0 });
+        };
+        sym.seed_call(call)
+    }
+
     pub fn reconnect(&mut self, entities: &[EntityObs], context: Option<&[u8]>) -> Result<(), CoreError> {
+        self.reconnect_with_symbol(entities, context, None)
+    }
+
+    pub fn reconnect_with_symbol(
+        &mut self,
+        entities: &[EntityObs],
+        context: Option<&[u8]>,
+        symbol_call: Option<SymbolCall>,
+    ) -> Result<(), CoreError> {
         self.validate_inputs(Some(entities), context, None, 0.0, 0.0)?;
+        if let Some(call) = symbol_call {
+            let Some(sym) = self.symbol.as_ref() else {
+                return Err(CoreError::InvalidAction { action: call.primary, num_actions: 0 });
+            };
+            sym.validate_call(call)?;
+        }
         self.clear_continuity();
         if let (Some(ch), Some(ctx)) = (self.ctx_channel.as_mut(), context) { ch.step_context(ctx); }
+        let sal_ct = self.salient_entity_for_symbol(entities).map(|e| e.content.clone());
+        if let Some(sym) = self.symbol.as_mut() {
+            if let Some(call) = symbol_call {
+                let _ = sym.seed_call(call);
+            }
+            if let Some(ct) = sal_ct {
+                sym.record_salient_content(&ct);
+            }
+        }
         let r = usize::from(self.config.rel_dim);
         self.prev_entities = entities.iter().map(|e| TrackedPrev::fresh(e, r)).collect();
         self.has_prev = true;
         Ok(())
+    }
+
+    fn salient_entity_for_symbol<'a>(&self, entities: &'a [EntityObs]) -> Option<&'a EntityObs> {
+        if entities.is_empty() {
+            return None;
+        }
+        if entities.len() == 1 {
+            return (!self.is_entity_chaotic(entities[0].id)).then_some(&entities[0]);
+        }
+        entities.iter()
+            .filter(|e| !self.is_entity_chaotic(e.id))
+            .max_by(|a, b| {
+                let sa = self.event_score(&a.rel) + self.predict_v(&a.rel);
+                let sb = self.event_score(&b.rel) + self.predict_v(&b.rel);
+                sa.total_cmp(&sb)
+            })
     }
 
     /// Advance `RelGraph` by one physical step with strictly legal learner inputs.
@@ -639,7 +719,31 @@ impl RelGraph {
         effort: f32,
         learn: bool,
     ) -> Result<RelStepOut, CoreError> {
+        self.step_with_symbol(entities, pairs, context, proprio, None, prev_action, utility, effort, learn)
+    }
+
+    /// Advance `RelGraph` by one physical step with full multimodal legal inputs, including an
+    /// optional anonymous [`SymbolCall`] (zero oracle labels, zero shared weights).
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_with_symbol(
+        &mut self,
+        entities: Option<&[EntityObs]>,
+        pairs: Option<&[PairRelObs]>,
+        context: Option<&[u8]>,
+        proprio: Option<&[u8]>,
+        symbol_call: Option<SymbolCall>,
+        prev_action: Option<u16>,
+        utility: f32,
+        effort: f32,
+        learn: bool,
+    ) -> Result<RelStepOut, CoreError> {
         self.validate_inputs(entities, context, prev_action, utility, effort)?;
+        if let Some(call) = symbol_call {
+            let Some(sym) = self.symbol.as_ref() else {
+                return Err(CoreError::InvalidAction { action: call.primary, num_actions: 0 });
+            };
+            sym.validate_call(call)?;
+        }
         if let Some(ps) = pairs {
             let r = usize::from(self.config.rel_dim);
             for p in ps {
@@ -664,7 +768,7 @@ impl RelGraph {
         };
         if utility > 0.0 { self.ticks_since_pos = 0; } else { self.ticks_since_pos = self.ticks_since_pos.saturating_add(1); }
         if !self.has_prev {
-            self.reconnect(ents, context)?;
+            self.reconnect_with_symbol(ents, context, symbol_call)?;
             if let Some(ps) = pairs { self.tool.prev_pairs = ps.to_vec(); }
             return Ok(RelStepOut {
                 tick: self.tick, transition_valid: false, action_transition_valid: false,
@@ -756,7 +860,36 @@ impl RelGraph {
         };
         hce |= tool_info.any_tool_hce;
 
-        // 2. Utility & Content / Event-Relation learning (strictly when `utility != 0.0`).
+        // 2. Utility & Content / Event-Relation / Symbol learning.
+        if utility != 0.0 && let Some(sym) = self.symbol.as_mut() {
+            hce |= sym.observe_comm_action_outcome(self.tick, prev_action, utility, learn);
+        }
+        if utility == 0.0 && learn && self.symbol.is_some() {
+            if let Some(call) = symbol_call
+                && ents.len() == 1
+                && !self.is_entity_chaotic(ents[0].id)
+                && let Some(sym) = self.symbol.as_mut()
+            {
+                // Fresh incoming call on tick `t` co-occurs with current unambiguous entity `ents[0]`.
+                let sym_ref = call.secondary.unwrap_or(call.primary);
+                sym.observe_grounding_event(self.tick, call.speaker_id, sym_ref, &ents[0].content, true);
+            } else if !vanished.is_empty() {
+                // Vanishing contact during `t-1 -> t` pairs strictly with prior `wm_call` (never a new tick-`t` scene call).
+                if let Some(pi) = vanished.iter().copied().max_by(|&a, &b| {
+                    self.event_score(&self.prev_entities[a].rel)
+                        .total_cmp(&self.event_score(&self.prev_entities[b].rel))
+                        .then_with(|| self.prev_entities[a].age.cmp(&self.prev_entities[b].age))
+                }) && !self.prev_entities[pi].is_chaotic() {
+                    let pe_ct = self.prev_entities[pi].content.clone();
+                    if let Some(sym) = self.symbol.as_mut()
+                        && let Some(call) = sym.active_call()
+                    {
+                        let sym_ref = call.secondary.unwrap_or(call.primary);
+                        sym.observe_grounding_event(self.tick, call.speaker_id, sym_ref, &pe_ct, true);
+                    }
+                }
+            }
+        }
         let mut is_vanish_pickup_event = false;
         let mut attributed_prev_idx: Option<usize> = None;
         let indirect_u_hce = self.try_indirect_utility_attribution(ents, &vanished, prev_action, utility, &tool_info, learn);
@@ -823,10 +956,14 @@ impl RelGraph {
                 };
                 hce |= sg_hce;
 
-                // External context channel updates independently of M1 `suppress_plain_overwrite`
-                // (so an active endogenous precondition never silences external context/symbol channels!).
+                // External context and symbol channels update independently of M1 `suppress_plain_overwrite`
+                // and leave `epi_plain` unsuppressed so unconditional `plain_pre` remains an honest H0 baseline.
                 if is_vanished && let Some(ch) = self.ctx_channel.as_mut() {
                     hce |= ch.observe_outcome(self.tick, &pe_content, plain_pre, utility, learn);
+                }
+                if is_vanished && let Some(sym) = self.symbol.as_mut() {
+                    let (sym_hce, _) = sym.observe_call_outcome(self.tick, &pe_content, plain_pre, utility, learn);
+                    hce |= sym_hce;
                 }
 
                 // Unconditional plain content valence strictly belongs to vanishing-contact events
@@ -1390,7 +1527,7 @@ impl RelGraph {
             }
 
             self.advance_post_step_continuity(
-                ents, pairs, context, &matched, &vanished, prev_action, utility,
+                ents, pairs, context, symbol_call, &matched, &vanished, prev_action, utility,
                 self_stalled, passive_step, &matched_v_spikes, &matched_err_e, true,
             );
         } else {
@@ -1400,7 +1537,7 @@ impl RelGraph {
                 || prev_action.is_some_and(|a| self.slots[self.active_slot].is_passive_action(usize::from(a)))
                 || proprio.is_some_and(|pr| pr.iter().all(|&b| b == 0)));
             self.advance_post_step_continuity(
-                ents, pairs, context, &matched, &vanished, prev_action, utility,
+                ents, pairs, context, symbol_call, &matched, &vanished, prev_action, utility,
                 self_stalled_pre, passive_fr, &[], &[], false,
             );
         }
@@ -1565,6 +1702,7 @@ impl RelGraph {
         ents: &[EntityObs],
         pairs: Option<&[PairRelObs]>,
         context: Option<&[u8]>,
+        symbol_call: Option<SymbolCall>,
         matched: &[(usize, usize)],
         vanished: &[usize],
         prev_action: Option<u16>,
@@ -1578,6 +1716,17 @@ impl RelGraph {
         let r = usize::from(self.config.rel_dim);
         if let (Some(ch), Some(ctx)) = (self.ctx_channel.as_mut(), context) {
             ch.step_context(ctx);
+        }
+        if self.symbol.is_some() {
+            let sal_ct = self.salient_entity_for_symbol(ents).map(|e| e.content.clone());
+            if let Some(sym) = self.symbol.as_mut() {
+                sym.advance_call_wm(symbol_call, utility);
+                if let Some(ct) = sal_ct {
+                    sym.record_salient_content(&ct);
+                } else {
+                    sym.record_salient_content(&[]);
+                }
+            }
         }
         if utility == 0.0 {
             self.update_wm_evt_zero_step(ents, matched, vanished, prev_action, stalled, learn);
@@ -1675,12 +1824,13 @@ impl RelGraph {
 
     /// Read-only snapshot of learned weights, gates, and counters for frozen `learn=false` checks.
     pub fn learned_fingerprint_bytes(&self) -> Result<Vec<u8>, CoreError> {
+        let sym_fp = self.symbol.as_ref().map(|s| s.learned_fingerprint_bytes()).transpose()?;
         serde_json::to_vec(&(
             (&self.action_updates, &self.w_out_world, &self.w_exit_delta, &self.w_out_exit_ctx, &self.world_gates, &self.w_out_v, &self.w_lin_vs),
             (&self.slots, &self.active_slot, &self.slot_switches, &self.bg_rel, &self.vanish_rel, &self.pos_rel, &self.neg_rel),
             (&self.epi_plain, self.ctx_channel.as_ref().map(|c| (&c.mem, &c.gate)), &self.solid_mem, &self.cortex, &self.valence_gate, &self.act_effort, &self.epistemic_active, &self.verify_episodes, &self.verify_handbacks, &self.verify_aborts),
             (&self.subgoal.epi_evt, &self.subgoal.solid_evt, &self.subgoal.subgoal_mem, &self.subgoal.evt_ctx_gate, &self.subgoal.subgoal_gate, &self.tool.tool_mem, &self.tool.tool_gate, &self.tool.indirect_val_mem, &self.tool.tool_goal_gate),
-            (&self.tool.tool_probe_budget, &self.tool.tool_probe_episodes, &self.tool.tool_spontaneous_wins, &self.tool.tool_probe_wins, &self.tool.tool_probe_steps, &self.tool.tool_probe_handbacks, &self.tool.tool_probe_aborts),
+            (&self.tool.tool_probe_budget, &self.tool.tool_probe_episodes, &self.tool.tool_spontaneous_wins, &self.tool.tool_probe_wins, &self.tool.tool_probe_steps, &self.tool.tool_probe_handbacks, &self.tool.tool_probe_aborts, &sym_fp),
         ))
         .map_err(|e| CoreError::Serialization(e.to_string()))
     }
@@ -1707,6 +1857,12 @@ impl RelGraph {
             }
         }
         self.tool.validate_state(r)?;
+        if self.config.symbol.is_enabled() != self.symbol.is_some() {
+            return Err(CoreError::Serialization("RelGraph SymbolCortex presence mismatch".into()));
+        }
+        if let Some(sym) = self.symbol.as_ref() {
+            sym.validate_state(usize::from(self.config.content_dim), self.config.num_actions)?;
+        }
         for e in &self.prev_entities {
             if e.content.len() != usize::from(self.config.content_dim) || e.rel.len() != r {
                 return Err(CoreError::Serialization("RelGraph prev_entities mismatch".into()));

@@ -63,6 +63,10 @@ impl RelGraph {
     /// Unified read-only belief modulation seam before action scoring (called by `query_plan`).
     fn modulate_plan_beliefs(&self, beliefs: &mut PlanBeliefs<'_>) {
         self.apply_subgoal_plan_modulation(beliefs.entities, &mut beliefs.vals, &mut beliefs.solids, &mut beliefs.eff_vals);
+        if let Some(sym) = self.symbol.as_ref() {
+            let contents: Vec<&[u8]> = beliefs.entities.iter().map(|e| e.content.as_slice()).collect();
+            sym.modulate_entity_beliefs(&contents, self.valence_gate.authority(), &mut beliefs.vals, &mut beliefs.eff_vals);
+        }
     }
 
     /// Strictly read-only solidity belief `(score in [-1, 1], confidence in [0, 1])` for `content`.
@@ -178,6 +182,16 @@ impl RelGraph {
         if entities.is_empty() {
             return Ok(None);
         }
+        // Pure communicative effector (`comm_vocab == num_actions`): delegate directly to `SymbolCortex`
+        // (strictly read-only, with optional ablatable bidirectional grounding transfer).
+        if let Some(sym) = self.symbol.as_ref()
+            && sym.has_comm_actions()
+            && usize::from(sym.config().comm_vocab) == na
+            && let Some(se) = self.salient_entity_for_symbol(entities)
+            && let Some((best_a, sc, auth)) = sym.query_comm_action_scores(&se.content, &self.act_effort, self.tick, self.config.seed)
+        {
+            return Ok(Some((RelPlan { best_action: best_a as u16, scores: sc, authority: auth }, Vec::new())));
+        }
         let slot = &self.slots[self.active_slot];
         let has_ev = self.vanish_events >= 1;
         let has_sg = self.signed_mode_ready();
@@ -248,11 +262,12 @@ impl RelGraph {
             vec![None; entities.len()]
         };
         let any_known_pos = vals.iter().any(|&(v, cf, _)| v >= 0.15 && cf >= 0.15);
+        let has_sym_call = self.symbol.as_ref().is_some_and(|s| s.active_call().is_some());
         // Under-explored value frontier escape: if the proximity critic has NEVER found a positive
         // entity yet and has been starving for >= 60 ticks, abstain so exploratory steps discover
         // positive utility rather than locking onto a sparse negative-only critic.
         if !has_sg && !any_known_pos && self.vanish_pos_events == 0 && self.ticks_since_pos >= 60
-            && beta_cold < 0.08 && !self.subgoal.wm_evt.is_active() && !has_tool_ready && !has_tool_probe
+            && beta_cold < 0.08 && !self.subgoal.wm_evt.is_active() && !has_tool_ready && !has_tool_probe && !has_sym_call
         {
             return Ok(None);
         }

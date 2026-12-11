@@ -1,4 +1,4 @@
-//! Unified CLI for `isla-bench`: `info | verify | relgraph | audit`.
+//! Unified CLI for `isla-bench`: `info | verify | relgraph | audit | symbol`.
 //!
 //! Historical `unification-v1` dual-track code (`Planner2D`, `SparseGraph`, `regress`, `sandbox`)
 //! is preserved verbatim on branch `archive/unification-v1-dual` (and stages 1..9 on `archive/stages-1-to-9`).
@@ -8,13 +8,14 @@ mod audit;
 #[allow(dead_code)]
 mod env;
 mod relgraph;
+mod symbol_bench;
 
 use env::arcade::{ArcadeWorld, CourtKind};
 use env::async_grid::{AsyncShapeGrid, ShapePair};
 use env::grid::{ActionMap, GridLayout, GridProbe};
 use env::sandbox::SandboxWorld;
 use env::{Environment, RETINA_LEN};
-use isla_core::Mode;
+use isla_core::{Mode, SymbolCall, SymbolConfig};
 use isla_core::relation::{EntityObs, RelConfig, RelGraph};
 use isla_embodied::{EmbodiedAgent, PlayerConfig, StepInput};
 
@@ -132,8 +133,36 @@ fn run_verify() -> Result<(), String> {
                 return Err(format!("RelGraph restore diverged at tick {t} in {mode:?}"));
             }
         }
+        // Verify SymbolCortex RO readout & checkpoint continuation in both modes.
+        let scfg = RelConfig::new(8, 8, 4, 2341, mode)
+            .with_symbol(SymbolConfig::new(6).with_comm_actions(0, 4))
+            .with_event_driven(true);
+        let mut sg = RelGraph::new(scfg).map_err(|e| e.to_string())?;
+        for t in 0..30usize {
+            let ents = mk(t);
+            let call = Some(SymbolCall::composed(0, (t % 2) as u16, 2 + (t % 2) as u16));
+            sg.step_with_symbol(Some(&ents), None, None, None, call, (t > 0).then_some((t % 4) as u16), if t % 10 == 9 { 1.0 } else { 0.0 }, 0.01, true)
+                .map_err(|e| e.to_string())?;
+        }
+        let ssnap = sg.save_bytes().map_err(|e| e.to_string())?;
+        let sprobe = mk(30);
+        sg.query_symbol_readout(&sprobe).map_err(|e| e.to_string())?;
+        sg.query_plan(&sprobe).map_err(|e| e.to_string())?;
+        if sg.save_bytes().map_err(|e| e.to_string())? != ssnap {
+            return Err(format!("RelGraph+Symbol query mutated state in {mode:?}"));
+        }
+        let mut sg2 = RelGraph::load_bytes(&ssnap).map_err(|e| e.to_string())?;
+        for t in 30..60usize {
+            let ents = mk(t);
+            let call = Some(SymbolCall::single(0, (t % 4) as u16));
+            let o1 = sg.step_with_symbol(Some(&ents), None, None, None, call, Some((t % 4) as u16), 0.0, 0.01, t % 2 == 0).map_err(|e| e.to_string())?;
+            let o2 = sg2.step_with_symbol(Some(&ents), None, None, None, call, Some((t % 4) as u16), 0.0, 0.01, t % 2 == 0).map_err(|e| e.to_string())?;
+            if o1 != o2 {
+                return Err(format!("RelGraph+Symbol restore diverged at tick {t} in {mode:?}"));
+            }
+        }
     }
-    println!("VERIFY_OK envs=16 relgraph_modes=2 (4 arcade courts x 2 polarities + 2 grid layouts x 3 maps + async-saccade + continuous-sandbox + RelGraph)");
+    println!("VERIFY_OK envs=16 relgraph_modes=2 symbol_modes=2 (4 arcade courts x 2 polarities + 2 grid layouts x 3 maps + async-saccade + continuous-sandbox + RelGraph + SymbolCortex)");
     Ok(())
 }
 
@@ -167,8 +196,8 @@ fn main() -> Result<(), String> {
             println!("isla v0.3 (pure RelGraph 3-crate workspace: isla-core + isla-embodied + isla-bench)");
             println!("  isla-core:     domain-agnostic factorized Entity-Relation Spiking World Model (0 2D coupling)");
             println!("  isla-embodied: ReafferenceField + anti-shatter VisualFrontend + pure RelGraph EmbodiedAgent");
-            println!("  isla-bench:    invariant verifier + RG1..RG10 confirmatory suite + A1..A5 attribution audit");
-            println!("commands: info | verify | relgraph [--out PATH] [--threads N] | audit [--out PATH] [--threads N]");
+            println!("  isla-bench:    invariant verifier + RG1..RG10 + A1..A5 audit + S1..S5 symbol suite");
+            println!("commands: info | verify | relgraph [--out PATH] [--threads N] | audit [--out PATH] [--threads N] | symbol [--out PATH] [--threads N]");
             Ok(())
         }
         Some("verify") => run_verify(),
@@ -180,6 +209,10 @@ fn main() -> Result<(), String> {
             let (out, threads) = parse_out_threads(&args)?;
             audit::run_audit(out.as_deref(), threads)
         }
-        Some(other) => Err(format!("unknown subcommand `{other}` (expected info | verify | relgraph | audit)")),
+        Some("symbol") => {
+            let (out, threads) = parse_out_threads(&args)?;
+            symbol_bench::run_symbol_suite(out.as_deref(), threads)
+        }
+        Some(other) => Err(format!("unknown subcommand `{other}` (expected info | verify | relgraph | audit | symbol)")),
     }
 }

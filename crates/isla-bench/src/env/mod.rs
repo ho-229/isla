@@ -8,6 +8,7 @@ pub mod arcade;
 pub mod async_grid;
 pub mod grid;
 pub mod sandbox;
+pub mod symbol_stream;
 
 use isla_embodied::SensoryInput;
 use serde::{Deserialize, Serialize};
