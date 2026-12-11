@@ -13,6 +13,7 @@ use super::{
     ELIG_LAMBDA, ELIG_LEN, EV_ALPHA, EntityObs, H_ACT, LR_ADV, LR_LIN, LR_V, PairRelObs, RelGraph,
     SUCC_GAMMA,
 };
+use super::plan::GoalProposal;
 use super::slot::MotorSlot;
 use crate::authority::AuthorityGate;
 use crate::memory::{ContextMemoryZone, EpisodicMemory};
@@ -1311,11 +1312,11 @@ impl RelGraph {
         out
     }
 
-    /// Read-only plateau-exit relational imagination strictly for BFS tool-orbit navigation:
+    /// Read-only plateau-exit relational imagination for multi-cell pose navigation:
     /// when a non-passive action splits probability between staying on a multi-cell entity plateau
     /// and exiting it (`0.50` threshold snaps back to `rel`), extracts the directional exit state
     /// (`max |p - rel| >= 0.22`) so orbits around wide entities are never pruned by `rn == rc`.
-    fn imagine_orbit_step_rel(&self, slot: &MotorSlot, rel: &[u8], action: usize) -> Vec<u8> {
+    pub(super) fn imagine_orbit_step_rel(&self, slot: &MotorSlot, rel: &[u8], action: usize) -> Vec<u8> {
         let r = usize::from(self.config.rel_dim);
         let act_s = slot.encode_sep(rel, action, r, self.config.mode, self.config.use_event_driven);
         let pr = slot.predict_rel_from(&act_s, rel, action, r);
@@ -1343,14 +1344,33 @@ impl RelGraph {
         out
     }
 
-    /// Pure-relational read-only indirect tool push planner (`query_plan_relational`):
+    /// L3: Pure-relational occupancy check — is any known solid entity `W` currently sitting on
+    /// `self`'s required push-pose behind tool `ti` for action `ap`? Evaluated strictly via the
+    /// already-observed anonymous `pair_rel(W, A)` passed to `is_push_ready_pose` (zero 2D!).
+    fn pose_occupied_by_solid(
+        &self,
+        entities: &[EntityObs],
+        pairs: &[PairRelObs],
+        ti: usize,
+        exclude_idx: Option<usize>,
+        solids: &[f32],
+        slot: &MotorSlot,
+        ap: usize,
+    ) -> bool {
+        let ea_id = entities[ti].id;
+        entities.iter().enumerate().any(|(wi, ew)| {
+            if wi == ti || exclude_idx == Some(wi) || solids[wi] < 0.25 { return false; }
+            Self::find_pair(pairs, ew.id, ea_id)
+                .is_some_and(|pr_wa| self.is_push_ready_pose(slot, pr_wa, ap).0)
+        })
+    }
+
+    /// Upper-layer ("WHAT") read-only indirect tool goal proposer (`propose_tool_push_goal`):
     /// 1. Requires matured `tool_gate.authority() >= 0.10` (zero bypass before competitive confirmation);
-    /// 2. Selects the best `(tool A, target B)` indirect goal (learned or exploratory, scaled by `t_auth`);
-    /// 3. Picks the best unblocked push action `a_push` over `pair_rel(A, B)` via `MotorSlot`;
-    /// 4. If `rel(self, A)` matches `push_pose[a_push]`, directly executes `a_push`;
-    /// 5. Otherwise navigates `rel(self, A)` to `push_pose[a_push]` via 1-step greedy or optional
-    ///    4-branch × 6-step pure `H_act` theta-sweep forward rollout (`config.use_tool_rollout`).
-    pub(super) fn query_tool_push_scores(
+    /// 2. Selects the best `(tool A, target B)` indirect goal and unblocked push action `a_push`
+    ///    (excluding directions where a wall blocks `A` ahead OR occupies `self`'s push-pose behind `A`);
+    /// 3. Proposes `ExecuteAction` if already aligned, else `ReachPose` for `plan.rs`'s unified lower executor.
+    pub(super) fn propose_tool_push_goal(
         &self,
         entities: &[EntityObs],
         pairs: &[PairRelObs],
@@ -1358,7 +1378,7 @@ impl RelGraph {
         solids: &[f32],
         p_blk1: &[f32],
         apply_wm: bool,
-    ) -> Option<Vec<f32>> {
+    ) -> Option<GoalProposal> {
         if !self.config.use_indirect_tool || pairs.is_empty() || self.has_signed_mode() {
             return None;
         }
@@ -1482,7 +1502,9 @@ impl RelGraph {
             let mut push_cands: Vec<(usize, f32)> = Vec::with_capacity(na);
             let mut stall_escape_cands: Vec<(usize, f32)> = Vec::with_capacity(na);
             for ap in 0..na {
-                if pair_blocked_list(&init_aw, ap) { continue; }
+                if pair_blocked_list(&init_aw, ap) || self.pose_occupied_by_solid(entities, pairs, ti_c, Some(gi_c), solids, slot, ap) {
+                    continue;
+                }
                 let mut prog = eval_pair_prog(r_ab_c, ap);
                 // Only apply a gentle alignment tie-break when `ap` ALREADY has strong positive progress
                 // (never boost a noisy wrong-way direction over the true push direction!).
@@ -1515,21 +1537,27 @@ impl RelGraph {
         let (ti, g_weight, a_push) = chosen?;
         let ea = &entities[ti];
 
-        // 2. If `self` is ALREADY at `push_pose[a_push]` relative to `A`, PUSH NOW!
+        // 2. If `self` is ALREADY at `push_pose[a_push]` relative to `A`, propose ExecuteAction;
+        //    otherwise delegate pose navigation to `plan.rs`'s unified obstacle-aware ReachPose executor!
         let (ready_now, _) = self.is_push_ready_pose(slot, &ea.rel, a_push);
         let ior_push = if apply_wm { 0.75 * self.wm_inhibit.get(a_push).copied().unwrap_or(0.0) } else { 0.0 };
         if ready_now && p_blk1[a_push] < 0.45 && ior_push < 0.45 {
-            let mut sc = vec![-0.10f32; na];
-            sc[a_push] = (1.10 * g_weight).max(0.35) - self.act_effort[a_push] - ior_push;
-            return Some(sc);
+            return Some(GoalProposal::ExecuteAction {
+                action: a_push,
+                weight: (1.10 * g_weight).max(0.35),
+                authority: t_auth,
+            });
         }
-
-        // 3. Otherwise navigate `rel(self, A)` to `push_pose[a_push]` WITHOUT pushing `A` the wrong way!
-        self.navigate_to_push_pose(slot, &ea.rel, a_push, g_weight, p_blk1, apply_wm)
+        Some(GoalProposal::ReachPose {
+            entity_idx: ti,
+            desired_action: a_push,
+            weight: g_weight,
+            authority: t_auth,
+        })
     }
 
     /// Shared read-only helper: does `r_sa` match the push-ready contact pose for action `ap`?
-    fn is_push_ready_pose(&self, slot: &MotorSlot, r_sa: &[u8], ap: usize) -> (bool, f32) {
+    pub(super) fn is_push_ready_pose(&self, slot: &MotorSlot, r_sa: &[u8], ap: usize) -> (bool, f32) {
         let (r, na) = (usize::from(self.config.rel_dim), usize::from(self.config.num_actions));
         let (mode, ed) = (self.config.mode, self.config.use_event_driven);
         if slot.push_pose_n[ap] >= 1 {
@@ -1576,141 +1604,10 @@ impl RelGraph {
         }
     }
 
-    /// W1: Shared read-only push-pose navigation via fixed-budget `na`-branch × 6-step pure `H_act`
-    /// hippocampal theta-sweep forward rollout (ZERO `HashSet`, ZERO `VecDeque` BFS queue;
-    /// falls back to strict 1-step greedy when `config.use_tool_rollout == false`).
-    fn navigate_to_push_pose(
-        &self,
-        slot: &MotorSlot,
-        ea_rel: &[u8],
-        a_push: usize,
-        g_weight: f32,
-        p_blk1: &[f32],
-        apply_wm: bool,
-    ) -> Option<Vec<f32>> {
-        let (r, na) = (usize::from(self.config.rel_dim), usize::from(self.config.num_actions));
-        let (mode, ed) = (self.config.mode, self.config.use_event_driven);
-        let pose_potential = |r_sa: &[u8]| -> f32 {
-            let (rdy, sim) = self.is_push_ready_pose(slot, r_sa, a_push);
-            let v_prox = self.predict_v(r_sa);
-            if rdy {
-                1.60 + 0.40 * sim
-            } else if slot.push_pose_n[a_push] >= 1 {
-                0.75 * sim + 0.40 * v_prox
-            } else {
-                let av = slot.encode_val(r_sa, a_push, r, mode, ed);
-                let adv_p = slot.predict_adv_from(&av, r_sa, a_push, r);
-                0.55 * adv_p + 0.50 * v_prox
-            }
-        };
-        let hits_tool_wrong = |r_sa: &[u8], a: usize| -> bool {
-            let (rdy_a, _) = self.is_push_ready_pose(slot, r_sa, a);
-            rdy_a && a != a_push
-        };
-        let pot0 = pose_potential(ea_rel);
-        let mut scores = vec![-1.20f32; na];
-        let mut goal_hit: Option<(usize, usize)> = None;
-        let mut best_branch_pot = vec![f32::NEG_INFINITY; na];
-        for a1 in 0..na {
-            if p_blk1[a1] >= 0.45 || hits_tool_wrong(ea_rel, a1) {
-                scores[a1] = -1.20 - self.act_effort[a1];
-                continue;
-            }
-            let av1 = slot.encode_val(ea_rel, a1, r, mode, ed);
-            let adv1 = slot.predict_adv_from(&av1, ea_rel, a1, r);
-            let r1 = self.imagine_orbit_step_rel(slot, ea_rel, a1);
-            if r1 == ea_rel {
-                best_branch_pot[a1] = 0.65 * adv1;
-                continue;
-            }
-            let (rdy1, _) = self.is_push_ready_pose(slot, &r1, a_push);
-            let p1 = pose_potential(&r1);
-            best_branch_pot[a1] = (p1 - pot0).max(0.50 * adv1);
-            if rdy1 {
-                goal_hit = Some((a1, 1));
-                break;
-            }
-            if !self.config.use_tool_rollout {
-                continue;
-            }
-            // Linear fixed-horizon theta-sweep rollout (`step = 2..=6`, zero queue / zero visited set).
-            let mut rc = r1;
-            let mut r_prev = ea_rel.to_vec();
-            let mut last_a = a1;
-            let mut disc = 0.90f32;
-            for step in 2..=6usize {
-                if goal_hit.is_some_and(|(_, glen)| glen <= step) {
-                    break;
-                }
-                let mut hit_ready = false;
-                let mut best_next: Option<(usize, Vec<u8>, f32, f32)> = None;
-                for an in 0..na {
-                    if hits_tool_wrong(&rc, an) { continue; }
-                    let rn = self.imagine_orbit_step_rel(slot, &rc, an);
-                    if rn == rc || rn == r_prev || rn.as_slice() == ea_rel { continue; }
-                    let (rdy_n, _) = self.is_push_ready_pose(slot, &rn, a_push);
-                    if rdy_n {
-                        hit_ready = true;
-                        break;
-                    }
-                    let pn = pose_potential(&rn);
-                    let mom = if an == last_a { 0.15 } else { 0.0 };
-                    let sel = pn + mom;
-                    if best_next.as_ref().is_none_or(|b| sel > b.3) {
-                        best_next = Some((an, rn, pn, sel));
-                    }
-                }
-                if hit_ready {
-                    if goal_hit.is_none_or(|(_, glen)| step < glen) {
-                        goal_hit = Some((a1, step));
-                    }
-                    break;
-                }
-                let Some((an, rn, pn, _)) = best_next else { break; };
-                let val_n = disc * (pn - pot0);
-                if val_n > best_branch_pot[a1] {
-                    best_branch_pot[a1] = val_n;
-                }
-                r_prev = rc;
-                rc = rn;
-                last_a = an;
-                disc *= 0.90;
-            }
-        }
-        if let Some((a_win, _)) = goal_hit {
-            for a in 0..na {
-                let ior = if apply_wm { 0.75 * self.wm_inhibit.get(a).copied().unwrap_or(0.0) } else { 0.0 };
-                if a == a_win {
-                    scores[a] = (1.05 * g_weight).max(0.35) - self.act_effort[a] - ior;
-                } else if best_branch_pot[a].is_finite() {
-                    scores[a] = 0.25 * g_weight * best_branch_pot[a].clamp(-1.0, 1.0) - self.act_effort[a] - ior;
-                } else {
-                    scores[a] = -1.20 - self.act_effort[a];
-                }
-            }
-        } else {
-            for a1 in 0..na {
-                if !best_branch_pot[a1].is_finite() { continue; }
-                let ior = if apply_wm { 0.75 * self.wm_inhibit.get(a1).copied().unwrap_or(0.0) } else { 0.0 };
-                scores[a1] = g_weight * best_branch_pot[a1] - self.act_effort[a1] - ior;
-            }
-        }
-        let (mut mx, mut mn) = (f32::NEG_INFINITY, f32::INFINITY);
-        for &s in &scores {
-            if s > mx { mx = s; }
-            if s < mn { mn = s; }
-        }
-        if mx - mn <= 0.01 {
-            return None;
-        }
-        Some(scores)
-    }
-
-    /// E3: Bounded, falsifiable read-only epistemic tool hypothesis probe (`t_auth < 0.10`,
-    /// `tool_probe_budget > 0`). NEVER reads `indirect_val_mem` or targets any delivery goal `B`;
-    /// purely tests whether a surprising candidate entity `A` (`tool_mem >= 0.25`) repeatedly moves
-    /// predictably under contact vs stationary null `M_null` across unblocked diverse directions.
-    pub(super) fn query_tool_probe_scores(
+    /// E3: Upper-layer ("WHAT") bounded, falsifiable epistemic tool hypothesis probe proposer
+    /// (`t_auth < 0.10`, `tool_probe_budget > 0`). NEVER reads `indirect_val_mem` or targets any
+    /// delivery goal `B`; delegates all action scoring & obstacle-aware orbiting to `plan.rs`.
+    pub(super) fn propose_tool_probe_goal(
         &self,
         entities: &[EntityObs],
         pairs: &[PairRelObs],
@@ -1718,7 +1615,7 @@ impl RelGraph {
         solids: &[f32],
         p_blk1: &[f32],
         apply_wm: bool,
-    ) -> Option<Vec<f32>> {
+    ) -> Option<GoalProposal> {
         if !self.config.use_active_verify
             || !self.config.use_indirect_tool
             || pairs.is_empty()
@@ -1776,7 +1673,9 @@ impl RelGraph {
         };
         let mut best_dir: Option<(usize, f32)> = None;
         for ap in 0..na {
-            if tool_push_blocked(ap) { continue; }
+            if tool_push_blocked(ap) || self.pose_occupied_by_solid(entities, pairs, ti, None, solids, slot, ap) {
+                continue;
+            }
             let (rdy, _) = self.is_push_ready_pose(slot, &ea.rel, ap);
             let ior = if apply_wm { 0.75 * self.wm_inhibit.get(ap).copied().unwrap_or(0.0) } else { 0.0 };
             if rdy && (p_blk1[ap] >= 0.45 || ior >= 0.45) { continue; }
@@ -1802,31 +1701,20 @@ impl RelGraph {
         }
         let (a_test, _) = best_dir?;
 
-        // Respect `tool_gate`'s `min_gap = 2`: if already in push-ready pose right after the last
-        // push (`delta_t < 2`), take a clean non-pushing buffer step so the next push counts!
+        // Respect `tool_gate`'s `min_gap = 2`: if already aligned right after the last push
+        // (`delta_t < 2`), propose a clean non-contact buffer step; otherwise execute or navigate.
+        let t_auth = self.tool.tool_gate.authority();
         let (ready_now, _) = self.is_push_ready_pose(slot, &ea.rel, a_test);
         let ior_push = if apply_wm { 0.75 * self.wm_inhibit.get(a_test).copied().unwrap_or(0.0) } else { 0.0 };
         if ready_now && p_blk1[a_test] < 0.45 && ior_push < 0.45 {
             if self.tick.saturating_sub(self.tool.tool_probe_last_tick) >= 2 {
-                let mut sc = vec![-0.10f32; na];
-                sc[a_test] = 0.65 - self.act_effort[a_test] - ior_push;
-                return Some(sc);
+                return Some(GoalProposal::ExecuteAction { action: a_test, weight: 0.65, authority: t_auth });
             }
-            let mut sc = vec![-1.20f32; na];
-            let mut any_buf = false;
-            for a in 0..na {
-                if a == a_test || p_blk1[a] >= 0.45 { continue; }
-                let (rdy_a, _) = self.is_push_ready_pose(slot, &ea.rel, a);
-                if rdy_a { continue; }
-                let ior = if apply_wm { 0.75 * self.wm_inhibit.get(a).copied().unwrap_or(0.0) } else { 0.0 };
-                sc[a] = 0.30 - self.act_effort[a] - ior;
-                any_buf = true;
-            }
+            let any_buf = (0..na).any(|a| a != a_test && p_blk1[a] < 0.45 && !self.is_push_ready_pose(slot, &ea.rel, a).0);
             if any_buf {
-                return Some(sc);
+                return Some(GoalProposal::BufferAction { entity_idx: ti, avoid_action: a_test, weight: 0.30, authority: t_auth });
             }
         }
-
-        self.navigate_to_push_pose(slot, &ea.rel, a_test, 0.55, p_blk1, apply_wm)
+        Some(GoalProposal::ReachPose { entity_idx: ti, desired_action: a_test, weight: 0.55, authority: t_auth })
     }
 }

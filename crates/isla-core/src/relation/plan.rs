@@ -6,12 +6,23 @@ use crate::CoreError;
 use crate::ops::{sm_unit, val_act_id, val_bin_obs};
 
 /// Shared read-only per-entity scene beliefs modulated in-place before action scoring
-/// (unified seam for `M1` endogenous subgoals and the Symbol Interface).
+/// (unified seam for `M1` endogenous subgoals and the upcoming Symbol Interface).
 pub(super) struct PlanBeliefs<'a> {
     pub(super) entities: &'a [EntityObs],
     pub(super) vals: Vec<(f32, f32, f32)>,
     pub(super) solids: Vec<f32>,
     pub(super) eff_vals: Vec<f32>,
+}
+
+/// Upper-layer ("WHAT") goal proposal executed by `plan.rs`'s single unified lower-layer ("HOW")
+/// obstacle-aware motor executor (shared by `M2`, `E3`, and future communicative/symbolic actions).
+pub(super) enum GoalProposal {
+    /// Execute a single verified immediate action (e.g. already at `push_pose[action]`).
+    ExecuteAction { action: usize, weight: f32, authority: f32 },
+    /// Take a clean non-contact buffer action (e.g. respecting `min_gap = 2` before re-probing).
+    BufferAction { entity_idx: usize, avoid_action: usize, weight: f32, authority: f32 },
+    /// Navigate `self` around solid walls to `push_pose[desired_action]` on `entity_idx`.
+    ReachPose { entity_idx: usize, desired_action: usize, weight: f32, authority: f32 },
 }
 
 impl RelGraph {
@@ -398,23 +409,16 @@ impl RelGraph {
         }
 
         if let Some(ps) = pairs && can_util {
-            if let Some(t_scores) = self.query_tool_push_scores(entities, ps, &vals, &solids, &p_blk1, apply_wm) {
-                let mut bi = 0usize;
-                let mut mx = f32::NEG_INFINITY;
-                for (i, &s) in t_scores.iter().enumerate() {
-                    if s > mx { mx = s; bi = i; }
-                }
-                return Ok(Some((RelPlan { best_action: bi as u16, scores: t_scores, authority: self.tool.tool_gate.authority() }, Vec::new())));
-            }
-            if has_tool_probe
-                && let Some(p_scores) = self.query_tool_probe_scores(entities, ps, &vals, &solids, &p_blk1, apply_wm)
+            let proposal = self.propose_tool_push_goal(entities, ps, &vals, &solids, &p_blk1, apply_wm)
+                .or_else(|| if has_tool_probe {
+                    self.propose_tool_probe_goal(entities, ps, &vals, &solids, &p_blk1, apply_wm)
+                } else {
+                    None
+                });
+            if let Some(prop) = proposal
+                && let Some(plan) = self.execute_goal_proposal(prop, entities, &solids, &p_blk1, apply_wm)
             {
-                let mut bi = 0usize;
-                let mut mx = f32::NEG_INFINITY;
-                for (i, &s) in p_scores.iter().enumerate() {
-                    if s > mx { mx = s; bi = i; }
-                }
-                return Ok(Some((RelPlan { best_action: bi as u16, scores: p_scores, authority: self.tool.tool_gate.authority() }, Vec::new())));
+                return Ok(Some((plan, Vec::new())));
             }
         }
 
@@ -628,6 +632,213 @@ impl RelGraph {
         }
         let suf = if used_d2 { best_suffix[bi].clone() } else { Vec::new() };
         Ok(Some((RelPlan { best_action: bi as u16, scores, authority: rel_auth }, suf)))
+    }
+
+    /// Unified lower-layer ("HOW") executor for upper-layer [`GoalProposal`]s.
+    /// For `ReachPose`, jointly propagates `(rel(self, target), rel(self, near_walls<=3))` through
+    /// `H_act` with fixed beam width `K = 2` over `step = 2..=6` (ZERO `HashSet`, ZERO `VecDeque`!).
+    fn execute_goal_proposal(
+        &self,
+        proposal: GoalProposal,
+        entities: &[EntityObs],
+        solids: &[f32],
+        p_blk1: &[f32],
+        apply_wm: bool,
+    ) -> Option<RelPlan> {
+        let (r, na) = (usize::from(self.config.rel_dim), usize::from(self.config.num_actions));
+        let (mode, ed) = (self.config.mode, self.config.use_event_driven);
+        let slot = &self.slots[self.active_slot];
+        match proposal {
+            GoalProposal::ExecuteAction { action, weight, authority } => {
+                let ior = if apply_wm { 0.75 * self.wm_inhibit.get(action).copied().unwrap_or(0.0) } else { 0.0 };
+                let mut scores = vec![-0.10f32; na];
+                scores[action] = weight - self.act_effort[action] - ior;
+                Some(RelPlan { best_action: action as u16, scores, authority })
+            }
+            GoalProposal::BufferAction { entity_idx, avoid_action, weight, authority } => {
+                let ea_rel: &[u8] = &entities[entity_idx].rel;
+                let mut scores = vec![-1.20f32; na];
+                let mut best: Option<(usize, f32)> = None;
+                for a in 0..na {
+                    if a == avoid_action || p_blk1[a] >= 0.45 { continue; }
+                    if self.is_push_ready_pose(slot, ea_rel, a).0 { continue; }
+                    let ior = if apply_wm { 0.75 * self.wm_inhibit.get(a).copied().unwrap_or(0.0) } else { 0.0 };
+                    let sc = weight - self.act_effort[a] - ior;
+                    scores[a] = sc;
+                    if best.is_none_or(|(_, bs)| sc > bs) {
+                        best = Some((a, sc));
+                    }
+                }
+                best.map(|(bi, _)| RelPlan { best_action: bi as u16, scores, authority })
+            }
+            GoalProposal::ReachPose { entity_idx, desired_action, weight, authority } => {
+                let ea_rel: &[u8] = &entities[entity_idx].rel;
+                let pose_potential = |r_sa: &[u8]| -> f32 {
+                    let (rdy, sim) = self.is_push_ready_pose(slot, r_sa, desired_action);
+                    let v_prox = self.predict_v(r_sa);
+                    if rdy {
+                        1.60 + 0.40 * sim
+                    } else if slot.push_pose_n[desired_action] >= 1 {
+                        0.75 * sim + 0.40 * v_prox
+                    } else {
+                        let av = slot.encode_val(r_sa, desired_action, r, mode, ed);
+                        let adv_p = slot.predict_adv_from(&av, r_sa, desired_action, r);
+                        0.55 * adv_p + 0.50 * v_prox
+                    }
+                };
+                let hits_wrong = |r_sa: &[u8], a: usize| -> bool {
+                    a != desired_action && self.is_push_ready_pose(slot, r_sa, a).0
+                };
+                // Reuse the exact same nearest-3 solid obstacle subset as D2/D3 contact detour (`RG6a`).
+                let mut wall_cands: Vec<(usize, f32)> = entities.iter().enumerate()
+                    .filter(|&(wi, _)| wi != entity_idx && solids[wi] >= 0.25)
+                    .map(|(wi, ew)| (wi, self.predict_v(&ew.rel)))
+                    .collect();
+                wall_cands.sort_by(|a, b| b.1.total_cmp(&a.1));
+                let init_walls: Vec<(Vec<u8>, f32)> = wall_cands.into_iter().take(3)
+                    .map(|(wi, _)| (entities[wi].rel.clone(), solids[wi]))
+                    .collect();
+                let wall_blocks = |walls: &[(Vec<u8>, f32)], a: usize| -> bool {
+                    walls.iter().any(|(rw, sw)| {
+                        let prox_g = (self.event_score(rw) / 0.22).clamp(0.0, 1.0);
+                        if prox_g <= 0.0 { return false; }
+                        let act_s = slot.encode_sep(rw, a, r, mode, ed);
+                        *sw * prox_g * slot.predict_block_from(&act_s, a) >= 0.35
+                    })
+                };
+                let step_walls = |walls: &[(Vec<u8>, f32)], a: usize| -> Vec<(Vec<u8>, f32)> {
+                    walls.iter().map(|(rw, sw)| (self.imagine_step_rel(slot, rw, a), *sw)).collect()
+                };
+
+                struct BeamNode {
+                    r_tgt: Vec<u8>,
+                    r_prev: Vec<u8>,
+                    walls: Vec<(Vec<u8>, f32)>,
+                    last_a: usize,
+                }
+
+                let pot0 = pose_potential(ea_rel);
+                let mut scores = vec![-1.20f32; na];
+                let mut goal_hit: Option<(usize, usize)> = None;
+                let mut best_branch_pot = vec![f32::NEG_INFINITY; na];
+
+                for a1 in 0..na {
+                    if p_blk1[a1] >= 0.45 || hits_wrong(ea_rel, a1) {
+                        scores[a1] = -1.20 - self.act_effort[a1];
+                        continue;
+                    }
+                    let av1 = slot.encode_val(ea_rel, a1, r, mode, ed);
+                    let adv1 = slot.predict_adv_from(&av1, ea_rel, a1, r);
+                    let r1 = self.imagine_orbit_step_rel(slot, ea_rel, a1);
+                    if r1 == ea_rel {
+                        best_branch_pot[a1] = 0.65 * adv1;
+                        continue;
+                    }
+                    let (rdy1, _) = self.is_push_ready_pose(slot, &r1, desired_action);
+                    let p1 = pose_potential(&r1);
+                    best_branch_pot[a1] = (p1 - pot0).max(0.50 * adv1);
+                    if rdy1 {
+                        goal_hit = Some((a1, 1));
+                        break;
+                    }
+                    if !self.config.use_tool_rollout {
+                        continue;
+                    }
+                    // Fixed beam width `K = 2`, horizon `step = 2..=6` (zero HashSet, zero VecDeque).
+                    let mut beam: Vec<BeamNode> = vec![BeamNode {
+                        r_tgt: r1,
+                        r_prev: ea_rel.to_vec(),
+                        walls: step_walls(&init_walls, a1),
+                        last_a: a1,
+                    }];
+                    let mut disc = 0.90f32;
+                    for step in 2..=6usize {
+                        if beam.is_empty() || goal_hit.is_some_and(|(_, glen)| glen <= step) {
+                            break;
+                        }
+                        let mut hit_ready = false;
+                        // Top-2 distinct candidates: (parent_idx, action, r_next, pot_n, sel_score)
+                        let mut top2: Vec<(usize, usize, Vec<u8>, f32, f32)> = Vec::with_capacity(3);
+                        for (bi_n, node) in beam.iter().enumerate() {
+                            for an in 0..na {
+                                if hits_wrong(&node.r_tgt, an) || wall_blocks(&node.walls, an) {
+                                    continue;
+                                }
+                                let rn = self.imagine_orbit_step_rel(slot, &node.r_tgt, an);
+                                if rn == node.r_tgt || rn == node.r_prev || rn.as_slice() == ea_rel {
+                                    continue;
+                                }
+                                if self.is_push_ready_pose(slot, &rn, desired_action).0 {
+                                    hit_ready = true;
+                                    break;
+                                }
+                                let pn = pose_potential(&rn);
+                                let sel = pn + if an == node.last_a { 0.10 } else { 0.0 };
+                                if let Some(ex) = top2.iter_mut().find(|c| c.2 == rn) {
+                                    if sel > ex.4 { *ex = (bi_n, an, rn, pn, sel); }
+                                } else {
+                                    top2.push((bi_n, an, rn, pn, sel));
+                                    top2.sort_by(|x, y| y.4.total_cmp(&x.4));
+                                    if top2.len() > 2 { top2.pop(); }
+                                }
+                            }
+                            if hit_ready { break; }
+                        }
+                        if hit_ready {
+                            if goal_hit.is_none_or(|(_, glen)| step < glen) {
+                                goal_hit = Some((a1, step));
+                            }
+                            break;
+                        }
+                        if top2.is_empty() { break; }
+                        let mut next_beam = Vec::with_capacity(top2.len());
+                        for (pi_n, an, rn, pn, _) in top2 {
+                            let val_n = disc * (pn - pot0);
+                            if val_n > best_branch_pot[a1] {
+                                best_branch_pot[a1] = val_n;
+                            }
+                            let par = &beam[pi_n];
+                            next_beam.push(BeamNode {
+                                r_tgt: rn,
+                                r_prev: par.r_tgt.clone(),
+                                walls: step_walls(&par.walls, an),
+                                last_a: an,
+                            });
+                        }
+                        beam = next_beam;
+                        disc *= 0.90;
+                    }
+                }
+
+                if let Some((a_win, _)) = goal_hit {
+                    for a in 0..na {
+                        let ior = if apply_wm { 0.75 * self.wm_inhibit.get(a).copied().unwrap_or(0.0) } else { 0.0 };
+                        if a == a_win {
+                            scores[a] = (1.05 * weight).max(0.35) - self.act_effort[a] - ior;
+                        } else if best_branch_pot[a].is_finite() {
+                            scores[a] = 0.25 * weight * best_branch_pot[a].clamp(-1.0, 1.0) - self.act_effort[a] - ior;
+                        } else {
+                            scores[a] = -1.20 - self.act_effort[a];
+                        }
+                    }
+                } else {
+                    for a1 in 0..na {
+                        if !best_branch_pot[a1].is_finite() { continue; }
+                        let ior = if apply_wm { 0.75 * self.wm_inhibit.get(a1).copied().unwrap_or(0.0) } else { 0.0 };
+                        scores[a1] = weight * best_branch_pot[a1] - self.act_effort[a1] - ior;
+                    }
+                }
+                let (mut bi, mut mx, mut mn) = (0usize, f32::NEG_INFINITY, f32::INFINITY);
+                for (i, &s) in scores.iter().enumerate() {
+                    if s > mx { mx = s; bi = i; }
+                    if s < mn { mn = s; }
+                }
+                if mx - mn <= 0.01 {
+                    return None;
+                }
+                Some(RelPlan { best_action: bi as u16, scores, authority })
+            }
+        }
     }
 
     /// Strictly read-only epistemic introspection view (active motor information gain or
