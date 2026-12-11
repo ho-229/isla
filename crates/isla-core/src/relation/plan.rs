@@ -108,26 +108,25 @@ impl RelGraph {
         let slot = &self.slots[self.active_slot];
         for (a, dst) in ig.iter_mut().enumerate() {
             let v_cnt = slot.act_visits.get(a).copied().unwrap_or(0);
-            let visit_term = match v_cnt {
-                0 => 1.15,
-                1 => 0.45,
-                _ => 0.0,
-            };
-            let unc = if v_cnt < 4 {
+            let visit_term = if v_cnt < 6 { 1.40 / (1.0 + 0.65 * v_cnt as f32) } else { 0.0 };
+            let stall_cd = slot.act_stall_cd.get(a).copied().unwrap_or(0);
+            let unc = if v_cnt < 4 && stall_cd == 0 {
                 let act_cur = slot.encode_sep(&e0.rel, a, r, self.config.mode, self.config.use_event_driven);
                 let p_cur = slot.predict_rel_from(&act_cur, &e0.rel, a, r);
                 let mean_conf = p_cur.iter().map(|&p| (2.0 * p - 1.0).abs()).sum::<f32>() / r.max(1) as f32;
-                let learned_flips = p_cur.iter().zip(&e0.rel).filter(|&(&p, &b)| (p - f32::from(b)).abs() > 0.15).count();
-                if learned_flips == 0 { 0.45 } else { 1.0 - mean_conf }
+                1.0 - mean_conf
             } else {
                 0.0
             };
+            let last_t = slot.act_last_tick.get(a).copied().unwrap_or(0);
+            let gap_mul = if last_t > 0 && self.tick.saturating_sub(last_t) < 2 { 0.15 } else { 1.0 };
+            let stall_mul = if stall_cd > 0 { 0.05 } else { 1.0 };
             let mut h = self.tick.wrapping_mul(0x9e37_79b9_7f4a_7c15)
                 ^ ((a as u64).wrapping_add(1)).wrapping_mul(0xbf58_476d_1ce4_e5b9)
                 ^ self.config.seed;
-            let tie_break = 0.15 * sm_unit(&mut h);
+            let tie_break = 0.04 * sm_unit(&mut h);
             let inh = 0.60 * self.wm_inhibit.get(a).copied().unwrap_or(0.0);
-            *dst = (visit_term + 0.50 * unc + tie_break - inh).max(0.0);
+            *dst = ((visit_term + 0.45 * unc) * gap_mul * stall_mul + tie_break - inh).max(0.0);
         }
         ig
     }
@@ -178,20 +177,31 @@ impl RelGraph {
         let has_tool_ready = self.config.use_indirect_tool
             && pairs.is_some_and(|ps| !ps.is_empty())
             && self.tool_gate.authority() >= 0.10;
+        let has_tool_probe = self.config.use_active_verify
+            && self.config.use_indirect_tool
+            && pairs.is_some_and(|ps| !ps.is_empty())
+            && !has_sg
+            && !self.has_signed_mode()
+            && self.tool_probe_budget > 0
+            && self.tool_gate.authority() < 0.10
+            && self.tool_gate.wins >= 1;
         // In vanishing/foraging mode (`!has_sg`), require true entity-relation authority (`rel_only_auth`)
         // so fast 4-bit proprioception never masks unlearned `H_act`/`A_event` right after a slot switch;
         // in relational signed mode (Pong), proprioceptive body authority unlocks alignment immediately.
         let rel_auth = if has_sg || self.has_signed_mode() { slot.max_auth() } else { slot.rel_only_auth() };
-        let can_util = rel_auth >= 0.25 && (has_ev || has_sg || has_tool_ready);
-        // Opportunistic zero-jitter curiosity: active when `!can_util` (fresh/unmapped slot),
-        // or strictly when `can_util` has NO clear positive winner and an action remains under-visited.
+        let can_util = rel_auth >= 0.25 && (has_ev || has_sg || has_tool_ready || has_tool_probe);
+        // Opportunistic zero-jitter curiosity: spaced round-robin when `!can_util`, diagnostic
+        // interleaving on high-volatility contradiction, or opportunity-cost-gated probe when under-visited.
         let min_v_slot = slot.min_act_visits();
+        let high_vol = slot.mature_max_volatility() >= 0.38;
         let beta_cold = if !self.config.use_active_verify {
             0.0
         } else if !can_util {
-            0.90 * self.epistemic_drive
-        } else if min_v_slot < 2 && self.epistemic_drive >= 0.15 {
-            0.35 * self.epistemic_drive
+            1.00 * self.epistemic_drive
+        } else if high_vol && self.epistemic_drive >= 0.20 {
+            0.45 * self.epistemic_drive
+        } else if min_v_slot < 3 && self.epistemic_drive >= 0.15 {
+            0.40 * self.epistemic_drive
         } else {
             0.0
         };
@@ -235,7 +245,7 @@ impl RelGraph {
         // entity yet and has been starving for >= 60 ticks, abstain so exploratory steps discover
         // positive utility rather than locking onto a sparse negative-only critic.
         if !has_sg && !any_known_pos && self.vanish_pos_events == 0 && self.ticks_since_pos >= 60
-            && beta_cold < 0.08 && !self.wm_evt.is_active() && !has_tool_ready
+            && beta_cold < 0.08 && !self.wm_evt.is_active() && !has_tool_ready && !has_tool_probe
         {
             return Ok(None);
         }
@@ -319,7 +329,7 @@ impl RelGraph {
                         let prox_w = 0.35 + 0.65 * v_nows[ei];
                         let sc = eff_v * prox_w * prog;
                         if sc > best_pos { best_pos = sc; }
-                    } else if eff_v < 0.0 && !has_sg && (can_util || v_cnt >= 2) {
+                    } else if eff_v < 0.0 && !has_sg && (can_util || v_cnt >= 1) {
                         let vn = v_nows[ei];
                         let risk = (vn * vn * vn) * (prog + 0.35).max(0.0);
                         sum_neg += 1.8 * eff_v * risk;
@@ -374,11 +384,13 @@ impl RelGraph {
             *sc_dst = raw_util[a] - ior_pen;
         }
         // Opportunistic arbitration: yield completely (`beta = 0`) whenever utility already offers a
-        // clear positive action; otherwise allow zero-jitter info-gain to map under-visited actions.
+        // clear high-value positive action (unless the slot is undergoing high-volatility contradiction).
         let (u_max, u_min) = util_only.iter().fold((f32::NEG_INFINITY, f32::INFINITY), |(mx, mn), &s| (mx.max(s), mn.min(s)));
         let beta = if !can_util {
             beta_cold
-        } else if u_max >= 0.10 && (u_max - u_min) >= 0.08 {
+        } else if high_vol && self.epistemic_drive >= 0.20 {
+            0.45 * self.epistemic_drive
+        } else if u_max >= 0.25 && (u_max - u_min) >= 0.08 {
             0.0
         } else {
             beta_cold
@@ -387,16 +399,25 @@ impl RelGraph {
             scores[a] = util_only[a] + beta * ig_scores[a];
         }
 
-        if let Some(ps) = pairs
-            && can_util
-            && let Some((t_scores, t_suf)) = self.query_tool_push_scores(entities, ps, &vals, &solids, &p_blk1, apply_wm)
-        {
-            let mut bi = 0usize;
-            let mut mx = f32::NEG_INFINITY;
-            for (i, &s) in t_scores.iter().enumerate() {
-                if s > mx { mx = s; bi = i; }
+        if let Some(ps) = pairs && can_util {
+            if let Some((t_scores, t_suf)) = self.query_tool_push_scores(entities, ps, &vals, &solids, &p_blk1, apply_wm) {
+                let mut bi = 0usize;
+                let mut mx = f32::NEG_INFINITY;
+                for (i, &s) in t_scores.iter().enumerate() {
+                    if s > mx { mx = s; bi = i; }
+                }
+                return Ok(Some((RelPlan { best_action: bi as u16, scores: t_scores, authority: self.tool_gate.authority() }, t_suf)));
             }
-            return Ok(Some((RelPlan { best_action: bi as u16, scores: t_scores, authority: self.tool_gate.authority() }, t_suf)));
+            if has_tool_probe
+                && let Some((p_scores, p_suf)) = self.query_tool_probe_scores(entities, ps, &vals, &solids, &p_blk1, apply_wm)
+            {
+                let mut bi = 0usize;
+                let mut mx = f32::NEG_INFINITY;
+                for (i, &s) in p_scores.iter().enumerate() {
+                    if s > mx { mx = s; bi = i; }
+                }
+                return Ok(Some((RelPlan { best_action: bi as u16, scores: p_scores, authority: self.tool_gate.authority() }, p_suf)));
+            }
         }
 
         // Strictly read-only Depth-2/3 multi-entity relational imagination through `H_act` with

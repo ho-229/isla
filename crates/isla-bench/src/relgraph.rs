@@ -1,8 +1,8 @@
-//! Confirmatory benchmark suite for Direction 2 (`audit-cleanup-v1`: P0 boundary/gating fixes
-//! + full `RG1..RG10` suite on unseen seeds `9840..=9851`, paired with `isla-bench audit`
-//! causal-attribution suite in `audit.rs`).
+//! Confirmatory benchmark suite (`epistemic-probe-v1`: unified economical motor & tool
+//! hypothesis verification + non-tool stall falsification on unseen seeds `10040..=10051`,
+//! paired with `isla-bench audit` causal-attribution suite in `audit.rs`).
 //!
-//! Frozen unseen confirmatory seeds: `9840..=9851` (`docs/audit-cleanup-v1-prereg-zh.md`).
+//! Frozen unseen confirmatory seeds: `10040..=10051` (`docs/epistemic-probe-v1-prereg-zh.md`).
 //! Primary acceptance line: `Mode::SpikingBinary` (1-bit sparse spikes);
 //! `Mode::SparseScalar` is reported strictly as reference.
 
@@ -16,7 +16,7 @@ use isla_embodied::{EmbodiedAgent, PlayerConfig, SensoryInput, StepInput};
 use serde::Serialize;
 use std::time::Instant;
 
-pub(crate) const SEEDS: [u64; 12] = [9840, 9841, 9842, 9843, 9844, 9845, 9846, 9847, 9848, 9849, 9850, 9851];
+pub(crate) const SEEDS: [u64; 12] = [10040, 10041, 10042, 10043, 10044, 10045, 10046, 10047, 10048, 10049, 10050, 10051];
 
 #[derive(Clone, Serialize)]
 pub struct GateRow { pub id: String, pub pass: bool, pub detail: String }
@@ -546,6 +546,16 @@ fn action_tool_state_view(g: &RelGraph) -> serde_json::Value {
         "epi_evt": v["epi_evt"],
         "auto_moved_ids": v["auto_moved_ids"],
         "rigid_suspect": v["rigid_suspect"],
+        "tool_probe_budget": v["tool_probe_budget"],
+        "tool_probe_episodes": v["tool_probe_episodes"],
+        "tool_probe_last_act": v["tool_probe_last_act"],
+        "tool_probe_same_dir_streak": v["tool_probe_same_dir_streak"],
+        "tool_probe_last_tick": v["tool_probe_last_tick"],
+        "tool_spontaneous_wins": v["tool_spontaneous_wins"],
+        "tool_probe_wins": v["tool_probe_wins"],
+        "tool_probe_steps": v["tool_probe_steps"],
+        "tool_probe_handbacks": v["tool_probe_handbacks"],
+        "tool_probe_aborts": v["tool_probe_aborts"],
     })
 }
 
@@ -1685,8 +1695,8 @@ pub fn run_relgraph(out: Option<&str>, threads: usize) -> Result<(), String> {
     let t0 = Instant::now();
     let modes = vec![eval_mode(Mode::SpikingBinary, threads), eval_mode(Mode::SparseScalar, threads)];
     let rep = RelGraphReport {
-        suite: "audit-cleanup-v1".into(),
-        prereg: "docs/audit-cleanup-v1-prereg-zh.md".into(),
+        suite: "epistemic-probe-v1".into(),
+        prereg: "docs/epistemic-probe-v1-prereg-zh.md".into(),
         seeds: SEEDS.to_vec(),
         local_cycle_capability: "UnavailableNoLocalCycle".into(),
         elapsed_sec: t0.elapsed().as_secs_f64(),
@@ -1694,7 +1704,7 @@ pub fn run_relgraph(out: Option<&str>, threads: usize) -> Result<(), String> {
     };
     for m in &rep.modes {
         let passed = m.gates.iter().filter(|g| g.pass).count();
-        println!("=== audit-cleanup-v1 {} ({}) [{passed}/{}] ===", m.mode, if m.primary_acceptance { "PRIMARY" } else { "REF" }, m.gates.len());
+        println!("=== epistemic-probe-v1 {} ({}) [{passed}/{}] ===", m.mode, if m.primary_acceptance { "PRIMARY" } else { "REF" }, m.gates.len());
         for g in &m.gates {
             println!("  [{}] {}: {}", if g.pass { "PASS" } else { "FAIL" }, g.id, g.detail);
         }
@@ -1715,7 +1725,7 @@ pub fn run_relgraph(out: Option<&str>, threads: usize) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    /// Fast design-seed (`9910`, NEVER confirmatory `9840..=9851`) invariant smoke test for RG5/RG6/RG7/RG9/RG10.
+    /// Fast design-seed (`9910`, NEVER confirmatory `10040..=10051`) invariant smoke test for RG5/RG6/RG7/RG9/RG10.
     #[test]
     fn relgraph_v6_safety_walls_and_design_smoke() {
         for mode in [Mode::SpikingBinary, Mode::SparseScalar] {

@@ -36,6 +36,12 @@ pub(super) struct MotorSlot {
     pub(super) rel_last_obs_tick: Vec<u64>,
     #[serde(default)]
     pub(super) act_visits: Vec<u16>,
+    /// Last graph tick on which each action was attempted in this slot (respects `AuthorityGate::min_gap`).
+    #[serde(default)]
+    pub(super) act_last_tick: Vec<u64>,
+    /// Short stall cooldown per action (`4` ticks after stall, decaying `-1` per executed action).
+    #[serde(default)]
+    pub(super) act_stall_cd: Vec<u8>,
     #[serde(default)]
     pub(super) recent_ret_bits: Vec<(u64, usize)>,
     #[serde(default)]
@@ -92,6 +98,8 @@ impl MotorSlot {
             ever_mature: vec![false; r],
             rel_last_obs_tick: vec![0; r],
             act_visits: vec![0; na],
+            act_last_tick: vec![0; na],
+            act_stall_cd: vec![0; na],
             recent_ret_bits: Vec::new(),
             recent_p_ret_bits: Vec::new(),
             act_change_ema: vec![0.0; na],

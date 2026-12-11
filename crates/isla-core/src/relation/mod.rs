@@ -388,6 +388,27 @@ pub struct RelGraph {
     auto_moved_ids: Vec<(u32, u8)>,
     #[serde(default)]
     last_comove_pose: Vec<(u32, Vec<u8>, u16)>,
+    // Bounded falsifiable epistemic tool hypothesis probing (zero bypass of `tool_gate >= 0.10`!):
+    #[serde(default)]
+    tool_probe_budget: u16,
+    #[serde(default)]
+    tool_probe_episodes: u8,
+    #[serde(default)]
+    tool_probe_last_act: Option<u16>,
+    #[serde(default)]
+    tool_probe_same_dir_streak: u8,
+    #[serde(default)]
+    tool_probe_last_tick: u64,
+    #[serde(default)]
+    tool_spontaneous_wins: u64,
+    #[serde(default)]
+    tool_probe_wins: u64,
+    #[serde(default)]
+    tool_probe_steps: u64,
+    #[serde(default)]
+    tool_probe_handbacks: u64,
+    #[serde(default)]
+    tool_probe_aborts: u64,
 }
 
 impl RelGraph {
@@ -550,6 +571,16 @@ impl RelGraph {
             rigid_suspect: Vec::new(),
             auto_moved_ids: Vec::new(),
             last_comove_pose: Vec::new(),
+            tool_probe_budget: 0,
+            tool_probe_episodes: 0,
+            tool_probe_last_act: None,
+            tool_probe_same_dir_streak: 0,
+            tool_probe_last_tick: 0,
+            tool_spontaneous_wins: 0,
+            tool_probe_wins: 0,
+            tool_probe_steps: 0,
+            tool_probe_handbacks: 0,
+            tool_probe_aborts: 0,
         })
     }
 
@@ -575,6 +606,12 @@ impl RelGraph {
     #[inline] pub fn verify_episodes(&self) -> u64 { self.verify_episodes }
     #[inline] pub fn verify_handbacks(&self) -> u64 { self.verify_handbacks }
     #[inline] pub fn verify_aborts(&self) -> u64 { self.verify_aborts }
+    #[inline] pub fn tool_probe_budget(&self) -> u16 { self.tool_probe_budget }
+    #[inline] pub fn tool_spontaneous_wins(&self) -> u64 { self.tool_spontaneous_wins }
+    #[inline] pub fn tool_probe_wins(&self) -> u64 { self.tool_probe_wins }
+    #[inline] pub fn tool_probe_steps(&self) -> u64 { self.tool_probe_steps }
+    #[inline] pub fn tool_probe_handbacks(&self) -> u64 { self.tool_probe_handbacks }
+    #[inline] pub fn tool_probe_aborts(&self) -> u64 { self.tool_probe_aborts }
     #[inline] pub fn is_entity_chaotic(&self, entity_id: u32) -> bool { self.prev_entities.iter().find(|p| p.id == entity_id).is_some_and(TrackedPrev::is_chaotic) }
     #[inline] pub fn rel_gate(&self, bit: usize) -> Option<&AuthorityGate> { self.slots[self.active_slot].rel_gates.get(bit) }
     #[inline] pub fn valence_gate(&self) -> &AuthorityGate { &self.valence_gate }
@@ -633,6 +670,9 @@ impl RelGraph {
         self.rigid_suspect.clear();
         self.auto_moved_ids.clear();
         self.last_comove_pose.clear();
+        self.tool_probe_budget = 0;
+        self.tool_probe_last_act = None;
+        self.tool_probe_same_dir_streak = 0;
     }
 
     pub fn reconnect(&mut self, entities: &[EntityObs], context: Option<&[u8]>) -> Result<(), CoreError> {
@@ -1490,9 +1530,17 @@ impl RelGraph {
             }
             if let Some(a) = prev_action {
                 let ai = usize::from(a);
-                if !self_stalled {
-                    let av = &mut self.slots[self.active_slot].act_visits[ai];
-                    *av = av.saturating_add(1);
+                {
+                    let slot = &mut self.slots[self.active_slot];
+                    slot.act_last_tick[ai] = self.tick;
+                    for cd in &mut slot.act_stall_cd {
+                        *cd = cd.saturating_sub(1);
+                    }
+                    if self_stalled {
+                        slot.act_stall_cd[ai] = 4;
+                    } else {
+                        slot.act_visits[ai] = slot.act_visits[ai].saturating_add(1);
+                    }
                 }
                 let ctrl_ok: Vec<bool> = (0..r)
                     .map(|k| self.slots[self.active_slot].act_bit_samples < 20 || self.ctrl_weight(k) >= 0.35)
@@ -1560,7 +1608,7 @@ impl RelGraph {
                     let slot = &self.slots[self.active_slot];
                     let auth_now = if self.has_signed_mode() { slot.max_auth() } else { slot.rel_only_auth() };
                     let vol_now = slot.mature_max_volatility();
-                    let auth_tgt = if slot.min_act_visits() >= 2 { 0.30 } else { 0.36 };
+                    let auth_tgt = if slot.min_act_visits() >= 4 { 0.30 } else { 0.42 };
                     let need_auth = ((auth_tgt - auth_now) / auth_tgt).clamp(0.0, 1.0);
                     let need_vol = if vol_now >= 0.38 { ((vol_now - 0.32) / 0.35).clamp(0.0, 1.0) } else { 0.0 };
                     let need = need_auth.max(need_vol);
@@ -1756,6 +1804,9 @@ impl RelGraph {
         self.wm_inhibit.fill(0.0);
         self.wm_explore_act = None;
         self.wm_explore_ttl = 0;
+        self.tool_probe_budget = 0;
+        self.tool_probe_last_act = None;
+        self.tool_probe_same_dir_streak = 0;
     }
 
     /// Read-only snapshot of learned weights, gates, and counters for frozen `learn=false` checks.
@@ -1765,6 +1816,7 @@ impl RelGraph {
             (&self.slots, &self.active_slot, &self.slot_switches, &self.bg_rel, &self.vanish_rel, &self.pos_rel, &self.neg_rel),
             (&self.epi_plain, &self.epi_ctx, &self.solid_mem, &self.cortex, &self.valence_gate, &self.context_gate, &self.act_effort, &self.epistemic_active, &self.verify_episodes, &self.verify_handbacks, &self.verify_aborts),
             (&self.epi_evt, &self.solid_evt, &self.subgoal_mem, &self.evt_ctx_gate, &self.subgoal_gate, &self.zero_vanish_events, &self.tool_mem, &self.tool_gate, &self.indirect_val_mem, &self.tool_goal_gate),
+            (&self.tool_probe_budget, &self.tool_probe_episodes, &self.tool_spontaneous_wins, &self.tool_probe_wins, &self.tool_probe_steps, &self.tool_probe_handbacks, &self.tool_probe_aborts),
         ))
         .map_err(|e| CoreError::Serialization(e.to_string()))
     }
@@ -1783,7 +1835,7 @@ impl RelGraph {
             return Err(CoreError::Serialization("RelGraph invalid CSR exit_synapses".into()));
         }
         for sl in &self.slots {
-            if sl.w_in_act.len() != na * H_ACT * r || sl.w_out_rel.len() != na * r * H_ACT || sl.w_out_succ.len() != na * H_ACT || sl.w_lin_adv.len() != na * r || sl.w_lin_sign.len() != na * r || sl.w_lin_rel.len() != na * r * r || sl.w_out_block.len() != na * H_ACT || sl.w_proprio.len() != na * p || sl.proprio_gates.len() != p || sl.proprio_ever_mature.len() != p || sl.rel_gates.len() != r || sl.rel_last_obs_tick.len() != r || sl.act_visits.len() != na || sl.act_change_ema.len() != na || sl.act_change_n.len() != na || sl.act_moved_cnt.len() != na || sl.push_pose.len() != na * r || sl.push_pose_n.len() != na {
+            if sl.w_in_act.len() != na * H_ACT * r || sl.w_out_rel.len() != na * r * H_ACT || sl.w_out_succ.len() != na * H_ACT || sl.w_lin_adv.len() != na * r || sl.w_lin_sign.len() != na * r || sl.w_lin_rel.len() != na * r * r || sl.w_out_block.len() != na * H_ACT || sl.w_proprio.len() != na * p || sl.proprio_gates.len() != p || sl.proprio_ever_mature.len() != p || sl.rel_gates.len() != r || sl.rel_last_obs_tick.len() != r || sl.act_visits.len() != na || sl.act_last_tick.len() != na || sl.act_stall_cd.len() != na || sl.act_change_ema.len() != na || sl.act_change_n.len() != na || sl.act_moved_cnt.len() != na || sl.push_pose.len() != na * r || sl.push_pose_n.len() != na {
                 return Err(CoreError::Serialization("RelGraph MotorSlot dimension mismatch".into()));
             }
         }
@@ -2607,6 +2659,10 @@ mod tests {
             assert_eq!(ga.tool_mem, tm_before, "{mode:?}: actionless mutated tool_mem");
             assert_eq!(ga.tool_gate, tg_before, "{mode:?}: actionless mutated tool_gate");
             assert!(ga.auto_moved_ids.is_empty() && ga.rigid_suspect.is_empty(), "{mode:?}: actionless mutated counters");
+            assert_eq!(ga.tool_probe_budget, 0, "{mode:?}: actionless mutated tool_probe_budget");
+            assert_eq!(ga.tool_probe_steps, 0, "{mode:?}: actionless mutated tool_probe_steps");
+            assert!(ga.slots[ga.active_slot].act_last_tick.iter().all(|&t| t == 0), "{mode:?}: actionless mutated act_last_tick");
+            assert!(ga.slots[ga.active_slot].act_stall_cd.iter().all(|&c| c == 0), "{mode:?}: actionless mutated act_stall_cd");
 
             // 2. Missing frame (`entities = None`) with positive utility must NOT reset `ticks_since_pos`.
             let mut gm = RelGraph::new(RelConfig::new(16, 16, 4, 9917, mode)).unwrap();

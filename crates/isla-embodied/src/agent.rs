@@ -50,6 +50,8 @@ pub struct PlayerConfig {
     pub use_push_prior: bool,
     #[serde(default = "default_true")]
     pub use_orbit_bfs: bool,
+    #[serde(default = "default_true")]
+    pub use_active_verify: bool,
 }
 
 impl PlayerConfig {
@@ -66,6 +68,7 @@ impl PlayerConfig {
             use_indirect_tool: true,
             use_push_prior: true,
             use_orbit_bfs: true,
+            use_active_verify: true,
         }
     }
     #[inline] pub fn with_hold(mut self, base_hold: u8) -> Self { self.base_hold = base_hold; self }
@@ -75,6 +78,7 @@ impl PlayerConfig {
     #[inline] pub fn with_indirect_tool(mut self, enabled: bool) -> Self { self.use_indirect_tool = enabled; self }
     #[inline] pub fn with_push_prior(mut self, enabled: bool) -> Self { self.use_push_prior = enabled; self }
     #[inline] pub fn with_orbit_bfs(mut self, enabled: bool) -> Self { self.use_orbit_bfs = enabled; self }
+    #[inline] pub fn with_active_verify(mut self, enabled: bool) -> Self { self.use_active_verify = enabled; self }
 
     pub fn validate(&self) -> Result<(), CoreError> {
         let n = usize::from(self.width) * usize::from(self.height);
@@ -149,7 +153,8 @@ impl EmbodiedAgent {
         .with_event_driven(config.use_event_driven)
         .with_subgoal(config.use_subgoal)
         .with_indirect_tool(config.use_indirect_tool)
-        .with_orbit_bfs(config.use_orbit_bfs);
+        .with_orbit_bfs(config.use_orbit_bfs)
+        .with_active_verify(config.use_active_verify);
         let rel_graph = RelGraph::new(rcfg)?;
         Ok(Self {
             config,

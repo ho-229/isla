@@ -1,11 +1,11 @@
-//! Causal-attribution diagnostic suite (`audit-cleanup-v1`) directly answering the Codex audit:
+//! Causal-attribution diagnostic suite (`epistemic-probe-v1`):
 //! - `A1`: `RG1` 3-stage transfer (`pre_feedback` vs strict `1-shot frozen learn=false` vs `online_250`)
-//! - `A2`: `RG10b` 5-arm factorial decomposition (`push_prior` x `orbit_bfs` x `indirect_tool` under identical `pairs`)
-//! - `A3`: Hardened `RG10a` (interior box-blocking walls + random ID renumbering + obs shuffling + `wall_tool_conf`)
+//! - `A2`: `RG10b` 6-arm factorial decomposition (`push_prior` x `orbit_bfs` x `active_verify` x `indirect_tool`, identical `pairs`) + probe/spontaneous win accounting
+//! - `A3`: Hardened `RG10a` (interior box-blocking walls + random ID renumbering + obs shuffling + `wall_tool_conf` + probe telemetry)
 //! - `A4`: `RG9b` randomized shape-role assignment + mid-run key-decoy swap (`t = 800`)
 //! - `A5`: `RG8b` full-frame coverage + true closed-loop frozen `16x9` policy hit rate on `32x18` & `64x36`
 //!
-//! Frozen unseen seeds: `9840..=9851` (`docs/audit-cleanup-v1-prereg-zh.md`).
+//! Frozen unseen seeds: `10040..=10051` (`docs/epistemic-probe-v1-prereg-zh.md`).
 
 use crate::env::arcade::{ArcadeWorld, CourtKind};
 use crate::env::{Environment, RETINA_LEN};
@@ -207,29 +207,48 @@ fn run_a1_seed(seed: u64, mode: Mode) -> A1Seed {
     }
 }
 
-// ---------- A2: RG10b 5-arm factorial decomposition (push_prior x orbit_bfs x indirect_tool) ----------
+// ---------- A2: RG10b 6-arm factorial decomposition (push_prior x orbit_bfs x active_verify x indirect_tool) ----------
 #[derive(Clone, Serialize)]
 struct A2Seed {
     seed: u64,
     full_strict: f64,
     full_tauth: f32,
+    full_spont_wins: u64,
+    full_probe_wins: u64,
+    full_probe_steps: u64,
+    full_probe_handbacks: u64,
+    full_probe_aborts: u64,
     no_push_prior: f64,
     no_push_prior_tauth: f32,
     no_orbit_bfs: f64,
     no_orbit_bfs_tauth: f32,
     no_prior_no_bfs: f64,
     no_prior_no_bfs_tauth: f32,
+    no_active_verify: f64,
+    no_active_verify_tauth: f32,
     ablation_same_pairs: f64,
 }
 
-fn run_a2_arm(seed: u64, mode: Mode, push_prior: bool, orbit_bfs: bool, indirect_tool: bool) -> (f64, f32) {
+#[derive(Clone, Copy)]
+struct A2ArmOut {
+    clears: f64,
+    tauth: f32,
+    spont_wins: u64,
+    probe_wins: u64,
+    probe_steps: u64,
+    probe_handbacks: u64,
+    probe_aborts: u64,
+}
+
+fn run_a2_arm(seed: u64, mode: Mode, push_prior: bool, orbit_bfs: bool, active_verify: bool, indirect_tool: bool) -> A2ArmOut {
     let (w, h) = (10i32, 8i32);
     let cfg = PlayerConfig::new(w as u16, h as u16, 4, seed ^ 0xab00)
         .with_mode(mode)
         .with_subgoal(false)
         .with_indirect_tool(indirect_tool)
         .with_push_prior(push_prior)
-        .with_orbit_bfs(orbit_bfs);
+        .with_orbit_bfs(orbit_bfs)
+        .with_active_verify(active_verify);
     let mut ag = EmbodiedAgent::new(cfg).unwrap();
     let mut rng = seed ^ 0xab11;
     let (mut sx, mut sy) = (1i32, 3i32);
@@ -288,19 +307,43 @@ fn run_a2_arm(seed: u64, mode: Mode, push_prior: bool, orbit_bfs: bool, indirect
         }
         pa = Some(a);
     }
-    (f64::from(clears), ag.rel_graph().tool_gate().authority())
+    let rg = ag.rel_graph();
+    A2ArmOut {
+        clears: f64::from(clears),
+        tauth: rg.tool_gate().authority(),
+        spont_wins: rg.tool_spontaneous_wins(),
+        probe_wins: rg.tool_probe_wins(),
+        probe_steps: rg.tool_probe_steps(),
+        probe_handbacks: rg.tool_probe_handbacks(),
+        probe_aborts: rg.tool_probe_aborts(),
+    }
 }
 
 fn run_a2_seed(seed: u64, mode: Mode) -> A2Seed {
-    let (full_strict, full_tauth) = run_a2_arm(seed, mode, true, true, true);
-    let (no_push_prior, no_push_prior_tauth) = run_a2_arm(seed, mode, false, true, true);
-    let (no_orbit_bfs, no_orbit_bfs_tauth) = run_a2_arm(seed, mode, true, false, true);
-    let (no_prior_no_bfs, no_prior_no_bfs_tauth) = run_a2_arm(seed, mode, false, false, true);
-    let (ablation_same_pairs, _) = run_a2_arm(seed, mode, true, true, false);
+    let full = run_a2_arm(seed, mode, true, true, true, true);
+    let nop = run_a2_arm(seed, mode, false, true, true, true);
+    let nob = run_a2_arm(seed, mode, true, false, true, true);
+    let none = run_a2_arm(seed, mode, false, false, true, true);
+    let noav = run_a2_arm(seed, mode, true, true, false, true);
+    let ab = run_a2_arm(seed, mode, true, true, true, false);
     A2Seed {
-        seed, full_strict, full_tauth, no_push_prior, no_push_prior_tauth,
-        no_orbit_bfs, no_orbit_bfs_tauth, no_prior_no_bfs, no_prior_no_bfs_tauth,
-        ablation_same_pairs,
+        seed,
+        full_strict: full.clears,
+        full_tauth: full.tauth,
+        full_spont_wins: full.spont_wins,
+        full_probe_wins: full.probe_wins,
+        full_probe_steps: full.probe_steps,
+        full_probe_handbacks: full.probe_handbacks,
+        full_probe_aborts: full.probe_aborts,
+        no_push_prior: nop.clears,
+        no_push_prior_tauth: nop.tauth,
+        no_orbit_bfs: nob.clears,
+        no_orbit_bfs_tauth: nob.tauth,
+        no_prior_no_bfs: none.clears,
+        no_prior_no_bfs_tauth: none.tauth,
+        no_active_verify: noav.clears,
+        no_active_verify_tauth: noav.tauth,
+        ablation_same_pairs: ab.clears,
     }
 }
 
@@ -315,9 +358,29 @@ struct A3Seed {
     wall_tool_conf: f32,
     nail_retracted: bool,
     nail_end_auth: f32,
+    spont_wins: u64,
+    probe_wins: u64,
+    probe_steps: u64,
+    probe_handbacks: u64,
+    probe_aborts: u64,
 }
 
-fn run_a3_arm(seed: u64, mode: Mode, use_indirect_tool: bool) -> (f64, f32, f32, f32, bool, f32) {
+#[derive(Clone, Copy)]
+struct A3ArmOut {
+    clears: f64,
+    tool_auth: f32,
+    wall_tool_val: f32,
+    wall_tool_conf: f32,
+    nail_retracted: bool,
+    nail_end_auth: f32,
+    spont_wins: u64,
+    probe_wins: u64,
+    probe_steps: u64,
+    probe_handbacks: u64,
+    probe_aborts: u64,
+}
+
+fn run_a3_arm(seed: u64, mode: Mode, use_indirect_tool: bool) -> A3ArmOut {
     let (p_box, p_goal, p_wall) = (pat16(&[0, 1, 2, 3]), pat16(&[4, 5, 6, 7]), pat16(&[12, 13, 14, 15]));
     let mut g = RelGraph::new(RelConfig::new(16, 16, 4, seed ^ 0xa300, mode).with_indirect_tool(use_indirect_tool)).unwrap();
     let mut rng = seed ^ 0xa311;
@@ -405,8 +468,19 @@ fn run_a3_arm(seed: u64, mode: Mode, use_indirect_tool: bool) -> (f64, f32, f32,
     }
     let tool_auth = g.tool_gate().authority();
     let (wall_tool_val, wall_tool_conf) = g.query_tool_ctrl(&p_wall).unwrap();
+    let (spont_wins, probe_wins, probe_steps, probe_handbacks, probe_aborts) = (
+        g.tool_spontaneous_wins(),
+        g.tool_probe_wins(),
+        g.tool_probe_steps(),
+        g.tool_probe_handbacks(),
+        g.tool_probe_aborts(),
+    );
     if !use_indirect_tool {
-        return (f64::from(clears), tool_auth, wall_tool_val, wall_tool_conf, false, 0.0);
+        return A3ArmOut {
+            clears: f64::from(clears), tool_auth, wall_tool_val, wall_tool_conf,
+            nail_retracted: false, nail_end_auth: 0.0,
+            spont_wins, probe_wins, probe_steps, probe_handbacks, probe_aborts,
+        };
     }
     let rets_before = g.tool_gate().retractions;
     for _ in 0..250usize {
@@ -427,13 +501,31 @@ fn run_a3_arm(seed: u64, mode: Mode, use_indirect_tool: bool) -> (f64, f32, f32,
     }
     let nail_end_auth = g.tool_gate().authority();
     let nail_retracted = g.tool_gate().retractions > rets_before && nail_end_auth < 0.35;
-    (f64::from(clears), tool_auth, wall_tool_val, wall_tool_conf, nail_retracted, nail_end_auth)
+    A3ArmOut {
+        clears: f64::from(clears), tool_auth, wall_tool_val, wall_tool_conf,
+        nail_retracted, nail_end_auth,
+        spont_wins, probe_wins, probe_steps, probe_handbacks, probe_aborts,
+    }
 }
 
 fn run_a3_seed(seed: u64, mode: Mode) -> A3Seed {
-    let (push_clears, tool_auth, wall_tool_val, wall_tool_conf, nail_retracted, nail_end_auth) = run_a3_arm(seed, mode, true);
-    let (ablated_clears, _, _, _, _, _) = run_a3_arm(seed, mode, false);
-    A3Seed { seed, push_clears, ablated_clears, tool_auth, wall_tool_val, wall_tool_conf, nail_retracted, nail_end_auth }
+    let p = run_a3_arm(seed, mode, true);
+    let ab = run_a3_arm(seed, mode, false);
+    A3Seed {
+        seed,
+        push_clears: p.clears,
+        ablated_clears: ab.clears,
+        tool_auth: p.tool_auth,
+        wall_tool_val: p.wall_tool_val,
+        wall_tool_conf: p.wall_tool_conf,
+        nail_retracted: p.nail_retracted,
+        nail_end_auth: p.nail_end_auth,
+        spont_wins: p.spont_wins,
+        probe_wins: p.probe_wins,
+        probe_steps: p.probe_steps,
+        probe_handbacks: p.probe_handbacks,
+        probe_aborts: p.probe_aborts,
+    }
 }
 
 // ---------- A4: RG9b randomized shape role + mid-run key-decoy swap at t = 800 ----------
@@ -743,15 +835,15 @@ pub fn run_audit(out: Option<&str>, threads: usize) -> Result<(), String> {
         eval_audit_mode(Mode::SparseScalar, threads),
     ];
     let rep = AuditReport {
-        suite: "audit-cleanup-v1".into(),
-        prereg: "docs/audit-cleanup-v1-prereg-zh.md".into(),
+        suite: "epistemic-probe-v1".into(),
+        prereg: "docs/epistemic-probe-v1-prereg-zh.md".into(),
         seeds: SEEDS.to_vec(),
         local_cycle_capability: "UnavailableNoLocalCycle".into(),
         elapsed_sec: t0.elapsed().as_secs_f64(),
         modes,
     };
     for m in &rep.modes {
-        println!("=== audit-cleanup-v1 {} ({}) ===", m.mode, if m.primary_acceptance { "PRIMARY" } else { "REF" });
+        println!("=== epistemic-probe-v1 {} ({}) ===", m.mode, if m.primary_acceptance { "PRIMARY" } else { "REF" });
         let a1_pre = mean(&m.a1.iter().map(|r| r.pre_feedback_u).collect::<Vec<_>>());
         let a1_1s = mean(&m.a1.iter().map(|r| r.oneshot_frozen_u).collect::<Vec<_>>());
         let a1_fl1 = mean(&m.a1.iter().map(|r| r.flat_oneshot_frozen_u).collect::<Vec<_>>());
@@ -764,10 +856,14 @@ pub fn run_audit(out: Option<&str>, threads: usize) -> Result<(), String> {
         let a2_nop = mean(&m.a2.iter().map(|r| r.no_push_prior).collect::<Vec<_>>());
         let a2_nob = mean(&m.a2.iter().map(|r| r.no_orbit_bfs).collect::<Vec<_>>());
         let a2_none = mean(&m.a2.iter().map(|r| r.no_prior_no_bfs).collect::<Vec<_>>());
+        let a2_noav = mean(&m.a2.iter().map(|r| r.no_active_verify).collect::<Vec<_>>());
         let a2_ab = mean(&m.a2.iter().map(|r| r.ablation_same_pairs).collect::<Vec<_>>());
         let a2_ta = mean(&m.a2.iter().map(|r| f64::from(r.full_tauth)).collect::<Vec<_>>());
         let a2_nop_ta = mean(&m.a2.iter().map(|r| f64::from(r.no_push_prior_tauth)).collect::<Vec<_>>());
-        println!("  [A2 RG10b 5-arm] full_strict={a2_full:.2} (ta={a2_ta:.2}) | no_push_prior={a2_nop:.2} (ta={a2_nop_ta:.2}) | no_orbit_bfs={a2_nob:.2} | no_prior_no_bfs={a2_none:.2} | ab_same_pairs={a2_ab:.2}");
+        let a2_pw = mean(&m.a2.iter().map(|r| r.full_probe_wins as f64).collect::<Vec<_>>());
+        let a2_sw = mean(&m.a2.iter().map(|r| r.full_spont_wins as f64).collect::<Vec<_>>());
+        let a2_hb = m.a2.iter().filter(|r| r.full_probe_handbacks >= 1).count();
+        println!("  [A2 RG10b 6-arm] full={a2_full:.2} (ta={a2_ta:.2} sw={a2_sw:.1} pw={a2_pw:.1} hb={a2_hb}/12) | no_prior={a2_nop:.2} (ta={a2_nop_ta:.2}) | no_bfs={a2_nob:.2} | no_both={a2_none:.2} | no_av={a2_noav:.2} | ab={a2_ab:.2}");
 
         let a3_p = mean(&m.a3.iter().map(|r| r.push_clears).collect::<Vec<_>>());
         let a3_ab = mean(&m.a3.iter().map(|r| r.ablated_clears).collect::<Vec<_>>());
@@ -775,7 +871,8 @@ pub fn run_audit(out: Option<&str>, threads: usize) -> Result<(), String> {
         let a3_wv = mean(&m.a3.iter().map(|r| f64::from(r.wall_tool_val)).collect::<Vec<_>>());
         let a3_wc = mean(&m.a3.iter().map(|r| f64::from(r.wall_tool_conf)).collect::<Vec<_>>());
         let a3_nr = m.a3.iter().filter(|r| r.nail_retracted).count();
-        println!("  [A3 RG10a hard ] push={a3_p:.2} vs ab={a3_ab:.2} tauth={a3_ta:.2} wall=({a3_wv:.3}, conf={a3_wc:.3}) nail={a3_nr}/12");
+        let a3_hb = m.a3.iter().filter(|r| r.probe_handbacks >= 1).count();
+        println!("  [A3 RG10a hard ] push={a3_p:.2} vs ab={a3_ab:.2} tauth={a3_ta:.2} hb={a3_hb}/12 wall=({a3_wv:.3}, conf={a3_wc:.3}) nail={a3_nr}/12");
 
         let a4_p1 = mean(&m.a4.iter().map(|r| r.p1_clears).collect::<Vec<_>>());
         let a4_p2 = mean(&m.a4.iter().map(|r| r.p2_swap_clears).collect::<Vec<_>>());

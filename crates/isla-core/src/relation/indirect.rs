@@ -508,6 +508,12 @@ impl RelGraph {
         if utility != 0.0 {
             return info;
         }
+        let was_probing = self.tool_probe_budget > 0;
+        let mut closed_probe = false;
+        if was_probing {
+            self.tool_probe_budget = self.tool_probe_budget.saturating_sub(1);
+            self.tool_probe_steps = self.tool_probe_steps.saturating_add(1);
+        }
         // 1. Autonomous motion check (strictly under executed action + >= 2 independent stationary
         //    reference landmarks so single-reference pairwise ambiguity never misassigns motion).
         let prev_pairs_snap = self.prev_pairs.clone();
@@ -537,6 +543,11 @@ impl RelGraph {
                         self.tool_gate.observe(self.tick, 1.0, 0.0, tc.max(0.65), tc >= 0.45, Some(1.0));
                         if self.tool_gate.authority() >= 0.25 {
                             self.tool_gate.decay_absent(0.15);
+                        }
+                        if was_probing && !closed_probe {
+                            self.tool_probe_budget = 0;
+                            self.tool_probe_aborts = self.tool_probe_aborts.saturating_add(1);
+                            closed_probe = true;
                         }
                     }
                 }
@@ -704,6 +715,11 @@ impl RelGraph {
                         self.tool_gate.observe(self.tick, 1.0, 0.0, tc.max(0.75), tc >= 0.45, Some(1.0));
                         if self.tool_gate.authority() >= 0.25 { self.tool_gate.decay_absent(0.45); }
                         info.any_tool_hce = true;
+                        if was_probing && !closed_probe {
+                            self.tool_probe_budget = 0;
+                            self.tool_probe_aborts = self.tool_probe_aborts.saturating_add(1);
+                            closed_probe = true;
+                        }
                     }
                 } else if !self.is_entity_rigid_suspect(aid) {
                     // Strict competitive write gate: tool transition model must genuinely beat the
@@ -719,8 +735,32 @@ impl RelGraph {
                         self.tool_gate.observe_uncomparable(0.0, false, None);
                         false
                     };
-                    if !competitive_win {
-                        return info;
+                    if competitive_win {
+                    if was_probing {
+                        self.tool_probe_wins = self.tool_probe_wins.saturating_add(1);
+                    } else {
+                        self.tool_spontaneous_wins = self.tool_spontaneous_wins.saturating_add(1);
+                    }
+                    self.tool_probe_last_tick = self.tick;
+                    if self.tool_probe_last_act == Some(a) {
+                        self.tool_probe_same_dir_streak = self.tool_probe_same_dir_streak.saturating_add(1).min(16);
+                    } else {
+                        self.tool_probe_last_act = Some(a);
+                        self.tool_probe_same_dir_streak = 1;
+                    }
+                    if self.tool_gate.authority() >= 0.10 {
+                        if was_probing && !closed_probe {
+                            self.tool_probe_handbacks = self.tool_probe_handbacks.saturating_add(1);
+                            self.tool_probe_budget = 0;
+                            closed_probe = true;
+                        }
+                    } else if self.config.use_active_verify
+                        && !was_probing
+                        && self.tool_probe_budget == 0
+                        && self.tool_probe_episodes < 3
+                    {
+                        self.tool_probe_budget = 72;
+                        self.tool_probe_episodes = self.tool_probe_episodes.saturating_add(1);
                     }
                     // Confirmed detachable conditional push that beat stationary null `M_null`!
                     let ct = pe_a.content.clone();
@@ -810,28 +850,32 @@ impl RelGraph {
                             }
                         }
                     }
+                    }
                 }
             }
         } else if self_stalled && utility == 0.0 {
-            // 3. Nailed-tool / stuck-tool falsification: `self` stalled right at `push_pose[a]`
-            //    against a previously-believed tool `A` while NO known solid obstacle blocks `A` along `a`!
+            // 3. Direct contact-stall falsification:
+            //    (a) Static non-tool entities (`tc < 0.20 || tv <= 0.25`) directly ahead of `self`
+            //        with no blocker behind them and zero landmark motion receive negative `tool_mem`
+            //        evidence (`-0.55`) instead of remaining permanently unknown (`conf = 0.0`).
+            //    (b) Previously-believed tools (`tc >= 0.20 && tv > 0.25`) run nailed-tool retraction
+            //        (or attribute the stall to a blocking solid entity directly ahead of `A`).
             for &(pi, ci) in matched {
                 let aid = ents[ci].id;
                 let pe_a = &self.prev_entities[pi];
+                if pe_a.is_chaotic() { continue; }
                 let (tv, tc) = self.tool_mem.query_signed(&pe_a.content);
-                if tc < 0.20 || tv <= 0.25 { continue; }
                 let pm = self.slots[self.active_slot].push_pose_match(&pe_a.rel, ai, r);
-                let ready_z = self.slots[self.active_slot].push_pose_n[ai] == 0
-                    && self.event_score(&pe_a.rel) >= 0.45
-                    && {
-                        let av = self.slots[self.active_slot].encode_val(&pe_a.rel, ai, r, mode, ed);
-                        self.slots[self.active_slot].predict_adv_from(&av, &pe_a.rel, ai, r) >= 0.25
-                    };
-                if pm < 0.80 && !ready_z { continue; }
-                // Check whether ANY non-goal entity (known solid OR newly-discovered solid barrier!)
-                // sits directly ahead of `A` along `a`: pushing `A` into a static wall discovers
-                // `wall` as solid indirectly, whereas stalling right in front of a KNOWN rewarding
-                // indirect goal (`indirect_val_mem(A || B) >= 0.25`) proves `A` itself is nailed!
+                let ev_a = self.event_score(&pe_a.rel);
+                let adv_a = if ev_a >= 0.45 {
+                    let av = self.slots[self.active_slot].encode_val(&pe_a.rel, ai, r, mode, ed);
+                    self.slots[self.active_slot].predict_adv_from(&av, &pe_a.rel, ai, r)
+                } else {
+                    0.0
+                };
+                let direct_ahead_self = pm >= 0.80 || (ev_a >= 0.45 && adv_a >= 0.25);
+                if !direct_ahead_self { continue; }
+                // Check whether ANY non-goal entity sits directly ahead of `A` along `ai`.
                 let mut hit_direct_blocker: Option<Vec<u8>> = None;
                 for &(wpi, wci) in matched {
                     let wid = ents[wci].id;
@@ -857,6 +901,26 @@ impl RelGraph {
                         }
                     }
                 }
+                if tc < 0.20 || tv <= 0.25 {
+                    // E2: Negative non-tool falsification on direct immovable contact stall.
+                    let (pv_a, pc_a) = self.plain_content_val(&pe_a.content);
+                    let direct_pos = pc_a >= 0.25 && pv_a >= 0.25;
+                    let any_moved = matched.iter().any(|&(_, lci)| {
+                        let lid = ents[lci].id;
+                        lid != aid && match (Self::find_pair(&prev_pairs_snap, aid, lid), Self::find_pair(pairs, aid, lid)) {
+                            (Some(pr0), Some(pr1)) => pr0 != pr1,
+                            _ => false,
+                        }
+                    });
+                    if !direct_pos && hit_direct_blocker.is_none() && !any_moved {
+                        let ct = pe_a.content.clone();
+                        self.tool_mem.write_signed(&ct, -0.55);
+                    }
+                    continue;
+                }
+                if pm < 0.80 && self.slots[self.active_slot].push_pose_n[ai] != 0 {
+                    continue;
+                }
                 if let Some(blk_ct) = hit_direct_blocker {
                     let key_ab = Self::join_pair_content(&pe_a.content, &blk_ct);
                     self.indirect_val_mem.write_signed(&key_ab, -0.40);
@@ -873,6 +937,11 @@ impl RelGraph {
                 // directions, or sustained repeated failures >= 4..6 consecutive stalls once mature).
                 self.tool_stall_streak = self.tool_stall_streak.saturating_add(1).min(20);
                 self.tool_stall_mask |= 1u32 << (ai.min(31));
+                if was_probing && !closed_probe && self.tool_stall_streak >= 3 && self.tool_gate.authority() < 0.10 {
+                    self.tool_probe_budget = 0;
+                    self.tool_probe_aborts = self.tool_probe_aborts.saturating_add(1);
+                    closed_probe = true;
+                }
                 let distinct_dirs = self.tool_stall_mask.count_ones();
                 let mature_fail = self.tool_gate.authority() >= 0.40
                     && (self.tool_stall_streak >= 4 || (distinct_dirs >= 2 && self.tool_stall_streak >= 3));
@@ -897,6 +966,14 @@ impl RelGraph {
                     }
                     info.any_tool_hce = wrong;
                 }
+            }
+        }
+        if was_probing && !closed_probe {
+            if self.tool_gate.authority() >= 0.10 {
+                self.tool_probe_handbacks = self.tool_probe_handbacks.saturating_add(1);
+                self.tool_probe_budget = 0;
+            } else if self.tool_probe_budget == 0 {
+                self.tool_probe_aborts = self.tool_probe_aborts.saturating_add(1);
             }
         }
         info
@@ -1222,56 +1299,6 @@ impl RelGraph {
         }
         goal_cands.sort_by(|a, b| b.2.total_cmp(&a.2));
 
-        // Helper: does `r_self_a` match the push-ready pose for action `ap`?
-        let is_ready_pose = |r_sa: &[u8], ap: usize| -> (bool, f32) {
-            if slot.push_pose_n[ap] >= 1 {
-                let pm = slot.push_pose_match(r_sa, ap, r);
-                (pm >= 0.86, pm)
-            } else {
-                let ev = self.event_score(r_sa);
-                let vp = self.predict_v(r_sa);
-                let av = slot.encode_val(r_sa, ap, r, mode, ed);
-                let adv = slot.predict_adv_from(&av, r_sa, ap, r);
-                let true_contact = ev >= 0.42 && vp >= 0.65;
-                let mut max_other = f32::NEG_INFINITY;
-                let mut n_other = 0usize;
-                for oa in 0..na {
-                    if oa == ap || slot.is_passive_action(oa) { continue; }
-                    let avo = slot.encode_val(r_sa, oa, r, mode, ed);
-                    let ao = slot.predict_adv_from(&avo, r_sa, oa, r);
-                    if ao > max_other { max_other = ao; }
-                    n_other += 1;
-                }
-                let unique_contact_act = true_contact && adv >= -0.05 && n_other >= 2 && adv >= max_other + 0.14;
-                // Orthogonal zero-shot contact detection via pure `H_act` unique overlap collapse:
-                // even if ALL prior pushes were strictly perpendicular (so `ev ~ 0.25`), stepping
-                // straight into `A` along `ap` uniquely collapses `r_sa` to strictly fewer active bits
-                // than both `r_sa` and every other action's imagined next relation!
-                let unique_collapse = if !unique_contact_act && ev >= 0.22 && adv >= max_other - 0.05 {
-                    let ones_now = r_sa.iter().filter(|&&b| b != 0).count();
-                    let r_ap = self.imagine_step_rel(slot, r_sa, ap);
-                    let ones_ap = r_ap.iter().filter(|&&b| b != 0).count();
-                    if ones_ap < ones_now {
-                        let mut min_other_ones = usize::MAX;
-                        for oa in 0..na {
-                            if oa == ap { continue; }
-                            let ro = self.imagine_step_rel(slot, r_sa, oa);
-                            let oo = ro.iter().filter(|&&b| b != 0).count();
-                            if oo < min_other_ones { min_other_ones = oo; }
-                        }
-                        ones_ap < min_other_ones
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                };
-                let ok = (true_contact && adv >= 0.25) || unique_contact_act || unique_collapse;
-                let sc = (0.50 * ev + 0.50 * adv.max(if ok { 0.80 } else { 0.0 })).clamp(0.0, 1.0);
-                (ok, sc)
-            }
-        };
-
         // Pick the highest-ranked `(A, B)` pair that has an unblocked, non-IOR-stalled push action!
         let mut chosen: Option<(usize, f32, usize)> = None;
         for &(ti_c, gi_c, g_w_c, r_ab_c) in &goal_cands {
@@ -1302,7 +1329,7 @@ impl RelGraph {
                 // directional features (`w_lin_adv`); near target, blend nonlinear `w_out_succ` & `V`.
                 let (w_lin, w_mod) = if v_ab0 < 0.45 { (0.65, 0.20) } else { (0.50, 0.35) };
                 let adv_dir = w_lin * adv_lin + (1.0 - w_lin) * adv_full;
-                let (ab_win_push, _) = is_ready_pose(r_ab_c, ap);
+                let (ab_win_push, _) = self.is_push_ready_pose(slot, r_ab_c, ap);
                 let mut prog = if ab_win_push {
                     1.25
                 } else if self.vanish_events >= 1 {
@@ -1327,7 +1354,7 @@ impl RelGraph {
                 };
                 // Only apply a gentle alignment tie-break when `ap` ALREADY has strong positive progress
                 // (never boost a noisy wrong-way direction over the true push direction!).
-                let (rdy, pm_now) = is_ready_pose(&ea_c.rel, ap);
+                let (rdy, pm_now) = self.is_push_ready_pose(slot, &ea_c.rel, ap);
                 if prog >= 0.25 && rdy { prog += 0.06; } else if prog >= 0.20 { prog += 0.02 * pm_now; }
                 if prog > 0.05 {
                     push_cands.push((ap, prog));
@@ -1338,7 +1365,7 @@ impl RelGraph {
             push_cands.sort_by(|a, b| b.1.total_cmp(&a.1));
             stall_escape_cands.sort_by(|a, b| b.1.total_cmp(&a.1));
             let ok_push = |ap: usize| -> bool {
-                let (rdy, _) = is_ready_pose(&ea_c.rel, ap);
+                let (rdy, _) = self.is_push_ready_pose(slot, &ea_c.rel, ap);
                 let ior = if apply_wm { 0.75 * self.wm_inhibit.get(ap).copied().unwrap_or(0.0) } else { 0.0 };
                 !(rdy && (p_blk1[ap] >= 0.45 || ior >= 0.45))
             };
@@ -1357,7 +1384,7 @@ impl RelGraph {
         let ea = &entities[ti];
 
         // 2. If `self` is ALREADY at `push_pose[a_push]` relative to `A`, PUSH NOW!
-        let (ready_now, _) = is_ready_pose(&ea.rel, a_push);
+        let (ready_now, _) = self.is_push_ready_pose(slot, &ea.rel, a_push);
         let ior_push = if apply_wm { 0.75 * self.wm_inhibit.get(a_push).copied().unwrap_or(0.0) } else { 0.0 };
         if ready_now && p_blk1[a_push] < 0.45 && ior_push < 0.45 {
             let mut sc = vec![-0.10f32; na];
@@ -1366,59 +1393,108 @@ impl RelGraph {
         }
 
         // 3. Otherwise navigate `rel(self, A)` to `push_pose[a_push]` WITHOUT pushing `A` the wrong way!
-        //    Score any imagined relation `r_sa` by closeness to `push_pose[a_push]` + approach `V(r_sa)`.
+        self.navigate_to_push_pose(slot, &ea.rel, a_push, g_weight, p_blk1, apply_wm)
+    }
+
+    /// Shared read-only helper: does `r_sa` match the push-ready contact pose for action `ap`?
+    fn is_push_ready_pose(&self, slot: &MotorSlot, r_sa: &[u8], ap: usize) -> (bool, f32) {
+        let (r, na) = (usize::from(self.config.rel_dim), usize::from(self.config.num_actions));
+        let (mode, ed) = (self.config.mode, self.config.use_event_driven);
+        if slot.push_pose_n[ap] >= 1 {
+            let pm = slot.push_pose_match(r_sa, ap, r);
+            (pm >= 0.86, pm)
+        } else {
+            let ev = self.event_score(r_sa);
+            let vp = self.predict_v(r_sa);
+            let av = slot.encode_val(r_sa, ap, r, mode, ed);
+            let adv = slot.predict_adv_from(&av, r_sa, ap, r);
+            let true_contact = ev >= 0.42 && vp >= 0.65;
+            let mut max_other = f32::NEG_INFINITY;
+            let mut n_other = 0usize;
+            for oa in 0..na {
+                if oa == ap || slot.is_passive_action(oa) { continue; }
+                let avo = slot.encode_val(r_sa, oa, r, mode, ed);
+                let ao = slot.predict_adv_from(&avo, r_sa, oa, r);
+                if ao > max_other { max_other = ao; }
+                n_other += 1;
+            }
+            let unique_contact_act = true_contact && adv >= -0.05 && n_other >= 2 && adv >= max_other + 0.14;
+            let unique_collapse = if !unique_contact_act && ev >= 0.22 && adv >= max_other - 0.05 {
+                let ones_now = r_sa.iter().filter(|&&b| b != 0).count();
+                let r_ap = self.imagine_step_rel(slot, r_sa, ap);
+                let ones_ap = r_ap.iter().filter(|&&b| b != 0).count();
+                if ones_ap < ones_now {
+                    let mut min_other_ones = usize::MAX;
+                    for oa in 0..na {
+                        if oa == ap { continue; }
+                        let ro = self.imagine_step_rel(slot, r_sa, oa);
+                        let oo = ro.iter().filter(|&&b| b != 0).count();
+                        if oo < min_other_ones { min_other_ones = oo; }
+                    }
+                    ones_ap < min_other_ones
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            let ok = (true_contact && adv >= 0.25) || unique_contact_act || unique_collapse;
+            let sc = (0.50 * ev + 0.50 * adv.max(if ok { 0.80 } else { 0.0 })).clamp(0.0, 1.0);
+            (ok, sc)
+        }
+    }
+
+    /// Shared read-only push-pose navigation (1-step greedy or optional `config.use_orbit_bfs` depth-6 BFS).
+    fn navigate_to_push_pose(
+        &self,
+        slot: &MotorSlot,
+        ea_rel: &[u8],
+        a_push: usize,
+        g_weight: f32,
+        p_blk1: &[f32],
+        apply_wm: bool,
+    ) -> Option<(Vec<f32>, Vec<u16>)> {
+        let (r, na) = (usize::from(self.config.rel_dim), usize::from(self.config.num_actions));
+        let (mode, ed) = (self.config.mode, self.config.use_event_driven);
         let pose_potential = |r_sa: &[u8]| -> f32 {
-            let (rdy, sim) = is_ready_pose(r_sa, a_push);
+            let (rdy, sim) = self.is_push_ready_pose(slot, r_sa, a_push);
             let v_prox = self.predict_v(r_sa);
             if rdy {
                 1.60 + 0.40 * sim
             } else if slot.push_pose_n[a_push] >= 1 {
-                // Blend bit-level similarity to target push pose with general proximity to `A`
-                // so `self` both approaches `A` from afar AND orbits to the exact pushing side when near!
                 0.75 * sim + 0.40 * v_prox
             } else {
-                // Zero-shot fallback when `a_push` hasn't been pushed yet: approach `A` toward
-                // contact relations where `predict_adv(_, a_push) > 0`.
                 let av = slot.encode_val(r_sa, a_push, r, mode, ed);
                 let adv_p = slot.predict_adv_from(&av, r_sa, a_push, r);
                 0.55 * adv_p + 0.50 * v_prox
             }
         };
-
-        // Check if taking action `a` from `r_sa` would accidentally push `A` in a wrong direction!
-        // Strictly triggers ONLY at true contact poses (`is_ready_pose(r_sa, a) == true`), never
-        // blocking approach from `d >= 2`!
         let hits_tool_wrong = |r_sa: &[u8], a: usize| -> bool {
-            let (rdy_a, _) = is_ready_pose(r_sa, a);
+            let (rdy_a, _) = self.is_push_ready_pose(slot, r_sa, a);
             rdy_a && a != a_push
         };
-
-        let pot0 = pose_potential(&ea.rel);
+        let pot0 = pose_potential(ea_rel);
         let mut scores = vec![-1.20f32; na];
         let mut best_suf: Vec<Vec<u16>> = vec![Vec::new(); na];
-        // Pure-relational `H_act` mental-simulation BFS (depth 1..=6, <= 96 expanded states when
-        // `config.use_orbit_bfs == true`; strictly 1-step greedy lookahead when `false`).
         let mut goal_path: Option<Vec<u16>> = None;
         let mut best_branch_pot = vec![f32::NEG_INFINITY; na];
         let mut best_branch_suf: Vec<Vec<u16>> = vec![Vec::new(); na];
         let mut visited: HashSet<Vec<u8>> = HashSet::with_capacity(64);
-        visited.insert(ea.rel.clone());
+        visited.insert(ea_rel.to_vec());
         let mut queue: VecDeque<(Vec<u8>, usize, Vec<u16>, f32)> = VecDeque::with_capacity(64);
         for a1 in 0..na {
-            if p_blk1[a1] >= 0.45 || hits_tool_wrong(&ea.rel, a1) {
+            if p_blk1[a1] >= 0.45 || hits_tool_wrong(ea_rel, a1) {
                 scores[a1] = -1.20 - self.act_effort[a1];
                 continue;
             }
-            let av1 = slot.encode_val(&ea.rel, a1, r, mode, ed);
-            let adv1 = slot.predict_adv_from(&av1, &ea.rel, a1, r);
-            let r1 = self.imagine_orbit_step_rel(slot, &ea.rel, a1);
-            if r1 == ea.rel {
-                // Coarse peripheral bin (`d >= 5` / far periphery): `H_act` stays in the same bin,
-                // so rely on `A_event` direct approach gradient to stride toward `A` until close!
+            let av1 = slot.encode_val(ea_rel, a1, r, mode, ed);
+            let adv1 = slot.predict_adv_from(&av1, ea_rel, a1, r);
+            let r1 = self.imagine_orbit_step_rel(slot, ea_rel, a1);
+            if r1 == ea_rel {
                 best_branch_pot[a1] = 0.65 * adv1;
                 continue;
             }
-            let (rdy1, _) = is_ready_pose(&r1, a_push);
+            let (rdy1, _) = self.is_push_ready_pose(slot, &r1, a_push);
             let p1 = pose_potential(&r1);
             best_branch_pot[a1] = (p1 - pot0).max(0.50 * adv1);
             if rdy1 {
@@ -1440,7 +1516,7 @@ impl RelGraph {
                     if rn == rc || !visited.insert(rn.clone()) { continue; }
                     let mut next_path = path.clone();
                     next_path.push(an as u16);
-                    let (rdy_n, _) = is_ready_pose(&rn, a_push);
+                    let (rdy_n, _) = self.is_push_ready_pose(slot, &rn, a_push);
                     if rdy_n {
                         goal_path = Some(next_path);
                         break;
@@ -1485,5 +1561,129 @@ impl RelGraph {
             return None;
         }
         Some((scores, best_suf[bi].clone()))
+    }
+
+    /// E3: Bounded, falsifiable read-only epistemic tool hypothesis probe (`t_auth < 0.10`,
+    /// `tool_probe_budget > 0`). NEVER reads `indirect_val_mem` or targets any delivery goal `B`;
+    /// purely tests whether a surprising candidate entity `A` (`tool_mem >= 0.25`) repeatedly moves
+    /// predictably under contact vs stationary null `M_null` across unblocked diverse directions.
+    pub(super) fn query_tool_probe_scores(
+        &self,
+        entities: &[EntityObs],
+        pairs: &[PairRelObs],
+        vals: &[(f32, f32, f32)],
+        solids: &[f32],
+        p_blk1: &[f32],
+        apply_wm: bool,
+    ) -> Option<(Vec<f32>, Vec<u16>)> {
+        if !self.config.use_active_verify
+            || !self.config.use_indirect_tool
+            || pairs.is_empty()
+            || self.has_signed_mode()
+            || self.tool_probe_budget == 0
+            || self.tool_gate.authority() >= 0.10
+            || self.tool_gate.wins == 0
+        {
+            return None;
+        }
+        let (r, na) = (usize::from(self.config.rel_dim), usize::from(self.config.num_actions));
+        let (mode, ed) = (self.config.mode, self.config.use_event_driven);
+        let slot = &self.slots[self.active_slot];
+        if slot.rel_only_auth() < 0.25 {
+            return None;
+        }
+        let any_direct_pos = (0..entities.len()).any(|i| vals[i].0 >= 0.25 && vals[i].1 >= 0.20 && solids[i] < 0.25);
+        if any_direct_pos {
+            return None;
+        }
+
+        // Pick the highest-confidence tentative tool candidate `A` (no goal `B` selection!).
+        let mut best_cand: Option<(usize, f32)> = None;
+        for (ei, e) in entities.iter().enumerate() {
+            if self.is_entity_chaotic(e.id) || self.is_entity_auto_moved(e.id) || self.is_entity_rigid_suspect(e.id) {
+                continue;
+            }
+            if vals[ei].1 >= 0.25 && vals[ei].0.abs() >= 0.25 {
+                continue;
+            }
+            let (tv, tc) = self.tool_mem.query_signed(&e.content);
+            if tc >= 0.20 && tv >= 0.25 {
+                let sc = tv * tc;
+                if best_cand.is_none_or(|(_, b)| sc > b) {
+                    best_cand = Some((ei, sc));
+                }
+            }
+        }
+        let (ti, _) = best_cand?;
+        let ea = &entities[ti];
+
+        // Choose an unblocked open-space test direction with anti-same-direction diversity.
+        let tool_push_blocked = |ap: usize| -> bool {
+            entities.iter().enumerate().any(|(wi, ew)| {
+                if wi == ti || solids[wi] < 0.25 { return false; }
+                Self::find_pair(pairs, ea.id, ew.id).is_some_and(|pr| {
+                    let pm = slot.push_pose_match(pr, ap, r);
+                    if pm >= 0.80 { return true; }
+                    if self.event_score(pr) < 0.40 { return false; }
+                    let as_w = slot.encode_sep(pr, ap, r, mode, ed);
+                    let av_w = slot.encode_val(pr, ap, r, mode, ed);
+                    slot.predict_block_from(&as_w, ap) >= 0.30 || slot.predict_adv_from(&av_w, pr, ap, r) >= 0.25
+                })
+            })
+        };
+        let mut best_dir: Option<(usize, f32)> = None;
+        for ap in 0..na {
+            if tool_push_blocked(ap) { continue; }
+            let (rdy, _) = self.is_push_ready_pose(slot, &ea.rel, ap);
+            let ior = if apply_wm { 0.75 * self.wm_inhibit.get(ap).copied().unwrap_or(0.0) } else { 0.0 };
+            if rdy && (p_blk1[ap] >= 0.45 || ior >= 0.45) { continue; }
+            let mut d_sc = 0.0f32;
+            // Open-space preference: avoid pushing `A` closer to known solid barriers.
+            for (wi, ew) in entities.iter().enumerate() {
+                if wi == ti || solids[wi] < 0.25 { continue; }
+                if let Some(pr) = Self::find_pair(pairs, ea.id, ew.id) {
+                    let v0 = self.predict_v(pr);
+                    let pr1 = self.imagine_step_rel(slot, pr, ap);
+                    let v1 = self.predict_v(&pr1);
+                    d_sc -= 1.20 * (v1 - v0).max(0.0);
+                }
+            }
+            let same_over = self.tool_probe_last_act == Some(ap as u16) && self.tool_probe_same_dir_streak >= 2;
+            if same_over { d_sc -= 0.60; }
+            if slot.push_pose_n[ap] == 0 { d_sc += 0.20; }
+            if rdy && !same_over { d_sc += 0.30; }
+            if (self.tool_stall_mask & (1u32 << ap.min(31))) != 0 { d_sc -= 0.80; }
+            if best_dir.is_none_or(|(_, b)| d_sc > b) {
+                best_dir = Some((ap, d_sc));
+            }
+        }
+        let (a_test, _) = best_dir?;
+
+        // Respect `tool_gate`'s `min_gap = 2`: if already in push-ready pose right after the last
+        // push (`delta_t < 2`), take a clean non-pushing buffer step so the next push counts!
+        let (ready_now, _) = self.is_push_ready_pose(slot, &ea.rel, a_test);
+        let ior_push = if apply_wm { 0.75 * self.wm_inhibit.get(a_test).copied().unwrap_or(0.0) } else { 0.0 };
+        if ready_now && p_blk1[a_test] < 0.45 && ior_push < 0.45 {
+            if self.tick.saturating_sub(self.tool_probe_last_tick) >= 2 {
+                let mut sc = vec![-0.10f32; na];
+                sc[a_test] = 0.65 - self.act_effort[a_test] - ior_push;
+                return Some((sc, Vec::new()));
+            }
+            let mut sc = vec![-1.20f32; na];
+            let mut any_buf = false;
+            for a in 0..na {
+                if a == a_test || p_blk1[a] >= 0.45 { continue; }
+                let (rdy_a, _) = self.is_push_ready_pose(slot, &ea.rel, a);
+                if rdy_a { continue; }
+                let ior = if apply_wm { 0.75 * self.wm_inhibit.get(a).copied().unwrap_or(0.0) } else { 0.0 };
+                sc[a] = 0.30 - self.act_effort[a] - ior;
+                any_buf = true;
+            }
+            if any_buf {
+                return Some((sc, Vec::new()));
+            }
+        }
+
+        self.navigate_to_push_pose(slot, &ea.rel, a_test, 0.55, p_blk1, apply_wm)
     }
 }
