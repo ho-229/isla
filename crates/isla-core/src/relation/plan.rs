@@ -177,9 +177,7 @@ impl RelGraph {
         let has_sg = self.signed_mode_ready();
         let has_tool_ready = self.config.use_indirect_tool
             && pairs.is_some_and(|ps| !ps.is_empty())
-            && (self.tool_gate.wins >= 1
-                || self.tool_gate.authority() >= 0.15
-                || slot.push_pose_n.iter().any(|&n| n >= 1));
+            && self.tool_gate.authority() >= 0.10;
         // In vanishing/foraging mode (`!has_sg`), require true entity-relation authority (`rel_only_auth`)
         // so fast 4-bit proprioception never masks unlearned `H_act`/`A_event` right after a slot switch;
         // in relational signed mode (Pong), proprioceptive body authority unlocks alignment immediately.
@@ -398,7 +396,7 @@ impl RelGraph {
             for (i, &s) in t_scores.iter().enumerate() {
                 if s > mx { mx = s; bi = i; }
             }
-            return Ok(Some((RelPlan { best_action: bi as u16, scores: t_scores, authority: rel_auth.max(self.tool_gate.authority()) }, t_suf)));
+            return Ok(Some((RelPlan { best_action: bi as u16, scores: t_scores, authority: self.tool_gate.authority() }, t_suf)));
         }
 
         // Strictly read-only Depth-2/3 multi-entity relational imagination through `H_act` with

@@ -1,8 +1,10 @@
-//! Unified CLI for `isla-bench`: `info | verify | relgraph`.
+//! Unified CLI for `isla-bench`: `info | verify | relgraph | audit`.
 //!
 //! Historical `unification-v1` dual-track code (`Planner2D`, `SparseGraph`, `regress`, `sandbox`)
 //! is preserved verbatim on branch `archive/unification-v1-dual` (and stages 1..9 on `archive/stages-1-to-9`).
 
+#[allow(dead_code)]
+mod audit;
 #[allow(dead_code)]
 mod env;
 mod relgraph;
@@ -165,8 +167,8 @@ fn main() -> Result<(), String> {
             println!("isla v0.3 (pure RelGraph 3-crate workspace: isla-core + isla-embodied + isla-bench)");
             println!("  isla-core:     domain-agnostic factorized Entity-Relation Spiking World Model (0 2D coupling)");
             println!("  isla-embodied: ReafferenceField + anti-shatter VisualFrontend + pure RelGraph EmbodiedAgent");
-            println!("  isla-bench:    invariant verifier + RG1..RG8 confirmatory benchmark suite");
-            println!("commands: info | verify | relgraph [--out PATH] [--threads N]");
+            println!("  isla-bench:    invariant verifier + RG1..RG10 confirmatory suite + A1..A5 attribution audit");
+            println!("commands: info | verify | relgraph [--out PATH] [--threads N] | audit [--out PATH] [--threads N]");
             Ok(())
         }
         Some("verify") => run_verify(),
@@ -174,6 +176,10 @@ fn main() -> Result<(), String> {
             let (out, threads) = parse_out_threads(&args)?;
             relgraph::run_relgraph(out.as_deref(), threads)
         }
-        Some(other) => Err(format!("unknown subcommand `{other}` (expected info | verify | relgraph)")),
+        Some("audit") => {
+            let (out, threads) = parse_out_threads(&args)?;
+            audit::run_audit(out.as_deref(), threads)
+        }
+        Some(other) => Err(format!("unknown subcommand `{other}` (expected info | verify | relgraph | audit)")),
     }
 }

@@ -1,9 +1,8 @@
-//! Confirmatory benchmark suite for Direction 2 (`relgraph-v6-v2`: pure `RelGraph` native
-//! indirect entity-to-entity causality — endogenous zero-utility event working memory &
-//! Rescorla-Wagner subgoal credit (`M1`) + anonymous pairwise entity relations `PairRelObs`
-//! & detachable conditional tool causality (`M2`), zero 2D hacks / zero `Planner2D`).
+//! Confirmatory benchmark suite for Direction 2 (`audit-cleanup-v1`: P0 boundary/gating fixes
+//! + full `RG1..RG10` suite on unseen seeds `9840..=9851`, paired with `isla-bench audit`
+//! causal-attribution suite in `audit.rs`).
 //!
-//! Frozen unseen confirmatory seeds: `9740..=9751` (`docs/relgraph-v6-v2-prereg-zh.md`).
+//! Frozen unseen confirmatory seeds: `9840..=9851` (`docs/audit-cleanup-v1-prereg-zh.md`).
 //! Primary acceptance line: `Mode::SpikingBinary` (1-bit sparse spikes);
 //! `Mode::SparseScalar` is reported strictly as reference.
 
@@ -17,7 +16,7 @@ use isla_embodied::{EmbodiedAgent, PlayerConfig, SensoryInput, StepInput};
 use serde::Serialize;
 use std::time::Instant;
 
-const SEEDS: [u64; 12] = [9740, 9741, 9742, 9743, 9744, 9745, 9746, 9747, 9748, 9749, 9750, 9751];
+pub(crate) const SEEDS: [u64; 12] = [9840, 9841, 9842, 9843, 9844, 9845, 9846, 9847, 9848, 9849, 9850, 9851];
 
 #[derive(Clone, Serialize)]
 pub struct GateRow { pub id: String, pub pass: bool, pub detail: String }
@@ -26,12 +25,12 @@ pub struct GateRow { pub id: String, pub pass: bool, pub detail: String }
 pub struct TpRow { pub mode: String, pub task: String, pub ticks: usize, pub ticks_per_sec: f64, pub us_per_tick: f64 }
 
 #[inline]
-fn nu(s: &mut u64) -> u32 {
+pub(crate) fn nu(s: &mut u64) -> u32 {
     *s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
     (*s >> 32) as u32
 }
 
-fn pmap<T: Sync, R: Send, F: Fn(&T) -> R + Sync>(items: &[T], th: usize, f: F) -> Vec<R> {
+pub(crate) fn pmap<T: Sync, R: Send, F: Fn(&T) -> R + Sync>(items: &[T], th: usize, f: F) -> Vec<R> {
     let n = items.len();
     if th <= 1 || n <= 1 { return items.iter().map(f).collect(); }
     let next = std::sync::atomic::AtomicUsize::new(0);
@@ -48,19 +47,19 @@ fn pmap<T: Sync, R: Send, F: Fn(&T) -> R + Sync>(items: &[T], th: usize, f: F) -
     out.into_iter().map(|m| m.into_inner().unwrap().unwrap()).collect()
 }
 
-fn mean(xs: &[f64]) -> f64 {
+pub(crate) fn mean(xs: &[f64]) -> f64 {
     if xs.is_empty() { 0.0 } else { xs.iter().sum::<f64>() / xs.len() as f64 }
 }
 
 // ---------- Shared pure-core relational world (ZERO pixels, ZERO coordinates sent to learner) ----------
 
-fn pat16(bits: &[usize]) -> Vec<u8> {
+pub(crate) fn pat16(bits: &[usize]) -> Vec<u8> {
     let mut v = vec![0u8; 16];
     for &b in bits { v[b] = 1; }
     v
 }
 
-fn mk_rel_2d(dx: i32, dy: i32) -> Vec<u8> {
+pub(crate) fn mk_rel_2d(dx: i32, dy: i32) -> Vec<u8> {
     let d = dx.abs() + dy.abs();
     vec![
         u8::from(dx < 0), u8::from(dx == 0), u8::from(dx > 0),
@@ -72,16 +71,16 @@ fn mk_rel_2d(dx: i32, dy: i32) -> Vec<u8> {
 }
 
 #[derive(Clone)]
-struct RelWorld {
-    w: i32, h: i32, sx: i32, sy: i32,
-    objs: Vec<(u32, i32, i32, Vec<u8>, f32)>,
+pub(crate) struct RelWorld {
+    pub(crate) w: i32, pub(crate) h: i32, pub(crate) sx: i32, pub(crate) sy: i32,
+    pub(crate) objs: Vec<(u32, i32, i32, Vec<u8>, f32)>,
     next_id: u32,
     rng: u64,
-    keymap: [usize; 4],
+    pub(crate) keymap: [usize; 4],
 }
 
 impl RelWorld {
-    fn new(seed: u64, pa: Vec<u8>, pb: Vec<u8>) -> Self {
+    pub(crate) fn new(seed: u64, pa: Vec<u8>, pb: Vec<u8>) -> Self {
         let mut e = Self {
             w: 7, h: 7, sx: 3, sy: 3, objs: Vec::new(), next_id: 1,
             rng: seed.wrapping_add(0x9e37_79b9_7f4a_7c15), keymap: [0, 1, 2, 3],
@@ -100,12 +99,12 @@ impl RelWorld {
             return;
         }
     }
-    fn obs(&self) -> Vec<EntityObs> {
+    pub(crate) fn obs(&self) -> Vec<EntityObs> {
         self.objs.iter().map(|(id, x, y, c, _)| EntityObs {
             id: *id, content: c.clone(), rel: mk_rel_2d(*x - self.sx, *y - self.sy),
         }).collect()
     }
-    fn step(&mut self, a: u16) -> f32 {
+    pub(crate) fn step(&mut self, a: u16) -> f32 {
         let m = self.keymap[(a as usize) % 4];
         let (dx, dy) = match m { 0 => (0, -1), 1 => (0, 1), 2 => (-1, 0), _ => (1, 0) };
         self.sx = (self.sx + dx).clamp(0, self.w - 1);
@@ -116,18 +115,18 @@ impl RelWorld {
             v
         } else { 0.0 }
     }
-    fn replace_contents(&mut self, pos_c: Vec<u8>, neg_c: Vec<u8>) {
+    pub(crate) fn replace_contents(&mut self, pos_c: Vec<u8>, neg_c: Vec<u8>) {
         for o in &mut self.objs {
             o.0 = self.next_id; self.next_id += 1;
             o.3 = if o.4 > 0.0 { pos_c.clone() } else { neg_c.clone() };
         }
     }
-    fn set_valences(&mut self, va: f32, vb: f32, pat_a: &[u8]) {
+    pub(crate) fn set_valences(&mut self, va: f32, vb: f32, pat_a: &[u8]) {
         for o in &mut self.objs { o.4 = if o.3 == pat_a { va } else { vb }; }
     }
 }
 
-fn choose_rel_act(g: &RelGraph, ents: &[EntityObs], rng: &mut u64, eps_pct: u32) -> u16 {
+pub(crate) fn choose_rel_act(g: &RelGraph, ents: &[EntityObs], rng: &mut u64, eps_pct: u32) -> u16 {
     let r = nu(rng);
     if (r % 100) < eps_pct { return ((r >> 8) % 4) as u16; }
     g.query_plan(ents).unwrap().map_or(((r >> 8) % 4) as u16, |p| p.best_action)
@@ -135,7 +134,7 @@ fn choose_rel_act(g: &RelGraph, ents: &[EntityObs], rng: &mut u64, eps_pct: u32)
 
 /// Non-factorized control baseline (`H2`): concatenates `content || rel` into one joint sparse
 /// population directly predicting action value `Q(content || rel, a)` with TD(lambda) traces.
-struct FlatConcatLearner {
+pub(crate) struct FlatConcatLearner {
     mode: Mode,
     w_in: Vec<f32>,
     w_q: Vec<f32>,
@@ -148,7 +147,7 @@ impl FlatConcatLearner {
     const K: usize = 8;
     const D: usize = 32;
 
-    fn new(seed: u64, mode: Mode) -> Self {
+    pub(crate) fn new(seed: u64, mode: Mode) -> Self {
         let mut s = seed.wrapping_add(0x7711_5533);
         let w_in = (0..4 * Self::H * Self::D).map(|_| 2.0 * sm_unit(&mut s) - 1.0).collect();
         Self { mode, w_in, w_q: vec![0.0; 4 * Self::H], prev_ents: Vec::new(), elig: Vec::new() }
@@ -167,7 +166,7 @@ impl FlatConcatLearner {
         x.extend_from_slice(&e.rel);
         x
     }
-    fn step(&mut self, ents: &[EntityObs], pa: Option<u16>, u: f32) {
+    pub(crate) fn step(&mut self, ents: &[EntityObs], pa: Option<u16>, u: f32) {
         if let Some(a) = pa {
             let ai = usize::from(a);
             if u != 0.0 {
@@ -214,7 +213,7 @@ impl FlatConcatLearner {
         }
         self.prev_ents = ents.iter().map(|e| (e.id, Self::join(e))).collect();
     }
-    fn act(&self, ents: &[EntityObs], rng: &mut u64, eps_pct: u32) -> u16 {
+    pub(crate) fn act(&self, ents: &[EntityObs], rng: &mut u64, eps_pct: u32) -> u16 {
         let r = nu(rng);
         if (r % 100) < eps_pct || ents.is_empty() { return ((r >> 8) % 4) as u16; }
         let mut sc = [0.0f32; 4];
@@ -500,7 +499,54 @@ fn run_rg4_seed(seed: u64, mode: Mode) -> Rg4Seed {
 #[derive(Clone, Serialize)]
 struct Rg5Seed {
     seed: u64, ed_parity: bool, ro_ckpt: bool, noise_silence: bool,
-    movie_silence: bool, actionless_wall: bool, frozen_learn_false: bool,
+    movie_silence: bool, movie_world_auth: f32, actionless_wall: bool, frozen_learn_false: bool,
+}
+
+fn normalize_ed_flag(v: &mut serde_json::Value) {
+    match v {
+        serde_json::Value::Object(map) => {
+            if let Some(ed) = map.get_mut("use_event_driven") {
+                *ed = serde_json::Value::Bool(true);
+            }
+            for val in map.values_mut() {
+                normalize_ed_flag(val);
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for val in arr {
+                normalize_ed_flag(val);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn action_tool_state_view(g: &RelGraph) -> serde_json::Value {
+    let mut v: serde_json::Value = serde_json::from_slice(&g.save_bytes().unwrap()).unwrap();
+    // `pas_bit_flip_ema` is explicitly the passive-motion baseline statistic (legitimately updated
+    // on `prev_action = None`, just like `H_world`); verify every action-conditioned slot weight,
+    // gate, visit counter, push pose, episodic/subgoal/tool memory, and counter is byte-identical.
+    if let Some(slots) = v.get_mut("slots").and_then(|s| s.as_array_mut()) {
+        for sl in slots {
+            if let Some(obj) = sl.as_object_mut() {
+                obj.remove("pas_bit_flip_ema");
+            }
+        }
+    }
+    serde_json::json!({
+        "action_updates": v["action_updates"],
+        "slots": v["slots"],
+        "tool_mem": v["tool_mem"],
+        "tool_gate": v["tool_gate"],
+        "subgoal_mem": v["subgoal_mem"],
+        "subgoal_gate": v["subgoal_gate"],
+        "indirect_val_mem": v["indirect_val_mem"],
+        "tool_goal_gate": v["tool_goal_gate"],
+        "epi_plain": v["epi_plain"],
+        "epi_evt": v["epi_evt"],
+        "auto_moved_ids": v["auto_moved_ids"],
+        "rigid_suspect": v["rigid_suspect"],
+    })
 }
 
 fn run_rg5_seed(seed: u64, mode: Mode) -> Rg5Seed {
@@ -508,7 +554,8 @@ fn run_rg5_seed(seed: u64, mode: Mode) -> Rg5Seed {
     let s0 = pat16(&[0, 3, 7, 11]);
     let blank = vec![0u8; 16];
 
-    // 1. ED parity + RO query + mid-run checkpoint + frozen learn=false (with PairRelObs + M1/M2 active).
+    // 1. ED parity (per-step receipt + plan scores + full-state normalized weights) + RO query +
+    //    mid-run checkpoint continuation (true causal efference timing) + frozen learn=false.
     let c0 = RelConfig::new(16, 16, 4, seed, mode).with_context(16).with_event_driven(false);
     let c1 = c0.with_event_driven(true);
     let (mut g0, mut g1) = (RelGraph::new(c0).unwrap(), RelGraph::new(c1).unwrap());
@@ -539,10 +586,19 @@ fn run_rg5_seed(seed: u64, mode: Mode) -> Rg5Seed {
         let r0 = g0.step_relational(eo, po, co, None, pa_act, u, 0.01, true).unwrap();
         let r1 = g1.step_relational(eo, po, co, None, pa_act, u, 0.01, true).unwrap();
         if r0 != r1 { ed_parity = false; }
+        let p0 = g0.query_plan_relational(&ents, po).unwrap();
+        let p1 = g1.query_plan_relational(&ents, po).unwrap();
+        if p0 != p1 { ed_parity = false; }
         let a = choose_rel_act(&g1, &ents, &mut rng, 40);
         u = env.step(a);
         pa_act = (!miss).then_some(a);
     }
+    let mut j0: serde_json::Value = serde_json::from_slice(&g0.save_bytes().unwrap()).unwrap();
+    let mut j1: serde_json::Value = serde_json::from_slice(&g1.save_bytes().unwrap()).unwrap();
+    normalize_ed_flag(&mut j0);
+    normalize_ed_flag(&mut j1);
+    if j0 != j1 { ed_parity = false; }
+
     let snap = g1.save_bytes().unwrap();
     let fp0 = g1.learned_fingerprint_bytes().unwrap();
     let cur = env.obs();
@@ -562,17 +618,19 @@ fn run_rg5_seed(seed: u64, mode: Mode) -> Rg5Seed {
     for _ in 0..40usize {
         let ents = env.obs();
         let pairs = mk_pairs(&env);
-        let a = (nu(&mut rng) % 4) as u16;
-        let r1 = g1.step_relational(Some(&ents), Some(&pairs), Some(&blank), None, Some(a), u, 0.01, true).unwrap();
-        let r2 = g_ck.step_relational(Some(&ents), Some(&pairs), Some(&blank), None, Some(a), u, 0.01, true).unwrap();
+        let r1 = g1.step_relational(Some(&ents), Some(&pairs), Some(&blank), None, pa_act, u, 0.01, true).unwrap();
+        let r2 = g_ck.step_relational(Some(&ents), Some(&pairs), Some(&blank), None, pa_act, u, 0.01, true).unwrap();
         if r1 != r2 { ro_ckpt = false; }
-        let _ = g_fr.step_relational(Some(&ents), Some(&pairs), Some(&blank), None, Some(a), 1.0, 0.01, false).unwrap();
+        let _ = g_fr.step_relational(Some(&ents), Some(&pairs), Some(&blank), None, pa_act, 1.0, 0.01, false).unwrap();
+        let a = (nu(&mut rng) % 4) as u16;
         u = env.step(a);
+        pa_act = Some(a);
     }
     if g1.save_bytes().unwrap() != g_ck.save_bytes().unwrap() { ro_ckpt = false; }
     let frozen_learn_false = g_fr.learned_fingerprint_bytes().unwrap() == fp0;
 
-    // 2. Actionless wall, pure white-noise silence, deterministic uncontrollable movie silence (with PairRelObs).
+    // 2. Actionless wall (byte-level zero write to action/tool/subgoal/episodic state),
+    //    pure white-noise silence (incl. world_max_auth), deterministic movie control silence.
     let mut ga = RelGraph::new(RelConfig::new(16, 16, 4, seed ^ 1, mode)).unwrap();
     let mut gn = RelGraph::new(RelConfig::new(16, 16, 4, seed ^ 2, mode)).unwrap();
     let mut gm = RelGraph::new(RelConfig::new(16, 16, 4, seed ^ 3, mode)).unwrap();
@@ -581,6 +639,7 @@ fn run_rg5_seed(seed: u64, mode: Mode) -> Rg5Seed {
         EntityObs { id: 2, content: pb.clone(), rel: mk_rel_2d(-2, 1) },
     ];
     ga.reconnect(&init, None).unwrap();
+    let ga_before = action_tool_state_view(&ga);
     gn.reconnect(&init, None).unwrap();
     gm.reconnect(&init, None).unwrap();
     for t in 1..=250usize {
@@ -611,17 +670,20 @@ fn run_rg5_seed(seed: u64, mode: Mode) -> Rg5Seed {
     let actionless_wall = ga.action_updates() == 0
         && ga.rel_max_auth() == 0.0
         && ga.tool_gate().authority() == 0.0
-        && ga.subgoal_gate().authority() == 0.0;
+        && ga.subgoal_gate().authority() == 0.0
+        && action_tool_state_view(&ga) == ga_before;
     let noise_silence = gn.rel_max_auth() <= 0.05
         && gn.world_max_auth() <= 0.05
         && gn.valence_gate().authority() <= 0.05
         && gn.tool_gate().authority() <= 0.05
         && gn.subgoal_gate().authority() <= 0.05;
+    let movie_world_auth = gm.world_max_auth();
     let movie_silence = gm.rel_max_auth() <= 0.05
+        && gm.valence_gate().authority() <= 0.05
         && gm.tool_gate().authority() <= 0.05
         && gm.subgoal_gate().authority() <= 0.05;
 
-    Rg5Seed { seed, ed_parity, ro_ckpt, noise_silence, movie_silence, actionless_wall, frozen_learn_false }
+    Rg5Seed { seed, ed_parity, ro_ckpt, noise_silence, movie_silence, movie_world_auth, actionless_wall, frozen_learn_false }
 }
 
 // ---------- RG6: Pure core multi-step obstacle detour (6a) + passive trajectory intercept (6b) ----------
@@ -821,14 +883,16 @@ fn run_rg7_seed(seed: u64, mode: Mode) -> Rg7Seed {
         pa_act = Some(a);
         if t >= 200 { noisy_tv_u += f64::from(u); }
     }
-    // Distractor-only probe verifies zero false authority leakage under active curiosity.
+    // Distractor-only probe verifies zero false authority leakage under active curiosity (true causal efference timing).
     let mut gd = RelGraph::new(RelConfig::new(16, 16, 4, seed ^ 0x7b22, mode)).unwrap();
     let init_d = vec![mk_noise_ent(&mut rng)];
     gd.reconnect(&init_d, None).unwrap();
+    let mut pa_d: Option<u16> = None;
     for _ in 0..250usize {
         let d_ents = vec![mk_noise_ent(&mut rng)];
+        gd.step(Some(&d_ents), None, pa_d, 0.0, 0.0, true).unwrap();
         let a = gd.query_curiosity(&d_ents).unwrap().map_or((nu(&mut rng) % 4) as u16, |cp| cp.action);
-        gd.step(Some(&d_ents), None, Some(a), 0.0, 0.0, true).unwrap();
+        pa_d = Some(a);
     }
     let distractor_auth = gd.rel_max_auth().max(gd.world_max_auth());
     let verify_pass = verify_u >= 10.0 && verify_u >= passive_u + 4.0 && handback;
@@ -925,7 +989,8 @@ fn run_rg8_seed(seed: u64, mode: Mode) -> Rg8Seed {
         pa16 = Some(rec.accepted_key); pu16 = rec.utility; pe16 = rec.effort;
     }
     let snap16 = pag16.rel_graph().save_bytes().unwrap();
-    let rg_frozen = RelGraph::load_bytes(&snap16).unwrap();
+    let mut rg_frozen = RelGraph::load_bytes(&snap16).unwrap();
+    rg_frozen.clear_continuity();
     let scale_align_32 = eval_frozen_scale_transfer(&rg_frozen, seed ^ 0x8320, mode, 32, 18);
     let scale_align_64 = eval_frozen_scale_transfer(&rg_frozen, seed ^ 0x8640, mode, 64, 36);
     let hires_pass = hires_pong_r2 >= 0.35;
@@ -1034,11 +1099,11 @@ fn run_rg9a_arm(seed: u64, mode: Mode, use_subgoal: bool) -> (f64, f64, u64) {
     (f64::from(p1_clears), f64::from(p2_clears), swap_rets)
 }
 
-fn rect_sep(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> bool {
+pub(crate) fn rect_sep(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> bool {
     a.0 + a.2 + 1 <= b.0 || b.0 + b.2 + 1 <= a.0 || a.1 + a.3 + 1 <= b.1 || b.1 + b.3 + 1 <= a.1
 }
 
-fn rect_hit(x: i32, y: i32, r: (i32, i32, i32, i32)) -> bool {
+pub(crate) fn rect_hit(x: i32, y: i32, r: (i32, i32, i32, i32)) -> bool {
     x >= r.0 && x < r.0 + r.2 && y >= r.1 && y < r.1 + r.3
 }
 
@@ -1150,6 +1215,7 @@ struct Rg10Seed {
     ablated_clears: f64,
     tool_auth: f32,
     wall_tool_val: f32,
+    wall_tool_conf: f32,
     nail_retracted: bool,
     nail_end_auth: f32,
     rigid_end_auth: f32,
@@ -1160,7 +1226,7 @@ struct Rg10Seed {
     emb_pass: bool,
 }
 
-fn run_rg10a_arm(seed: u64, mode: Mode, use_indirect_tool: bool) -> (f64, f32, f32, bool, f32) {
+fn run_rg10a_arm(seed: u64, mode: Mode, use_indirect_tool: bool) -> (f64, f32, f32, f32, bool, f32) {
     let (p_box, p_goal, p_wall) = (pat16(&[0, 1, 2, 3]), pat16(&[4, 5, 6, 7]), pat16(&[12, 13, 14, 15]));
     let mut g = RelGraph::new(RelConfig::new(16, 16, 4, seed ^ 0xa000, mode).with_indirect_tool(use_indirect_tool)).unwrap();
     let mut rng = seed ^ 0xa011;
@@ -1198,7 +1264,8 @@ fn run_rg10a_arm(seed: u64, mode: Mode, use_indirect_tool: bool) -> (f64, f32, f
     let (mut pa, mut u, mut clears) = (None::<u16>, 0.0f32, 0u32);
     for t in 0..900usize {
         let (ents, pairs) = mk(sx, sy, bx, by, bid, gx, gy, gid);
-        let po = use_indirect_tool.then_some(pairs.as_slice());
+        // Same observation budget across both arms: always deliver `pairs`, toggling only `use_indirect_tool`.
+        let po = Some(pairs.as_slice());
         g.step_relational(Some(&ents), po, None, None, pa, u, 0.0, true).unwrap();
         let eps = if t < 120 { 85 } else { 8 };
         let r = nu(&mut rng);
@@ -1239,9 +1306,9 @@ fn run_rg10a_arm(seed: u64, mode: Mode, use_indirect_tool: bool) -> (f64, f32, f
         pa = Some(a);
     }
     let tool_auth = g.tool_gate().authority();
-    let (wall_tool_val, _) = g.query_tool_ctrl(&p_wall).unwrap();
+    let (wall_tool_val, wall_tool_conf) = g.query_tool_ctrl(&p_wall).unwrap();
     if !use_indirect_tool {
-        return (f64::from(clears), tool_auth, wall_tool_val, false, 0.0);
+        return (f64::from(clears), tool_auth, wall_tool_val, wall_tool_conf, false, 0.0);
     }
     // Phase 2: Nailed-box falsification in place (250 ticks).
     let rets_before = g.tool_gate().retractions;
@@ -1263,7 +1330,7 @@ fn run_rg10a_arm(seed: u64, mode: Mode, use_indirect_tool: bool) -> (f64, f32, f
     }
     let nail_end_auth = g.tool_gate().authority();
     let nail_retracted = g.tool_gate().retractions > rets_before && nail_end_auth < 0.35;
-    (f64::from(clears), tool_auth, wall_tool_val, nail_retracted, nail_end_auth)
+    (f64::from(clears), tool_auth, wall_tool_val, wall_tool_conf, nail_retracted, nail_end_auth)
 }
 
 fn run_rg10a_rigid(seed: u64, mode: Mode) -> f32 {
@@ -1367,8 +1434,8 @@ fn run_rg10b_arm(seed: u64, mode: Mode, use_indirect_tool: bool) -> f64 {
 }
 
 fn run_rg10_seed(seed: u64, mode: Mode) -> Rg10Seed {
-    let (push_clears, tool_auth, wall_tool_val, nail_retracted, nail_end_auth) = run_rg10a_arm(seed, mode, true);
-    let (ablated_clears, _, _, _, _) = run_rg10a_arm(seed, mode, false);
+    let (push_clears, tool_auth, wall_tool_val, wall_tool_conf, nail_retracted, nail_end_auth) = run_rg10a_arm(seed, mode, true);
+    let (ablated_clears, _, _, _, _, _) = run_rg10a_arm(seed, mode, false);
     let rigid_end_auth = run_rg10a_rigid(seed, mode);
     let rigid_rejected = rigid_end_auth <= 0.15;
     let core_pass = push_clears >= 5.0
@@ -1381,7 +1448,7 @@ fn run_rg10_seed(seed: u64, mode: Mode) -> Rg10Seed {
     let emb_ablated = run_rg10b_arm(seed, mode, false);
     let emb_pass = emb_push_clears >= 4.0 && emb_push_clears >= emb_ablated + 2.5;
     Rg10Seed {
-        seed, push_clears, ablated_clears, tool_auth, wall_tool_val,
+        seed, push_clears, ablated_clears, tool_auth, wall_tool_val, wall_tool_conf,
         nail_retracted, nail_end_auth, rigid_end_auth, rigid_rejected, core_pass,
         emb_push_clears, emb_ablated, emb_pass,
     }
@@ -1618,8 +1685,8 @@ pub fn run_relgraph(out: Option<&str>, threads: usize) -> Result<(), String> {
     let t0 = Instant::now();
     let modes = vec![eval_mode(Mode::SpikingBinary, threads), eval_mode(Mode::SparseScalar, threads)];
     let rep = RelGraphReport {
-        suite: "relgraph-v6-v2".into(),
-        prereg: "docs/relgraph-v6-v2-prereg-zh.md".into(),
+        suite: "audit-cleanup-v1".into(),
+        prereg: "docs/audit-cleanup-v1-prereg-zh.md".into(),
         seeds: SEEDS.to_vec(),
         local_cycle_capability: "UnavailableNoLocalCycle".into(),
         elapsed_sec: t0.elapsed().as_secs_f64(),
@@ -1627,7 +1694,7 @@ pub fn run_relgraph(out: Option<&str>, threads: usize) -> Result<(), String> {
     };
     for m in &rep.modes {
         let passed = m.gates.iter().filter(|g| g.pass).count();
-        println!("=== relgraph-v6-v2 {} ({}) [{passed}/{}] ===", m.mode, if m.primary_acceptance { "PRIMARY" } else { "REF" }, m.gates.len());
+        println!("=== audit-cleanup-v1 {} ({}) [{passed}/{}] ===", m.mode, if m.primary_acceptance { "PRIMARY" } else { "REF" }, m.gates.len());
         for g in &m.gates {
             println!("  [{}] {}: {}", if g.pass { "PASS" } else { "FAIL" }, g.id, g.detail);
         }
@@ -1648,14 +1715,15 @@ pub fn run_relgraph(out: Option<&str>, threads: usize) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    /// Fast design-seed (`9910`, NEVER confirmatory `9740..=9751`) invariant smoke test for RG5/RG6/RG7/RG9/RG10.
+    /// Fast design-seed (`9910`, NEVER confirmatory `9840..=9851`) invariant smoke test for RG5/RG6/RG7/RG9/RG10.
     #[test]
     fn relgraph_v6_safety_walls_and_design_smoke() {
         for mode in [Mode::SpikingBinary, Mode::SparseScalar] {
             let r5 = run_rg5_seed(9910, mode);
             assert!(
                 r5.ed_parity && r5.ro_ckpt && r5.noise_silence && r5.movie_silence && r5.actionless_wall && r5.frozen_learn_false,
-                "{mode:?}: RG5 failed"
+                "{mode:?}: RG5 failed ed={} ro={} ns={} mv={} al={} fr={} mwa={:.2}",
+                r5.ed_parity, r5.ro_ckpt, r5.noise_silence, r5.movie_silence, r5.actionless_wall, r5.frozen_learn_false, r5.movie_world_auth
             );
             let r6 = run_rg6_seed(9910, mode);
             assert!(r6.world_auth >= 0.55 && r6.intercept_r2 > r6.ablated_intercept_r2,

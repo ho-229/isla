@@ -97,13 +97,12 @@ impl RelGraph {
         let key = Self::join_pair_content(&wm_bits, target_content);
         let (ev_pre, ev_conf) = self.epi_evt.query_signed(&key);
         let (sg_pre, sg_conf) = self.subgoal_mem.query_signed(&wm_bits);
-        let was_solid = self.entity_solid_prob(target_content) >= 0.25;
         let u_cl = utility.clamp(-1.0, 1.0);
         let wrong_evt = ev_conf >= 0.45 && ev_pre.abs() >= 0.25 && ev_pre * u_cl < 0.0;
         let mut hce = wrong_evt;
 
         if learn {
-            let plain_eff = if was_solid { 0.0 } else { plain_pre };
+            let plain_eff = plain_pre;
             let err_evt = (ev_pre - u_cl).powi(2).min(1.0);
             let err_plain = (plain_eff - u_cl).powi(2).min(1.0);
             if ev_conf >= 0.20 || (self.evt_ctx_gate.authority() >= 0.30 && err_evt > err_plain + 0.05) {
@@ -377,7 +376,7 @@ impl RelGraph {
                 let (sev, sec) = self.solid_evt.query_signed(&key);
                 let s_stale = self.solid_evt.query_staleness(&key);
                 if !distrust && ec >= 0.20 && ev >= 0.25 {
-                    let alpha = if ca >= 0.25 { ca.max(0.75) } else { (0.85 * ec.sqrt()).min(0.85) };
+                    let alpha = if ca >= 0.10 { ca.max(0.55) } else { (0.45 * ec).min(0.45) };
                     let blended = (alpha * ev + (1.0 - alpha) * vals[ei].0).clamp(-1.0, 1.0);
                     vals[ei] = (blended, ec.max(vals[ei].1), self.epi_evt.query_staleness(&key));
                     solids[ei] = 0.0;
@@ -430,10 +429,10 @@ impl RelGraph {
             if self.is_entity_chaotic(e.id) || solids[ei] >= 0.25 { continue; }
             let (sv, sc, stale) = sub_infos[ei];
             if sc >= 0.20 && sv >= 0.20 {
-                let gate_mul = if sa >= 0.25 {
-                    0.60 + 0.40 * sa
+                let gate_mul = if sa >= 0.10 {
+                    0.45 + 0.55 * sa
                 } else if !any_direct_pos {
-                    0.85 * sc.sqrt()
+                    0.45 * sc
                 } else {
                     0.0
                 };
@@ -491,12 +490,16 @@ impl RelGraph {
         if !self.config.use_indirect_tool || !learn || self.prev_pairs.is_empty() || pairs.is_empty() {
             return info;
         }
+        // Strict actionless boundary: `prev_action == None` never mutates tool memory,
+        // autonomous-motion counters, rigid counters, push poses, or `tool_gate`.
+        let Some(a) = prev_action else { return info; };
+        let ai = usize::from(a);
         let r = usize::from(self.config.rel_dim);
         let na = usize::from(self.config.num_actions);
         let (mode, ed) = (self.config.mode, self.config.use_event_driven);
 
         // Identify matched entities whose relation to `self` changed (or proprioception confirmed motion).
-        let self_moved_world = prev_action.is_some() && !self_stalled
+        let self_moved_world = !self_stalled
             && (proprio_moved
                 || matched.iter().any(|&(pi, ci)| !self.prev_entities[pi].is_chaotic() && self.prev_entities[pi].rel != ents[ci].rel));
 
@@ -505,9 +508,8 @@ impl RelGraph {
         if utility != 0.0 {
             return info;
         }
-        // 1. Autonomous motion check: if an entity `A` changed `pair_rel(A, L)` relative to a stationary
-        //    reference `L` when no action occurred, or `self` stalled, or `A` wasn't co-moving with `self`,
-        //    mark `A` as autonomous (falsifies conditional contact tool!).
+        // 1. Autonomous motion check (strictly under executed action + >= 2 independent stationary
+        //    reference landmarks so single-reference pairwise ambiguity never misassigns motion).
         let prev_pairs_snap = self.prev_pairs.clone();
         for &(pi, ci) in matched {
             let aid = ents[ci].id;
@@ -523,32 +525,23 @@ impl RelGraph {
                     if pr0 != pr1 { changed_refs += 1; }
                 }
             }
-            if total_refs == 0 || changed_refs == 0 { continue; }
-            let stayed_with_self = prev_action.is_some() && !self_stalled && pe_a.rel == ents[ci].rel;
-            if !stayed_with_self && (prev_action.is_none() || self_stalled || changed_refs * 2 >= total_refs) {
-                // Only flag autonomous if `A` itself moved (not because the sole reference `L` moved).
-                let other_moved_majority = total_refs == 1 && matched.iter().any(|&(lpi, lci)| {
-                    ents[lci].id != aid && self.prev_entities[lpi].rel == ents[lci].rel && prev_action.is_some() && !self_stalled
-                });
-                if !other_moved_majority {
-                    Self::bump_counter(&mut self.auto_moved_ids, aid);
-                    if self.is_entity_auto_moved(aid) {
-                        let (tv, tc) = self.tool_mem.query_signed(&pe_a.content);
-                        let ct_auto = pe_a.content.clone();
-                        self.tool_mem.write_signed(&ct_auto, -0.8);
-                        if tc >= 0.20 && tv > 0.15 {
-                            self.tool_gate.observe(self.tick, 1.0, 0.0, tc.max(0.65), tc >= 0.45, Some(1.0));
-                            if self.tool_gate.authority() >= 0.25 {
-                                self.tool_gate.decay_absent(0.15);
-                            }
+            if total_refs < 2 || changed_refs == 0 { continue; }
+            let stayed_with_self = !self_stalled && pe_a.rel == ents[ci].rel;
+            if !stayed_with_self && (self_stalled || changed_refs * 2 >= total_refs) {
+                Self::bump_counter(&mut self.auto_moved_ids, aid);
+                if self.is_entity_auto_moved(aid) {
+                    let (tv, tc) = self.tool_mem.query_signed(&pe_a.content);
+                    let ct_auto = pe_a.content.clone();
+                    self.tool_mem.write_signed(&ct_auto, -0.8);
+                    if tc >= 0.20 && tv > 0.15 {
+                        self.tool_gate.observe(self.tick, 1.0, 0.0, tc.max(0.65), tc >= 0.45, Some(1.0));
+                        if self.tool_gate.authority() >= 0.25 {
+                            self.tool_gate.decay_absent(0.15);
                         }
                     }
                 }
             }
         }
-
-        let Some(a) = prev_action else { return info; };
-        let ai = usize::from(a);
 
         // 2. Active push detection vs Rigid-Follow falsification when `self` genuinely moved!
         //    Collect ALL co-moving candidates first and credit ONLY the single most proximal
@@ -713,7 +706,23 @@ impl RelGraph {
                         info.any_tool_hce = true;
                     }
                 } else if !self.is_entity_rigid_suspect(aid) {
-                    // Confirmed detachable conditional push!
+                    // Strict competitive write gate: tool transition model must genuinely beat the
+                    // stationary null hypothesis (`et + 0.05 < en`) BEFORE writing `push_pose`,
+                    // `tool_mem = +1.0`, or `solid_mem = -1.0`. Never fabricate fixed-error wins!
+                    let competitive_win = if n_eval > 0 {
+                        let et = (err_tool_sum / n_eval as f32).clamp(0.0, 1.0);
+                        let en = (err_null_sum / n_eval as f32).clamp(0.0, 1.0);
+                        let cf = (conf_sum / n_eval as f32).clamp(0.35, 1.0);
+                        self.tool_gate.observe(self.tick, et, en, cf, false, Some(f64::from(et)));
+                        et + 0.05 < en
+                    } else {
+                        self.tool_gate.observe_uncomparable(0.0, false, None);
+                        false
+                    };
+                    if !competitive_win {
+                        return info;
+                    }
+                    // Confirmed detachable conditional push that beat stationary null `M_null`!
                     let ct = pe_a.content.clone();
                     let rl = pe_a.rel.clone();
                     let pe_v_elig = pe_a.v_elig.clone();
@@ -725,15 +734,6 @@ impl RelGraph {
                     self.tool_mem.write_signed(&ct, 1.0);
                     if let Some(sm) = self.solid_mem.as_mut() {
                         sm.write_signed(&ct, -1.0);
-                    }
-                    if n_eval > 0 {
-                        let et = (err_tool_sum / n_eval as f32).clamp(0.0, 1.0);
-                        let en = (err_null_sum / n_eval as f32).clamp(0.0, 1.0);
-                        let cf = (conf_sum / n_eval as f32).clamp(0.35, 1.0);
-                        self.tool_gate.observe(self.tick, et, en, cf, false, Some(f64::from(et)));
-                    } else {
-                        // Cold-start before `H_act` is confident: record clean distinguishable movement vs null.
-                        self.tool_gate.observe(self.tick, 0.15, 0.90, 0.55, false, Some(0.15));
                     }
                     // Bootstrap isotropic contact prototype (`vanish_rel`), `V(rel)`, and `A_event`
                     // BALANCED across push directions (`push_pose_n[ai] <= 2`) before the first indirect
@@ -1136,11 +1136,12 @@ impl RelGraph {
     }
 
     /// Pure-relational read-only indirect tool push planner (`query_plan_relational`):
-    /// 1. Selects the best `(tool A, target B)` indirect goal (learned or cold-start exploratory);
-    /// 2. Picks the best unblocked push action `a_push` over `pair_rel(A, B)` via `MotorSlot`;
-    /// 3. If `rel(self, A)` matches `push_pose[a_push]`, directly executes `a_push`;
-    /// 4. Otherwise uses depth-1..3 `H_act` relational imagination to navigate `rel(self, A)`
-    ///    around `A` and walls to `push_pose[a_push]` (zero 2D coordinates, zero 2D BFS!).
+    /// 1. Requires matured `tool_gate.authority() >= 0.10` (zero bypass before competitive confirmation);
+    /// 2. Selects the best `(tool A, target B)` indirect goal (learned or exploratory, scaled by `t_auth`);
+    /// 3. Picks the best unblocked push action `a_push` over `pair_rel(A, B)` via `MotorSlot`;
+    /// 4. If `rel(self, A)` matches `push_pose[a_push]`, directly executes `a_push`;
+    /// 5. Otherwise navigates `rel(self, A)` to `push_pose[a_push]` via 1-step greedy or optional
+    ///    depth-1..=6 (`<= 96` expanded states) relational `H_act` BFS (`config.use_orbit_bfs`).
     pub(super) fn query_tool_push_scores(
         &self,
         entities: &[EntityObs],
@@ -1165,6 +1166,9 @@ impl RelGraph {
             return None;
         }
         let t_auth = self.tool_gate.authority();
+        if t_auth < 0.10 {
+            return None;
+        }
         let tg_auth = self.tool_goal_gate.authority();
 
         // Collect ranked `(tool_idx, target_idx, goal_weight, r_ab)` indirect pairs.
@@ -1187,15 +1191,17 @@ impl RelGraph {
                 let (iv, ic) = self.indirect_val_mem.query_signed(&key_ab);
                 if ic >= 0.20 && iv <= -0.15 { continue; }
                 let (g_w, is_expl) = if ic >= 0.20 && iv >= 0.25 {
-                    let g_mul = if tg_auth >= 0.25 { 0.60 + 0.40 * tg_auth } else { 0.85 * ic.sqrt() };
-                    (iv * g_mul * (0.50 + 0.50 * t_auth), false)
-                } else if ic < 0.20 && self.vanish_pos_events == 0
-                    && (t_auth >= 0.15 || self.tool_gate.wins >= 1 || slot.push_pose_n.iter().any(|&n| n >= 1))
-                {
+                    let w = if tg_auth >= 0.10 {
+                        iv * t_auth * (0.25 + 0.75 * tg_auth)
+                    } else {
+                        0.50 * iv * t_auth * ic.sqrt()
+                    };
+                    (w, false)
+                } else if ic < 0.20 && self.vanish_pos_events == 0 {
                     // Prefer passable targets first, but still allow probing a target that is
                     // solid to `self` (e.g. a 2D pixel delivery bin that only accepts the box!).
                     let solid_mul = if solids[bi_e] >= 0.25 { 0.35 } else { 1.0 };
-                    (0.50 * tc.sqrt() * solid_mul, true)
+                    (0.50 * t_auth * tc.sqrt() * solid_mul, true)
                 } else {
                     (0.0, false)
                 };
@@ -1390,9 +1396,8 @@ impl RelGraph {
         let pot0 = pose_potential(&ea.rel);
         let mut scores = vec![-1.20f32; na];
         let mut best_suf: Vec<Vec<u16>> = vec![Vec::new(); na];
-        // Pure-relational `H_act` mental-simulation BFS (depth 1..=5, <= 48 unique `rel` states,
-        // ZERO 2D coordinates!): finds exact opposite-side orbits around `A` to `push_pose[a_push]`
-        // without accidentally pushing `A` in the wrong direction or getting stuck in bit-overlap traps!
+        // Pure-relational `H_act` mental-simulation BFS (depth 1..=6, <= 96 expanded states when
+        // `config.use_orbit_bfs == true`; strictly 1-step greedy lookahead when `false`).
         let mut goal_path: Option<Vec<u16>> = None;
         let mut best_branch_pot = vec![f32::NEG_INFINITY; na];
         let mut best_branch_suf: Vec<Vec<u16>> = vec![Vec::new(); na];
@@ -1420,32 +1425,34 @@ impl RelGraph {
                 goal_path = Some(vec![a1 as u16]);
                 break;
             }
-            if visited.insert(r1.clone()) {
+            if self.config.use_orbit_bfs && visited.insert(r1.clone()) {
                 queue.push_back((r1, a1, vec![a1 as u16], 0.90));
             }
         }
-        let mut expanded = 0usize;
-        while goal_path.is_none() && expanded < 96 && let Some((rc, first_a, path, disc)) = queue.pop_front() {
-            expanded += 1;
-            if path.len() >= 6 { continue; }
-            for an in 0..na {
-                if hits_tool_wrong(&rc, an) { continue; }
-                let rn = self.imagine_orbit_step_rel(slot, &rc, an);
-                if rn == rc || !visited.insert(rn.clone()) { continue; }
-                let mut next_path = path.clone();
-                next_path.push(an as u16);
-                let (rdy_n, _) = is_ready_pose(&rn, a_push);
-                if rdy_n {
-                    goal_path = Some(next_path);
-                    break;
+        if self.config.use_orbit_bfs {
+            let mut expanded = 0usize;
+            while goal_path.is_none() && expanded < 96 && let Some((rc, first_a, path, disc)) = queue.pop_front() {
+                expanded += 1;
+                if path.len() >= 6 { continue; }
+                for an in 0..na {
+                    if hits_tool_wrong(&rc, an) { continue; }
+                    let rn = self.imagine_orbit_step_rel(slot, &rc, an);
+                    if rn == rc || !visited.insert(rn.clone()) { continue; }
+                    let mut next_path = path.clone();
+                    next_path.push(an as u16);
+                    let (rdy_n, _) = is_ready_pose(&rn, a_push);
+                    if rdy_n {
+                        goal_path = Some(next_path);
+                        break;
+                    }
+                    let pn = pose_potential(&rn);
+                    let val_n = disc * (pn - pot0);
+                    if val_n > best_branch_pot[first_a] {
+                        best_branch_pot[first_a] = val_n;
+                        best_branch_suf[first_a] = next_path[1..].to_vec();
+                    }
+                    queue.push_back((rn, first_a, next_path, disc * 0.90));
                 }
-                let pn = pose_potential(&rn);
-                let val_n = disc * (pn - pot0);
-                if val_n > best_branch_pot[first_a] {
-                    best_branch_pot[first_a] = val_n;
-                    best_branch_suf[first_a] = next_path[1..].to_vec();
-                }
-                queue.push_back((rn, first_a, next_path, disc * 0.90));
             }
         }
         if let Some(gp) = goal_path {

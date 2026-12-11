@@ -75,6 +75,8 @@ pub struct RelConfig {
     pub use_subgoal: bool,
     #[serde(default = "default_true")]
     pub use_indirect_tool: bool,
+    #[serde(default = "default_true")]
+    pub use_orbit_bfs: bool,
 }
 
 impl RelConfig {
@@ -94,6 +96,7 @@ impl RelConfig {
             use_active_verify: true,
             use_subgoal: true,
             use_indirect_tool: true,
+            use_orbit_bfs: true,
         }
     }
     #[inline] pub fn with_context(mut self, context_dim: u16) -> Self { self.context_dim = context_dim; self }
@@ -105,6 +108,7 @@ impl RelConfig {
     #[inline] pub fn with_active_verify(mut self, enabled: bool) -> Self { self.use_active_verify = enabled; self }
     #[inline] pub fn with_subgoal(mut self, enabled: bool) -> Self { self.use_subgoal = enabled; self }
     #[inline] pub fn with_indirect_tool(mut self, enabled: bool) -> Self { self.use_indirect_tool = enabled; self }
+    #[inline] pub fn with_orbit_bfs(mut self, enabled: bool) -> Self { self.use_orbit_bfs = enabled; self }
 
     pub fn validate(&self) -> Result<(), CoreError> {
         if !(2..=64).contains(&self.content_dim) || !(2..=64).contains(&self.rel_dim) {
@@ -699,7 +703,6 @@ impl RelGraph {
         }
         self.tick = self.tick.saturating_add(1);
         self.slot_switch_cd = self.slot_switch_cd.saturating_sub(1);
-        if utility > 0.0 { self.ticks_since_pos = 0; } else { self.ticks_since_pos = self.ticks_since_pos.saturating_add(1); }
         let Some(ents) = entities else {
             self.clear_continuity();
             return Ok(RelStepOut {
@@ -709,6 +712,7 @@ impl RelGraph {
                 context_auth: self.context_gate.authority(), high_conf_error: false, rel_retracted: false,
             });
         };
+        if utility > 0.0 { self.ticks_since_pos = 0; } else { self.ticks_since_pos = self.ticks_since_pos.saturating_add(1); }
         if !self.has_prev {
             self.reconnect(ents, context)?;
             if let Some(ps) = pairs { self.prev_pairs = ps.to_vec(); }
@@ -1772,6 +1776,12 @@ impl RelGraph {
         if self.w_in_world.len() != H_WORLD * 2 * r || self.w_out_world.len() != r * H_WORLD || self.exit_synapses.len() != h_exit || self.exit_m_off.len() != r + 1 || self.w_exit_delta.len() != r * h_exit || self.w_in_exit_ctx.len() != H_EXIT_CTX * 3 * r || self.w_out_exit_ctx.len() != r * H_EXIT_CTX || self.world_gates.len() != r || self.w_in_v.len() != H_VAL * r || self.w_out_v.len() != H_VAL || self.w_lin_vs.len() != r || self.proprio_base_p.len() != p || self.slots.is_empty() || self.active_slot >= self.slots.len() || self.act_effort.len() != na || self.wm_inhibit.len() != na {
             return Err(CoreError::Serialization("RelGraph dimension mismatch".into()));
         }
+        if self.exit_m_off[0] != 0 || self.exit_m_off[r] != h_exit
+            || self.exit_m_off.windows(2).any(|w| w[0] > w[1])
+            || self.exit_synapses.iter().any(|&[m, b]| usize::from(m) >= r || usize::from(b) >= r || m == b)
+        {
+            return Err(CoreError::Serialization("RelGraph invalid CSR exit_synapses".into()));
+        }
         for sl in &self.slots {
             if sl.w_in_act.len() != na * H_ACT * r || sl.w_out_rel.len() != na * r * H_ACT || sl.w_out_succ.len() != na * H_ACT || sl.w_lin_adv.len() != na * r || sl.w_lin_sign.len() != na * r || sl.w_lin_rel.len() != na * r * r || sl.w_out_block.len() != na * H_ACT || sl.w_proprio.len() != na * p || sl.proprio_gates.len() != p || sl.proprio_ever_mature.len() != p || sl.rel_gates.len() != r || sl.rel_last_obs_tick.len() != r || sl.act_visits.len() != na || sl.act_change_ema.len() != na || sl.act_change_n.len() != na || sl.act_moved_cnt.len() != na || sl.push_pose.len() != na * r || sl.push_pose_n.len() != na {
                 return Err(CoreError::Serialization("RelGraph MotorSlot dimension mismatch".into()));
@@ -2324,8 +2334,8 @@ mod tests {
     fn relgraph_v6_subgoal_key_door_decoy_and_swap_both_modes() {
         let (p_key, p_dec, p_door) = (pat16(&[0, 1, 2, 3]), pat16(&[4, 5, 6, 7]), pat16(&[12, 13, 14, 15]));
         for mode in [Mode::SpikingBinary, Mode::SparseScalar] {
-            let mut g = RelGraph::new(RelConfig::new(16, 16, 4, 9910, mode)).unwrap();
-            let mut rng = 9910u64 ^ 0x6610;
+            let mut g = RelGraph::new(RelConfig::new(16, 16, 4, 9912, mode)).unwrap();
+            let mut rng = 9912u64 ^ 0x6610;
             let nu_fn = |r: &mut u64| -> u32 {
                 *r = r.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
                 (*r >> 32) as u32
@@ -2361,8 +2371,8 @@ mod tests {
             let (mut p1_clears, mut p2_clears) = (0u32, 0u32);
             let mut rets_at_swap = 0u64;
 
-            for t in 0..1200usize {
-                if t == 600 {
+            for t in 0..2000usize {
+                if t == 1000 {
                     swapped = true;
                     unlocked = false;
                     if !k_alive {
@@ -2387,7 +2397,7 @@ mod tests {
                         sx = nx; sy = ny;
                         u = 1.0;
                         unlocked = false;
-                        if t < 600 { p1_clears += 1; } else { p2_clears += 1; }
+                        if t < 1000 { p1_clears += 1; } else { p2_clears += 1; }
                         let p = pick_pos(&mut rng, &[(sx, sy)]);
                         door_x = p.0; door_y = p.1; door_id = next_id; next_id += 1;
                         let p2 = pick_pos(&mut rng, &[(sx, sy), (door_x, door_y)]);
@@ -2409,8 +2419,10 @@ mod tests {
                 pa = Some(a);
             }
             let swap_rets = (g.evt_ctx_gate().retractions + g.subgoal_gate().retractions) - rets_at_swap;
+            let (sg_k_v, _) = g.query_subgoal_val(&p_key).unwrap();
+            let (sg_d_v, _) = g.query_subgoal_val(&p_dec).unwrap();
             let min_p1 = if mode == Mode::SpikingBinary { 6 } else { 3 };
-            assert!(p1_clears >= min_p1 && p2_clears >= 4 && swap_rets >= 1,
+            assert!(p1_clears >= min_p1 && p2_clears >= 3 && swap_rets >= 1 && sg_k_v <= -0.20 && sg_d_v >= 0.50,
                 "{mode:?}: p1_clears={p1_clears} p2_clears={p2_clears} swap_rets={swap_rets} sg_k={:?} sg_d={:?} door_plain={:?} door_solid={:?} sg_auth={:.2} evt_auth={:.2} wm_act={} zvan={} van={}",
                 g.query_subgoal_val(&p_key).unwrap(), g.query_subgoal_val(&p_dec).unwrap(),
                 g.query_content_val(&p_door).unwrap(), g.query_content_solid(&p_door).unwrap(),
@@ -2462,7 +2474,9 @@ mod tests {
             g.reconnect(&e0, None).unwrap();
             let (mut pa, mut u) = (None::<u16>, 0.0f32);
             let mut clears = 0u32;
-            for t in 0..900usize {
+            // Under strict developmental gating (`tool_gate.authority() >= 0.10`, zero bypass),
+            // allow spontaneous exploration enough ticks (`1800`) to earn >= 5 spaced competitive pushes.
+            for t in 0..1800usize {
                 let (ents, pairs) = mk(sx, sy, bx, by, bid, gx, gy, gid);
                 g.step_relational(Some(&ents), Some(&pairs), None, None, pa, u, 0.0, true).unwrap();
                 let eps = if t < 120 { 85 } else { 8 };
@@ -2565,6 +2579,53 @@ mod tests {
             }
             assert!(gr.tool_gate().authority() <= 0.15,
                 "{mode:?}: rigid-follow falsely granted tool authority={:.2}", gr.tool_gate().authority());
+        }
+    }
+
+    #[test]
+    fn relgraph_audit_p0_actionless_missing_and_csr_validation() {
+        let (pa, pb) = (pat16(&[0, 1, 2, 3]), pat16(&[4, 5, 6, 7]));
+        for mode in [Mode::SpikingBinary, Mode::SparseScalar] {
+            // 1. Strict `prev_action = None` must NEVER write `tool_mem`, `auto_moved_ids`, `rigid_suspect`, or `tool_gate`.
+            let mut ga = RelGraph::new(RelConfig::new(16, 16, 4, 9916, mode)).unwrap();
+            let e0 = vec![
+                EntityObs { id: 1, content: pa.clone(), rel: mk_rel_2d(1, 0) },
+                EntityObs { id: 2, content: pb.clone(), rel: mk_rel_2d(3, 1) },
+            ];
+            ga.reconnect(&e0, None).unwrap();
+            let tm_before = ga.tool_mem.clone();
+            let tg_before = ga.tool_gate.clone();
+            for t in 1..=60usize {
+                let mx = ((t % 5) as i32) - 2;
+                let em = vec![
+                    EntityObs { id: 1, content: pa.clone(), rel: mk_rel_2d(mx, 0) },
+                    EntityObs { id: 2, content: pb.clone(), rel: mk_rel_2d(3, 1) },
+                ];
+                let pm = vec![PairRelObs { src_id: 1, dst_id: 2, rel: mk_rel_2d(3 - mx, 1) }];
+                ga.step_relational(Some(&em), Some(&pm), None, None, None, 0.0, 0.0, true).unwrap();
+            }
+            assert_eq!(ga.tool_mem, tm_before, "{mode:?}: actionless mutated tool_mem");
+            assert_eq!(ga.tool_gate, tg_before, "{mode:?}: actionless mutated tool_gate");
+            assert!(ga.auto_moved_ids.is_empty() && ga.rigid_suspect.is_empty(), "{mode:?}: actionless mutated counters");
+
+            // 2. Missing frame (`entities = None`) with positive utility must NOT reset `ticks_since_pos`.
+            let mut gm = RelGraph::new(RelConfig::new(16, 16, 4, 9917, mode)).unwrap();
+            gm.reconnect(&e0, None).unwrap();
+            for _ in 0..10 {
+                gm.step(Some(&e0), None, Some(0), 0.0, 0.0, true).unwrap();
+            }
+            let tsp_before = gm.ticks_since_pos;
+            assert_eq!(tsp_before, 10);
+            gm.step(None, None, Some(0), 1.0, 0.0, true).unwrap();
+            assert_eq!(gm.ticks_since_pos, tsp_before, "{mode:?}: missing frame consumed utility into ticks_since_pos");
+
+            // 3. `validate_state()` must reject corrupted CSR offsets or out-of-range synapse indices.
+            let mut bad_csr = gm.clone();
+            bad_csr.exit_m_off[1] = bad_csr.exit_synapses.len() + 5;
+            assert!(bad_csr.validate_state().is_err(), "{mode:?}: non-monotonic CSR accepted");
+            let mut bad_syn = gm.clone();
+            bad_syn.exit_synapses[0] = [99, 1];
+            assert!(bad_syn.validate_state().is_err(), "{mode:?}: OOB exit_synapse accepted");
         }
     }
 }

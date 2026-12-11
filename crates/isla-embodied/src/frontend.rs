@@ -49,6 +49,8 @@ pub struct VisionStep {
 pub struct VisualFrontend {
     width: u16, height: u16,
     use_event_driven: bool,
+    #[serde(default = "default_true")]
+    use_push_prior: bool,
     prev_frame: Vec<u8>,
     prev_self_hint: Option<(i32, i32)>,
     quiet_ticks: u8,
@@ -64,6 +66,8 @@ pub struct VisualFrontend {
     last_pred_dir: Option<(i32, i32)>,
 }
 
+fn default_true() -> bool { true }
+
 impl VisualFrontend {
     pub fn new(width: u16, height: u16, use_event_driven: bool) -> Result<Self, CoreError> {
         let n = usize::from(width) * usize::from(height);
@@ -72,6 +76,7 @@ impl VisualFrontend {
         }
         Ok(Self {
             width, height, use_event_driven,
+            use_push_prior: true,
             prev_frame: vec![0; n], prev_self_hint: None, quiet_ticks: 0,
             has_prev: false, next_id: 1,
             on_streak: vec![0; n], prev_owner: vec![0; n], blocked_cells: vec![0; n],
@@ -79,6 +84,8 @@ impl VisualFrontend {
             ever_moved_x: false, ever_moved_y: false, last_pred_dir: None,
         })
     }
+
+    #[inline] pub fn with_push_prior(mut self, enabled: bool) -> Self { self.use_push_prior = enabled; self }
 
     #[inline] pub fn has_prev(&self) -> bool { self.has_prev }
     #[inline] pub fn self_id(&self) -> Option<u32> { self.self_id }
@@ -589,7 +596,7 @@ impl VisualFrontend {
                         let ni = ny as usize * w + nx as usize;
                         if cells[ni] == 0 { ok = false; break; }
                         let oid = self.prev_owner[ni];
-                        let pushed_ok = if oid != 0 && oid != st.id {
+                        let pushed_ok = if self.use_push_prior && oid != 0 && oid != st.id {
                             if let Some((_, existing)) = pushed_owners.iter().find(|(id, _)| *id == oid) {
                                 !existing.is_empty()
                             } else if let Some(dst) = shifted_track_lit(oid, dx, dy)

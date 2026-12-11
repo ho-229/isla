@@ -32,6 +32,8 @@ pub struct StepStats {
     pub world_auth: f32,
 }
 
+fn default_true() -> bool { true }
+
 /// Clean single-track configuration for [`EmbodiedAgent`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlayerConfig {
@@ -44,6 +46,10 @@ pub struct PlayerConfig {
     pub use_event_driven: bool,
     pub use_subgoal: bool,
     pub use_indirect_tool: bool,
+    #[serde(default = "default_true")]
+    pub use_push_prior: bool,
+    #[serde(default = "default_true")]
+    pub use_orbit_bfs: bool,
 }
 
 impl PlayerConfig {
@@ -58,6 +64,8 @@ impl PlayerConfig {
             use_event_driven: true,
             use_subgoal: true,
             use_indirect_tool: true,
+            use_push_prior: true,
+            use_orbit_bfs: true,
         }
     }
     #[inline] pub fn with_hold(mut self, base_hold: u8) -> Self { self.base_hold = base_hold; self }
@@ -65,6 +73,8 @@ impl PlayerConfig {
     #[inline] pub fn with_event_driven(mut self, enabled: bool) -> Self { self.use_event_driven = enabled; self }
     #[inline] pub fn with_subgoal(mut self, enabled: bool) -> Self { self.use_subgoal = enabled; self }
     #[inline] pub fn with_indirect_tool(mut self, enabled: bool) -> Self { self.use_indirect_tool = enabled; self }
+    #[inline] pub fn with_push_prior(mut self, enabled: bool) -> Self { self.use_push_prior = enabled; self }
+    #[inline] pub fn with_orbit_bfs(mut self, enabled: bool) -> Self { self.use_orbit_bfs = enabled; self }
 
     pub fn validate(&self) -> Result<(), CoreError> {
         let n = usize::from(self.width) * usize::from(self.height);
@@ -126,7 +136,8 @@ impl EmbodiedAgent {
         acfg.use_body_slots = true;
         acfg.use_event_driven = config.use_event_driven;
         let agency = ReafferenceField::new(acfg)?;
-        let vision = VisualFrontend::new(config.width, config.height, config.use_event_driven)?;
+        let vision = VisualFrontend::new(config.width, config.height, config.use_event_driven)?
+            .with_push_prior(config.use_push_prior);
         let rcfg = RelConfig::new(
             PATCH_DIM as u16,
             REL_OBS_DIM as u16,
@@ -137,7 +148,8 @@ impl EmbodiedAgent {
         .with_proprio(PROPRIO_DIM as u16)
         .with_event_driven(config.use_event_driven)
         .with_subgoal(config.use_subgoal)
-        .with_indirect_tool(config.use_indirect_tool);
+        .with_indirect_tool(config.use_indirect_tool)
+        .with_orbit_bfs(config.use_orbit_bfs);
         let rel_graph = RelGraph::new(rcfg)?;
         Ok(Self {
             config,
@@ -189,7 +201,7 @@ impl EmbodiedAgent {
     #[inline] pub fn self_found(&self) -> bool { self.agency.local_gate.authority() >= 0.30 && self.agency.belief_peak().is_some() }
 
     fn extract_pairs(&self, eff_hint: Option<(i32, i32)>, ents: &[EntityObs]) -> Option<Vec<PairRelObs>> {
-        if !self.config.use_indirect_tool || ents.len() < 2 || self.rel_graph.has_signed_mode() {
+        if ents.len() < 2 || self.rel_graph.has_signed_mode() {
             return None;
         }
         let p = self.vision.extract_pair_rels(eff_hint, self.rel_last_self_id);
