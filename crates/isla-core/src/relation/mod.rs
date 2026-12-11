@@ -1066,25 +1066,39 @@ impl RelGraph {
                         let pe_ones = pe.rel.iter().filter(|&&b| b != 0).count();
                         let wm_active = self.config.use_subgoal && self.wm_evt.is_active();
                         let std_contact = ev >= 0.40 || vp >= 0.88;
+                        let rare_lift = self.rare_contact_lift(&pe.rel);
+                        let h_stayed = r1_pred == pe.rel;
                         let ortho_contact = self.config.use_subgoal
                             && self.vanish_events < 6
                             && ev >= 0.20
                             && self.has_contact_peak_bits(&pe.rel)
                             && (vp >= 0.55 || r1_ones + 2 <= pe_ones);
+                        // Pure-relational orthogonal wall contact when early pickups were 1-sided:
+                        // entity shares a rare universal contact bit (`lift >= 0.70`) AND `H_act` has
+                        // never observed `pe.rel` moving cleanly under `ai` (`h_stayed`).
+                        let ortho_wall_block = !wm_active
+                            && self.vanish_events >= 1
+                            && ev >= 0.20
+                            && rare_lift >= 0.70
+                            && h_stayed;
                         // Require true contact adjacency (`d == 1`): preserve exact `pure-relgraph-v1`
-                        // wall discovery on `std_contact && !wm_active` (`RG6a`), while enforcing strict
-                        // peak-bit + head-on filtering whenever `wm_active` or orthogonal cold-start
-                        // `ortho_contact` runs (preventing distant/border stalls from marking `Key`
-                        // solid or falsely revoking a valid subgoal!).
+                        // wall discovery on `std_contact && !wm_active` (`RG6a`), add 1-sided
+                        // orthogonal wall contact (`ortho_wall_block`), while enforcing strict
+                        // peak-bit + head-on filtering whenever `wm_active` or `ortho_contact` runs.
                         let contact_ok = if wm_active {
                             self.has_contact_peak_bits(&pe.rel) && (std_contact || ortho_contact)
                         } else {
-                            std_contact || ortho_contact
+                            std_contact || ortho_contact || ortho_wall_block
                         };
                         if !contact_ok { continue; }
                         let act_v = slot_ref.encode_val(&pe.rel, ai, r, mode, ed);
                         let adv_toward = slot_ref.predict_adv_from(&act_v, &pe.rel, ai, r);
-                        let need_strict_dir = wm_active || (!std_contact && ortho_contact);
+                        let (pv, pc) = self.plain_content_val(&pe.content);
+                        let (sv, sc) = self.solid_mem.as_ref().map_or((0.0, 0.0), |sm| sm.query_signed(&pe.content));
+                        let need_strict_dir = wm_active
+                            || (!std_contact && (ortho_contact || ortho_wall_block))
+                            || (pc >= 0.25 && pv.abs() >= 0.25)
+                            || (sc >= 0.30 && sv < -0.25);
                         let mut better_dir = false;
                         let mut strict_better_dir = false;
                         if need_strict_dir {
@@ -1117,19 +1131,23 @@ impl RelGraph {
                         // Once motor dynamics are reliable (`rel_only_auth >= 0.30`) and perpendicular/away
                         // arena-border stalls are already filtered (`!better_dir && !v_away`), stalling
                         // straight into a previously-passable/rewarding entity (`Door`) is direct causal
-                        // proof it is currently locked/solid — even from an approach side that has not
-                        // yet experienced a vanish (`adv_toward ~ 0.0`).
-                        let head_on = adv_toward >= 0.25
-                            || (slot_ref.rel_only_auth() >= 0.30 && adv_toward >= -0.05 && !better_dir && !v_away);
-                        let (pv, pc) = self.plain_content_val(&pe.content);
+                        // proof it is currently locked/solid. Require peak contact bits so unconditional
+                        // food (`!wm_active`) is never misclassified as solid on side/border stalls.
+                        let head_on = self.has_contact_peak_bits(&pe.rel)
+                            && (adv_toward >= 0.25
+                                || (slot_ref.rel_only_auth() >= 0.30 && adv_toward >= -0.05 && !better_dir && !v_away));
                         if pc >= 0.25 && pv.abs() >= 0.25 && !(self.config.use_subgoal && head_on) {
                             continue;
                         }
-                        let (sv, sc) = self.solid_mem.as_ref().map_or((0.0, 0.0), |sm| sm.query_signed(&pe.content));
                         if sc >= 0.30 && sv < -0.25 && !(self.config.use_subgoal && head_on) {
                             continue;
                         }
-                        let prox = ev + vp + 0.35 * adv_toward;
+                        let stay_bonus = if !wm_active && slot_ref.rel_only_auth() >= 0.35 && (h_stayed || r1_ones < pe_ones) {
+                            0.60
+                        } else {
+                            0.0
+                        };
+                        let prox = ev + vp + 0.35 * adv_toward + 0.50 * rare_lift + stay_bonus;
                         cands.push((pi, prox, adv_toward, strict_better_dir));
                     }
                     // Credit ONLY the single closest adjacent entity in the direction of motion.

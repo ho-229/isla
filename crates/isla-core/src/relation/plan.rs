@@ -274,6 +274,7 @@ impl RelGraph {
         };
 
         let mut util_only = vec![0.0f32; na];
+        let mut raw_util = vec![0.0f32; na];
         let mut scores = vec![0.0f32; na];
         let mut sum_neg_per_a = vec![0.0f32; na];
         let mut p_blk1 = vec![0.0f32; na];
@@ -294,7 +295,7 @@ impl RelGraph {
                 let act_sep = slot.encode_sep(&e.rel, a, r, self.config.mode, self.config.use_event_driven);
                 let act_val = slot.encode_val(&e.rel, a, r, self.config.mode, self.config.use_event_driven);
                 if self.config.use_multistep_block && solids[ei] >= 0.25 {
-                    let prox_g = (self.event_score(&e.rel) / 0.30).clamp(0.0, 1.0);
+                    let prox_g = (self.event_score(&e.rel) / 0.22).clamp(0.0, 1.0);
                     let pb = solids[ei] * prox_g * slot.predict_block_from(&act_sep, a);
                     if pb >= 0.35 && pb > max_blk { max_blk = pb; }
                 }
@@ -371,7 +372,8 @@ impl RelGraph {
             let pos_term = if best_pos.is_finite() { best_pos } else { 0.0 };
             let sg_term = if has_sg && best_sign.is_finite() { best_sign } else { 0.0 };
             let ior_pen = if apply_wm { 0.75 * self.wm_inhibit.get(a).copied().unwrap_or(0.0) } else { 0.0 };
-            *sc_dst = w_u * (pos_term + sg_term) + sum_neg - self.act_effort[a] - ior_pen;
+            raw_util[a] = w_u * (pos_term + sg_term) + sum_neg - self.act_effort[a];
+            *sc_dst = raw_util[a] - ior_pen;
         }
         // Opportunistic arbitration: yield completely (`beta = 0`) whenever utility already offers a
         // clear positive action; otherwise allow zero-jitter info-gain to map under-visited actions.
@@ -446,7 +448,7 @@ impl RelGraph {
                             for &ei in &subset {
                                 let r1 = &pred_r_cache[a1][ei];
                                 if solids[ei] >= 0.25 {
-                                    let prox_g2 = (self.event_score(r1) / 0.30).clamp(0.0, 1.0);
+                                    let prox_g2 = (self.event_score(r1) / 0.22).clamp(0.0, 1.0);
                                     if prox_g2 > 0.0 {
                                         let act_s2 = slot.encode_sep(r1, a2, r, self.config.mode, self.config.use_event_driven);
                                         let pb = solids[ei] * prox_g2 * slot.predict_block_from(&act_s2, a2);
@@ -505,7 +507,7 @@ impl RelGraph {
                                     let r2 = &r2_cont[ei];
                                     if r2.is_empty() { continue; }
                                     if solids[ei] >= 0.25 {
-                                        let prox_g3 = (self.event_score(r2) / 0.30).clamp(0.0, 1.0);
+                                        let prox_g3 = (self.event_score(r2) / 0.22).clamp(0.0, 1.0);
                                         if prox_g3 > 0.0 {
                                             let act_s3 = slot.encode_sep(r2, a3, r, self.config.mode, self.config.use_event_driven);
                                             let pb = solids[ei] * prox_g3 * slot.predict_block_from(&act_s3, a3);
@@ -579,7 +581,19 @@ impl RelGraph {
             if s > mx { mx = s; bi = i; }
             if s < mn { mn = s; }
         }
-        if mx - mn <= 0.015 {
+        let raw_mx = raw_util.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let wm_active_plan = apply_wm && can_util && !has_sg && self.wm_plan_ttl > 0 && !self.wm_plan.is_empty();
+        // Prevent motor IOR (`wm_inhibit`) from trapping the agent in an endless corner loop
+        // during starvation (`ticks_since_pos >= 40`) in unvisited quadrants where raw utility
+        // offers no positive pull and no nearby hazard requires avoidance.
+        let raw_no_gradient = !used_d2
+            && !has_sg
+            && beta < 0.05
+            && !wm_active_plan
+            && self.ticks_since_pos >= 40
+            && raw_mx <= 0.025
+            && sum_neg_per_a.iter().all(|&x| x > -0.10);
+        if mx - mn <= 0.015 || raw_no_gradient {
             if apply_wm && self.config.use_multistep_block && !has_sg && self.vanish_events == 0
                 && self.wm_explore_ttl > 0 && let Some(ae) = self.wm_explore_act
                 && usize::from(ae) < na && self.wm_inhibit.get(usize::from(ae)).copied().unwrap_or(0.0) < 0.30

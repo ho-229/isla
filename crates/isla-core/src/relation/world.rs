@@ -89,6 +89,21 @@ impl RelGraph {
         true
     }
 
+    /// Maximum contact lift `(vanish_rel[k] - bg_rel[k])` among rare universal contact bits
+    /// (`vanish_rel[k] >= 0.85`, `bg_rel[k] < 0.25`) activated by `rel` (`0.0` if none).
+    /// Enables orthogonal 1-step wall blocking even when early pickups occurred along one axis.
+    pub(super) fn rare_contact_lift(&self, rel: &[u8]) -> f32 {
+        if self.vanish_events == 0 { return 0.0; }
+        let mut best = 0.0f32;
+        for (k, (&vr, &bg)) in self.vanish_rel.iter().zip(&self.bg_rel).enumerate() {
+            if vr >= 0.85 && bg < 0.25 && rel.get(k).copied().unwrap_or(0) != 0 {
+                let lift = (vr - bg).max(0.0);
+                if lift > best { best = lift; }
+            }
+        }
+        best
+    }
+
     pub(super) fn signed_event_score(&self, rel: &[u8]) -> f32 {
         let w = self.signed_rel_weights();
         let (mut num, mut den) = (0.0f32, 0.0f32);

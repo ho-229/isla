@@ -232,10 +232,10 @@ impl RelGraph {
             return;
         }
         if self.wm_evt.is_active() {
-            // Only tick down endogenous precondition TTL once the agent has experienced at least
-            // one terminal reward and matured motor navigation (prevents cold-start warmup timeout
-            // from dropping the very first key pickup and polluting `epi_plain(Door) = +1.0`!).
-            let can_nav = self.vanish_pos_events >= 1 && self.slots[self.active_slot].rel_only_auth() >= 0.30;
+            // Only tick down endogenous precondition TTL once the agent has experienced >= 2
+            // terminal rewards and matured motor navigation (prevents cold-start directional
+            // exploration from dropping a valid key pickup and writing negative subgoal credit!).
+            let can_nav = self.vanish_pos_events >= 2 && self.slots[self.active_slot].rel_only_auth() >= 0.30;
             if can_nav && self.wm_evt_ttl > 0 {
                 self.wm_evt_ttl = self.wm_evt_ttl.saturating_sub(1);
             }
@@ -583,7 +583,8 @@ impl RelGraph {
                     // yet `A` did NOT co-move with `self`, `push_pose[ai]` was a spurious distant pose
                     // (e.g. a coarse-bin stationary landmark on Push #1) -> immediately retract it!
                     let pm_fail = self.slots[self.active_slot].push_pose_match(&pe_a.rel, ai, r);
-                    if pm_fail >= 0.86 {
+                    let total_pp: u32 = self.slots[self.active_slot].push_pose_n.iter().sum();
+                    if pm_fail >= 0.86 && total_pp <= 3 {
                         let (tv, tc) = self.tool_mem.query_signed(&pe_a.content);
                         if tc >= 0.20 && tv >= 0.25 {
                             let ct = pe_a.content.clone();
@@ -652,10 +653,26 @@ impl RelGraph {
                     continue;
                 }
                 let _ = stat_l;
-                // Rank candidate by counterfactual contact proximity (avoiding distant coarse-bin landmarks).
+                // Rank candidate by counterfactual contact proximity + pure background rarity
+                // (avoiding distant stationary multi-cell landmarks stealing Push #1 at `vanish_events == 0`).
                 let (tv, tc) = self.tool_mem.query_signed(&pe_a.content);
                 let tool_prior = if tc >= 0.20 && tv >= 0.25 { 0.80 } else { 0.0 };
+                let (rarity_a, max_rare_a) = if self.tick >= 10 {
+                    let (mut sum_r, mut max_r, mut cnt_r) = (0.0f32, 0.0f32, 0u32);
+                    for (k, &b) in pe_a.rel.iter().enumerate().take(r) {
+                        if b != 0 {
+                            let rk = (1.0 - self.bg_rel[k]).clamp(0.0, 1.0);
+                            sum_r += rk;
+                            if rk > max_r { max_r = rk; }
+                            cnt_r += 1;
+                        }
+                    }
+                    if cnt_r == 0 { (0.0, 0.0) } else { (sum_r / cnt_r as f32, max_r) }
+                } else {
+                    (0.0, 0.0)
+                };
                 let cand_sc = 2.0 * pm_a + 1.5 * ev_a + vp_a + tool_prior
+                    + 0.80 * rarity_a + 0.80 * max_rare_a
                     + if collapses { 1.2 } else { 0.0 }
                     + if h_expects_change { 0.8 } else { 0.0 }
                     + if pe_a.has_prev_rel && pe_a.rel != pe_a.prev_rel { 0.40 } else { 0.0 }
@@ -1074,7 +1091,7 @@ impl RelGraph {
         self.prev_pairs = pairs.to_vec();
     }
 
-        pub(super) fn imagine_step_rel(&self, slot: &MotorSlot, rel: &[u8], action: usize) -> Vec<u8> {
+    pub(super) fn imagine_step_rel(&self, slot: &MotorSlot, rel: &[u8], action: usize) -> Vec<u8> {
         let r = usize::from(self.config.rel_dim);
         let act_s = slot.encode_sep(rel, action, r, self.config.mode, self.config.use_event_driven);
         let pr = slot.predict_rel_from(&act_s, rel, action, r);
@@ -1082,6 +1099,38 @@ impl RelGraph {
         if out.as_slice() == rel && !slot.is_passive_action(action) {
             let pl = slot.predict_rel_lin(rel, action, r);
             for k in 0..r { out[k] = u8::from(pl[k] >= 0.5); }
+        }
+        out
+    }
+
+    /// Read-only plateau-exit relational imagination strictly for BFS tool-orbit navigation:
+    /// when a non-passive action splits probability between staying on a multi-cell entity plateau
+    /// and exiting it (`0.50` threshold snaps back to `rel`), extracts the directional exit state
+    /// (`max |p - rel| >= 0.22`) so orbits around wide entities are never pruned by `rn == rc`.
+    fn imagine_orbit_step_rel(&self, slot: &MotorSlot, rel: &[u8], action: usize) -> Vec<u8> {
+        let r = usize::from(self.config.rel_dim);
+        let act_s = slot.encode_sep(rel, action, r, self.config.mode, self.config.use_event_driven);
+        let pr = slot.predict_rel_from(&act_s, rel, action, r);
+        let mut out: Vec<u8> = pr.iter().map(|&p| u8::from(p >= 0.5)).collect();
+        if out.as_slice() != rel || slot.is_passive_action(action) {
+            return out;
+        }
+        let pl = slot.predict_rel_lin(rel, action, r);
+        for k in 0..r { out[k] = u8::from(pl[k] >= 0.5); }
+        if out.as_slice() != rel {
+            return out;
+        }
+        let pr_max_d = pr.iter().zip(rel).map(|(&p, &b)| (p - f32::from(b)).abs()).fold(0.0f32, f32::max);
+        let src_p: &[f32] = if pr_max_d >= 0.22 { &pr } else { &pl };
+        let max_d = src_p.iter().zip(rel).map(|(&p, &b)| (p - f32::from(b)).abs()).fold(0.0f32, f32::max);
+        if max_d >= 0.22 {
+            for k in 0..r {
+                out[k] = if rel[k] == 0 {
+                    u8::from(src_p[k] >= 0.20)
+                } else {
+                    u8::from(src_p[k] > 0.78)
+                };
+            }
         }
         out
     }
@@ -1357,7 +1406,7 @@ impl RelGraph {
             }
             let av1 = slot.encode_val(&ea.rel, a1, r, mode, ed);
             let adv1 = slot.predict_adv_from(&av1, &ea.rel, a1, r);
-            let r1 = self.imagine_step_rel(slot, &ea.rel, a1);
+            let r1 = self.imagine_orbit_step_rel(slot, &ea.rel, a1);
             if r1 == ea.rel {
                 // Coarse peripheral bin (`d >= 5` / far periphery): `H_act` stays in the same bin,
                 // so rely on `A_event` direct approach gradient to stride toward `A` until close!
@@ -1381,7 +1430,7 @@ impl RelGraph {
             if path.len() >= 6 { continue; }
             for an in 0..na {
                 if hits_tool_wrong(&rc, an) { continue; }
-                let rn = self.imagine_step_rel(slot, &rc, an);
+                let rn = self.imagine_orbit_step_rel(slot, &rc, an);
                 if rn == rc || !visited.insert(rn.clone()) { continue; }
                 let mut next_path = path.clone();
                 next_path.push(an as u16);
