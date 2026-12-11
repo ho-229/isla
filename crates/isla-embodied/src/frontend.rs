@@ -610,6 +610,13 @@ impl VisualFrontend {
                         } else {
                             false
                         };
+                        let intact_other = oid != 0 && oid != st.id && !pushed_ok
+                            && self.tracks.iter().find(|t| t.id == oid)
+                                .is_some_and(|ot| ot.age >= 2 && ot.cells.iter().all(|&oc| cells[usize::from(oc)] != 0));
+                        if intact_other {
+                            ok = false;
+                            break;
+                        }
                         if self.blocked_cells[ni] >= 1 && !pushed_ok {
                             let intact_blocked_owner = oid != 0 && oid != st.id
                                 && self.tracks.iter().find(|t| t.id == oid)
@@ -691,9 +698,12 @@ impl VisualFrontend {
                 let Some(ti) = tr_of(owners[i]) else { continue; };
                 let inst_mv = ti.vx2 != 0 || ti.vy2 != 0;
                 let ema_spd = ti.vx_ema.hypot(ti.vy_ema);
-                if !inst_mv && ema_spd < 0.08 { continue; }
+                let ti_static = ti.total_moves == 0 && ti.age >= 2 && self.self_id != Some(ti.id);
+                if !inst_mv && ema_spd < 0.08 && !ti_static { continue; }
                 for j in (i + 1)..owners.len() {
                     let Some(tj) = tr_of(owners[j]) else { continue; };
+                    let tj_static = tj.total_moves == 0 && tj.age >= 2 && self.self_id != Some(tj.id);
+                    let both_static = ti_static && tj_static;
                     let same_inst = inst_mv && ti.vx2 == tj.vx2 && ti.vy2 == tj.vy2;
                     let same_ema = ema_spd >= 0.08
                         && tj.vx_ema.hypot(tj.vy_ema) >= 0.08
@@ -701,7 +711,7 @@ impl VisualFrontend {
                         && (ti.vy_ema - tj.vy_ema).abs() <= 0.06;
                     let distinct_self_pair = (self.self_id == Some(ti.id) || self.self_id == Some(tj.id))
                         && ti.age >= 3 && tj.age >= 3;
-                    if (same_inst || same_ema) && !distinct_self_pair {
+                    if (both_static || same_inst || same_ema) && !distinct_self_pair {
                         let dst = remap[i];
                         let src = remap[j];
                         for r in &mut remap { if *r == src { *r = dst; } }

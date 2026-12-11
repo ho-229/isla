@@ -454,6 +454,10 @@ impl RelGraph {
                             scores[a1] = -1.25 * p_blk1[a1] - self.act_effort[a1];
                             continue;
                         }
+                        if sum_neg_per_a[a1] <= -0.25 {
+                            scores[a1] = imm1[a1] - 1.25 * p_blk1[a1];
+                            continue;
+                        }
                         let mut best_d2 = f32::NEG_INFINITY;
                         let mut win_suf: Vec<u16> = Vec::new();
                         let mut cont_ok = false;

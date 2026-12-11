@@ -97,6 +97,7 @@ impl RelGraph {
         let key = Self::join_pair_content(&wm_bits, target_content);
         let (ev_pre, ev_conf) = self.epi_evt.query_signed(&key);
         let (sg_pre, sg_conf) = self.subgoal_mem.query_signed(&wm_bits);
+        let was_solid = self.entity_solid_prob(target_content) >= 0.25;
         let u_cl = utility.clamp(-1.0, 1.0);
         let wrong_evt = ev_conf >= 0.45 && ev_pre.abs() >= 0.25 && ev_pre * u_cl < 0.0;
         let mut hce = wrong_evt;
@@ -140,9 +141,9 @@ impl RelGraph {
             self.wm_evt.clear();
             self.wm_evt_ttl = 0;
         }
-        // Never pollute unconditional `epi_plain`/`solid_mem` when the outcome occurred under an
-        // active endogenous precondition `wm_evt` (unconditional foods still learn when `wm_evt` is empty).
-        (hce, u_cl > 0.0)
+        // Only suppress unconditional `epi_plain`/`solid_mem` overwrite when a previously-solid
+        // locked barrier unlocked under `wm_evt` (never block unconditional passable food learning!).
+        (hce, u_cl > 0.0 && was_solid)
     }
 
     /// Update M1 on entity stall: record locked state when `wm_evt` is empty (clearing stale
@@ -362,6 +363,7 @@ impl RelGraph {
         if !self.config.use_subgoal || self.has_signed_mode() {
             return;
         }
+        let any_direct_pos = (0..entities.len()).any(|i| vals[i].0 >= 0.25 && vals[i].1 >= 0.20 && solids[i] < 0.25);
         if self.wm_evt.is_active() {
             let wm_bits = self.wm_evt.active_bits();
             let (sg_w, sg_wc) = self.subgoal_mem.query_signed(&wm_bits);
@@ -383,15 +385,15 @@ impl RelGraph {
                     eff_vals[ei] = blended.max(eff_vals[ei]);
                     is_wm_target[ei] = true;
                     any_wm_target = true;
-                } else if solids[ei] >= 0.25 {
+                } else if solids[ei] >= 0.25 && !any_direct_pos {
                     let untested_under_wm = sec < 0.20 || sev <= 0.0;
                     let any_ret = self.evt_ctx_gate.retractions > 0 || self.subgoal_gate.retractions > 0
                         || (sg_wc >= 0.20 && sg_w <= -0.15);
                     let stale_reprobe = self.ticks_since_pos >= 12 && (s_stale > 0.0 || any_ret);
                     if untested_under_wm || stale_reprobe {
                         // Epistemic unlock test: previously-solid barrier has not been confirmed
-                        // solid under the new endogenous `wm_evt` state (or is being re-probed
-                        // after starvation / key swap) -> probe it once!
+                        // solid under the new endogenous `wm_evt` state (strictly when no direct
+                        // positive food is already available!).
                         solids[ei] = 0.0;
                         eff_vals[ei] = eff_vals[ei].max(0.55);
                         is_wm_target[ei] = true;
@@ -413,7 +415,6 @@ impl RelGraph {
         }
         // `wm_evt` is empty: apply instrumental subgoal value to known preconditions (strictly below
         // direct terminal rewards when a direct positive entity is already available).
-        let any_direct_pos = (0..entities.len()).any(|i| vals[i].0 >= 0.25 && vals[i].1 >= 0.20 && solids[i] < 0.25);
         let sa = self.subgoal_gate.authority();
         let mut sub_infos: Vec<(f32, f32, f32)> = Vec::with_capacity(entities.len());
         let mut any_pos_sub = false;
