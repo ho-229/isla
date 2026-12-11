@@ -1,19 +1,19 @@
-//! Unified CLI for `isla-bench`: `info | verify | regress | sandbox | relgraph`.
+//! Unified CLI for `isla-bench`: `info | verify | relgraph`.
 //!
-//! Historical stage 1..9 scripts are preserved verbatim on branch `archive/stages-1-to-9`.
+//! Historical `unification-v1` dual-track code (`Planner2D`, `SparseGraph`, `regress`, `sandbox`)
+//! is preserved verbatim on branch `archive/unification-v1-dual` (and stages 1..9 on `archive/stages-1-to-9`).
 
 #[allow(dead_code)]
 mod env;
-mod regress;
 mod relgraph;
-mod sandbox;
 
 use env::arcade::{ArcadeWorld, CourtKind};
 use env::async_grid::{AsyncShapeGrid, ShapePair};
 use env::grid::{ActionMap, GridLayout, GridProbe};
 use env::sandbox::SandboxWorld;
 use env::{Environment, RETINA_LEN};
-use isla_core::graph::{GraphConfig, Mode, SparseGraph};
+use isla_core::Mode;
+use isla_core::relation::{EntityObs, RelConfig, RelGraph};
 use isla_embodied::{EmbodiedAgent, PlayerConfig, StepInput};
 
 fn verify_loop<E: Environment + Clone>(label: &str, mut world: E, seed: u64, ticks: usize) -> Result<(), String> {
@@ -37,12 +37,10 @@ fn verify_loop<E: Environment + Clone>(label: &str, mut world: E, seed: u64, tic
         let is_missing = t == split + 17;
         if t % 64 == 0 {
             let before = agent.save_bytes().map_err(|e| e.to_string())?;
-            for c in 0..world.num_actions() {
-                agent.query(c).map_err(|e| e.to_string())?;
-                agent.query_disagreement(c).map_err(|e| e.to_string())?;
-            }
+            agent.query_rel_plan().map_err(|e| e.to_string())?;
+            agent.query_rel_curiosity().map_err(|e| e.to_string())?;
             if agent.save_bytes().map_err(|e| e.to_string())? != before {
-                return Err(format!("{label}: query mutated agent state at tick {t}"));
+                return Err(format!("{label}: query_rel_plan/curiosity mutated agent state at tick {t}"));
             }
         }
         let frame = if is_missing { None } else { Some(world.sensory_view(&mut buf)) };
@@ -98,56 +96,42 @@ fn run_verify() -> Result<(), String> {
     }
     verify_loop("async-shape-saccade", AsyncShapeGrid::new(ShapePair::BarPair, ActionMap::Identity, false, true, 2340), 2340, 256)?;
     verify_loop("continuous-sandbox", SandboxWorld::new(9900), 9900, 256)?;
-    {
-        let mut w = SandboxWorld::new(9910);
-        let cfg = PlayerConfig::new(w.width(), w.height(), w.num_actions(), 9910).with_rel_graph(true);
-        let mut ag = EmbodiedAgent::new(cfg).map_err(|e| e.to_string())?;
-        let mut buf = Vec::with_capacity(RETINA_LEN);
-        ag.reconnect(w.sensory_view(&mut buf)).map_err(|e| e.to_string())?;
-        let (mut pa, mut u, mut e) = (None, 0.0f32, 0.0f32);
-        for t in 0..128usize {
-            let fr = w.sensory_view(&mut buf);
-            let (a, _) = ag.step(StepInput { frame: Some(fr), prev_action: pa, utility: u, effort: e }, true).map_err(|err| err.to_string())?;
-            if t == 64 {
-                let snap = ag.save_bytes().map_err(|err| err.to_string())?;
-                ag.query_rel_plan().map_err(|err| err.to_string())?;
-                if ag.save_bytes().map_err(|err| err.to_string())? != snap {
-                    return Err("relgraph-sandbox: query_rel_plan mutated agent state".into());
-                }
-            }
-            let r = w.step(a)?;
-            pa = Some(r.accepted_key); u = r.utility; e = r.effort;
-        }
-    }
+
     for mode in [Mode::SpikingBinary, Mode::SparseScalar] {
-        let cfg = GraphConfig::new(8, 2, 2340, mode);
-        let mut g = SparseGraph::new(cfg).map_err(|e| e.to_string())?;
-        g.reconnect(&[1, 0, 0, 0, 1, 1, 1, 1]).map_err(|e| e.to_string())?;
+        let cfg = RelConfig::new(8, 8, 4, 2340, mode).with_event_driven(true);
+        let mut g = RelGraph::new(cfg).map_err(|e| e.to_string())?;
+        let mk = |t: usize| -> Vec<EntityObs> {
+            let mut c = vec![0u8; 8];
+            let mut r = vec![0u8; 8];
+            c[t % 4] = 1;
+            c[4 + (t % 2)] = 1;
+            r[(t / 2) % 4] = 1;
+            r[4 + (t % 4)] = 1;
+            vec![EntityObs { id: 1, content: c, rel: r }]
+        };
         for t in 0..45usize {
-            let mut obs = [0u8; 8];
-            obs[(t + 1) % 4] = 1;
-            obs[4..8].copy_from_slice(&[1, 1, 0, 1]);
-            g.step(Some(&obs), Some((t % 2) as u16), 0.0, 0.0, true).map_err(|e| e.to_string())?;
+            let ents = mk(t);
+            g.step(Some(&ents), None, (t > 0).then_some((t % 4) as u16), if t % 15 == 14 { 1.0 } else { 0.0 }, 0.0, true)
+                .map_err(|e| e.to_string())?;
         }
         let snap = g.save_bytes().map_err(|e| e.to_string())?;
-        g.query_depth(0, 3).map_err(|e| e.to_string())?;
-        g.query_depth(1, 3).map_err(|e| e.to_string())?;
+        let probe = mk(45);
+        g.query_plan(&probe).map_err(|e| e.to_string())?;
+        g.query_curiosity(&probe).map_err(|e| e.to_string())?;
         if g.save_bytes().map_err(|e| e.to_string())? != snap {
-            return Err(format!("graph query_depth mutated state in {mode:?}"));
+            return Err(format!("RelGraph query mutated state in {mode:?}"));
         }
-        let mut g2 = SparseGraph::load_bytes(&snap).map_err(|e| e.to_string())?;
+        let mut g2 = RelGraph::load_bytes(&snap).map_err(|e| e.to_string())?;
         for t in 45..100usize {
-            let mut obs = [0u8; 8];
-            obs[(t + 1) % 4] = 1;
-            obs[4..8].copy_from_slice(&[1, 0, 0, 1]);
-            let o1 = g.step(Some(&obs), Some((t % 2) as u16), 0.0, 0.0, t % 3 != 0).map_err(|e| e.to_string())?;
-            let o2 = g2.step(Some(&obs), Some((t % 2) as u16), 0.0, 0.0, t % 3 != 0).map_err(|e| e.to_string())?;
+            let ents = mk(t);
+            let o1 = g.step(Some(&ents), None, Some((t % 4) as u16), 0.0, 0.0, t % 3 != 0).map_err(|e| e.to_string())?;
+            let o2 = g2.step(Some(&ents), None, Some((t % 4) as u16), 0.0, 0.0, t % 3 != 0).map_err(|e| e.to_string())?;
             if o1 != o2 {
-                return Err(format!("graph restore diverged at tick {t} in {mode:?}"));
+                return Err(format!("RelGraph restore diverged at tick {t} in {mode:?}"));
             }
         }
     }
-    println!("VERIFY_OK envs=16 graph_modes=2 (4 arcade courts x 2 polarities + 2 grid layouts x 3 maps + async-saccade + continuous-sandbox + SparseGraph)");
+    println!("VERIFY_OK envs=16 relgraph_modes=2 (4 arcade courts x 2 polarities + 2 grid layouts x 3 maps + async-saccade + continuous-sandbox + RelGraph)");
     Ok(())
 }
 
@@ -178,26 +162,18 @@ fn main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("info") | None => {
-            println!("isla v0.2 (3-crate workspace: isla-core + isla-embodied + isla-bench)");
-            println!("  isla-core:     domain-agnostic sparse event-driven graph & cognitive primitives (0 2D coupling)");
-            println!("  isla-embodied: 2D visual/motor frontend + single unified default EmbodiedAgent");
-            println!("  isla-bench:    canonical regression suite + continuous-life sandbox + relgraph suite");
-            println!("commands: info | verify | regress [--out PATH] [--threads N] | sandbox [--out PATH] [--threads N] | relgraph [--out PATH] [--threads N]");
+            println!("isla v0.3 (pure RelGraph 3-crate workspace: isla-core + isla-embodied + isla-bench)");
+            println!("  isla-core:     domain-agnostic factorized Entity-Relation Spiking World Model (0 2D coupling)");
+            println!("  isla-embodied: ReafferenceField + anti-shatter VisualFrontend + pure RelGraph EmbodiedAgent");
+            println!("  isla-bench:    invariant verifier + RG1..RG8 confirmatory benchmark suite");
+            println!("commands: info | verify | relgraph [--out PATH] [--threads N]");
             Ok(())
         }
         Some("verify") => run_verify(),
-        Some("regress") => {
-            let (out, threads) = parse_out_threads(&args)?;
-            regress::run_regress(out.as_deref(), threads)
-        }
-        Some("sandbox") => {
-            let (out, threads) = parse_out_threads(&args)?;
-            sandbox::run_sandbox(out.as_deref(), threads)
-        }
         Some("relgraph") => {
             let (out, threads) = parse_out_threads(&args)?;
             relgraph::run_relgraph(out.as_deref(), threads)
         }
-        Some(other) => Err(format!("unknown subcommand `{other}` (expected info | verify | regress | sandbox | relgraph)")),
+        Some(other) => Err(format!("unknown subcommand `{other}` (expected info | verify | relgraph)")),
     }
 }

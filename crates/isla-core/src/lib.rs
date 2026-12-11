@@ -1,32 +1,29 @@
 //! `isla-core`: pure domain-agnostic, zero-GPU, zero-backprop sparse event-driven online
-//! causal learner core.
+//! causal learner core (`RelGraph` architecture).
 //!
 //! Contains **ZERO** 2D retina, pixel, coordinate, window, or visual-frontend coupling:
-//! - [`ops`]: sparse top-k projection, labeled-line readout, history predictor, PRNG, validation;
-//! - [`authority`]: `L3` developmental 2nd-order CUSUM/LCB [`authority::AuthorityGate`] and [`authority::SelfMonitor`];
+//! - [`ops`]: sparse top-k projection, PRNG, validation, and math helpers;
+//! - [`authority`]: `L3` developmental 2nd-order Page-CUSUM/LCB [`authority::AuthorityGate`];
 //! - [`memory`]: [`memory::EpisodicMemory`] (DG/CA3 + spontaneous neural replay),
 //!   [`memory::PlasticValenceNet`] (backprop-free Hebbian + homeostasis + 3rd-factor repulsion),
 //!   and [`memory::ContextMemoryZone`] (event-gated slow working memory);
-//! - [`graph`]: [`graph::SparseGraph`] (action-conditioned predictive graph + slot context switch);
-//! - [`zone`]: [`zone::ZoneGraph`] (multi-zone emergent assembly research graph);
-//! - [`stream`], [`stream_zones`], [`recruit`], [`subgoal`], [`latent`]: domain-agnostic binary-stream
-//!   causal agency, conjunctive/cross-channel/3-way recruitment, hierarchical AND/OR subgoal & curiosity
-//!   planning (via domain-agnostic [`subgoal::MotorBridge`]), and emergent latent-state assemblies.
+//! - [`relation`]: unified factorized Entity-Relation Spiking World Model ([`relation::RelGraph`]).
 
 pub mod authority;
-pub mod graph;
-pub mod latent;
 pub mod memory;
 pub mod ops;
-pub mod recruit;
 pub mod relation;
-pub mod stream;
-pub mod stream_zones;
-pub mod subgoal;
-pub mod zone;
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
+
+/// Activation path: 1-bit sparse spikes (primary) vs isomorphic sparse scalar (reference).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Mode {
+    #[default]
+    SpikingBinary,
+    SparseScalar,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CoreError {
@@ -58,15 +55,10 @@ impl fmt::Display for CoreError {
 }
 impl std::error::Error for CoreError {}
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ContextState { #[default] ProvisionalInitial, Provisional(u16), Unknown, Confirmed(u16) }
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Ablation { LocalOnly, WithWorldModel, WithMemory, #[default] Full }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum AuthoritySource { Exploration, LocalPolicy, Verification, UpperProposal, UnknownFallback }
-
-/// Active hypothesis-testing policy (default `Disagreement`; others for controlled ablation).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum VerifyMode { #[default] Disagreement, RandomOnly, Disabled, Always }
+pub enum AuthoritySource {
+    Exploration,
+    Verification,
+    UpperProposal,
+    UnknownFallback,
+}

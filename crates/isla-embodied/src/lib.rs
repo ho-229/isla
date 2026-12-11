@@ -1,24 +1,19 @@
-//! `isla-embodied`: application-layer 2D visual/motor frontend and unified closed-loop embodied player.
+//! `isla-embodied`: 2D visual/motor frontend and pure-`RelGraph` closed-loop embodied player.
 //!
 //! Built cleanly on top of domain-agnostic [`isla_core`]:
-//! - [`events`]: `L0` sparse change & 4-neighbor edge-shift extractor (`EventLayer`);
-//! - [`motion`]: 2D global integer camera-shift compensation (`MotionCompLayer`) & external rollout;
-//! - [`agency`]: 2D dual-pathway reafference-cancellation body/ego agency field (`ReafferenceField`);
-//! - [`tool`]: 2D conditional-contact indirect tool tracker (`ContactToolTracker`);
-//! - [`frontend`]: unified 2D isotropic visual frontend (`VisualFrontend`) bridging `isla_core::memory`;
-//! - [`planner2d`]: read-only 2D key-door / box-push multi-step planner (`Planner2D`);
-//! - [`agent`]: single unified closed-loop player [`EmbodiedAgent`] and clean [`PlayerConfig`].
+//! - [`motion`]: 2D global integer camera-shift compensation ([`motion::MotionCompLayer`]);
+//! - [`agency`]: 2D dual-pathway reafference-cancellation body/ego agency field ([`agency::ReafferenceField`]);
+//! - [`frontend`]: anti-shatter 2D contour tracker & resolution-invariant foveal log-scale
+//!   entity-relation encoder ([`frontend::VisualFrontend`]);
+//! - [`agent`]: unified pure-`RelGraph` closed-loop player ([`EmbodiedAgent`] and [`PlayerConfig`]).
 
 pub mod agency;
 pub mod agent;
-pub mod events;
 pub mod frontend;
 pub mod motion;
-pub mod planner2d;
-pub mod tool;
 
-pub use agent::{BRIDGE_2D_BITS, EmbodiedAgent, PlayerConfig, QueryOut, StepStats, StreamAttachConfig};
-pub use isla_core::{Ablation, AuthoritySource, ContextState, CoreError, VerifyMode};
+pub use agent::{EmbodiedAgent, PlayerConfig, StepStats};
+pub use isla_core::{AuthoritySource, CoreError, Mode};
 
 /// Borrowed binary 2D retina frame (`0` or `1` per cell, row-major `width * height`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,6 +27,23 @@ impl<'a> SensoryInput<'a> {
     #[inline]
     pub const fn new(width: u16, height: u16, cells: &'a [u8]) -> Self {
         Self { width, height, cells }
+    }
+
+    pub fn validate(&self, expected_width: u16, expected_height: u16) -> Result<(), CoreError> {
+        if self.width != expected_width || self.height != expected_height {
+            return Err(CoreError::DimensionMismatch {
+                expected: (expected_width, expected_height),
+                got: (self.width, self.height),
+            });
+        }
+        let expected = usize::from(expected_width) * usize::from(expected_height);
+        if self.cells.len() != expected {
+            return Err(CoreError::LengthMismatch { expected, got: self.cells.len() });
+        }
+        if let Some((index, &value)) = self.cells.iter().enumerate().find(|(_, v)| **v > 1) {
+            return Err(CoreError::NonBinaryCell { index, value });
+        }
+        Ok(())
     }
 }
 

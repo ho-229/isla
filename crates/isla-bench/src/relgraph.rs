@@ -9,8 +9,7 @@
 use crate::env::arcade::{ArcadeWorld, CourtKind};
 use crate::env::sandbox::{PHASE_TICKS, SANDBOX_H, SANDBOX_LEN, SANDBOX_W, SandboxWorld};
 use crate::env::{Environment, RETINA_LEN};
-use crate::regress::{GateRow, TpRow, nu, pmap};
-use isla_core::graph::Mode;
+use isla_core::Mode;
 use isla_core::ops::{sm_unit, sparse_topk_inner};
 use isla_core::relation::{EntityObs, RelConfig, RelGraph};
 use isla_embodied::{EmbodiedAgent, PlayerConfig, SensoryInput, StepInput};
@@ -18,6 +17,35 @@ use serde::Serialize;
 use std::time::Instant;
 
 const SEEDS: [u64; 12] = [9540, 9541, 9542, 9543, 9544, 9545, 9546, 9547, 9548, 9549, 9550, 9551];
+
+#[derive(Clone, Serialize)]
+pub struct GateRow { pub id: String, pub pass: bool, pub detail: String }
+
+#[derive(Clone, Serialize)]
+pub struct TpRow { pub mode: String, pub task: String, pub ticks: usize, pub ticks_per_sec: f64, pub us_per_tick: f64 }
+
+#[inline]
+fn nu(s: &mut u64) -> u32 {
+    *s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+    (*s >> 32) as u32
+}
+
+fn pmap<T: Sync, R: Send, F: Fn(&T) -> R + Sync>(items: &[T], th: usize, f: F) -> Vec<R> {
+    let n = items.len();
+    if th <= 1 || n <= 1 { return items.iter().map(f).collect(); }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let out: Vec<std::sync::Mutex<Option<R>>> = (0..n).map(|_| std::sync::Mutex::new(None)).collect();
+    std::thread::scope(|s| {
+        for _ in 0..th.min(n) {
+            s.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if i >= n { break; }
+                *out[i].lock().unwrap() = Some(f(&items[i]));
+            });
+        }
+    });
+    out.into_iter().map(|m| m.into_inner().unwrap().unwrap()).collect()
+}
 
 fn mean(xs: &[f64]) -> f64 {
     if xs.is_empty() { 0.0 } else { xs.iter().sum::<f64>() / xs.len() as f64 }
@@ -411,7 +439,7 @@ struct Rg4Seed {
 fn run_rg4_seed(seed: u64, mode: Mode) -> Rg4Seed {
     // 4a: Continuous 3-phase 2D multi-object SandboxWorld (3,600 unbroken ticks: bootstrap -> valence reversal -> 90° remap + saccades).
     let mut w = SandboxWorld::new(seed);
-    let cfg = PlayerConfig::new(SANDBOX_W, SANDBOX_H, 4, seed).with_mode(mode).with_rel_graph(true);
+    let cfg = PlayerConfig::new(SANDBOX_W, SANDBOX_H, 4, seed).with_mode(mode);
     let mut ag = EmbodiedAgent::new(cfg).unwrap();
     let mut buf = vec![0u8; SANDBOX_LEN];
     ag.reconnect(w.sensory_view(&mut buf)).unwrap();
@@ -447,8 +475,7 @@ fn run_rg4_seed(seed: u64, mode: Mode) -> Rg4Seed {
     let mut pw = ArcadeWorld::new(CourtKind::WallBottom, true, seed);
     let pcfg = PlayerConfig::new(pw.width(), pw.height(), pw.num_actions(), seed)
         .with_hold(6)
-        .with_mode(mode)
-        .with_rel_graph(true);
+        .with_mode(mode);
     let mut pag = EmbodiedAgent::new(pcfg).unwrap();
     let (mut pb, mut ppa, mut pu, mut pe) = (vec![0u8; RETINA_LEN], None, 0.0f32, 0.0f32);
     let (mut pos, mut neg) = (0u64, 0u64);
@@ -462,7 +489,7 @@ fn run_rg4_seed(seed: u64, mode: Mode) -> Rg4Seed {
         ppa = Some(rec.accepted_key); pu = rec.utility; pe = rec.effort;
     }
     let pong_r2 = if pos + neg == 0 { 0.0 } else { pos as f64 / (pos + neg) as f64 };
-    let pong_world_auth = pag.rel_graph().map_or(0.0, RelGraph::world_max_auth);
+    let pong_world_auth = pag.rel_graph().world_max_auth();
     let forage_pass = p1_u2 >= 8.0 && p2_rev_u2 >= 6.0 && p3_remap_u2 >= 5.0 && life_net >= rand_life + 25.0;
     let pong_pass = pong_r2 >= 0.35;
     Rg4Seed { seed, p1_u2, p2_rev_u2, p3_remap_u2, life_net, rand_life, pong_r2, pong_world_auth, forage_pass, pong_pass }
@@ -779,7 +806,7 @@ struct Rg8Seed {
 
 fn eval_frozen_scale_transfer(rg_frozen: &RelGraph, seed: u64, mode: Mode, w: u16, h: u16) -> f64 {
     let mut pw = ArcadeWorld::new(CourtKind::WallBottom, true, seed);
-    let cfg = PlayerConfig::new(w, h, pw.num_actions(), seed ^ 0x8f00).with_hold(6).with_mode(mode).with_rel_graph(true);
+    let cfg = PlayerConfig::new(w, h, pw.num_actions(), seed ^ 0x8f00).with_hold(6).with_mode(mode);
     let mut ag = EmbodiedAgent::new(cfg).unwrap();
     let mut buf = vec![0u8; usize::from(w) * usize::from(h)];
     pw.render_into_res(usize::from(w), usize::from(h), &mut buf);
@@ -819,7 +846,7 @@ fn run_rg8_seed(seed: u64, mode: Mode) -> Rg8Seed {
     let (w32, h18) = (32u16, 18u16);
     let mut pw = ArcadeWorld::new(CourtKind::WallBottom, true, seed);
     let pcfg = PlayerConfig::new(w32, h18, pw.num_actions(), seed)
-        .with_hold(6).with_mode(mode).with_rel_graph(true);
+        .with_hold(6).with_mode(mode);
     let mut pag = EmbodiedAgent::new(pcfg).unwrap();
     let mut buf32 = vec![0u8; usize::from(w32) * usize::from(h18)];
     pw.render_into_res(usize::from(w32), usize::from(h18), &mut buf32);
@@ -837,13 +864,13 @@ fn run_rg8_seed(seed: u64, mode: Mode) -> Rg8Seed {
         pa = Some(rec.accepted_key); pu = rec.utility; pe = rec.effort;
     }
     let hires_pong_r2 = if pos + neg == 0 { 0.0 } else { pos as f64 / (pos + neg) as f64 };
-    let hires_world_auth = pag.rel_graph().map_or(0.0, RelGraph::world_max_auth);
+    let hires_world_auth = pag.rel_graph().world_max_auth();
 
     // 8b: Train on standard 16x9 Pong, freeze `RelGraph` via checkpoint, then test zero-shot
     // action alignment on 32x18 (2x) and 64x36 (4x = 16x pixels) with ZERO retraining!
     let mut pw16 = ArcadeWorld::new(CourtKind::WallBottom, true, seed ^ 0x8080);
     let pcfg16 = PlayerConfig::new(pw16.width(), pw16.height(), pw16.num_actions(), seed ^ 0x8080)
-        .with_hold(6).with_mode(mode).with_rel_graph(true);
+        .with_hold(6).with_mode(mode);
     let mut pag16 = EmbodiedAgent::new(pcfg16).unwrap();
     let mut buf16 = vec![0u8; RETINA_LEN];
     pag16.reconnect(pw16.sensory_view(&mut buf16)).unwrap();
@@ -853,7 +880,7 @@ fn run_rg8_seed(seed: u64, mode: Mode) -> Rg8Seed {
         let rec = pw16.step(a).unwrap();
         pa16 = Some(rec.accepted_key); pu16 = rec.utility; pe16 = rec.effort;
     }
-    let snap16 = pag16.rel_graph().unwrap().save_bytes().unwrap();
+    let snap16 = pag16.rel_graph().save_bytes().unwrap();
     let rg_frozen = RelGraph::load_bytes(&snap16).unwrap();
     let scale_align_32 = eval_frozen_scale_transfer(&rg_frozen, seed ^ 0x8320, mode, 32, 18);
     let scale_align_64 = eval_frozen_scale_transfer(&rg_frozen, seed ^ 0x8640, mode, 64, 36);
@@ -884,7 +911,7 @@ fn bench_tp(mode: Mode) -> Vec<TpRow> {
 
     // 2. Embodied RelGraph throughput on SandboxWorld.
     let mut sw = SandboxWorld::new(9540);
-    let cfg = PlayerConfig::new(SANDBOX_W, SANDBOX_H, 4, 9540).with_mode(mode).with_rel_graph(true);
+    let cfg = PlayerConfig::new(SANDBOX_W, SANDBOX_H, 4, 9540).with_mode(mode);
     let mut ag = EmbodiedAgent::new(cfg).unwrap();
     let mut buf = vec![0u8; SANDBOX_LEN];
     ag.reconnect(sw.sensory_view(&mut buf)).unwrap();

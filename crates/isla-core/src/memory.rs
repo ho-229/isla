@@ -5,8 +5,7 @@
 //!   spontaneous hippocampal neural replay (zero host history list);
 //! - [`ContextMemoryZone`]: event-gated slow persistent working-memory maintenance zone.
 
-use crate::CoreError;
-use crate::graph::Mode;
+use crate::{CoreError, Mode};
 use crate::ops::{argmax, sigmoid, sm_unit, sparse_topk_inner, sparse_topk_theta};
 use serde::{Deserialize, Serialize};
 
@@ -16,9 +15,6 @@ const VAL_K: usize = 8;
 const ETA_VAL: f32 = 0.65;
 const H_DG: usize = 512;
 const K_DG: usize = 8;
-
-/// Convenience alias preserving historical naming for [`PlasticValenceNet`].
-pub type AppearanceValenceNet = PlasticValenceNet;
 
 /// Online sparse `top-k` binary-pattern-to-utility predictor.
 /// Opt-in `plastic` mode enables backprop-free local competitive Hebbian receptive-field alignment,

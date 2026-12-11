@@ -1,8 +1,8 @@
-//! Domain-agnostic developmental revocable authority gate (`L3`) and functional self-monitor.
+//! Domain-agnostic developmental revocable authority gate (`L3`).
 //!
 //! Zero 2D/vision/task coupling: competes any causal pathway against an explicit alternative
 //! explanation, separates stationary noise from unexpected regime shifts via Page-CUSUM LLR,
-//! and tracks online Brier calibration and verification cost ledgers.
+//! and tracks online Brier calibration.
 
 use serde::{Deserialize, Serialize};
 
@@ -148,29 +148,6 @@ impl AuthorityGate {
     }
 }
 
-fn default_mem_gate() -> AuthorityGate { AuthorityGate::new(1) }
-
-/// Functional self-monitoring bundle owning independent developmental authority gates
-/// (`body`, `valence`, `ext`, `memory`) plus an explicit evidence-source and real-cost ledger.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct SelfMonitor {
-    pub body: AuthorityGate, pub valence: AuthorityGate, pub ext: AuthorityGate, #[serde(default = "default_mem_gate")] pub memory: AuthorityGate, pub verify_ticks: u64,
-    #[serde(default)] pub verify_episodes: u64, #[serde(default)] pub verify_handbacks: u64, #[serde(default)] pub verify_aborts: u64,
-    #[serde(default)] pub verify_distinguishable: u64, #[serde(default)] pub verify_equal_ties: u64,
-    #[serde(default)] pub verify_self_sampled_wins: u64, #[serde(default)] pub verify_effort: f64, #[serde(default)] pub verify_utility: f64,
-}
-impl SelfMonitor {
-    pub fn with_first_order(first_order: bool) -> Self {
-        let mk = |gap| if first_order { AuthorityGate::new_first_order(gap) } else { AuthorityGate::new(gap) };
-        Self { body: mk(2), valence: mk(1), ext: mk(4), memory: mk(1), verify_ticks: 0, verify_episodes: 0, verify_handbacks: 0, verify_aborts: 0, verify_distinguishable: 0, verify_equal_ties: 0, verify_self_sampled_wins: 0, verify_effort: 0.0, verify_utility: 0.0 }
-    }
-    #[inline] pub fn verify_info_ratio(&self) -> f64 {
-        let tot = self.verify_distinguishable + self.verify_equal_ties;
-        if tot == 0 { 0.0 } else { self.verify_distinguishable as f64 / tot as f64 }
-    }
-}
-impl Default for SelfMonitor { fn default() -> Self { Self::with_first_order(false) } }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -215,6 +192,5 @@ mod tests {
         assert_eq!((gh.wins, gh.losses, gh.high_conf_errors), (0, 0, 1));
         gh.observe_uncomparable(0.10, false, Some(0.0));
         assert_eq!((gh.wins, gh.losses, gh.uncomparable_obs), (0, 0, 1));
-        assert_eq!(SelfMonitor::default().verify_info_ratio(), 0.0);
     }
 }

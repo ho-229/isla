@@ -9,9 +9,8 @@
 
 use crate::SensoryInput;
 use crate::motion::MotionCompLayer;
-use isla_core::CoreError;
 use isla_core::authority::AuthorityGate;
-use isla_core::graph::Mode;
+use isla_core::{CoreError, Mode};
 use isla_core::ops::{argmax, sm_unit, sparse_topk_ed};
 use serde::{Deserialize, Serialize};
 

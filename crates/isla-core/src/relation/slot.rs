@@ -1,8 +1,8 @@
 //! Multi-slot motor structure cortex (`MotorSlot`) for [`super::RelGraph`].
 
 use super::{H_ACT, K_ACT};
+use crate::Mode;
 use crate::authority::AuthorityGate;
-use crate::graph::Mode;
 use crate::ops::{sm_unit, sparse_topk_inner};
 use serde::{Deserialize, Serialize};
 

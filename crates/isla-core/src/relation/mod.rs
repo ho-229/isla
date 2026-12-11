@@ -14,9 +14,8 @@
 //! - **Read-only prospective query (`query_plan`)**: aggregates
 //!   `val(content_i, ctx) * S_event(r_i, a) + S_signed(r_i, a) - effort(a)` with zero state drift.
 
-use crate::CoreError;
 use crate::authority::AuthorityGate;
-use crate::graph::Mode;
+use crate::{CoreError, Mode};
 use crate::memory::{ContextMemoryZone, EpisodicMemory, PATCH_DIM, PlasticValenceNet};
 use crate::ops::{brier_scaled, check_bin, sm_unit, val_act_id, val_bin_obs};
 use serde::{Deserialize, Serialize};
