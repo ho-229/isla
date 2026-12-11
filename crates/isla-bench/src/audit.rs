@@ -1,11 +1,11 @@
-//! Causal-attribution diagnostic suite (`epistemic-probe-v1`):
+//! Causal-attribution diagnostic suite (`world-planner-v1`):
 //! - `A1`: `RG1` 3-stage transfer (`pre_feedback` vs strict `1-shot frozen learn=false` vs `online_250`)
-//! - `A2`: `RG10b` 6-arm factorial decomposition (`push_prior` x `orbit_bfs` x `active_verify` x `indirect_tool`, identical `pairs`) + probe/spontaneous win accounting
+//! - `A2`: `RG10b` 6-arm factorial decomposition (`push_prior` x `tool_rollout` x `active_verify` x `indirect_tool`, identical `pairs`) + probe/spontaneous win accounting
 //! - `A3`: Hardened `RG10a` (interior box-blocking walls + random ID renumbering + obs shuffling + `wall_tool_conf` + probe telemetry)
 //! - `A4`: `RG9b` randomized shape-role assignment + mid-run key-decoy swap (`t = 800`)
 //! - `A5`: `RG8b` full-frame coverage + true closed-loop frozen `16x9` policy hit rate on `32x18` & `64x36`
 //!
-//! Frozen unseen seeds: `10040..=10051` (`docs/epistemic-probe-v1-prereg-zh.md`).
+//! Frozen unseen seeds: `10240..=10251` (`docs/world-planner-v1-prereg-zh.md`).
 
 use crate::env::arcade::{ArcadeWorld, CourtKind};
 use crate::env::{Environment, RETINA_LEN};
@@ -835,15 +835,15 @@ pub fn run_audit(out: Option<&str>, threads: usize) -> Result<(), String> {
         eval_audit_mode(Mode::SparseScalar, threads),
     ];
     let rep = AuditReport {
-        suite: "epistemic-probe-v1".into(),
-        prereg: "docs/epistemic-probe-v1-prereg-zh.md".into(),
+        suite: "world-planner-v1".into(),
+        prereg: "docs/world-planner-v1-prereg-zh.md".into(),
         seeds: SEEDS.to_vec(),
         local_cycle_capability: "UnavailableNoLocalCycle".into(),
         elapsed_sec: t0.elapsed().as_secs_f64(),
         modes,
     };
     for m in &rep.modes {
-        println!("=== epistemic-probe-v1 {} ({}) ===", m.mode, if m.primary_acceptance { "PRIMARY" } else { "REF" });
+        println!("=== world-planner-v1 {} ({}) ===", m.mode, if m.primary_acceptance { "PRIMARY" } else { "REF" });
         let a1_pre = mean(&m.a1.iter().map(|r| r.pre_feedback_u).collect::<Vec<_>>());
         let a1_1s = mean(&m.a1.iter().map(|r| r.oneshot_frozen_u).collect::<Vec<_>>());
         let a1_fl1 = mean(&m.a1.iter().map(|r| r.flat_oneshot_frozen_u).collect::<Vec<_>>());

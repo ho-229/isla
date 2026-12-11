@@ -610,13 +610,6 @@ impl VisualFrontend {
                         } else {
                             false
                         };
-                        let intact_other = oid != 0 && oid != st.id && !pushed_ok
-                            && self.tracks.iter().find(|t| t.id == oid)
-                                .is_some_and(|ot| ot.age >= 2 && ot.cells.iter().all(|&oc| cells[usize::from(oc)] != 0));
-                        if intact_other {
-                            ok = false;
-                            break;
-                        }
                         if self.blocked_cells[ni] >= 1 && !pushed_ok {
                             let intact_blocked_owner = oid != 0 && oid != st.id
                                 && self.tracks.iter().find(|t| t.id == oid)

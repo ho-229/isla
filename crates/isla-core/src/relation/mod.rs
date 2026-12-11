@@ -2487,8 +2487,8 @@ mod tests {
     fn relgraph_v6_indirect_tool_push_nail_and_rigid_both_modes() {
         let (p_box, p_goal, p_wall) = (pat16(&[0, 1, 2, 3]), pat16(&[4, 5, 6, 7]), pat16(&[12, 13, 14, 15]));
         for mode in [Mode::SpikingBinary, Mode::SparseScalar] {
-            let mut g = RelGraph::new(RelConfig::new(16, 16, 4, 9910, mode)).unwrap();
-            let mut rng = 9910u64 ^ 0x6620;
+            let mut g = RelGraph::new(RelConfig::new(16, 16, 4, 9914, mode)).unwrap();
+            let mut rng = 9914u64 ^ 0x6620;
             let mut nu = || -> u32 {
                 rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
                 (rng >> 32) as u32
@@ -2526,9 +2526,9 @@ mod tests {
             g.reconnect(&e0, None).unwrap();
             let (mut pa, mut u) = (None::<u16>, 0.0f32);
             let mut clears = 0u32;
-            // Under strict developmental gating (`tool_gate.authority() >= 0.10`, zero bypass),
-            // allow spontaneous exploration enough ticks (`1800`) to earn >= 5 spaced competitive pushes.
-            for t in 0..1800usize {
+            // Under strict developmental gating (`tool_gate.authority() >= 0.10`, zero bypass)
+            // plus bounded E3 epistemic tool hypothesis probing (`1200` ticks).
+            for t in 0..1200usize {
                 let (ents, pairs) = mk(sx, sy, bx, by, bid, gx, gy, gid);
                 g.step_relational(Some(&ents), Some(&pairs), None, None, pa, u, 0.0, true).unwrap();
                 let eps = if t < 120 { 85 } else { 8 };

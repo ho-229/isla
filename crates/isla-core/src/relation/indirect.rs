@@ -16,7 +16,6 @@ use super::{
 use super::slot::MotorSlot;
 use crate::CoreError;
 use crate::ops::{brier_scaled, val_bin_obs};
-use std::collections::{HashSet, VecDeque};
 
 pub(super) const SUBGOAL_TTL: u16 = 96;
 
@@ -97,7 +96,6 @@ impl RelGraph {
         let key = Self::join_pair_content(&wm_bits, target_content);
         let (ev_pre, ev_conf) = self.epi_evt.query_signed(&key);
         let (sg_pre, sg_conf) = self.subgoal_mem.query_signed(&wm_bits);
-        let was_solid = self.entity_solid_prob(target_content) >= 0.25;
         let u_cl = utility.clamp(-1.0, 1.0);
         let wrong_evt = ev_conf >= 0.45 && ev_pre.abs() >= 0.25 && ev_pre * u_cl < 0.0;
         let mut hce = wrong_evt;
@@ -141,9 +139,9 @@ impl RelGraph {
             self.wm_evt.clear();
             self.wm_evt_ttl = 0;
         }
-        // Only suppress unconditional `epi_plain`/`solid_mem` overwrite when a previously-solid
-        // locked barrier unlocked under `wm_evt` (never block unconditional passable food learning!).
-        (hce, u_cl > 0.0 && was_solid)
+        // Never pollute unconditional `epi_plain`/`solid_mem` when the outcome occurred under an
+        // active endogenous precondition `wm_evt` (unconditional foods still learn when `wm_evt` is empty).
+        (hce, u_cl > 0.0)
     }
 
     /// Update M1 on entity stall: record locked state when `wm_evt` is empty (clearing stale
@@ -1300,59 +1298,117 @@ impl RelGraph {
         }
         goal_cands.sort_by(|a, b| b.2.total_cmp(&a.2));
 
-        // Pick the highest-ranked `(A, B)` pair that has an unblocked, non-IOR-stalled push action!
+        // Pick the highest-ranked `(A, B)` pair that has an unblocked, non-IOR-stalled push action
+        // (including Depth-2/3 pairwise `H_act` obstacle detour imagination when a direct push is blocked!).
         let mut chosen: Option<(usize, f32, usize)> = None;
         for &(ti_c, gi_c, g_w_c, r_ab_c) in &goal_cands {
             let ea_c = &entities[ti_c];
-            let tool_push_blocked = |ap: usize| -> bool {
-                entities.iter().enumerate().any(|(wi, ew)| {
-                    // Never treat the target `gi_c` itself as a blocking wall against pushing `A` into `gi_c`!
-                    if wi == ti_c || wi == gi_c || solids[wi] < 0.25 { return false; }
-                    Self::find_pair(pairs, ea_c.id, ew.id).is_some_and(|pr| {
-                        let pm = slot.push_pose_match(pr, ap, r);
-                        if pm >= 0.80 { return true; }
-                        if self.event_score(pr) < 0.40 { return false; }
-                        let as_w = slot.encode_sep(pr, ap, r, mode, ed);
-                        let av_w = slot.encode_val(pr, ap, r, mode, ed);
-                        slot.predict_block_from(&as_w, ap) >= 0.30 || slot.predict_adv_from(&av_w, pr, ap, r) >= 0.25
-                    })
+            let init_aw: Vec<&[u8]> = entities.iter().enumerate()
+                .filter(|&(wi, _)| wi != ti_c && wi != gi_c && solids[wi] >= 0.25)
+                .filter_map(|(_, ew)| Self::find_pair(pairs, ea_c.id, ew.id))
+                .collect();
+            let pair_blocked_list = |aw_list: &[&[u8]], ap: usize| -> bool {
+                aw_list.iter().any(|&pr| {
+                    let pm = slot.push_pose_match(pr, ap, r);
+                    if pm >= 0.80 { return true; }
+                    if self.event_score(pr) < 0.40 { return false; }
+                    let as_w = slot.encode_sep(pr, ap, r, mode, ed);
+                    let av_w = slot.encode_val(pr, ap, r, mode, ed);
+                    slot.predict_block_from(&as_w, ap) >= 0.30 || slot.predict_adv_from(&av_w, pr, ap, r) >= 0.25
                 })
             };
-            let v_ab0 = self.predict_v(r_ab_c);
-            let mut push_cands: Vec<(usize, f32)> = Vec::with_capacity(na);
-            let mut stall_escape_cands: Vec<(usize, f32)> = Vec::with_capacity(na);
-            for ap in 0..na {
-                if tool_push_blocked(ap) { continue; }
-                let av = slot.encode_val(r_ab_c, ap, r, mode, ed);
-                let adv_full = slot.predict_adv_from(&av, r_ab_c, ap, r);
-                let adv_lin = MotorSlot::predict_lin(&slot.w_lin_adv, r_ab_c, ap, r);
-                // Far from target (`v_ab0 < 0.45`), lean more on compositional zero-mean linear
-                // directional features (`w_lin_adv`); near target, blend nonlinear `w_out_succ` & `V`.
-                let (w_lin, w_mod) = if v_ab0 < 0.45 { (0.65, 0.20) } else { (0.50, 0.35) };
+            let pair_blocked_vec = |aw_list: &[Vec<u8>], ap: usize| -> bool {
+                aw_list.iter().any(|pr| {
+                    let pm = slot.push_pose_match(pr, ap, r);
+                    if pm >= 0.80 { return true; }
+                    if self.event_score(pr) < 0.40 { return false; }
+                    let as_w = slot.encode_sep(pr, ap, r, mode, ed);
+                    let av_w = slot.encode_val(pr, ap, r, mode, ed);
+                    slot.predict_block_from(&as_w, ap) >= 0.30 || slot.predict_adv_from(&av_w, pr, ap, r) >= 0.25
+                })
+            };
+            let eval_pair_prog = |r_cur: &[u8], ap: usize| -> f32 {
+                let v0 = self.predict_v(r_cur);
+                let av = slot.encode_val(r_cur, ap, r, mode, ed);
+                let adv_full = slot.predict_adv_from(&av, r_cur, ap, r);
+                let adv_lin = MotorSlot::predict_lin(&slot.w_lin_adv, r_cur, ap, r);
+                let (w_lin, w_mod) = if v0 < 0.45 { (0.65, 0.20) } else { (0.50, 0.35) };
                 let adv_dir = w_lin * adv_lin + (1.0 - w_lin) * adv_full;
-                let (ab_win_push, _) = self.is_push_ready_pose(slot, r_ab_c, ap);
-                let mut prog = if ab_win_push {
+                let (ab_win_push, _) = self.is_push_ready_pose(slot, r_cur, ap);
+                if ab_win_push {
                     1.25
                 } else if self.vanish_events >= 1 {
-                    let r_ab1 = self.imagine_step_rel(slot, r_ab_c, ap);
-                    if r_ab1 == r_ab_c {
-                        // Far peripheral bin where `H_act` stays in the same bin: trust `A_event` gradient!
+                    let r_next = self.imagine_step_rel(slot, r_cur, ap);
+                    if r_next == r_cur {
                         adv_dir
                     } else {
-                        let v_ab1 = self.predict_v(&r_ab1);
-                        let adv_mod = if v_ab0 >= 0.78 && adv_dir > 0.20 {
+                        let v1 = self.predict_v(&r_next);
+                        let adv_mod = if v0 >= 0.78 && adv_dir > 0.20 {
                             adv_dir
                         } else {
-                            ((v_ab1 - v_ab0) * 5.0).clamp(-1.0, 1.0)
+                            ((v1 - v0) * 5.0).clamp(-1.0, 1.0)
                         };
                         (1.0 - w_mod) * adv_dir + w_mod * adv_mod
                     }
                 } else {
-                    let r_ab1 = self.imagine_step_rel(slot, r_ab_c, ap);
-                    let max_p0 = (0..na).map(|a| slot.push_pose_match(r_ab_c, a, r)).fold(0.0f32, f32::max);
-                    let max_p1 = (0..na).map(|a| slot.push_pose_match(&r_ab1, a, r)).fold(0.0f32, f32::max);
+                    let r_next = self.imagine_step_rel(slot, r_cur, ap);
+                    let max_p0 = (0..na).map(|a| slot.push_pose_match(r_cur, a, r)).fold(0.0f32, f32::max);
+                    let max_p1 = (0..na).map(|a| slot.push_pose_match(&r_next, a, r)).fold(0.0f32, f32::max);
                     (max_p1 - max_p0) * 3.0 + 0.25 * adv_dir
-                };
+                }
+            };
+
+            let mut blk1 = vec![false; na];
+            let mut prog1 = vec![0.0f32; na];
+            for ap in 0..na {
+                blk1[ap] = pair_blocked_list(&init_aw, ap);
+                prog1[ap] = eval_pair_prog(r_ab_c, ap);
+            }
+            let any_direct_blocked = (0..na).any(|ap| blk1[ap] && prog1[ap] > 0.08);
+
+            let mut push_cands: Vec<(usize, f32)> = Vec::with_capacity(na);
+            let mut stall_escape_cands: Vec<(usize, f32)> = Vec::with_capacity(na);
+            for ap in 0..na {
+                if blk1[ap] { continue; }
+                let mut prog = prog1[ap];
+                // W2: Pairwise Depth-2/3 `H_act` entity-around-obstacle detour imagination (zero BFS, zero 2D!).
+                if self.config.use_orbit_bfs && any_direct_blocked && prog >= -0.25 {
+                    let r_ab1 = self.imagine_step_rel(slot, r_ab_c, ap);
+                    let aw1: Vec<Vec<u8>> = init_aw.iter().map(|r_aw| self.imagine_step_rel(slot, r_aw, ap)).collect();
+                    let mut best_unlock = f32::NEG_INFINITY;
+                    for ap2 in 0..na {
+                        if pair_blocked_vec(&aw1, ap2) { continue; }
+                        let r_ab2_chk = self.imagine_step_rel(slot, &r_ab1, ap2);
+                        if r_ab2_chk.as_slice() == r_ab_c { continue; }
+                        if blk1[ap2] && prog1[ap2] > 0.08 {
+                            let p2 = eval_pair_prog(&r_ab1, ap2);
+                            if p2 > 0.05 {
+                                let u2 = 0.40 + 0.50 * prog1[ap2] + 0.60 * p2;
+                                if u2 > best_unlock { best_unlock = u2; }
+                            }
+                        }
+                    }
+                    // Depth-3 (`ap -> ap -> ap3`): two sidesteps past a 2-cell interior barrier.
+                    if !pair_blocked_vec(&aw1, ap) {
+                        let r_ab2 = self.imagine_step_rel(slot, &r_ab1, ap);
+                        if r_ab2 != r_ab1 && r_ab2.as_slice() != r_ab_c {
+                            let aw2: Vec<Vec<u8>> = aw1.iter().map(|r_aw| self.imagine_step_rel(slot, r_aw, ap)).collect();
+                            for ap3 in 0..na {
+                                if pair_blocked_vec(&aw2, ap3) { continue; }
+                                if blk1[ap3] && prog1[ap3] > 0.08 {
+                                    let p3 = eval_pair_prog(&r_ab2, ap3);
+                                    if p3 > 0.05 {
+                                        let u3 = 0.85 * (0.35 + 0.45 * prog1[ap3] + 0.55 * p3);
+                                        if u3 > best_unlock { best_unlock = u3; }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if best_unlock.is_finite() {
+                        prog = prog.max(best_unlock);
+                    }
+                }
                 // Only apply a gentle alignment tie-break when `ap` ALREADY has strong positive progress
                 // (never boost a noisy wrong-way direction over the true push direction!).
                 let (rdy, pm_now) = self.is_push_ready_pose(slot, &ea_c.rel, ap);
@@ -1445,7 +1501,9 @@ impl RelGraph {
         }
     }
 
-    /// Shared read-only push-pose navigation (1-step greedy or optional `config.use_orbit_bfs` depth-6 BFS).
+    /// W1: Shared read-only push-pose navigation via fixed-budget `na`-branch × 6-step pure `H_act`
+    /// hippocampal theta-sweep forward rollout (ZERO `HashSet`, ZERO `VecDeque` BFS queue;
+    /// falls back to strict 1-step greedy when `config.use_orbit_bfs == false`).
     fn navigate_to_push_pose(
         &self,
         slot: &MotorSlot,
@@ -1480,9 +1538,6 @@ impl RelGraph {
         let mut goal_path: Option<Vec<u16>> = None;
         let mut best_branch_pot = vec![f32::NEG_INFINITY; na];
         let mut best_branch_suf: Vec<Vec<u16>> = vec![Vec::new(); na];
-        let mut visited: HashSet<Vec<u8>> = HashSet::with_capacity(64);
-        visited.insert(ea_rel.to_vec());
-        let mut queue: VecDeque<(Vec<u8>, usize, Vec<u16>, f32)> = VecDeque::with_capacity(64);
         for a1 in 0..na {
             if p_blk1[a1] >= 0.45 || hits_tool_wrong(ea_rel, a1) {
                 scores[a1] = -1.20 - self.act_effort[a1];
@@ -1502,34 +1557,55 @@ impl RelGraph {
                 goal_path = Some(vec![a1 as u16]);
                 break;
             }
-            if self.config.use_orbit_bfs && visited.insert(r1.clone()) {
-                queue.push_back((r1, a1, vec![a1 as u16], 0.90));
+            if !self.config.use_orbit_bfs {
+                continue;
             }
-        }
-        if self.config.use_orbit_bfs {
-            let mut expanded = 0usize;
-            while goal_path.is_none() && expanded < 96 && let Some((rc, first_a, path, disc)) = queue.pop_front() {
-                expanded += 1;
-                if path.len() >= 6 { continue; }
+            // Linear fixed-horizon theta-sweep rollout (`step = 2..=6`, zero queue / zero visited set).
+            let mut rc = r1;
+            let mut r_prev = ea_rel.to_vec();
+            let mut last_a = a1;
+            let mut path = vec![a1 as u16];
+            let mut disc = 0.90f32;
+            for _step in 2..=6usize {
+                if goal_path.as_ref().is_some_and(|gp| gp.len() <= path.len() + 1) {
+                    break;
+                }
+                let mut hit_ready: Option<u16> = None;
+                let mut best_next: Option<(usize, Vec<u8>, f32, f32)> = None;
                 for an in 0..na {
                     if hits_tool_wrong(&rc, an) { continue; }
                     let rn = self.imagine_orbit_step_rel(slot, &rc, an);
-                    if rn == rc || !visited.insert(rn.clone()) { continue; }
-                    let mut next_path = path.clone();
-                    next_path.push(an as u16);
+                    if rn == rc || rn == r_prev || rn.as_slice() == ea_rel { continue; }
                     let (rdy_n, _) = self.is_push_ready_pose(slot, &rn, a_push);
                     if rdy_n {
-                        goal_path = Some(next_path);
+                        hit_ready = Some(an as u16);
                         break;
                     }
                     let pn = pose_potential(&rn);
-                    let val_n = disc * (pn - pot0);
-                    if val_n > best_branch_pot[first_a] {
-                        best_branch_pot[first_a] = val_n;
-                        best_branch_suf[first_a] = next_path[1..].to_vec();
+                    let mom = if an == last_a { 0.15 } else { 0.0 };
+                    let sel = pn + mom;
+                    if best_next.as_ref().is_none_or(|b| sel > b.3) {
+                        best_next = Some((an, rn, pn, sel));
                     }
-                    queue.push_back((rn, first_a, next_path, disc * 0.90));
                 }
+                if let Some(a_hit) = hit_ready {
+                    path.push(a_hit);
+                    if goal_path.as_ref().is_none_or(|gp| path.len() < gp.len()) {
+                        goal_path = Some(path);
+                    }
+                    break;
+                }
+                let Some((an, rn, pn, _)) = best_next else { break; };
+                path.push(an as u16);
+                let val_n = disc * (pn - pot0);
+                if val_n > best_branch_pot[a1] {
+                    best_branch_pot[a1] = val_n;
+                    best_branch_suf[a1] = path[1..].to_vec();
+                }
+                r_prev = rc;
+                rc = rn;
+                last_a = an;
+                disc *= 0.90;
             }
         }
         if let Some(gp) = goal_path {

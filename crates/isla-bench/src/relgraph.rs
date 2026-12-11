@@ -1,7 +1,7 @@
-//! Confirmatory benchmark suite (`body-constancy-v1`: static-object non-shatter & healing,
-//! M1/foraging boundary isolation, and D2 immediate-hazard veto on unseen seeds `10140..=10151`).
+//! Confirmatory benchmark suite (`world-planner-v1`: theta-sweep rollout replacing procedural BFS
+//! + pairwise Depth-2/3 entity-obstacle detour on unseen seeds `10240..=10251`).
 //!
-//! Frozen unseen confirmatory seeds: `10140..=10151` (`docs/body-constancy-v1-prereg-zh.md`).
+//! Frozen unseen confirmatory seeds: `10240..=10251` (`docs/world-planner-v1-prereg-zh.md`).
 //! Primary acceptance line: `Mode::SpikingBinary` (1-bit sparse spikes);
 //! `Mode::SparseScalar` is reported strictly as reference.
 
@@ -15,7 +15,7 @@ use isla_embodied::{EmbodiedAgent, PlayerConfig, SensoryInput, StepInput};
 use serde::Serialize;
 use std::time::Instant;
 
-pub(crate) const SEEDS: [u64; 12] = [10140, 10141, 10142, 10143, 10144, 10145, 10146, 10147, 10148, 10149, 10150, 10151];
+pub(crate) const SEEDS: [u64; 12] = [10240, 10241, 10242, 10243, 10244, 10245, 10246, 10247, 10248, 10249, 10250, 10251];
 
 #[derive(Clone, Serialize)]
 pub struct GateRow { pub id: String, pub pass: bool, pub detail: String }
@@ -1694,8 +1694,8 @@ pub fn run_relgraph(out: Option<&str>, threads: usize) -> Result<(), String> {
     let t0 = Instant::now();
     let modes = vec![eval_mode(Mode::SpikingBinary, threads), eval_mode(Mode::SparseScalar, threads)];
     let rep = RelGraphReport {
-        suite: "body-constancy-v1".into(),
-        prereg: "docs/body-constancy-v1-prereg-zh.md".into(),
+        suite: "world-planner-v1".into(),
+        prereg: "docs/world-planner-v1-prereg-zh.md".into(),
         seeds: SEEDS.to_vec(),
         local_cycle_capability: "UnavailableNoLocalCycle".into(),
         elapsed_sec: t0.elapsed().as_secs_f64(),
@@ -1703,7 +1703,7 @@ pub fn run_relgraph(out: Option<&str>, threads: usize) -> Result<(), String> {
     };
     for m in &rep.modes {
         let passed = m.gates.iter().filter(|g| g.pass).count();
-        println!("=== body-constancy-v1 {} ({}) [{passed}/{}] ===", m.mode, if m.primary_acceptance { "PRIMARY" } else { "REF" }, m.gates.len());
+        println!("=== world-planner-v1 {} ({}) [{passed}/{}] ===", m.mode, if m.primary_acceptance { "PRIMARY" } else { "REF" }, m.gates.len());
         for g in &m.gates {
             println!("  [{}] {}: {}", if g.pass { "PASS" } else { "FAIL" }, g.id, g.detail);
         }
@@ -1724,7 +1724,7 @@ pub fn run_relgraph(out: Option<&str>, threads: usize) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    /// Fast design-seed (`9910`, NEVER confirmatory `10140..=10151`) invariant smoke test for RG5/RG6/RG7/RG9/RG10.
+    /// Fast design-seed (`9910`, NEVER confirmatory `10240..=10251`) invariant smoke test for RG5/RG6/RG7/RG9/RG10.
     #[test]
     fn relgraph_v6_safety_walls_and_design_smoke() {
         for mode in [Mode::SpikingBinary, Mode::SparseScalar] {
