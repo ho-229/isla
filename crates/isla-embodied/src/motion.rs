@@ -13,31 +13,30 @@ pub struct MotionCompOut {
     pub residual_changes: u32,
 }
 
-/// Pluggable 2D global integer `[-1, 1]^2` shift estimator + compensated residual event extractor.
+/// Pluggable 2D global integer `[-1, 1]^2` shift estimator.
 /// Applies a physical multi-pixel gate (`raw >= 10`, residual reduction `>= 60%`, matched lit `>= 8`)
 /// so a single small moving body never triggers a false camera-saccade shift.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MotionCompLayer {
     width: u16, height: u16, has_prev: bool, prev: Vec<u8>,
-    pub last_shift: (i8, i8), pub residual_onset: Vec<u16>, pub residual_offset: Vec<u16>,
+    pub last_shift: (i8, i8),
 }
 
 impl MotionCompLayer {
     pub fn new(width: u16, height: u16) -> Result<Self, CoreError> {
         let n = usize::from(width) * usize::from(height);
         if n == 0 || n > usize::from(u16::MAX) { return Err(CoreError::InvalidDimensions { width, height }); }
-        Ok(Self { width, height, has_prev: false, prev: vec![0; n], last_shift: (0, 0), residual_onset: Vec::with_capacity(n), residual_offset: Vec::with_capacity(n) })
+        Ok(Self { width, height, has_prev: false, prev: vec![0; n], last_shift: (0, 0) })
     }
     pub fn validate(&self, frame: SensoryInput<'_>) -> Result<(), CoreError> {
         frame.validate(self.width, self.height)
     }
-    pub fn clear_continuity(&mut self) { self.has_prev = false; self.last_shift = (0, 0); self.residual_onset.clear(); self.residual_offset.clear(); }
+    pub fn clear_continuity(&mut self) { self.has_prev = false; self.last_shift = (0, 0); }
     pub fn reconnect(&mut self, opening: SensoryInput<'_>) -> Result<(), CoreError> { self.validate(opening)?; self.prev.copy_from_slice(opening.cells); self.clear_continuity(); self.has_prev = true; Ok(()) }
 
     pub fn observe(&mut self, frame: SensoryInput<'_>, enabled: bool) -> Result<MotionCompOut, CoreError> { self.observe_ed(frame, enabled, false) }
     pub fn observe_ed(&mut self, frame: SensoryInput<'_>, enabled: bool, ed: bool) -> Result<MotionCompOut, CoreError> {
         self.validate(frame)?;
-        self.residual_onset.clear(); self.residual_offset.clear();
         let (w, h) = (usize::from(self.width), usize::from(self.height));
         if !self.has_prev || w < 3 || h < 3 {
             self.prev.copy_from_slice(frame.cells); self.has_prev = true; self.last_shift = (0, 0);
@@ -69,13 +68,6 @@ impl MotionCompLayer {
             } }
         }
         let (gx, gy) = (best.2, best.3);
-        for y in 1..(h - 1) {
-            let (cy, py) = (y * w, (y as isize - gy as isize) as usize * w);
-            for x in 1..(w - 1) {
-                let (a, b) = (curr[cy + x], prev[py + (x as isize - gx as isize) as usize]);
-                if a != b { if a == 1 { self.residual_onset.push((cy + x) as u16); } else { self.residual_offset.push((cy + x) as u16); } }
-            }
-        }
         self.prev.copy_from_slice(curr); self.last_shift = (gx, gy);
         Ok(MotionCompOut { transition_valid: true, shift: (gx, gy), raw_interior_changes: raw, residual_changes: best.0 })
     }

@@ -247,7 +247,7 @@ fn run_a2_arm(seed: u64, mode: Mode, push_prior: bool, orbit_bfs: bool, active_v
         .with_subgoal(false)
         .with_indirect_tool(indirect_tool)
         .with_push_prior(push_prior)
-        .with_orbit_bfs(orbit_bfs)
+        .with_tool_rollout(orbit_bfs)
         .with_active_verify(active_verify);
     let mut ag = EmbodiedAgent::new(cfg).unwrap();
     let mut rng = seed ^ 0xab11;
@@ -287,7 +287,7 @@ fn run_a2_arm(seed: u64, mode: Mode, push_prior: bool, orbit_bfs: bool, active_v
     let (mut pa, mut u, mut clears) = (None::<u16>, 0.0f32, 0u32);
     for _ in 0..1600usize {
         render(sx, sy, bx, by, gx, gy, &mut buf);
-        let (a, _) = ag.step(StepInput { frame: Some(SensoryInput::new(w as u16, h as u16, &buf)), prev_action: pa, utility: u, effort: 0.0 }, true).unwrap();
+        let (a, _) = ag.step(StepInput::new(Some(SensoryInput::new(w as u16, h as u16, &buf)), pa, u, 0.0), true).unwrap();
         let (dx, dy) = match a { 0 => (0, -1), 1 => (0, 1), 2 => (-1, 0), _ => (1, 0) };
         let (nx, ny) = ((sx + dx).clamp(0, w - 1), (sy + dy).clamp(0, h - 1));
         u = 0.0;
@@ -604,7 +604,7 @@ fn run_a4_arm(seed: u64, mode: Mode, use_subgoal: bool) -> (bool, f64, f64, u64)
             rets_at_swap = ag.rel_graph().evt_ctx_gate().retractions + ag.rel_graph().subgoal_gate().retractions;
         }
         render(sx, sy, hx, hy, h_alive, vx, vy, v_alive, drx, dry, &mut buf);
-        let (a, _) = ag.step(StepInput { frame: Some(SensoryInput::new(w as u16, h as u16, &buf)), prev_action: pa, utility: u, effort: 0.0 }, true).unwrap();
+        let (a, _) = ag.step(StepInput::new(Some(SensoryInput::new(w as u16, h as u16, &buf)), pa, u, 0.0), true).unwrap();
         let (ddx, ddy) = match a { 0 => (0, -1), 1 => (0, 1), 2 => (-1, 0), _ => (1, 0) };
         let (nx, ny) = ((sx + ddx).clamp(0, w - 1), (sy + ddy).clamp(0, h - 1));
         u = 0.0;
@@ -676,7 +676,7 @@ fn eval_a5_res(rg_frozen: &RelGraph, seed: u64, mode: Mode, w: u16, h: u16) -> (
     for t in 0..3_200usize {
         pw.render_into_res(usize::from(w), usize::from(h), &mut buf);
         let fr = SensoryInput { width: w, height: h, cells: &buf };
-        let (a_agent, _) = ag.step(StepInput { frame: Some(fr), prev_action: pa, utility: u, effort: e }, true).unwrap();
+        let (a_agent, _) = ag.step(StepInput::new(Some(fr), pa, u, e), true).unwrap();
         if t >= 300 {
             tot_f += 1;
             if ag.agency().local_gate.authority() >= 0.60 && ag.vision().self_id().is_some() && pw.observer_norm_dx().abs() >= 0.14 {
@@ -718,7 +718,7 @@ fn eval_a5_res(rg_frozen: &RelGraph, seed: u64, mode: Mode, w: u16, h: u16) -> (
     for t in 0..6_000usize {
         pw_cl.render_into_res(usize::from(w), usize::from(h), &mut buf_cl);
         let fr = SensoryInput { width: w, height: h, cells: &buf_cl };
-        let (a_boot, _) = ag_cl.step(StepInput { frame: Some(fr), prev_action: pa_cl, utility: u_cl, effort: e_cl }, true).unwrap();
+        let (a_boot, _) = ag_cl.step(StepInput::new(Some(fr), pa_cl, u_cl, e_cl), true).unwrap();
         let a_exec = if t >= 600 && ag_cl.agency().local_gate.authority() >= 0.60 && ag_cl.vision().self_id().is_some() {
             let (_, ents) = ag_cl.vision().extract_rel_entities_with_hint(
                 ag_cl.agency().belief_peak().map(|(x, y, _)| (x, y)),
@@ -777,7 +777,7 @@ fn run_a5_seed(seed: u64, mode: Mode) -> A5Seed {
     pag16.reconnect(pw16.sensory_view(&mut buf16)).unwrap();
     let (mut pa16, mut pu16, mut pe16) = (None::<u16>, 0.0f32, 0.0f32);
     for _ in 0..16_384usize {
-        let (a, _) = pag16.step(StepInput { frame: Some(pw16.sensory_view(&mut buf16)), prev_action: pa16, utility: pu16, effort: pe16 }, true).unwrap();
+        let (a, _) = pag16.step(StepInput::new(Some(pw16.sensory_view(&mut buf16)), pa16, pu16, pe16), true).unwrap();
         let rec = pw16.step(a).unwrap();
         pa16 = Some(rec.accepted_key); pu16 = rec.utility; pe16 = rec.effort;
     }

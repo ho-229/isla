@@ -30,6 +30,8 @@ pub struct StepStats {
     pub valence_auth: f32,
     pub rel_auth: f32,
     pub world_auth: f32,
+    #[serde(default)]
+    pub context_auth: f32,
 }
 
 fn default_true() -> bool { true }
@@ -48,10 +50,12 @@ pub struct PlayerConfig {
     pub use_indirect_tool: bool,
     #[serde(default = "default_true")]
     pub use_push_prior: bool,
-    #[serde(default = "default_true")]
-    pub use_orbit_bfs: bool,
+    #[serde(default = "default_true", alias = "use_orbit_bfs")]
+    pub use_tool_rollout: bool,
     #[serde(default = "default_true")]
     pub use_active_verify: bool,
+    #[serde(default)]
+    pub context_dim: u16,
 }
 
 impl PlayerConfig {
@@ -67,8 +71,9 @@ impl PlayerConfig {
             use_subgoal: true,
             use_indirect_tool: true,
             use_push_prior: true,
-            use_orbit_bfs: true,
+            use_tool_rollout: true,
             use_active_verify: true,
+            context_dim: 0,
         }
     }
     #[inline] pub fn with_hold(mut self, base_hold: u8) -> Self { self.base_hold = base_hold; self }
@@ -77,8 +82,9 @@ impl PlayerConfig {
     #[inline] pub fn with_subgoal(mut self, enabled: bool) -> Self { self.use_subgoal = enabled; self }
     #[inline] pub fn with_indirect_tool(mut self, enabled: bool) -> Self { self.use_indirect_tool = enabled; self }
     #[inline] pub fn with_push_prior(mut self, enabled: bool) -> Self { self.use_push_prior = enabled; self }
-    #[inline] pub fn with_orbit_bfs(mut self, enabled: bool) -> Self { self.use_orbit_bfs = enabled; self }
+    #[inline] pub fn with_tool_rollout(mut self, enabled: bool) -> Self { self.use_tool_rollout = enabled; self }
     #[inline] pub fn with_active_verify(mut self, enabled: bool) -> Self { self.use_active_verify = enabled; self }
+    #[inline] pub fn with_context(mut self, context_dim: u16) -> Self { self.context_dim = context_dim; self }
 
     pub fn validate(&self) -> Result<(), CoreError> {
         let n = usize::from(self.width) * usize::from(self.height);
@@ -90,6 +96,9 @@ impl PlayerConfig {
         }
         if self.base_hold == 0 {
             return Err(CoreError::InvalidHoldLength);
+        }
+        if self.context_dim > 64 {
+            return Err(CoreError::InvalidDimensions { width: self.context_dim, height: 64 });
         }
         Ok(())
     }
@@ -119,7 +128,6 @@ pub struct EmbodiedAgent {
     rr_cursor: u16,
     action_obs: Vec<u16>,
     last_exec_action: Option<u16>,
-    last_proposed_action: Option<u16>,
     key_streak: u16,
     key_moves: u16,
     prev_key_dir: (i8, i8),
@@ -150,10 +158,11 @@ impl EmbodiedAgent {
             config.graph_mode,
         )
         .with_proprio(PROPRIO_DIM as u16)
+        .with_context(config.context_dim)
         .with_event_driven(config.use_event_driven)
         .with_subgoal(config.use_subgoal)
         .with_indirect_tool(config.use_indirect_tool)
-        .with_orbit_bfs(config.use_orbit_bfs)
+        .with_tool_rollout(config.use_tool_rollout)
         .with_active_verify(config.use_active_verify);
         let rel_graph = RelGraph::new(rcfg)?;
         Ok(Self {
@@ -178,7 +187,6 @@ impl EmbodiedAgent {
             rr_cursor: 0,
             action_obs: vec![0; usize::from(config.num_actions)],
             last_exec_action: None,
-            last_proposed_action: None,
             key_streak: 0,
             key_moves: 0,
             prev_key_dir: (0, 0),
@@ -230,7 +238,6 @@ impl EmbodiedAgent {
         self.hold_left = 0;
         self.since_self_move = 0;
         self.last_exec_action = None;
-        self.last_proposed_action = None;
         self.key_streak = 0;
         self.key_moves = 0;
         self.prev_key_dir = (0, 0);
@@ -245,10 +252,22 @@ impl EmbodiedAgent {
     }
 
     pub fn reconnect(&mut self, opening: SensoryInput<'_>) -> Result<(), CoreError> {
+        self.reconnect_with_context(opening, None)
+    }
+
+    pub fn reconnect_with_context(&mut self, opening: SensoryInput<'_>, context: Option<&[u8]>) -> Result<(), CoreError> {
         opening.validate(self.config.width, self.config.height)?;
+        if let Some(ctx) = context {
+            let k = usize::from(self.config.context_dim);
+            if k == 0 { return Err(CoreError::LengthMismatch { expected: 0, got: ctx.len() }); }
+            isla_core::ops::val_bin_obs(ctx, k)?;
+        }
         self.agency.reconnect(opening)?;
         self.vision.reconnect(opening)?;
         self.rel_graph.clear_continuity();
+        if let Some(ctx) = context {
+            self.rel_graph.seed_context(ctx)?;
+        }
         self.clear_transient();
         self.reconnect_count += 1;
         Ok(())
@@ -270,6 +289,11 @@ impl EmbodiedAgent {
         if !input.effort.is_finite() { return Err(CoreError::NonFiniteScalar { field: "effort" }); }
         if let Some(frame) = input.frame {
             frame.validate(self.config.width, self.config.height)?;
+        }
+        if let Some(ctx) = input.context {
+            let k = usize::from(self.config.context_dim);
+            if k == 0 { return Err(CoreError::LengthMismatch { expected: 0, got: ctx.len() }); }
+            isla_core::ops::val_bin_obs(ctx, k)?;
         }
 
         self.tick += 1;
@@ -311,11 +335,11 @@ impl EmbodiedAgent {
             let ast = self.agency.step(Some(frame), input.prev_action, learn)?;
             shift = ast.global_shift;
             let self_hint = if ast.local_auth >= 0.30 && !ast.occluded { ast.peak_pos } else { None };
-            if input.prev_action.is_none() || input.prev_action != self.last_proposed_action {
-                self.vision.set_last_pred_dir(clean_pa.and_then(|a| self.agency.cardinal_dir(a)));
-            }
+            // Derive visual motion expectation strictly from executed efference copy (`clean_pa`),
+            // never from the previous tick's proposed action.
+            self.vision.set_last_pred_dir(clean_pa.and_then(|a| self.agency.cardinal_dir(a)));
             let motor_uncertain = self.rel_graph.is_verifying_motor();
-            let vs = self.vision.observe(frame, shift, self_hint, input.utility, input.effort, learn, motor_uncertain)?;
+            let vs = self.vision.observe(frame, shift, self_hint, input.utility == 0.0, learn, motor_uncertain)?;
             sf = vs.self_found;
 
             let move_dir = vs.move_dir;
@@ -376,8 +400,10 @@ impl EmbodiedAgent {
                 && self.since_self_move >= 12 && self.key_streak >= 12
                 && self.key_streak.is_multiple_of(6) && eff_clean && clean_pa.is_some();
 
+            let has_ctx_pulse = input.context.is_some_and(|c| c.iter().any(|&b| b != 0));
             let do_rel = (!ents.is_empty() && (self.config.base_hold <= 1 || rel_changed || rel_stay))
-                || input.utility != 0.0;
+                || input.utility != 0.0
+                || has_ctx_pulse;
             if do_rel {
                 let eff_pa = if self.config.base_hold <= 1 {
                     input.prev_action
@@ -391,7 +417,7 @@ impl EmbodiedAgent {
                 let r_out = self.rel_graph.step_relational(
                     Some(&ents),
                     pairs.as_deref(),
-                    None,
+                    input.context,
                     proprio.as_ref().map(|p| p.as_slice()),
                     eff_pa,
                     input.utility,
@@ -412,7 +438,6 @@ impl EmbodiedAgent {
         }
 
         let (local_action, chosen_action, authority, upper_authority) = self.arbitrate_action(input.frame.is_some(), sf);
-        self.last_proposed_action = Some(chosen_action);
 
         Ok((chosen_action, StepStats {
             tick: self.tick,
@@ -429,6 +454,7 @@ impl EmbodiedAgent {
             valence_auth: self.rel_graph.valence_gate().authority(),
             rel_auth: self.rel_graph.rel_max_auth(),
             world_auth: self.rel_graph.world_max_auth(),
+            context_auth: self.rel_graph.context_auth(),
         }))
     }
 
@@ -448,10 +474,8 @@ impl EmbodiedAgent {
         });
 
         let (chosen, auth, uauth) = if !has_frame {
-            self.vision.set_last_pred_dir(None);
             (local_action, AuthoritySource::UnknownFallback, 0.0)
         } else if let Some((px, py, _)) = offscreen_pk {
-            self.vision.set_last_pred_dir(None);
             let (wi, hi) = (i32::from(self.config.width), i32::from(self.config.height));
             let act = (0..self.config.num_actions).min_by_key(|&a| {
                 let (_, (dx, dy), _) = self.agency.query_local(a).expect("valid action");
@@ -507,7 +531,6 @@ impl EmbodiedAgent {
                     (local_action, AuthoritySource::Exploration, rg_auth)
                 }
             };
-            self.vision.set_last_pred_dir(self.agency.cardinal_dir(act_out.0));
             act_out
         };
         (local_action, chosen, auth, uauth)
@@ -520,6 +543,7 @@ impl EmbodiedAgent {
     pub fn load_bytes(bytes: &[u8]) -> Result<Self, CoreError> {
         let a: Self = serde_json::from_slice(bytes).map_err(|e| CoreError::Serialization(e.to_string()))?;
         a.config.validate()?;
+        a.agency.config().validate()?;
         if a.action_obs.len() != usize::from(a.config.num_actions) {
             return Err(CoreError::LengthMismatch { expected: usize::from(a.config.num_actions), got: a.action_obs.len() });
         }
@@ -578,9 +602,9 @@ mod tests {
         ag.reconnect(SensoryInput::new(8, 6, &f)).unwrap();
         let snap = ag.save_bytes().unwrap();
         assert!(matches!(ag.reconnect(SensoryInput::new(8, 6, &[2u8; 48])), Err(CoreError::NonBinaryCell { index: 0, value: 2 })));
-        assert!(matches!(ag.step(StepInput { frame: Some(SensoryInput::new(8, 6, &[0u8; 5])), prev_action: None, utility: 0.0, effort: 0.0 }, true), Err(CoreError::LengthMismatch { expected: 48, got: 5 })));
-        assert!(matches!(ag.step(StepInput { frame: Some(SensoryInput::new(8, 6, &f)), prev_action: Some(4), utility: 0.0, effort: 0.0 }, true), Err(CoreError::InvalidAction { action: 4, num_actions: 4 })));
-        assert!(matches!(ag.step(StepInput { frame: Some(SensoryInput::new(8, 6, &f)), prev_action: None, utility: f32::NAN, effort: 0.0 }, true), Err(CoreError::NonFiniteScalar { field: "utility" })));
+        assert!(matches!(ag.step(StepInput::new(Some(SensoryInput::new(8, 6, &[0u8; 5])), None, 0.0, 0.0), true), Err(CoreError::LengthMismatch { expected: 48, got: 5 })));
+        assert!(matches!(ag.step(StepInput::new(Some(SensoryInput::new(8, 6, &f)), Some(4), 0.0, 0.0), true), Err(CoreError::InvalidAction { action: 4, num_actions: 4 })));
+        assert!(matches!(ag.step(StepInput::new(Some(SensoryInput::new(8, 6, &f)), None, f32::NAN, 0.0), true), Err(CoreError::NonFiniteScalar { field: "utility" })));
         assert_eq!(ag.save_bytes().unwrap(), snap);
     }
 
@@ -588,7 +612,7 @@ mod tests {
         let mut a = EmbodiedAgent::new(PlayerConfig::new(6, 5, 3, 42)).unwrap();
         for t in 0..32usize {
             let f = dot_frame(6, 5, t % 6, (t / 2) % 5);
-            let (_, s) = a.step(StepInput { frame: Some(SensoryInput::new(6, 5, &f)), prev_action: None, utility: if t % 5 == 0 { 1.0 } else { 0.0 }, effort: 0.0 }, true).unwrap();
+            let (_, s) = a.step(StepInput::new(Some(SensoryInput::new(6, 5, &f)), None, if t % 5 == 0 { 1.0 } else { 0.0 }, 0.0), true).unwrap();
             assert!(!s.action_transition_valid);
         }
         assert_eq!(a.action_transitions(), 0);
@@ -613,7 +637,7 @@ mod tests {
             let (mut pa, mut u) = (None, 0.0f32);
             for t in 0..80usize {
                 let f = mk(ax, ay, fx, fy);
-                let inp = StepInput { frame: Some(SensoryInput::new(12, 8, &f)), prev_action: pa, utility: u, effort: 0.0 };
+                let inp = StepInput::new(Some(SensoryInput::new(12, 8, &f)), pa, u, 0.0);
                 let r0 = a0.step(inp, true).unwrap();
                 let r1 = a1.step(inp, true).unwrap();
                 assert_eq!(r0, r1, "Embodied RelGraph ED parity mismatch at t={t} in {mode:?}");
@@ -636,7 +660,7 @@ mod tests {
                 }
                 let f = mk(ax, ay, fx, fy);
                 let frame = (t != 88).then_some(SensoryInput::new(12, 8, &f));
-                let inp = StepInput { frame, prev_action: pa, utility: u, effort: 0.0 };
+                let inp = StepInput::new(frame, pa, u, 0.0);
                 let r1 = a1.step(inp, t % 2 == 0).unwrap();
                 let rck = ack.step(inp, t % 2 == 0).unwrap();
                 assert_eq!(r1, rck);
@@ -661,11 +685,11 @@ mod tests {
         assert_eq!(vf.tracks().len(), 2);
         for &(px, pw, by) in &[(4, 4, 2), (5, 3, 3), (5, 4, 4), (6, 4, 5), (7, 3, 6), (8, 4, 7)] {
             let f = mk(px, pw, 2, by);
-            vf.observe(SensoryInput::new(16, 9, &f), (0, 0), Some((px as i32 + 1, 8)), 0.0, 0.0, true, false).unwrap();
+            vf.observe(SensoryInput::new(16, 9, &f), (0, 0), Some((px as i32 + 1, 8)), true, true, false).unwrap();
             assert_eq!(vf.tracks().len(), 2, "bar shattered at px={px}, pw={pw}: {:?}", vf.tracks().iter().map(|t| t.area).collect::<Vec<_>>());
         }
         let f_touch = mk(8, 4, 8, 7);
-        vf.observe(SensoryInput::new(16, 9, &f_touch), (0, 0), Some((9, 8)), 0.0, 0.0, true, false).unwrap();
+        vf.observe(SensoryInput::new(16, 9, &f_touch), (0, 0), Some((9, 8)), true, true, false).unwrap();
         assert!(vf.tracks().len() <= 2, "contact spawned splinter: {}", vf.tracks().len());
     }
 
@@ -685,14 +709,14 @@ mod tests {
         assert_eq!(vf.tracks().len(), 3);
         // Age tracks for 3 ticks before pushing so all bodies are established distinct objects.
         for _ in 0..3 {
-            vf.observe(SensoryInput::new(10, 8, &f0), (0, 0), Some((1, 3)), 0.0, 0.0, true, false).unwrap();
+            vf.observe(SensoryInput::new(10, 8, &f0), (0, 0), Some((1, 3)), true, true, false).unwrap();
         }
         // Step right into contact with 2x1 box, then push it 3 consecutive ticks until touching 1x2 goal.
         let seq = [(2, 3, 3, 3), (3, 3, 4, 3), (4, 3, 5, 3)];
         for (sx, sy, bx, by) in seq {
             vf.set_last_pred_dir(Some((1, 0)));
             let f = mk(sx, sy, bx, by, 7, 3);
-            let vs = vf.observe(SensoryInput::new(10, 8, &f), (0, 0), Some((sx as i32, sy as i32)), 0.0, 0.0, true, false).unwrap();
+            let vs = vf.observe(SensoryInput::new(10, 8, &f), (0, 0), Some((sx as i32, sy as i32)), true, true, false).unwrap();
             assert!(vs.self_moved);
             assert_eq!(vf.tracks().len(), 3, "push merged self/box/goal at sx={sx}, bx={bx}");
         }
@@ -714,7 +738,7 @@ mod tests {
             let (mut pa, mut u) = (None, 0.0f32);
             for _ in 0..60 {
                 let f = mk(sx as usize, sy as usize, bx as usize, by as usize, gx as usize, gy as usize);
-                let inp = StepInput { frame: Some(SensoryInput::new(10, 8, &f)), prev_action: pa, utility: u, effort: 0.0 };
+                let inp = StepInput::new(Some(SensoryInput::new(10, 8, &f)), pa, u, 0.0);
                 let r0 = a0.step(inp, true).unwrap();
                 let r1 = a1.step(inp, true).unwrap();
                 assert_eq!(r0, r1, "multi-entity PairRel ED parity mismatch in {mode:?}");

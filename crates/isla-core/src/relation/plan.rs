@@ -3,8 +3,16 @@
 
 use super::{EntityObs, PairRelObs, RelCuriosityKind, RelCuriosityPlan, RelGraph, RelPlan};
 use crate::CoreError;
-use crate::memory::PATCH_DIM;
 use crate::ops::{sm_unit, val_act_id, val_bin_obs};
+
+/// Shared read-only per-entity scene beliefs modulated in-place before action scoring
+/// (unified seam for `M1` endogenous subgoals and the Symbol Interface).
+pub(super) struct PlanBeliefs<'a> {
+    pub(super) entities: &'a [EntityObs],
+    pub(super) vals: Vec<(f32, f32, f32)>,
+    pub(super) solids: Vec<f32>,
+    pub(super) eff_vals: Vec<f32>,
+}
 
 impl RelGraph {
     pub(super) fn plain_content_val(&self, content: &[u8]) -> (f32, f32) {
@@ -15,10 +23,8 @@ impl RelGraph {
     pub(super) fn plain_content_val_stale(&self, content: &[u8]) -> (f32, f32, f32) {
         let (ev, ec) = self.epi_plain.query_signed(content);
         let e_stale = self.epi_plain.query_staleness(content);
-        if let Some(cx) = self.cortex.as_ref() && content.len() == PATCH_DIM {
-            let mut pat = [0u8; PATCH_DIM];
-            pat.copy_from_slice(content);
-            let (sv, sc, c_stale) = cx.predict(&pat);
+        if let Some(cx) = self.cortex.as_ref() && content.len() == cx.in_dim() {
+            let (sv, sc, c_stale) = cx.predict(content);
             // Trust pattern-separated DG/CA3 episodic memory first; never let coarse cortical
             // overlap hallucinate strong valence onto never-experienced shapes (e.g. static walls).
             if ec < 0.05 { return (0.10 * sv, 0.10 * sc, c_stale); }
@@ -37,25 +43,15 @@ impl RelGraph {
     pub(super) fn query_content_val_stale(&self, content: &[u8]) -> Result<(f32, f32, f32), CoreError> {
         val_bin_obs(content, usize::from(self.config.content_dim))?;
         let (pv, pc, p_stale) = self.plain_content_val_stale(content);
-        if let (Some(wm), Some(ec_mem)) = (self.wm_ctx.as_ref(), self.epi_ctx.as_ref()) && wm.is_active() {
-            let mut key = vec![0u8; usize::from(self.config.context_dim) + content.len()];
-            wm.write_bits_into(&mut key[..usize::from(self.config.context_dim)]);
-            key[usize::from(self.config.context_dim)..].copy_from_slice(content);
-            let (cv, cc) = ec_mem.query_signed(&key);
-            let c_stale = ec_mem.query_staleness(&key);
-            let ca = self.context_gate.authority();
-            let distrust = self.context_gate.losses >= 3 && ca < 0.15 && self.context_gate.expected_err() > 0.35;
-            if !distrust && cc >= 0.20 {
-                // Blend context-bound episodic prediction by developmental context_gate authority
-                // (plus tentative pull when plain content is genuinely ambiguous/zero).
-                let plain_ambig = pc < 0.20 || pv.abs() < 0.15;
-                let alpha = if ca >= 0.25 { ca } else if plain_ambig && self.context_gate.retractions == 0 { 0.65 * cc } else { 0.0 };
-                if alpha > 0.0 {
-                    return Ok((alpha * cv + (1.0 - alpha) * pv, cc.max(pc), c_stale));
-                }
-            }
+        if let Some(ch) = self.ctx_channel.as_ref() {
+            return Ok(ch.query_modulated(content, pv, pc, p_stale));
         }
         Ok((pv, pc, p_stale))
+    }
+
+    /// Unified read-only belief modulation seam before action scoring (called by `query_plan`).
+    fn modulate_plan_beliefs(&self, beliefs: &mut PlanBeliefs<'_>) {
+        self.apply_subgoal_plan_modulation(beliefs.entities, &mut beliefs.vals, &mut beliefs.solids, &mut beliefs.eff_vals);
     }
 
     /// Strictly read-only solidity belief `(score in [-1, 1], confidence in [0, 1])` for `content`.
@@ -176,15 +172,15 @@ impl RelGraph {
         let has_sg = self.signed_mode_ready();
         let has_tool_ready = self.config.use_indirect_tool
             && pairs.is_some_and(|ps| !ps.is_empty())
-            && self.tool_gate.authority() >= 0.10;
+            && self.tool.tool_gate.authority() >= 0.10;
         let has_tool_probe = self.config.use_active_verify
             && self.config.use_indirect_tool
             && pairs.is_some_and(|ps| !ps.is_empty())
             && !has_sg
             && !self.has_signed_mode()
-            && self.tool_probe_budget > 0
-            && self.tool_gate.authority() < 0.10
-            && self.tool_gate.wins >= 1;
+            && self.tool.tool_probe_budget > 0
+            && self.tool.tool_gate.authority() < 0.10
+            && self.tool.tool_gate.wins >= 1;
         // In vanishing/foraging mode (`!has_sg`), require true entity-relation authority (`rel_only_auth`)
         // so fast 4-bit proprioception never masks unlearned `H_act`/`A_event` right after a slot switch;
         // in relational signed mode (Pong), proprioceptive body authority unlocks alignment immediately.
@@ -219,8 +215,8 @@ impl RelGraph {
         }
 
         // Precompute read-only content valences, solidity, staleness, current state proximities, and optional passive rollouts.
-        let mut vals: Vec<(f32, f32, f32)> = entities.iter().map(|e| self.query_content_val_stale(&e.content).unwrap_or((0.0, 0.0, 0.0))).collect();
-        let mut solids: Vec<f32> = if self.config.use_multistep_block {
+        let vals: Vec<(f32, f32, f32)> = entities.iter().map(|e| self.query_content_val_stale(&e.content).unwrap_or((0.0, 0.0, 0.0))).collect();
+        let solids: Vec<f32> = if self.config.use_multistep_block {
             entities.iter().map(|e| self.entity_solid_prob(&e.content)).collect()
         } else {
             vec![0.0; entities.len()]
@@ -245,7 +241,7 @@ impl RelGraph {
         // entity yet and has been starving for >= 60 ticks, abstain so exploratory steps discover
         // positive utility rather than locking onto a sparse negative-only critic.
         if !has_sg && !any_known_pos && self.vanish_pos_events == 0 && self.ticks_since_pos >= 60
-            && beta_cold < 0.08 && !self.wm_evt.is_active() && !has_tool_ready && !has_tool_probe
+            && beta_cold < 0.08 && !self.subgoal.wm_evt.is_active() && !has_tool_ready && !has_tool_probe
         {
             return Ok(None);
         }
@@ -253,7 +249,7 @@ impl RelGraph {
         let any_other_non_neg = (0..entities.len()).any(|j| vals[j].0 > -0.15 && solids[j] < 0.25 && !self.is_entity_chaotic(entities[j].id));
         let starving = !any_known_pos && self.ticks_since_pos >= 10;
         let max_neg_stale = vals.iter().filter(|&&(v, _, _)| v <= -0.15).map(|&(_, _, st)| st).fold(0.0f32, f32::max);
-        let mut eff_vals: Vec<f32> = (0..entities.len()).map(|ei| {
+        let eff_vals: Vec<f32> = (0..entities.len()).map(|ei| {
             let (v, cf, stale) = vals[ei];
             if v >= 0.10 {
                 v
@@ -273,7 +269,9 @@ impl RelGraph {
                 0.0
             }
         }).collect();
-        self.apply_subgoal_plan_modulation(entities, &mut vals, &mut solids, &mut eff_vals);
+        let mut beliefs = PlanBeliefs { entities, vals, solids, eff_vals };
+        self.modulate_plan_beliefs(&mut beliefs);
+        let PlanBeliefs { vals, solids, eff_vals, .. } = beliefs;
         let ig_scores = if beta_cold >= 0.05 { self.compute_info_gain(entities) } else { vec![0.0; na] };
         let w_u = if can_util {
             (rel_auth / 0.35).clamp(0.0, 1.0)
@@ -400,23 +398,23 @@ impl RelGraph {
         }
 
         if let Some(ps) = pairs && can_util {
-            if let Some((t_scores, t_suf)) = self.query_tool_push_scores(entities, ps, &vals, &solids, &p_blk1, apply_wm) {
+            if let Some(t_scores) = self.query_tool_push_scores(entities, ps, &vals, &solids, &p_blk1, apply_wm) {
                 let mut bi = 0usize;
                 let mut mx = f32::NEG_INFINITY;
                 for (i, &s) in t_scores.iter().enumerate() {
                     if s > mx { mx = s; bi = i; }
                 }
-                return Ok(Some((RelPlan { best_action: bi as u16, scores: t_scores, authority: self.tool_gate.authority() }, t_suf)));
+                return Ok(Some((RelPlan { best_action: bi as u16, scores: t_scores, authority: self.tool.tool_gate.authority() }, Vec::new())));
             }
             if has_tool_probe
-                && let Some((p_scores, p_suf)) = self.query_tool_probe_scores(entities, ps, &vals, &solids, &p_blk1, apply_wm)
+                && let Some(p_scores) = self.query_tool_probe_scores(entities, ps, &vals, &solids, &p_blk1, apply_wm)
             {
                 let mut bi = 0usize;
                 let mut mx = f32::NEG_INFINITY;
                 for (i, &s) in p_scores.iter().enumerate() {
                     if s > mx { mx = s; bi = i; }
                 }
-                return Ok(Some((RelPlan { best_action: bi as u16, scores: p_scores, authority: self.tool_gate.authority() }, p_suf)));
+                return Ok(Some((RelPlan { best_action: bi as u16, scores: p_scores, authority: self.tool.tool_gate.authority() }, Vec::new())));
             }
         }
 

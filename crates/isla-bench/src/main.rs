@@ -47,7 +47,7 @@ fn verify_loop<E: Environment + Clone>(label: &str, mut world: E, seed: u64, tic
         }
         let frame = if is_missing { None } else { Some(world.sensory_view(&mut buf)) };
         let (act, stats) = agent
-            .step(StepInput { frame, prev_action, utility, effort }, true)
+            .step(StepInput::new(frame, prev_action, utility, effort), true)
             .map_err(|e| e.to_string())?;
         let receipt = world.step(act)?;
         if receipt.accepted_key != act {
@@ -61,7 +61,7 @@ fn verify_loop<E: Environment + Clone>(label: &str, mut world: E, seed: u64, tic
             let mut s_buf = Vec::with_capacity(RETINA_LEN);
             let s_frame = if is_missing { None } else { Some(s_world.sensory_view(&mut s_buf)) };
             let (s_act, s_stats) = s_agent
-                .step(StepInput { frame: s_frame, prev_action: *s_prev, utility: *s_u, effort: *s_e }, true)
+                .step(StepInput::new(s_frame, *s_prev, *s_u, *s_e), true)
                 .map_err(|e| e.to_string())?;
             if s_act != act || s_stats != stats {
                 return Err(format!("{label}: restored continuation diverged at tick {t}"));

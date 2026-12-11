@@ -5,22 +5,25 @@
 //!   spontaneous hippocampal neural replay (zero host history list);
 //! - [`ContextMemoryZone`]: event-gated slow persistent working-memory maintenance zone.
 
+use crate::authority::AuthorityGate;
 use crate::{CoreError, Mode};
 use crate::ops::{argmax, sigmoid, sm_unit, sparse_topk_inner, sparse_topk_theta};
 use serde::{Deserialize, Serialize};
 
 pub const PATCH_DIM: usize = 16;
+fn default_patch_dim() -> usize { PATCH_DIM }
 const VAL_HIDDEN: usize = 64;
 const VAL_K: usize = 8;
 const ETA_VAL: f32 = 0.65;
 const H_DG: usize = 512;
 const K_DG: usize = 8;
 
-/// Online sparse `top-k` binary-pattern-to-utility predictor.
+/// Online sparse `top-k` binary-pattern-to-utility predictor over arbitrary input dimension `in_dim`.
 /// Opt-in `plastic` mode enables backprop-free local competitive Hebbian receptive-field alignment,
 /// firing-rate homeostasis (`theta`), and third-factor opposite-valence repulsion.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PlasticValenceNet {
+    #[serde(default = "default_patch_dim")] in_dim: usize,
     mode: Mode, w_in: Vec<f32>, w_out: Vec<f32>, vis: Vec<f32>, last_hit: Vec<u64>, hits: u64,
     #[serde(default)] use_event_driven: bool, #[serde(default)] replay_hits: u64,
     #[serde(default)] plastic: bool, #[serde(default)] no_homeo: bool, #[serde(default)] no_third: bool,
@@ -28,59 +31,62 @@ pub struct PlasticValenceNet {
 }
 
 impl PlasticValenceNet {
-    pub fn new(seed: u64, mode: Mode) -> Self {
+    pub fn new(seed: u64, mode: Mode) -> Self { Self::new_dim(PATCH_DIM, seed, mode) }
+    pub fn new_dim(in_dim: usize, seed: u64, mode: Mode) -> Self {
+        let d = in_dim.max(1);
         let mut s = seed.wrapping_add(0x517c_c1b7_2722_0a95);
         Self {
+            in_dim: d,
             mode,
-            w_in: (0..VAL_HIDDEN * PATCH_DIM).map(|_| 2.0 * sm_unit(&mut s) - 1.0).collect(),
+            w_in: (0..VAL_HIDDEN * d).map(|_| 2.0 * sm_unit(&mut s) - 1.0).collect(),
             w_out: vec![0.0; VAL_HIDDEN], vis: vec![0.0; VAL_HIDDEN], last_hit: vec![0; VAL_HIDDEN], hits: 0,
             use_event_driven: false, replay_hits: 0, plastic: false, no_homeo: false, no_third: false,
             rate: Vec::new(), theta: Vec::new(), rf_updates: 0,
         }
     }
+    #[inline] pub fn in_dim(&self) -> usize { self.in_dim }
     pub fn with_event_driven(mut self, ed: bool) -> Self { self.use_event_driven = ed; self }
     pub fn with_plastic_cortex(mut self, enabled: bool, no_homeo: bool, no_third: bool) -> Self {
         self.plastic = enabled; self.no_homeo = no_homeo; self.no_third = no_third;
         if enabled {
             self.rate = vec![VAL_K as f32 / VAL_HIDDEN as f32; VAL_HIDDEN];
             self.theta = vec![0.0; VAL_HIDDEN];
+            let d = self.in_dim;
             for j in 0..VAL_HIDDEN {
-                let row = &mut self.w_in[j * PATCH_DIM..(j + 1) * PATCH_DIM];
+                let row = &mut self.w_in[j * d..(j + 1) * d];
                 let nrm = row.iter().map(|&v| v * v).sum::<f32>().sqrt();
                 if nrm > 1e-6 { for v in row { *v /= nrm; } }
             }
         }
         self
     }
-    fn encode(&self, patch: &[u8; PATCH_DIM]) -> Vec<(usize, f32)> {
+    fn encode(&self, patch: &[u8]) -> Vec<(usize, f32)> {
+        if patch.len() != self.in_dim { return Vec::new(); }
         if self.plastic && !self.no_homeo && self.theta.len() == VAL_HIDDEN {
-            sparse_topk_theta(&self.w_in, &self.theta, patch, VAL_HIDDEN, PATCH_DIM, VAL_K, self.mode, self.use_event_driven)
+            sparse_topk_theta(&self.w_in, &self.theta, patch, VAL_HIDDEN, self.in_dim, VAL_K, self.mode, self.use_event_driven)
         } else {
-            sparse_topk_inner(&self.w_in, None, patch, VAL_HIDDEN, PATCH_DIM, VAL_K, self.mode, false, self.use_event_driven)
+            sparse_topk_inner(&self.w_in, None, patch, VAL_HIDDEN, self.in_dim, VAL_K, self.mode, false, self.use_event_driven)
         }
     }
     /// Strictly read-only active cortical unit indices for representation diagnostics.
-    pub fn encode_indices(&self, patch: &[u8; PATCH_DIM]) -> Vec<usize> { self.encode(patch).into_iter().map(|(j, _)| j).collect() }
+    pub fn encode_indices(&self, patch: &[u8]) -> Vec<usize> { self.encode(patch).into_iter().map(|(j, _)| j).collect() }
     #[inline] pub fn w_in(&self) -> &[f32] { &self.w_in }
     #[inline] pub fn theta(&self) -> &[f32] { &self.theta }
     #[inline] pub fn rf_updates(&self) -> u64 { self.rf_updates }
-    pub fn migrate_and_validate(&mut self) -> Result<(), CoreError> {
-        if self.w_in.len() != VAL_HIDDEN * PATCH_DIM || self.w_out.len() != VAL_HIDDEN || self.vis.len() != VAL_HIDDEN || self.last_hit.len() != VAL_HIDDEN {
+    pub fn validate(&self) -> Result<(), CoreError> {
+        if self.in_dim == 0 || self.w_in.len() != VAL_HIDDEN * self.in_dim || self.w_out.len() != VAL_HIDDEN || self.vis.len() != VAL_HIDDEN || self.last_hit.len() != VAL_HIDDEN {
             return Err(CoreError::Serialization("PlasticValenceNet dimension mismatch".into()));
         }
-        if self.plastic {
-            if self.theta.is_empty() { self.theta = vec![0.0; VAL_HIDDEN]; }
-            else if self.theta.len() != VAL_HIDDEN { return Err(CoreError::Serialization("PlasticValenceNet theta mismatch".into())); }
-            if self.rate.is_empty() { self.rate = vec![VAL_K as f32 / VAL_HIDDEN as f32; VAL_HIDDEN]; }
-            else if self.rate.len() != VAL_HIDDEN { return Err(CoreError::Serialization("PlasticValenceNet rate mismatch".into())); }
-        } else {
-            if !self.theta.is_empty() && self.theta.len() != VAL_HIDDEN { return Err(CoreError::Serialization("PlasticValenceNet theta mismatch".into())); }
-            if !self.rate.is_empty() && self.rate.len() != VAL_HIDDEN { return Err(CoreError::Serialization("PlasticValenceNet rate mismatch".into())); }
+        if !self.theta.is_empty() && self.theta.len() != VAL_HIDDEN {
+            return Err(CoreError::Serialization("PlasticValenceNet theta mismatch".into()));
+        }
+        if !self.rate.is_empty() && self.rate.len() != VAL_HIDDEN {
+            return Err(CoreError::Serialization("PlasticValenceNet rate mismatch".into()));
         }
         Ok(())
     }
     /// Read-only `(expected_utility in [-1, 1], confidence in [0, 1], staleness)`.
-    pub fn predict(&self, patch: &[u8; PATCH_DIM]) -> (f32, f32, f32) {
+    pub fn predict(&self, patch: &[u8]) -> (f32, f32, f32) {
         if self.use_event_driven && self.hits == 0 && self.replay_hits == 0 { return (0.0, 0.0, 0.0); }
         let act = self.encode(patch);
         if act.is_empty() { return (0.0, 0.0, 0.0); }
@@ -88,9 +94,9 @@ impl PlasticValenceNet {
         for &(j, v) in &act { sum += self.w_out[j] * v; conf += self.vis[j] / (self.vis[j] + 1.5); stale += self.hits.saturating_sub(self.last_hit[j]).min(24) as f32; }
         (sum.clamp(-1.0, 1.0), conf / n, stale / n)
     }
-    pub fn update(&mut self, patch: &[u8; PATCH_DIM], utility: f32) -> (f32, f32, bool) { self.update_with_lr(patch, utility, ETA_VAL, false) }
-    pub fn update_replay(&mut self, patch: &[u8; PATCH_DIM], utility: f32, lr: f32) { let _ = self.update_with_lr(patch, utility, lr, true); }
-    fn update_with_lr(&mut self, patch: &[u8; PATCH_DIM], utility: f32, lr: f32, is_replay: bool) -> (f32, f32, bool) {
+    pub fn update(&mut self, patch: &[u8], utility: f32) -> (f32, f32, bool) { self.update_with_lr(patch, utility, ETA_VAL, false) }
+    pub fn update_replay(&mut self, patch: &[u8], utility: f32, lr: f32) { let _ = self.update_with_lr(patch, utility, lr, true); }
+    fn update_with_lr(&mut self, patch: &[u8], utility: f32, lr: f32, is_replay: bool) -> (f32, f32, bool) {
         let act = self.encode(patch); if act.is_empty() { return (0.0, 0.0, false); }
         let (mut sum, mut conf, n) = (0.0f32, 0.0f32, act.len() as f32);
         for &(j, v) in &act { sum += self.w_out[j] * v; conf += self.vis[j] / (self.vis[j] + 1.5); }
@@ -111,9 +117,10 @@ impl PlasticValenceNet {
                 }
             }
             let base_eta = if is_replay { 0.14 } else { 0.24 };
+            let d = self.in_dim;
             for &(j, _) in &act {
                 let opp = !self.no_third && !hce && self.vis[j] >= 0.5 && self.w_out[j] * target < -0.02;
-                let row = &mut self.w_in[j * PATCH_DIM..(j + 1) * PATCH_DIM];
+                let row = &mut self.w_in[j * d..(j + 1) * d];
                 if opp {
                     let rep = if is_replay { 0.10 } else { 0.22 };
                     for (w, &b) in row.iter_mut().zip(patch) { if b != 0 { *w -= rep; } }
@@ -256,6 +263,95 @@ impl ContextMemoryZone {
     pub fn write_bits_into(&self, dst: &mut [u8]) { for (d, &m) in dst.iter_mut().zip(&self.mem) { *d = u8::from(m >= self.thresh); } }
     pub fn active_bits(&self) -> Vec<u8> { self.mem.iter().map(|&m| u8::from(m >= self.thresh)).collect() }
     pub fn spikes(&self) -> Vec<(usize, f32)> { self.mem.iter().enumerate().filter(|&(_, &m)| m >= self.thresh).map(|(i, &m)| (i, if self.mode == Mode::SpikingBinary { 1.0 } else { sigmoid(4.0 * m - 1.0) })).collect() }
+}
+
+/// Reusable developmental context-modulation channel combining event-gated persistent working memory
+/// ([`ContextMemoryZone`]), conjunctive `[wm || content]` episodic memory ([`EpisodicMemory`]), and
+/// competitive falsification gating ([`AuthorityGate`]) against an unconditional baseline.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ContextChannel {
+    pub wm: ContextMemoryZone,
+    pub mem: EpisodicMemory,
+    pub gate: AuthorityGate,
+    ctx_dim: usize,
+    content_dim: usize,
+}
+
+impl ContextChannel {
+    pub fn new(ctx_dim: usize, content_dim: usize, seed: u64, mode: Mode, use_event_driven: bool) -> Self {
+        Self {
+            wm: ContextMemoryZone::new(ctx_dim, 0.975, 0.25, mode).with_event_gate(true),
+            mem: EpisodicMemory::new(ctx_dim + content_dim, 2, seed, mode, true).with_event_driven(use_event_driven),
+            gate: AuthorityGate::with_window(1, 0.95, 3.5),
+            ctx_dim,
+            content_dim,
+        }
+    }
+
+    #[inline] pub fn is_active(&self) -> bool { self.wm.is_active() }
+    #[inline] pub fn clear(&mut self) { self.wm.clear(); }
+    #[inline] pub fn step_context(&mut self, ctx_in: &[u8]) { self.wm.step(ctx_in); }
+
+    /// Strictly read-only context-modulated `(valence, confidence, staleness)` blended with the
+    /// unconditional baseline `(pv, pc, p_stale)` according to developmental `gate.authority()`.
+    pub fn query_modulated(&self, content: &[u8], pv: f32, pc: f32, p_stale: f32) -> (f32, f32, f32) {
+        if !self.wm.is_active() || content.len() != self.content_dim {
+            return (pv, pc, p_stale);
+        }
+        let mut key = vec![0u8; self.ctx_dim + self.content_dim];
+        self.wm.write_bits_into(&mut key[..self.ctx_dim]);
+        key[self.ctx_dim..].copy_from_slice(content);
+        let (cv, cc) = self.mem.query_signed(&key);
+        let c_stale = self.mem.query_staleness(&key);
+        let ca = self.gate.authority();
+        let distrust = self.gate.losses >= 3 && ca < 0.15 && self.gate.expected_err() > 0.35;
+        if !distrust && cc >= 0.20 {
+            let plain_ambig = pc < 0.20 || pv.abs() < 0.15;
+            let alpha = if ca >= 0.25 {
+                ca
+            } else if plain_ambig && self.gate.retractions == 0 {
+                0.65 * cc
+            } else {
+                0.0
+            };
+            if alpha > 0.0 {
+                return (alpha * cv + (1.0 - alpha) * pv, cc.max(pc), c_stale);
+            }
+        }
+        (pv, pc, p_stale)
+    }
+
+    /// Competitively compare active context prediction against `plain_pre` BEFORE updating weights.
+    /// Returns `high_conf_error`.
+    pub fn observe_outcome(&mut self, tick: u64, content: &[u8], plain_pre: f32, utility: f32, learn: bool) -> bool {
+        if !self.wm.is_active() || content.len() != self.content_dim {
+            return false;
+        }
+        let mut key = vec![0u8; self.ctx_dim + self.content_dim];
+        self.wm.write_bits_into(&mut key[..self.ctx_dim]);
+        key[self.ctx_dim..].copy_from_slice(content);
+        let (ctx_pre, ctx_conf) = self.mem.query_signed(&key);
+        if !learn {
+            return ctx_conf >= 0.45 && ctx_pre.abs() >= 0.25 && ctx_pre * utility < 0.0;
+        }
+        let u_cl = utility.clamp(-1.0, 1.0);
+        let err_ctx = ((ctx_pre - u_cl).powi(2) * 0.5).min(1.0);
+        let err_plain = ((plain_pre - u_cl).powi(2) * 0.5).min(1.0);
+        let wrong_ctx = ctx_conf >= 0.45 && ctx_pre.abs() >= 0.25 && ctx_pre * u_cl < 0.0;
+        if ctx_conf >= 0.20 || (self.gate.authority() >= 0.30 && err_ctx > err_plain + 0.05) {
+            self.gate.observe(tick, err_ctx, err_plain, ctx_conf.max(0.50), wrong_ctx, Some(f64::from(err_ctx)));
+            if wrong_ctx && err_ctx >= 0.65 && (err_plain - err_ctx).abs() <= 0.05 && self.gate.authority() >= 0.30 {
+                self.gate.decay_absent(0.75);
+            }
+        } else {
+            self.gate.observe_uncomparable(ctx_conf, wrong_ctx, Some(f64::from(err_ctx)));
+            if self.gate.authority() >= 0.30 && ctx_conf < 0.15 && err_ctx >= 0.35 {
+                self.gate.decay_absent(0.82);
+            }
+        }
+        let (_, _, c_hce) = self.mem.write_signed(&key, u_cl);
+        c_hce
+    }
 }
 
 #[cfg(test)]

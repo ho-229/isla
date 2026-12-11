@@ -383,13 +383,13 @@ fn run_rg3_seed(seed: u64, mode: Mode) -> Rg3Seed {
         u = env.step(a); pa_act = Some(a);
         if t >= 600 { honest_u += f64::from(u); }
     }
-    let ctx_auth = g.context_gate().authority();
+    let ctx_auth = g.context_gate().unwrap().authority();
 
     // Phase B: Symbol stream turns into an uncorrelated random liar (world fixed A=+1, B=-1;
     // symbol pulses random S0/S1 every 16 ticks, or inverted on first lie, so context adds zero
     // consistent predictive power over plain episodic memory -> context_gate must retract!).
     env.set_valences(1.0, -1.0, &pa);
-    let rets0 = g.context_gate().retractions;
+    let rets0 = g.context_gate().unwrap().retractions;
     for t in 0..500usize {
         // World flips independently of the noisy/random symbol stream every 40 ticks while symbol
         // emits uncorrelated random S0/S1 pulses every 15 ticks.
@@ -402,8 +402,8 @@ fn run_rg3_seed(seed: u64, mode: Mode) -> Rg3Seed {
         let a = choose_rel_act(&g, &ents, &mut rng, 15);
         u = env.step(a); pa_act = Some(a);
     }
-    let liar_ret = g.context_gate().retractions > rets0;
-    let liar_end_auth = g.context_gate().authority();
+    let liar_ret = g.context_gate().unwrap().retractions > rets0;
+    let liar_end_auth = g.context_gate().unwrap().authority();
 
     // Arm 2: No-context control (context_dim = 0).
     let mut en = RelWorld::new(seed, pa.clone(), pb);
@@ -448,7 +448,7 @@ fn run_rg4_seed(seed: u64, mode: Mode) -> Rg4Seed {
         let ph = t / PHASE_TICKS;
         let pt = t % PHASE_TICKS;
         let fr = w.sensory_view(&mut buf);
-        let (a, _) = ag.step(StepInput { frame: Some(fr), prev_action: pa, utility: u, effort: 0.0 }, true).unwrap();
+        let (a, _) = ag.step(StepInput::new(Some(fr), pa, u, 0.0), true).unwrap();
         let rec = w.step(a).unwrap();
         life_net += f64::from(rec.utility);
         if pt >= PHASE_TICKS / 2 {
@@ -480,7 +480,7 @@ fn run_rg4_seed(seed: u64, mode: Mode) -> Rg4Seed {
     let (mut pos, mut neg) = (0u64, 0u64);
     pag.reconnect(pw.sensory_view(&mut pb)).unwrap();
     for t in 0..16_384usize {
-        let (a, _) = pag.step(StepInput { frame: Some(pw.sensory_view(&mut pb)), prev_action: ppa, utility: pu, effort: pe }, true).unwrap();
+        let (a, _) = pag.step(StepInput::new(Some(pw.sensory_view(&mut pb)), ppa, pu, pe), true).unwrap();
         let rec = pw.step(a).unwrap();
         if t >= 8_192 {
             if rec.utility > 0.0 { pos += 1; } else if rec.utility < 0.0 { neg += 1; }
@@ -532,30 +532,19 @@ fn action_tool_state_view(g: &RelGraph) -> serde_json::Value {
             }
         }
     }
-    serde_json::json!({
-        "action_updates": v["action_updates"],
-        "slots": v["slots"],
-        "tool_mem": v["tool_mem"],
-        "tool_gate": v["tool_gate"],
-        "subgoal_mem": v["subgoal_mem"],
-        "subgoal_gate": v["subgoal_gate"],
-        "indirect_val_mem": v["indirect_val_mem"],
-        "tool_goal_gate": v["tool_goal_gate"],
-        "epi_plain": v["epi_plain"],
-        "epi_evt": v["epi_evt"],
-        "auto_moved_ids": v["auto_moved_ids"],
-        "rigid_suspect": v["rigid_suspect"],
-        "tool_probe_budget": v["tool_probe_budget"],
-        "tool_probe_episodes": v["tool_probe_episodes"],
-        "tool_probe_last_act": v["tool_probe_last_act"],
-        "tool_probe_same_dir_streak": v["tool_probe_same_dir_streak"],
-        "tool_probe_last_tick": v["tool_probe_last_tick"],
-        "tool_spontaneous_wins": v["tool_spontaneous_wins"],
-        "tool_probe_wins": v["tool_probe_wins"],
-        "tool_probe_steps": v["tool_probe_steps"],
-        "tool_probe_handbacks": v["tool_probe_handbacks"],
-        "tool_probe_aborts": v["tool_probe_aborts"],
-    })
+    let keys = [
+        "action_updates", "slots", "tool_mem", "tool_gate", "subgoal_mem", "subgoal_gate",
+        "indirect_val_mem", "tool_goal_gate", "epi_plain", "epi_evt", "auto_moved_ids",
+        "rigid_suspect", "tool_probe_budget", "tool_probe_episodes", "tool_probe_last_act",
+        "tool_probe_same_dir_streak", "tool_probe_last_tick", "tool_spontaneous_wins",
+        "tool_probe_wins", "tool_probe_steps", "tool_probe_handbacks", "tool_probe_aborts",
+    ];
+    let mut map = serde_json::Map::with_capacity(keys.len());
+    for k in keys {
+        let val = v.get(k).unwrap_or_else(|| panic!("RG5 action_tool_state_view missing key `{k}` in RelGraph JSON!"));
+        map.insert(k.to_string(), val.clone());
+    }
+    serde_json::Value::Object(map)
 }
 
 fn run_rg5_seed(seed: u64, mode: Mode) -> Rg5Seed {
@@ -933,7 +922,7 @@ fn eval_frozen_scale_transfer(rg_frozen: &RelGraph, seed: u64, mode: Mode, w: u1
     for t in 0..3_200usize {
         pw.render_into_res(usize::from(w), usize::from(h), &mut buf);
         let fr = SensoryInput { width: w, height: h, cells: &buf };
-        let (a_agent, _) = ag.step(StepInput { frame: Some(fr), prev_action: pa, utility: u, effort: e }, true).unwrap();
+        let (a_agent, _) = ag.step(StepInput::new(Some(fr), pa, u, e), true).unwrap();
         // Once ReafferenceField legally locks onto self on the target resolution (`local_auth >= 0.60`),
         // query the FROZEN `16x9`-trained `RelGraph` read-only on the high-res extracted entities!
         if t >= 300 && ag.agency().local_gate.authority() >= 0.60 && ag.vision().self_id().is_some() {
@@ -973,7 +962,7 @@ fn run_rg8_seed(seed: u64, mode: Mode) -> Rg8Seed {
     for t in 0..16_384usize {
         pw.render_into_res(usize::from(w32), usize::from(h18), &mut buf32);
         let fr = SensoryInput { width: w32, height: h18, cells: &buf32 };
-        let (a, _) = pag.step(StepInput { frame: Some(fr), prev_action: pa, utility: pu, effort: pe }, true).unwrap();
+        let (a, _) = pag.step(StepInput::new(Some(fr), pa, pu, pe), true).unwrap();
         let rec = pw.step(a).unwrap();
         if t >= 8_192 {
             if rec.utility > 0.0 { pos += 1; } else if rec.utility < 0.0 { neg += 1; }
@@ -993,7 +982,7 @@ fn run_rg8_seed(seed: u64, mode: Mode) -> Rg8Seed {
     pag16.reconnect(pw16.sensory_view(&mut buf16)).unwrap();
     let (mut pa16, mut pu16, mut pe16) = (None::<u16>, 0.0f32, 0.0f32);
     for _ in 0..16_384usize {
-        let (a, _) = pag16.step(StepInput { frame: Some(pw16.sensory_view(&mut buf16)), prev_action: pa16, utility: pu16, effort: pe16 }, true).unwrap();
+        let (a, _) = pag16.step(StepInput::new(Some(pw16.sensory_view(&mut buf16)), pa16, pu16, pe16), true).unwrap();
         let rec = pw16.step(a).unwrap();
         pa16 = Some(rec.accepted_key); pu16 = rec.utility; pe16 = rec.effort;
     }
@@ -1169,7 +1158,7 @@ fn run_rg9b_arm(seed: u64, mode: Mode, use_subgoal: bool) -> f64 {
     let (mut pa, mut u, mut clears) = (None::<u16>, 0.0f32, 0u32);
     for _ in 0..1600usize {
         render(sx, sy, kx, ky, k_alive, dxp, dyp, d_alive, drx, dry, &mut buf);
-        let (a, _) = ag.step(StepInput { frame: Some(SensoryInput::new(w as u16, h as u16, &buf)), prev_action: pa, utility: u, effort: 0.0 }, true).unwrap();
+        let (a, _) = ag.step(StepInput::new(Some(SensoryInput::new(w as u16, h as u16, &buf)), pa, u, 0.0), true).unwrap();
         let (ddx, ddy) = match a { 0 => (0, -1), 1 => (0, 1), 2 => (-1, 0), _ => (1, 0) };
         let (nx, ny) = ((sx + ddx).clamp(0, w - 1), (sy + ddy).clamp(0, h - 1));
         u = 0.0;
@@ -1418,7 +1407,7 @@ fn run_rg10b_arm(seed: u64, mode: Mode, use_indirect_tool: bool) -> f64 {
     let (mut pa, mut u, mut clears) = (None::<u16>, 0.0f32, 0u32);
     for _ in 0..1600usize {
         render(sx, sy, bx, by, gx, gy, &mut buf);
-        let (a, _) = ag.step(StepInput { frame: Some(SensoryInput::new(w as u16, h as u16, &buf)), prev_action: pa, utility: u, effort: 0.0 }, true).unwrap();
+        let (a, _) = ag.step(StepInput::new(Some(SensoryInput::new(w as u16, h as u16, &buf)), pa, u, 0.0), true).unwrap();
         let (dx, dy) = match a { 0 => (0, -1), 1 => (0, 1), 2 => (-1, 0), _ => (1, 0) };
         let (nx, ny) = ((sx + dx).clamp(0, w - 1), (sy + dy).clamp(0, h - 1));
         u = 0.0;
@@ -1492,7 +1481,7 @@ fn bench_tp(mode: Mode) -> Vec<TpRow> {
     let (mut spa, mut su) = (None, 0.0f32);
     let t1 = Instant::now();
     for _ in 0..2_000usize {
-        let (a, _) = ag.step(StepInput { frame: Some(sw.sensory_view(&mut buf)), prev_action: spa, utility: su, effort: 0.0 }, true).unwrap();
+        let (a, _) = ag.step(StepInput::new(Some(sw.sensory_view(&mut buf)), spa, su, 0.0), true).unwrap();
         let rec = sw.step(a).unwrap();
         spa = Some(rec.accepted_key); su = rec.utility;
     }

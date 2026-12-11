@@ -51,7 +51,21 @@ impl<'a> SensoryInput<'a> {
 #[derive(Clone, Copy, Debug)]
 pub struct StepInput<'a> {
     pub frame: Option<SensoryInput<'a>>,
+    pub context: Option<&'a [u8]>,
     pub prev_action: Option<u16>,
     pub utility: f32,
     pub effort: f32,
+}
+
+impl<'a> StepInput<'a> {
+    #[inline]
+    pub const fn new(frame: Option<SensoryInput<'a>>, prev_action: Option<u16>, utility: f32, effort: f32) -> Self {
+        Self { frame, context: None, prev_action, utility, effort }
+    }
+
+    #[inline]
+    pub const fn with_context(mut self, context: Option<&'a [u8]>) -> Self {
+        self.context = context;
+        self
+    }
 }

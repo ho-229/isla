@@ -338,8 +338,7 @@ impl VisualFrontend {
         frame: SensoryInput<'_>,
         shift: (i8, i8),
         self_hint: Option<(i32, i32)>,
-        utility: f32,
-        effort: f32,
+        outcome_silent: bool,
         learn: bool,
         motor_uncertain: bool,
     ) -> Result<VisionStep, CoreError> {
@@ -353,7 +352,7 @@ impl VisualFrontend {
                 self.blocked_cells[i] = 0;
             }
         }
-        if self.use_event_driven && self.has_prev && shift == (0, 0) && utility == 0.0 && effort == 0.0
+        if self.use_event_driven && self.has_prev && shift == (0, 0) && outcome_silent
             && frame.cells == self.prev_frame.as_slice() && self_hint == self.prev_self_hint
             && self.last_pred_dir.is_none() && self.quiet_ticks >= 2
         {
@@ -374,7 +373,7 @@ impl VisualFrontend {
                 self_found: self.self_id.is_some(),
             });
         }
-        self.quiet_ticks = if self.has_prev && shift == (0, 0) && utility == 0.0 && effort == 0.0
+        self.quiet_ticks = if self.has_prev && shift == (0, 0) && outcome_silent
             && frame.cells == self.prev_frame.as_slice() && self_hint == self.prev_self_hint
         {
             self.quiet_ticks.saturating_add(1)
@@ -406,7 +405,6 @@ impl VisualFrontend {
                     let (ox, oy) = ((tr.cx2 / 2).clamp(0, w as i32 - 1) as usize, (tr.cy2 / 2).clamp(0, h as i32 - 1) as usize);
                     if frame.cells[oy * w + ox] == 0 {
                         if let Some((pdx, pdy)) = self.last_pred_dir && (bl.cx2 - (tr.cx2 + pdx * 2)).abs() + (bl.cy2 - (tr.cy2 + pdy * 2)).abs() <= 1 { cost -= 4; }
-                        else if utility != 0.0 && l1 <= 2 && da == 0 { cost -= 3; }
                     }
                 }
                 pairs.push((cost, ti, bi));
@@ -469,7 +467,7 @@ impl VisualFrontend {
         let self_moved = sdx2 != 0 || sdy2 != 0;
         if let Some(st) = self.self_track().cloned() {
             for &c in &st.cells { self.blocked_cells[usize::from(c)] = 0; }
-            if learn && !motor_uncertain && !self_moved && utility == 0.0 && let Some((pdx, pdy)) = self.last_pred_dir {
+            if learn && !motor_uncertain && !self_moved && outcome_silent && let Some((pdx, pdy)) = self.last_pred_dir {
                 for (bx, by) in self.leading_edge_cells(&st, pdx, pdy) {
                     if bx >= 0 && by >= 0 && bx < w as i32 && by < h as i32 {
                         let (bi, oid) = (by as usize * w + bx as usize, self.prev_owner[by as usize * w + bx as usize]);
