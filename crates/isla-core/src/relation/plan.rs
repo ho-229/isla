@@ -1,7 +1,7 @@
 //! Strictly read-only prospective action planning, depth-2/3 multi-entity obstacle detour
 //! imagination, working-memory path commitment, and opportunistic curiosity for [`super::RelGraph`].
 
-use super::{EntityObs, RelCuriosityKind, RelCuriosityPlan, RelGraph, RelPlan};
+use super::{EntityObs, PairRelObs, RelCuriosityKind, RelCuriosityPlan, RelGraph, RelPlan};
 use crate::CoreError;
 use crate::memory::PATCH_DIM;
 use crate::ops::{sm_unit, val_act_id, val_bin_obs};
@@ -136,10 +136,25 @@ impl RelGraph {
     /// Unifies utility, continuous epistemic information gain (`epistemic_drive`), working-memory
     /// path commitment (`wm_plan`), and motor inhibition of return (`wm_inhibit`) in one arbitration score.
     pub fn query_plan(&self, entities: &[EntityObs]) -> Result<Option<RelPlan>, CoreError> {
-        Ok(self.query_plan_with_suffix(entities, true)?.map(|(p, _)| p))
+        self.query_plan_relational(entities, None)
+    }
+
+    /// Strictly read-only prospective action selection over anonymous `entities` plus optional
+    /// directed pairwise entity relations (`pairs: Option<&[PairRelObs]>`).
+    pub fn query_plan_relational(&self, entities: &[EntityObs], pairs: Option<&[PairRelObs]>) -> Result<Option<RelPlan>, CoreError> {
+        Ok(self.query_plan_with_suffix_pairs(entities, pairs, true)?.map(|(p, _)| p))
     }
 
     pub(super) fn query_plan_with_suffix(&self, entities: &[EntityObs], apply_wm: bool) -> Result<Option<(RelPlan, Vec<u16>)>, CoreError> {
+        self.query_plan_with_suffix_pairs(entities, None, apply_wm)
+    }
+
+    pub(super) fn query_plan_with_suffix_pairs(
+        &self,
+        entities: &[EntityObs],
+        pairs: Option<&[PairRelObs]>,
+        apply_wm: bool,
+    ) -> Result<Option<(RelPlan, Vec<u16>)>, CoreError> {
         let (c, r, na) = (
             usize::from(self.config.content_dim),
             usize::from(self.config.rel_dim),
@@ -149,17 +164,27 @@ impl RelGraph {
             val_bin_obs(&e.content, c)?;
             val_bin_obs(&e.rel, r)?;
         }
+        if let Some(ps) = pairs {
+            for p in ps {
+                val_bin_obs(&p.rel, r)?;
+            }
+        }
         if entities.is_empty() {
             return Ok(None);
         }
         let slot = &self.slots[self.active_slot];
         let has_ev = self.vanish_events >= 1;
         let has_sg = self.signed_mode_ready();
+        let has_tool_ready = self.config.use_indirect_tool
+            && pairs.is_some_and(|ps| !ps.is_empty())
+            && (self.tool_gate.wins >= 1
+                || self.tool_gate.authority() >= 0.15
+                || slot.push_pose_n.iter().any(|&n| n >= 1));
         // In vanishing/foraging mode (`!has_sg`), require true entity-relation authority (`rel_only_auth`)
         // so fast 4-bit proprioception never masks unlearned `H_act`/`A_event` right after a slot switch;
         // in relational signed mode (Pong), proprioceptive body authority unlocks alignment immediately.
         let rel_auth = if has_sg || self.has_signed_mode() { slot.max_auth() } else { slot.rel_only_auth() };
-        let can_util = rel_auth >= 0.25 && (has_ev || has_sg);
+        let can_util = rel_auth >= 0.25 && (has_ev || has_sg || has_tool_ready);
         // Opportunistic zero-jitter curiosity: active when `!can_util` (fresh/unmapped slot),
         // or strictly when `can_util` has NO clear positive winner and an action remains under-visited.
         let min_v_slot = slot.min_act_visits();
@@ -186,8 +211,8 @@ impl RelGraph {
         }
 
         // Precompute read-only content valences, solidity, staleness, current state proximities, and optional passive rollouts.
-        let vals: Vec<(f32, f32, f32)> = entities.iter().map(|e| self.query_content_val_stale(&e.content).unwrap_or((0.0, 0.0, 0.0))).collect();
-        let solids: Vec<f32> = if self.config.use_multistep_block {
+        let mut vals: Vec<(f32, f32, f32)> = entities.iter().map(|e| self.query_content_val_stale(&e.content).unwrap_or((0.0, 0.0, 0.0))).collect();
+        let mut solids: Vec<f32> = if self.config.use_multistep_block {
             entities.iter().map(|e| self.entity_solid_prob(&e.content)).collect()
         } else {
             vec![0.0; entities.len()]
@@ -211,14 +236,16 @@ impl RelGraph {
         // Under-explored value frontier escape: if the proximity critic has NEVER found a positive
         // entity yet and has been starving for >= 60 ticks, abstain so exploratory steps discover
         // positive utility rather than locking onto a sparse negative-only critic.
-        if !has_sg && !any_known_pos && self.vanish_pos_events == 0 && self.ticks_since_pos >= 60 && beta_cold < 0.08 {
+        if !has_sg && !any_known_pos && self.vanish_pos_events == 0 && self.ticks_since_pos >= 60
+            && beta_cold < 0.08 && !self.wm_evt.is_active() && !has_tool_ready
+        {
             return Ok(None);
         }
         let no_pos_ever = self.pos_events == 0 && self.vanish_pos_events == 0;
         let any_other_non_neg = (0..entities.len()).any(|j| vals[j].0 > -0.15 && solids[j] < 0.25 && !self.is_entity_chaotic(entities[j].id));
         let starving = !any_known_pos && self.ticks_since_pos >= 10;
         let max_neg_stale = vals.iter().filter(|&&(v, _, _)| v <= -0.15).map(|&(_, _, st)| st).fold(0.0f32, f32::max);
-        let eff_vals: Vec<f32> = (0..entities.len()).map(|ei| {
+        let mut eff_vals: Vec<f32> = (0..entities.len()).map(|ei| {
             let (v, cf, stale) = vals[ei];
             if v >= 0.10 {
                 v
@@ -238,6 +265,7 @@ impl RelGraph {
                 0.0
             }
         }).collect();
+        self.apply_subgoal_plan_modulation(entities, &mut vals, &mut solids, &mut eff_vals);
         let ig_scores = if beta_cold >= 0.05 { self.compute_info_gain(entities) } else { vec![0.0; na] };
         let w_u = if can_util {
             (rel_auth / 0.35).clamp(0.0, 1.0)
@@ -357,6 +385,18 @@ impl RelGraph {
         };
         for a in 0..na {
             scores[a] = util_only[a] + beta * ig_scores[a];
+        }
+
+        if let Some(ps) = pairs
+            && can_util
+            && let Some((t_scores, t_suf)) = self.query_tool_push_scores(entities, ps, &vals, &solids, &p_blk1, apply_wm)
+        {
+            let mut bi = 0usize;
+            let mut mx = f32::NEG_INFINITY;
+            for (i, &s) in t_scores.iter().enumerate() {
+                if s > mx { mx = s; bi = i; }
+            }
+            return Ok(Some((RelPlan { best_action: bi as u16, scores: t_scores, authority: rel_auth.max(self.tool_gate.authority()) }, t_suf)));
         }
 
         // Strictly read-only Depth-2/3 multi-entity relational imagination through `H_act` with

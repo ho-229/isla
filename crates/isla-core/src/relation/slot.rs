@@ -64,6 +64,11 @@ pub(super) struct MotorSlot {
     pub(super) updates: u64,
     #[serde(default)]
     pub(super) sign_updates: u64,
+    /// Observed pre-push contact relation prototype `[A * R]` from `self` to a pushed tool entity.
+    #[serde(default)]
+    pub(super) push_pose: Vec<f32>,
+    #[serde(default)]
+    pub(super) push_pose_n: Vec<u32>,
 }
 
 impl MotorSlot {
@@ -101,7 +106,38 @@ impl MotorSlot {
             last_used_tick: 0,
             updates: 0,
             sign_updates: 0,
+            push_pose: vec![0.0; na * r],
+            push_pose_n: vec![0; na],
         }
+    }
+
+    pub(super) fn update_push_pose(&mut self, action: usize, pe_rel: &[u8], r: usize) {
+        if action >= self.push_pose_n.len() || self.push_pose.len() != self.push_pose_n.len() * r {
+            return;
+        }
+        self.push_pose_n[action] = self.push_pose_n[action].saturating_add(1);
+        let alpha = (1.0 / self.push_pose_n[action] as f32).max(0.20);
+        let row = action * r;
+        for (k, &b) in pe_rel.iter().enumerate().take(r) {
+            self.push_pose[row + k] = (1.0 - alpha) * self.push_pose[row + k] + alpha * f32::from(b);
+        }
+    }
+
+    /// Cosine-like overlap `[0, 1]` between binary relation `rel` and learned `push_pose[action]`.
+    pub(super) fn push_pose_match(&self, rel: &[u8], action: usize, r: usize) -> f32 {
+        if action >= self.push_pose_n.len() || self.push_pose_n[action] == 0 || self.push_pose.len() != self.push_pose_n.len() * r {
+            return 0.0;
+        }
+        let row = action * r;
+        let (mut dot, mut na, mut nb) = (0.0f32, 0.0f32, 0.0f32);
+        for (k, &b) in rel.iter().enumerate().take(r) {
+            let x = f32::from(b);
+            let y = self.push_pose[row + k];
+            dot += x * y;
+            na += x * x;
+            nb += y * y;
+        }
+        if na <= 1e-6 || nb <= 1e-6 { 0.0 } else { (dot / (na * nb).sqrt()).clamp(0.0, 1.0) }
     }
 
     /// Pattern-separated DG-style encoding (`ei_balanced = true`) for crisp 1-step `H_act` transition prediction.

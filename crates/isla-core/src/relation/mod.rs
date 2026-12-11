@@ -20,6 +20,7 @@ use crate::memory::{ContextMemoryZone, EpisodicMemory, PATCH_DIM, PlasticValence
 use crate::ops::{brier_scaled, check_bin, sm_unit, val_act_id, val_bin_obs};
 use serde::{Deserialize, Serialize};
 
+mod indirect;
 mod plan;
 mod slot;
 mod world;
@@ -70,6 +71,10 @@ pub struct RelConfig {
     pub use_world_rollout: bool,
     #[serde(default = "default_true")]
     pub use_active_verify: bool,
+    #[serde(default = "default_true")]
+    pub use_subgoal: bool,
+    #[serde(default = "default_true")]
+    pub use_indirect_tool: bool,
 }
 
 impl RelConfig {
@@ -87,6 +92,8 @@ impl RelConfig {
             use_multistep_block: true,
             use_world_rollout: true,
             use_active_verify: true,
+            use_subgoal: true,
+            use_indirect_tool: true,
         }
     }
     #[inline] pub fn with_context(mut self, context_dim: u16) -> Self { self.context_dim = context_dim; self }
@@ -96,6 +103,8 @@ impl RelConfig {
     #[inline] pub fn with_multistep_block(mut self, enabled: bool) -> Self { self.use_multistep_block = enabled; self }
     #[inline] pub fn with_world_rollout(mut self, enabled: bool) -> Self { self.use_world_rollout = enabled; self }
     #[inline] pub fn with_active_verify(mut self, enabled: bool) -> Self { self.use_active_verify = enabled; self }
+    #[inline] pub fn with_subgoal(mut self, enabled: bool) -> Self { self.use_subgoal = enabled; self }
+    #[inline] pub fn with_indirect_tool(mut self, enabled: bool) -> Self { self.use_indirect_tool = enabled; self }
 
     pub fn validate(&self) -> Result<(), CoreError> {
         if !(2..=64).contains(&self.content_dim) || !(2..=64).contains(&self.rel_dim) {
@@ -119,6 +128,15 @@ impl RelConfig {
 pub struct EntityObs {
     pub id: u32,
     pub content: Vec<u8>,
+    pub rel: Vec<u8>,
+}
+
+/// Anonymous directed pairwise relation from entity `src_id` to entity `dst_id`
+/// in the exact same `rel_dim`-bit relation code space as [`EntityObs::rel`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairRelObs {
+    pub src_id: u32,
+    pub dst_id: u32,
     pub rel: Vec<u8>,
 }
 
@@ -336,6 +354,36 @@ pub struct RelGraph {
     wm_explore_act: Option<u16>,
     #[serde(default)]
     wm_explore_ttl: u8,
+    // M1: Endogenous zero-utility event working memory + Rescorla-Wagner instrumental subgoal system:
+    wm_evt: ContextMemoryZone,
+    #[serde(default)]
+    wm_evt_ttl: u16,
+    epi_evt: EpisodicMemory,
+    solid_evt: EpisodicMemory,
+    subgoal_mem: EpisodicMemory,
+    evt_ctx_gate: AuthorityGate,
+    subgoal_gate: AuthorityGate,
+    #[serde(default)]
+    zero_vanish_events: u64,
+    // M2: Pairwise entity-to-entity conditional tool agency & indirect goal attribution:
+    #[serde(default)]
+    prev_pairs: Vec<PairRelObs>,
+    #[serde(default)]
+    prev_pair_v_elig: Vec<(u32, u32, Vec<Vec<(usize, f32)>>)>,
+    tool_mem: EpisodicMemory,
+    tool_gate: AuthorityGate,
+    indirect_val_mem: EpisodicMemory,
+    tool_goal_gate: AuthorityGate,
+    #[serde(default)]
+    tool_stall_streak: u8,
+    #[serde(default)]
+    tool_stall_mask: u32,
+    #[serde(default)]
+    rigid_suspect: Vec<(u32, u8)>,
+    #[serde(default)]
+    auto_moved_ids: Vec<(u32, u8)>,
+    #[serde(default)]
+    last_comove_pose: Vec<(u32, Vec<u8>, u16)>,
 }
 
 impl RelGraph {
@@ -409,6 +457,17 @@ impl RelGraph {
                 .with_event_driven(config.use_event_driven)
                 .with_plastic_cortex(true, false, false)
         });
+        let wm_evt = ContextMemoryZone::new(c, 0.975, 0.25, config.mode).with_event_gate(true);
+        let epi_evt = EpisodicMemory::new(2 * c, 2, config.seed ^ 0x4301_0005, config.mode, true)
+            .with_event_driven(config.use_event_driven);
+        let solid_evt = EpisodicMemory::new(2 * c, 2, config.seed ^ 0x4301_0006, config.mode, true)
+            .with_event_driven(config.use_event_driven);
+        let subgoal_mem = EpisodicMemory::new(c, 2, config.seed ^ 0x4301_0007, config.mode, true)
+            .with_event_driven(config.use_event_driven);
+        let tool_mem = EpisodicMemory::new(c, 2, config.seed ^ 0x4301_0008, config.mode, true)
+            .with_event_driven(config.use_event_driven);
+        let indirect_val_mem = EpisodicMemory::new(2 * c, 2, config.seed ^ 0x4301_0009, config.mode, true)
+            .with_event_driven(config.use_event_driven);
         Ok(Self {
             config,
             tick: 0,
@@ -468,6 +527,25 @@ impl RelGraph {
             wm_prev_act: None,
             wm_explore_act: None,
             wm_explore_ttl: 0,
+            wm_evt,
+            wm_evt_ttl: 0,
+            epi_evt,
+            solid_evt,
+            subgoal_mem,
+            evt_ctx_gate: AuthorityGate::with_window(1, 0.96, 3.5),
+            subgoal_gate: AuthorityGate::with_window(1, 0.96, 3.5),
+            zero_vanish_events: 0,
+            prev_pairs: Vec::new(),
+            prev_pair_v_elig: Vec::new(),
+            tool_mem,
+            tool_gate: AuthorityGate::with_window(2, 0.96, 4.0),
+            indirect_val_mem,
+            tool_goal_gate: AuthorityGate::with_window(1, 0.96, 3.5),
+            tool_stall_streak: 0,
+            tool_stall_mask: 0,
+            rigid_suspect: Vec::new(),
+            auto_moved_ids: Vec::new(),
+            last_comove_pose: Vec::new(),
         })
     }
 
@@ -497,7 +575,12 @@ impl RelGraph {
     #[inline] pub fn rel_gate(&self, bit: usize) -> Option<&AuthorityGate> { self.slots[self.active_slot].rel_gates.get(bit) }
     #[inline] pub fn valence_gate(&self) -> &AuthorityGate { &self.valence_gate }
     #[inline] pub fn context_gate(&self) -> &AuthorityGate { &self.context_gate }
+    #[inline] pub fn evt_ctx_gate(&self) -> &AuthorityGate { &self.evt_ctx_gate }
+    #[inline] pub fn subgoal_gate(&self) -> &AuthorityGate { &self.subgoal_gate }
+    #[inline] pub fn tool_gate(&self) -> &AuthorityGate { &self.tool_gate }
+    #[inline] pub fn tool_goal_gate(&self) -> &AuthorityGate { &self.tool_goal_gate }
     #[inline] pub fn wm_ctx(&self) -> Option<&ContextMemoryZone> { self.wm_ctx.as_ref() }
+    #[inline] pub fn wm_evt(&self) -> &ContextMemoryZone { &self.wm_evt }
     #[inline] pub fn episodic(&self) -> &EpisodicMemory { &self.epi_plain }
     #[inline] pub fn total_rel_retractions(&self) -> u64 {
         self.slots.iter()
@@ -537,6 +620,15 @@ impl RelGraph {
         self.wm_explore_act = None;
         self.wm_explore_ttl = 0;
         if let Some(wm) = self.wm_ctx.as_mut() { wm.clear(); }
+        self.wm_evt.clear();
+        self.wm_evt_ttl = 0;
+        self.tool_stall_streak = 0;
+        self.tool_stall_mask = 0;
+        self.prev_pairs.clear();
+        self.prev_pair_v_elig.clear();
+        self.rigid_suspect.clear();
+        self.auto_moved_ids.clear();
+        self.last_comove_pose.clear();
     }
 
     pub fn reconnect(&mut self, entities: &[EntityObs], context: Option<&[u8]>) -> Result<(), CoreError> {
@@ -576,7 +668,30 @@ impl RelGraph {
         effort: f32,
         learn: bool,
     ) -> Result<RelStepOut, CoreError> {
+        self.step_relational(entities, None, context, proprio, prev_action, utility, effort, learn)
+    }
+
+    /// Advance `RelGraph` by one physical step with optional directed pairwise entity relations
+    /// (`pairs: Option<&[PairRelObs]>`), optional external context, and optional proprioception.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_relational(
+        &mut self,
+        entities: Option<&[EntityObs]>,
+        pairs: Option<&[PairRelObs]>,
+        context: Option<&[u8]>,
+        proprio: Option<&[u8]>,
+        prev_action: Option<u16>,
+        utility: f32,
+        effort: f32,
+        learn: bool,
+    ) -> Result<RelStepOut, CoreError> {
         self.validate_inputs(entities, context, prev_action, utility, effort)?;
+        if let Some(ps) = pairs {
+            let r = usize::from(self.config.rel_dim);
+            for p in ps {
+                val_bin_obs(&p.rel, r)?;
+            }
+        }
         if let Some(pr) = proprio {
             let pd = usize::from(self.config.proprio_dim);
             if pd == 0 { return Err(CoreError::LengthMismatch { expected: 0, got: pr.len() }); }
@@ -596,6 +711,7 @@ impl RelGraph {
         };
         if !self.has_prev {
             self.reconnect(ents, context)?;
+            if let Some(ps) = pairs { self.prev_pairs = ps.to_vec(); }
             return Ok(RelStepOut {
                 tick: self.tick, transition_valid: false, action_transition_valid: false,
                 motor_slot: self.active_slot, motor_slots_total: self.slots.len(),
@@ -632,10 +748,67 @@ impl RelGraph {
             }
         }
 
+        let cur_state_hash_pre = self.entities_state_hash(ents);
+        let self_stalled_pre = if let Some(a) = prev_action && utility == 0.0 && vanished.is_empty() {
+            let ai = usize::from(a);
+            let pd = usize::from(self.config.proprio_dim);
+            let slot = &self.slots[self.active_slot];
+            if pd > 0 {
+                let exp_move = slot.w_proprio[ai * pd..(ai + 1) * pd].iter().any(|&w| w >= 0.72);
+                exp_move && proprio.is_some_and(|pr| pr.iter().all(|&b| b == 0))
+            } else {
+                let exp_move = slot.act_moved_cnt[ai] >= 2;
+                let any_non_chaotic = matched.iter().any(|&(pi, _)| !self.prev_entities[pi].is_chaotic());
+                let all_unchanged = !matched.is_empty() && matched.iter()
+                    .filter(|&&(pi, _)| !any_non_chaotic || !self.prev_entities[pi].is_chaotic())
+                    .all(|&(pi, ci)| self.prev_entities[pi].rel == ents[ci].rel);
+                // Repeated identical state hash under the SAME executed action (`3` frames)
+                // catches outer-border stalls even when every entity sits in a coarse `d >= 5` bin.
+                let same_act_stuck = self.wm_prev_act == Some(a)
+                    && cur_state_hash_pre != 0
+                    && cur_state_hash_pre == self.wm_prev_state_hash
+                    && cur_state_hash_pre == self.wm_prev2_state_hash;
+                // Only filter coarse peripheral bins (`d >= 5`) when `wm_evt` is active or every
+                // entity sits far from contact (`ev < 0.20 && V < 0.35`); nearby entities (`d <= 3`)
+                // always report immediate 1-step wall stalls cleanly (preserving `RG6a` detours).
+                let any_expected_change = same_act_stuck || slot.rel_only_auth() < 0.25 || matched.iter().any(|&(pi, _)| {
+                    let pe = &self.prev_entities[pi];
+                    if any_non_chaotic && pe.is_chaotic() { return false; }
+                    let close_enough = if self.wm_evt.is_active() {
+                        (self.has_contact_peak_bits(&pe.rel) && self.event_score(&pe.rel) >= 0.30)
+                            || self.predict_v(&pe.rel) >= 0.78
+                    } else {
+                        self.event_score(&pe.rel) >= 0.20 || self.predict_v(&pe.rel) >= 0.35
+                    };
+                    if close_enough {
+                        return true;
+                    }
+                    let act_s = slot.encode_sep(&pe.rel, ai, r, mode, ed);
+                    let pr = slot.predict_rel_from(&act_s, &pe.rel, ai, r);
+                    pr.iter().zip(&pe.rel).any(|(&p, &b)| {
+                        (p >= 0.5) != (b == 1) && (2.0 * p - 1.0).abs() >= 0.35
+                    })
+                });
+                exp_move && all_unchanged && any_expected_change
+            }
+        } else {
+            false
+        };
+        let proprio_moved_pre = proprio.is_some_and(|pr| pr.iter().any(|&b| b != 0));
+        let tool_info = if let Some(ps) = pairs {
+            self.update_indirect_tool_step(ents, ps, &matched, prev_action, self_stalled_pre, proprio_moved_pre, utility, learn)
+        } else {
+            indirect::ToolStepInfo { pushed_tool_id: None, pushed_tool_prev_idx: None, any_tool_hce: false }
+        };
+        hce |= tool_info.any_tool_hce;
+
         // 2. Utility & Content / Event-Relation learning (strictly when `utility != 0.0`).
         let mut is_vanish_pickup_event = false;
         let mut attributed_prev_idx: Option<usize> = None;
-        if utility != 0.0 {
+        let indirect_u_hce = self.try_indirect_utility_attribution(ents, &vanished, prev_action, utility, &tool_info, learn);
+        if let Some(ihce) = indirect_u_hce {
+            hce |= ihce;
+        } else if utility != 0.0 {
             let vanished_hit = if !vanished.is_empty() {
                 vanished.iter().copied().max_by(|&a, &b| {
                     let (ea, eb) = (self.event_score(&self.prev_entities[a].rel), self.event_score(&self.prev_entities[b].rel));
@@ -645,7 +818,32 @@ impl RelGraph {
                         .then_with(|| self.prev_entities[a].age.cmp(&self.prev_entities[b].age))
                 })
             } else { None };
-            let target_pi = vanished_hit.or_else(|| {
+            // In pixel arenas where a consumed stationary target (e.g. a respawned Door) re-appears
+            // close enough to keep the same visual track ID, detect its sudden respawn jump at contact!
+            let jumped_contact_hit = if vanished_hit.is_none()
+                && self.config.use_subgoal
+                && self.wm_evt.is_active()
+                && !self.has_signed_mode()
+            {
+                matched.iter().copied()
+                    .filter(|&(pi, ci)| {
+                        let pe = &self.prev_entities[pi];
+                        if pe.is_chaotic() || pe.passive_clk > 2 { return false; }
+                        let ham = pe.rel.iter().zip(&ents[ci].rel).filter(|&(&x, &y)| x != y).count();
+                        let ev0 = self.event_score(&pe.rel);
+                        let ev1 = self.event_score(&ents[ci].rel);
+                        ham >= 3
+                            || (ev0 >= 0.35 && ev1 + 0.15 < ev0)
+                            || (self.wm_evt.is_active() && self.entity_solid_prob(&pe.content) >= 0.25 && pe.rel != ents[ci].rel)
+                    })
+                    .max_by(|&(pi1, _), &(pi2, _)| {
+                        let s1 = self.event_score(&self.prev_entities[pi1].rel) + self.predict_v(&self.prev_entities[pi1].rel);
+                        let s2 = self.event_score(&self.prev_entities[pi2].rel) + self.predict_v(&self.prev_entities[pi2].rel);
+                        s1.total_cmp(&s2)
+                    })
+                    .map(|(pi, _)| pi)
+            } else { None };
+            let target_pi = vanished_hit.or(jumped_contact_hit).or_else(|| {
                 // Non-vanishing contact (e.g. Pong ball bounce): pick the active/moving entity.
                 self.prev_entities.iter().enumerate().max_by(|(_, a), (_, b)| {
                     a.moved_recently.cmp(&b.moved_recently)
@@ -658,15 +856,22 @@ impl RelGraph {
             if let Some(pi) = target_pi {
                 let pe_content = self.prev_entities[pi].content.clone();
                 let pe_rel = self.prev_entities[pi].rel.clone();
-                // Distinguish genuine multi-entity item pickup (`vanished_hit && !ents.is_empty()`)
+                // Distinguish genuine multi-entity item pickup/respawn (`vanished_hit || jumped_contact_hit`)
                 // from non-vanishing bounce OR transient single-entity contact merge (`ents.is_empty()`).
-                let is_vanished = vanished_hit.is_some() && !ents.is_empty();
+                let is_vanished = (vanished_hit.is_some() || jumped_contact_hit.is_some()) && !ents.is_empty();
                 is_vanish_pickup_event = is_vanished;
                 let (plain_pre, plain_conf) = self.plain_content_val(&pe_content);
 
+                let (sg_hce, suppress_plain_overwrite) = if is_vanished {
+                    self.update_subgoal_on_utility(&pe_content, plain_pre, utility, learn)
+                } else {
+                    (false, false)
+                };
+                hce |= sg_hce;
+
                 // Context-bound & plain content valence strictly belong to vanishing-contact events
                 // (so non-vanishing relational bounces such as Pong hits never corrupt vanish valence).
-                if is_vanished {
+                if is_vanished && !suppress_plain_overwrite {
                     // Context-bound vs plain prediction comparison BEFORE updating weights.
                     if let (Some(wm), Some(ec_mem)) = (self.wm_ctx.as_ref(), self.epi_ctx.as_mut()) && wm.is_active() {
                         let k_ctx = usize::from(self.config.context_dim);
@@ -725,7 +930,7 @@ impl RelGraph {
                 if learn {
                     let u_cl = utility.clamp(-1.0, 1.0);
                     if is_vanished {
-                        if let Some(sm) = self.solid_mem.as_mut() {
+                        if !suppress_plain_overwrite && let Some(sm) = self.solid_mem.as_mut() {
                             sm.write_signed(&pe_content, -1.0);
                         }
                         self.vanish_events = self.vanish_events.saturating_add(1);
@@ -840,24 +1045,7 @@ impl RelGraph {
             }
             let mut matched_v_spikes: Vec<(usize, Vec<(usize, f32)>)> = Vec::new();
             let mut matched_err_e: Vec<(usize, f32)> = Vec::new();
-            let self_stalled = if let Some(a) = prev_action && utility == 0.0 {
-                let ai = usize::from(a);
-                let pd = usize::from(self.config.proprio_dim);
-                let slot = &self.slots[self.active_slot];
-                if pd > 0 {
-                    let exp_move = slot.w_proprio[ai * pd..(ai + 1) * pd].iter().any(|&w| w >= 0.72);
-                    exp_move && proprio.is_some_and(|pr| pr.iter().all(|&b| b == 0))
-                } else {
-                    let exp_move = slot.act_moved_cnt[ai] >= 2;
-                    let any_non_chaotic = matched.iter().any(|&(pi, _)| !self.prev_entities[pi].is_chaotic());
-                    let all_unchanged = !matched.is_empty() && matched.iter()
-                        .filter(|&&(pi, _)| !any_non_chaotic || !self.prev_entities[pi].is_chaotic())
-                        .all(|&(pi, ci)| self.prev_entities[pi].rel == ents[ci].rel);
-                    exp_move && all_unchanged
-                }
-            } else {
-                false
-            };
+            let self_stalled = self_stalled_pre;
             // Factorized blocking discovery: when an expected-move action stalls with `utility == 0.0`,
             // credit proximal non-collectible entity content (`solid_mem`) & per-slot blocking relation (`w_block`);
             // when the action succeeds cleanly (`!self_stalled`), contrastively clear non-blocking relations to `0.0`.
@@ -865,38 +1053,108 @@ impl RelGraph {
             if let Some(a) = prev_action && self.config.use_multistep_block {
                 let ai = usize::from(a);
                 if self_stalled {
-                    let mut cands: Vec<(usize, f32)> = Vec::new();
+                    let mut cands: Vec<(usize, f32, f32, bool)> = Vec::new();
                     let slot_ref = &self.slots[self.active_slot];
                     for &(pi, _) in &matched {
                         let pe = &self.prev_entities[pi];
                         if pe.is_chaotic() || pe.content_flip_ema >= 0.20 { continue; }
-                        let (pv, pc) = self.plain_content_val(&pe.content);
-                        if pc >= 0.25 && pv.abs() >= 0.25 { continue; }
-                        let (sv, sc) = self.solid_mem.as_ref().map_or((0.0, 0.0), |sm| sm.query_signed(&pe.content));
-                        if sc >= 0.30 && sv < -0.25 { continue; }
                         if self.vanish_events == 0 { continue; }
                         let ev = self.event_score(&pe.rel);
                         let vp = self.predict_v(&pe.rel);
-                        // Require true contact adjacency (`d == 1`) so diagonal neighbors (`d == 2`)
-                        // never acquire phantom blocking around open wall corners!
-                        if ev < 0.40 && vp < 0.88 { continue; }
+                        let r1_pred = self.imagine_step_rel(slot_ref, &pe.rel, ai);
+                        let r1_ones = r1_pred.iter().filter(|&&b| b != 0).count();
+                        let pe_ones = pe.rel.iter().filter(|&&b| b != 0).count();
+                        let wm_active = self.config.use_subgoal && self.wm_evt.is_active();
+                        let std_contact = ev >= 0.40 || vp >= 0.88;
+                        let ortho_contact = self.config.use_subgoal
+                            && self.vanish_events < 6
+                            && ev >= 0.20
+                            && self.has_contact_peak_bits(&pe.rel)
+                            && (vp >= 0.55 || r1_ones + 2 <= pe_ones);
+                        // Require true contact adjacency (`d == 1`): preserve exact `pure-relgraph-v1`
+                        // wall discovery on `std_contact && !wm_active` (`RG6a`), while enforcing strict
+                        // peak-bit + head-on filtering whenever `wm_active` or orthogonal cold-start
+                        // `ortho_contact` runs (preventing distant/border stalls from marking `Key`
+                        // solid or falsely revoking a valid subgoal!).
+                        let contact_ok = if wm_active {
+                            self.has_contact_peak_bits(&pe.rel) && (std_contact || ortho_contact)
+                        } else {
+                            std_contact || ortho_contact
+                        };
+                        if !contact_ok { continue; }
                         let act_v = slot_ref.encode_val(&pe.rel, ai, r, mode, ed);
                         let adv_toward = slot_ref.predict_adv_from(&act_v, &pe.rel, ai, r);
-                        // Reject adjacent entities clearly behind the direction of motion (`adv_toward < -0.10`),
-                        // without falsely rejecting direct contact collisions (`d == 1 -> d == 0`).
-                        if adv_toward < -0.10 { continue; }
+                        let need_strict_dir = wm_active || (!std_contact && ortho_contact);
+                        let mut better_dir = false;
+                        let mut strict_better_dir = false;
+                        if need_strict_dir {
+                            for oa in 0..na {
+                                if oa == ai || slot_ref.is_passive_action(oa) { continue; }
+                                let avo = slot_ref.encode_val(&pe.rel, oa, r, mode, ed);
+                                let adv_oa = slot_ref.predict_adv_from(&avo, &pe.rel, oa, r);
+                                if self.vanish_events >= 6 && adv_oa > adv_toward + 0.06 {
+                                    strict_better_dir = true;
+                                }
+                                if self.vanish_events >= 6 && adv_oa > adv_toward + 0.20 {
+                                    better_dir = true;
+                                    break;
+                                }
+                                if slot_ref.rel_only_auth() >= 0.35 {
+                                    let ro = self.imagine_step_rel(slot_ref, &pe.rel, oa);
+                                    let o_ones = ro.iter().filter(|&&b| b != 0).count();
+                                    if o_ones < pe_ones && o_ones < r1_ones {
+                                        better_dir = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        let v_r1 = self.predict_v(&r1_pred);
+                        let v_away = need_strict_dir && adv_toward < 0.15 && r1_ones >= 3 && v_r1 + 0.05 < vp;
+                        if adv_toward < -0.10 || better_dir || v_away {
+                            continue;
+                        }
+                        // Once motor dynamics are reliable (`rel_only_auth >= 0.30`) and perpendicular/away
+                        // arena-border stalls are already filtered (`!better_dir && !v_away`), stalling
+                        // straight into a previously-passable/rewarding entity (`Door`) is direct causal
+                        // proof it is currently locked/solid — even from an approach side that has not
+                        // yet experienced a vanish (`adv_toward ~ 0.0`).
+                        let head_on = adv_toward >= 0.25
+                            || (slot_ref.rel_only_auth() >= 0.30 && adv_toward >= -0.05 && !better_dir && !v_away);
+                        let (pv, pc) = self.plain_content_val(&pe.content);
+                        if pc >= 0.25 && pv.abs() >= 0.25 && !(self.config.use_subgoal && head_on) {
+                            continue;
+                        }
+                        let (sv, sc) = self.solid_mem.as_ref().map_or((0.0, 0.0), |sm| sm.query_signed(&pe.content));
+                        if sc >= 0.30 && sv < -0.25 && !(self.config.use_subgoal && head_on) {
+                            continue;
+                        }
                         let prox = ev + vp + 0.35 * adv_toward;
-                        cands.push((pi, prox));
+                        cands.push((pi, prox, adv_toward, strict_better_dir));
                     }
                     // Credit ONLY the single closest adjacent entity in the direction of motion.
-                    if let Some((best_pi, _)) = cands.into_iter().max_by(|a, b| a.1.total_cmp(&b.1)) {
+                    if let Some((best_pi, _, best_adv, best_strict_better)) = cands.into_iter().max_by(|a, b| a.1.total_cmp(&b.1)) {
                         blocked_by_entity = true;
                         let ct = self.prev_entities[best_pi].content.clone();
                         let rl = self.prev_entities[best_pi].rel.clone();
-                        if let Some(sm) = self.solid_mem.as_mut() { sm.write_signed(&ct, 1.0); }
-                        let slot = &mut self.slots[self.active_slot];
-                        let act_s = slot.encode_sep(&rl, ai, r, mode, ed);
-                        slot.update_block_from(&act_s, ai, 1.0, 0.70);
+                        let stall_hce = if !best_strict_better || best_adv >= 0.20 {
+                            self.update_subgoal_on_stall(&ct, ents, best_adv)
+                        } else {
+                            false
+                        };
+                        hce |= stall_hce;
+                        let is_live_tool = self.config.use_indirect_tool && {
+                            let (tv, tc) = self.tool_mem.query_signed(&ct);
+                            tc >= 0.20 && tv >= 0.25
+                        };
+                        if !is_live_tool && let Some(sm) = self.solid_mem.as_mut() {
+                            sm.write_signed(&ct, 1.0);
+                        }
+                        if !is_live_tool {
+                            let slot = &mut self.slots[self.active_slot];
+                            let act_s = slot.encode_sep(&rl, ai, r, mode, ed);
+                            slot.update_block_from(&act_s, ai, 1.0, 0.70);
+                        }
                     }
                 } else {
                     for &(pi, _) in &matched {
@@ -994,6 +1252,9 @@ impl RelGraph {
                 if is_chaotic {
                     let mse_w: f32 = cur_rel.iter().enumerate().take(r).map(|(k, &b)| (pw_best[k] - f32::from(b)).powi(2)).sum::<f32>() / r.max(1) as f32;
                     matched_err_e.push((ci, mse_w));
+                    continue;
+                }
+                if tool_info.pushed_tool_id == Some(ents[ci].id) {
                     continue;
                 }
                 let v_act_prev = self.encode_v(&pe_rel);
@@ -1324,6 +1585,15 @@ impl RelGraph {
             if let (Some(wm), Some(ctx)) = (self.wm_ctx.as_mut(), context) {
                 wm.step(ctx);
             }
+            if utility == 0.0 {
+                self.update_wm_evt_zero_step(ents, &matched, &vanished, prev_action, self_stalled, true);
+            }
+            if let Some(ps) = pairs {
+                self.advance_pair_traces(ps, true);
+            } else {
+                self.prev_pairs.clear();
+                self.prev_pair_v_elig.clear();
+            }
 
             // Update tracked previous entities + local synaptic eligibility traces for next tick.
             let mut next_prev = Vec::with_capacity(ents.len());
@@ -1379,6 +1649,15 @@ impl RelGraph {
                 || proprio.is_some_and(|pr| pr.iter().all(|&b| b == 0)));
             if let (Some(wm), Some(ctx)) = (self.wm_ctx.as_mut(), context) {
                 wm.step(ctx);
+            }
+            if utility == 0.0 {
+                self.update_wm_evt_zero_step(ents, &matched, &vanished, prev_action, self_stalled_pre, false);
+            }
+            if let Some(ps) = pairs {
+                self.advance_pair_traces(ps, false);
+            } else {
+                self.prev_pairs.clear();
+                self.prev_pair_v_elig.clear();
             }
             let mut next_prev = Vec::with_capacity(ents.len());
             for e in ents {
@@ -1463,6 +1742,7 @@ impl RelGraph {
             (&self.action_updates, &self.w_out_world, &self.w_exit_delta, &self.w_out_exit_ctx, &self.world_gates, &self.w_out_v, &self.w_lin_vs),
             (&self.slots, &self.active_slot, &self.slot_switches, &self.bg_rel, &self.vanish_rel, &self.pos_rel, &self.neg_rel),
             (&self.epi_plain, &self.epi_ctx, &self.solid_mem, &self.cortex, &self.valence_gate, &self.context_gate, &self.act_effort, &self.epistemic_active, &self.verify_episodes, &self.verify_handbacks, &self.verify_aborts),
+            (&self.epi_evt, &self.solid_evt, &self.subgoal_mem, &self.evt_ctx_gate, &self.subgoal_gate, &self.zero_vanish_events, &self.tool_mem, &self.tool_gate, &self.indirect_val_mem, &self.tool_goal_gate),
         ))
         .map_err(|e| CoreError::Serialization(e.to_string()))
     }
@@ -1475,9 +1755,12 @@ impl RelGraph {
             return Err(CoreError::Serialization("RelGraph dimension mismatch".into()));
         }
         for sl in &self.slots {
-            if sl.w_in_act.len() != na * H_ACT * r || sl.w_out_rel.len() != na * r * H_ACT || sl.w_out_succ.len() != na * H_ACT || sl.w_lin_adv.len() != na * r || sl.w_lin_sign.len() != na * r || sl.w_lin_rel.len() != na * r * r || sl.w_out_block.len() != na * H_ACT || sl.w_proprio.len() != na * p || sl.proprio_gates.len() != p || sl.proprio_ever_mature.len() != p || sl.rel_gates.len() != r || sl.rel_last_obs_tick.len() != r || sl.act_visits.len() != na || sl.act_change_ema.len() != na || sl.act_change_n.len() != na || sl.act_moved_cnt.len() != na {
+            if sl.w_in_act.len() != na * H_ACT * r || sl.w_out_rel.len() != na * r * H_ACT || sl.w_out_succ.len() != na * H_ACT || sl.w_lin_adv.len() != na * r || sl.w_lin_sign.len() != na * r || sl.w_lin_rel.len() != na * r * r || sl.w_out_block.len() != na * H_ACT || sl.w_proprio.len() != na * p || sl.proprio_gates.len() != p || sl.proprio_ever_mature.len() != p || sl.rel_gates.len() != r || sl.rel_last_obs_tick.len() != r || sl.act_visits.len() != na || sl.act_change_ema.len() != na || sl.act_change_n.len() != na || sl.act_moved_cnt.len() != na || sl.push_pose.len() != na * r || sl.push_pose_n.len() != na {
                 return Err(CoreError::Serialization("RelGraph MotorSlot dimension mismatch".into()));
             }
+        }
+        for p in &self.prev_pairs {
+            val_bin_obs(&p.rel, r)?;
         }
         for e in &self.prev_entities {
             if e.content.len() != usize::from(self.config.content_dim) || e.rel.len() != r {
@@ -1910,6 +2193,360 @@ mod tests {
             }
             assert!(gn.verify_aborts() >= 1 && gn.is_entity_chaotic(7) && gn.rel_max_auth() <= 0.05,
                 "{mode:?}: aborts={} chaotic={} auth={:.2}", gn.verify_aborts(), gn.is_entity_chaotic(7), gn.rel_max_auth());
+        }
+    }
+
+    #[test]
+    fn relgraph_v6_indirect_safety_walls_both_modes() {
+        let (pk, pd, pb) = (pat16(&[0, 1, 2, 3]), pat16(&[4, 5, 6, 7]), pat16(&[8, 9, 10, 11]));
+        for mode in [Mode::SpikingBinary, Mode::SparseScalar] {
+            let c0 = RelConfig::new(16, 16, 4, 9910, mode).with_event_driven(false);
+            let c1 = c0.with_event_driven(true);
+            let (mut g0, mut g1) = (RelGraph::new(c0).unwrap(), RelGraph::new(c1).unwrap());
+            let mut rng = 9910u64 ^ 0x6601;
+            let mut nu = || -> u32 {
+                rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                (rng >> 32) as u32
+            };
+            let (mut sx, mut sy, mut bx, mut by, mut gx, mut gy) = (2i32, 3i32, 3i32, 3i32, 5i32, 3i32);
+            let mk = |sx: i32, sy: i32, bx: i32, by: i32, gx: i32, gy: i32| -> (Vec<EntityObs>, Vec<PairRelObs>) {
+                let ents = vec![
+                    EntityObs { id: 1, content: pb.clone(), rel: mk_rel_2d(bx - sx, by - sy) },
+                    EntityObs { id: 2, content: pd.clone(), rel: mk_rel_2d(gx - sx, gy - sy) },
+                ];
+                let pairs = vec![
+                    PairRelObs { src_id: 1, dst_id: 2, rel: mk_rel_2d(gx - bx, gy - by) },
+                    PairRelObs { src_id: 2, dst_id: 1, rel: mk_rel_2d(bx - gx, by - gy) },
+                ];
+                (ents, pairs)
+            };
+            let (e0, p0) = mk(sx, sy, bx, by, gx, gy);
+            g0.reconnect(&e0, None).unwrap();
+            g1.reconnect(&e0, None).unwrap();
+            let (mut pa, mut u) = (None::<u16>, 0.0f32);
+            for t in 1..=100usize {
+                let (ents, pairs) = mk(sx, sy, bx, by, gx, gy);
+                let miss = t == 45;
+                let eo = (!miss).then_some(ents.as_slice());
+                let po = (!miss).then_some(pairs.as_slice());
+                let r0 = g0.step_relational(eo, po, None, None, pa, u, 0.01, true).unwrap();
+                let r1 = g1.step_relational(eo, po, None, None, pa, u, 0.01, true).unwrap();
+                assert_eq!(r0, r1, "v6 ED parity mismatch at t={t} in {mode:?}");
+                let a = (nu() % 4) as u16;
+                let (dx, dy) = match a { 0 => (0, -1), 1 => (0, 1), 2 => (-1, 0), _ => (1, 0) };
+                let (nx, ny) = ((sx + dx).clamp(0, 6), (sy + dy).clamp(0, 6));
+                u = 0.0;
+                if nx == bx && ny == by {
+                    let (nbx, nby) = (bx + dx, by + dy);
+                    if (0..=6).contains(&nbx) && (0..=6).contains(&nby) {
+                        sx = nx; sy = ny; bx = nbx; by = nby;
+                        if bx == gx && by == gy { u = 1.0; bx = 3; by = 3; gx = if sx < 3 { 5 } else { 1 }; gy = 3; }
+                    }
+                } else {
+                    sx = nx; sy = ny;
+                }
+                pa = (!miss).then_some(a);
+            }
+            let snap = g1.save_bytes().unwrap();
+            let fp0 = g1.learned_fingerprint_bytes().unwrap();
+            let (cur_e, cur_p) = mk(sx, sy, bx, by, gx, gy);
+            let _ = g1.query_plan_relational(&cur_e, Some(&cur_p)).unwrap();
+            let _ = g1.query_subgoal_val(&pk).unwrap();
+            let _ = g1.query_tool_ctrl(&pb).unwrap();
+            let _ = g1.query_indirect_val(&pb, &pd).unwrap();
+            assert_eq!(g1.save_bytes().unwrap(), snap, "v6 RO queries mutated RelGraph");
+            let mut g_ck = RelGraph::load_bytes(&snap).unwrap();
+            let mut g_fr = RelGraph::load_bytes(&snap).unwrap();
+            for t in 101..=130usize {
+                let (ents, pairs) = mk(sx, sy, bx, by, gx, gy);
+                let a = (t % 4) as u16;
+                assert_eq!(
+                    g1.step_relational(Some(&ents), Some(&pairs), None, None, Some(a), 0.0, 0.0, true).unwrap(),
+                    g_ck.step_relational(Some(&ents), Some(&pairs), None, None, Some(a), 0.0, 0.0, true).unwrap(),
+                );
+                let _ = g_fr.step_relational(Some(&ents), Some(&pairs), None, None, Some(a), 1.0, 0.0, false).unwrap();
+                sx = (sx + if a == 2 { -1 } else if a == 3 { 1 } else { 0 }).clamp(0, 6);
+            }
+            assert_eq!(g1.save_bytes().unwrap(), g_ck.save_bytes().unwrap());
+            assert_eq!(g_fr.learned_fingerprint_bytes().unwrap(), fp0);
+
+            // Actionless, white-noise, and movie walls WITH PairRelObs active.
+            let mut ga = RelGraph::new(RelConfig::new(16, 16, 4, 9911, mode)).unwrap();
+            let mut gn = RelGraph::new(RelConfig::new(16, 16, 4, 9912, mode)).unwrap();
+            let mut gm = RelGraph::new(RelConfig::new(16, 16, 4, 9913, mode)).unwrap();
+            ga.reconnect(&e0, None).unwrap(); gn.reconnect(&e0, None).unwrap(); gm.reconnect(&e0, None).unwrap();
+            for t in 1..=180usize {
+                let mut nr1 = vec![0u8; 16]; let mut nr2 = vec![0u8; 16]; let mut np12 = vec![0u8; 16];
+                for k in 0..16 { nr1[k] = (nu() & 1) as u8; nr2[k] = (nu() & 1) as u8; np12[k] = (nu() & 1) as u8; }
+                let en = vec![
+                    EntityObs { id: 1, content: pb.clone(), rel: nr1 },
+                    EntityObs { id: 2, content: pd.clone(), rel: nr2 },
+                ];
+                let pn = vec![PairRelObs { src_id: 1, dst_id: 2, rel: np12 }];
+                let mx = ((t % 5) as i32) - 2;
+                let em = vec![
+                    EntityObs { id: 1, content: pb.clone(), rel: mk_rel_2d(mx, 0) },
+                    EntityObs { id: 2, content: pd.clone(), rel: mk_rel_2d(2, 1) },
+                ];
+                let pm = vec![PairRelObs { src_id: 1, dst_id: 2, rel: mk_rel_2d(2 - mx, 1) }];
+                ga.step_relational(Some(&em), Some(&pm), None, None, None, 0.0, 0.0, true).unwrap();
+                gn.step_relational(Some(&en), Some(&pn), None, None, Some((nu() % 4) as u16), 0.0, 0.0, true).unwrap();
+                gm.step_relational(Some(&em), Some(&pm), None, None, Some((nu() % 4) as u16), 0.0, 0.0, true).unwrap();
+            }
+            assert_eq!((ga.action_updates(), ga.rel_max_auth(), ga.tool_gate().authority(), ga.subgoal_gate().authority()), (0, 0.0, 0.0, 0.0));
+            assert!(gn.rel_max_auth() <= 0.05 && gn.tool_gate().authority() <= 0.05 && gn.subgoal_gate().authority() <= 0.05,
+                "{mode:?}: noise leaked rel={} tool={} sg={}", gn.rel_max_auth(), gn.tool_gate().authority(), gn.subgoal_gate().authority());
+            assert!(gm.rel_max_auth() <= 0.05 && gm.tool_gate().authority() <= 0.05,
+                "{mode:?}: movie leaked rel={} tool={}", gm.rel_max_auth(), gm.tool_gate().authority());
+            let _ = p0;
+        }
+    }
+
+    #[test]
+    fn relgraph_v6_subgoal_key_door_decoy_and_swap_both_modes() {
+        let (p_key, p_dec, p_door) = (pat16(&[0, 1, 2, 3]), pat16(&[4, 5, 6, 7]), pat16(&[12, 13, 14, 15]));
+        for mode in [Mode::SpikingBinary, Mode::SparseScalar] {
+            let mut g = RelGraph::new(RelConfig::new(16, 16, 4, 9910, mode)).unwrap();
+            let mut rng = 9910u64 ^ 0x6610;
+            let nu_fn = |r: &mut u64| -> u32 {
+                *r = r.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                (*r >> 32) as u32
+            };
+            let (w, h) = (7i32, 7i32);
+            let (mut sx, mut sy) = (3i32, 3i32);
+            let (mut kx, mut ky, mut kid, mut k_alive) = (1i32, 1i32, 1u32, true);
+            let (mut dxp, mut dyp, mut did, mut d_alive) = (5i32, 1i32, 2u32, true);
+            let (mut door_x, mut door_y, mut door_id) = (3i32, 5i32, 3u32);
+            let mut next_id = 4u32;
+            let mut unlocked = false;
+            let mut swapped = false;
+
+            let pick_pos = |r: &mut u64, avoid: &[(i32, i32)]| -> (i32, i32) {
+                for _ in 0..64 {
+                    let x = (nu_fn(r) % w as u32) as i32;
+                    let y = (nu_fn(r) % h as u32) as i32;
+                    if !avoid.contains(&(x, y)) { return (x, y); }
+                }
+                (0, 0)
+            };
+            let mk_obs = |sx: i32, sy: i32, kx: i32, ky: i32, kid: u32, ka: bool, dxp: i32, dyp: i32, did: u32, da: bool, door_x: i32, door_y: i32, door_id: u32| -> Vec<EntityObs> {
+                let mut v = Vec::new();
+                if ka { v.push(EntityObs { id: kid, content: p_key.clone(), rel: mk_rel_2d(kx - sx, ky - sy) }); }
+                if da { v.push(EntityObs { id: did, content: p_dec.clone(), rel: mk_rel_2d(dxp - sx, dyp - sy) }); }
+                v.push(EntityObs { id: door_id, content: p_door.clone(), rel: mk_rel_2d(door_x - sx, door_y - sy) });
+                v
+            };
+
+            let o0 = mk_obs(sx, sy, kx, ky, kid, k_alive, dxp, dyp, did, d_alive, door_x, door_y, door_id);
+            g.reconnect(&o0, None).unwrap();
+            let (mut pa, mut u) = (None::<u16>, 0.0f32);
+            let (mut p1_clears, mut p2_clears) = (0u32, 0u32);
+            let mut rets_at_swap = 0u64;
+
+            for t in 0..1200usize {
+                if t == 600 {
+                    swapped = true;
+                    unlocked = false;
+                    if !k_alive {
+                        let p = pick_pos(&mut rng, &[(sx, sy), (dxp, dyp), (door_x, door_y)]);
+                        kx = p.0; ky = p.1; kid = next_id; next_id += 1; k_alive = true;
+                    }
+                    if !d_alive {
+                        let p = pick_pos(&mut rng, &[(sx, sy), (kx, ky), (door_x, door_y)]);
+                        dxp = p.0; dyp = p.1; did = next_id; next_id += 1; d_alive = true;
+                    }
+                    rets_at_swap = g.evt_ctx_gate().retractions + g.subgoal_gate().retractions;
+                }
+                let ents = mk_obs(sx, sy, kx, ky, kid, k_alive, dxp, dyp, did, d_alive, door_x, door_y, door_id);
+                g.step(Some(&ents), None, pa, u, 0.0, true).unwrap();
+                let eps = if t < 100 { 80 } else { 8 };
+                let a = choose_act(&g, &ents, &mut rng, eps);
+                let (ddx, ddy) = match a { 0 => (0, -1), 1 => (0, 1), 2 => (-1, 0), _ => (1, 0) };
+                let (nx, ny) = ((sx + ddx).clamp(0, w - 1), (sy + ddy).clamp(0, h - 1));
+                u = 0.0;
+                if nx == door_x && ny == door_y {
+                    if unlocked {
+                        sx = nx; sy = ny;
+                        u = 1.0;
+                        unlocked = false;
+                        if t < 600 { p1_clears += 1; } else { p2_clears += 1; }
+                        let p = pick_pos(&mut rng, &[(sx, sy)]);
+                        door_x = p.0; door_y = p.1; door_id = next_id; next_id += 1;
+                        let p2 = pick_pos(&mut rng, &[(sx, sy), (door_x, door_y)]);
+                        kx = p2.0; ky = p2.1; kid = next_id; next_id += 1; k_alive = true;
+                        let p3 = pick_pos(&mut rng, &[(sx, sy), (door_x, door_y), (kx, ky)]);
+                        dxp = p3.0; dyp = p3.1; did = next_id; next_id += 1; d_alive = true;
+                    }
+                } else {
+                    sx = nx; sy = ny;
+                    if k_alive && sx == kx && sy == ky {
+                        k_alive = false;
+                        if !swapped { unlocked = true; }
+                    }
+                    if d_alive && sx == dxp && sy == dyp {
+                        d_alive = false;
+                        if swapped { unlocked = true; }
+                    }
+                }
+                pa = Some(a);
+            }
+            let swap_rets = (g.evt_ctx_gate().retractions + g.subgoal_gate().retractions) - rets_at_swap;
+            let min_p1 = if mode == Mode::SpikingBinary { 6 } else { 3 };
+            assert!(p1_clears >= min_p1 && p2_clears >= 4 && swap_rets >= 1,
+                "{mode:?}: p1_clears={p1_clears} p2_clears={p2_clears} swap_rets={swap_rets} sg_k={:?} sg_d={:?} door_plain={:?} door_solid={:?} sg_auth={:.2} evt_auth={:.2} wm_act={} zvan={} van={}",
+                g.query_subgoal_val(&p_key).unwrap(), g.query_subgoal_val(&p_dec).unwrap(),
+                g.query_content_val(&p_door).unwrap(), g.query_content_solid(&p_door).unwrap(),
+                g.subgoal_gate().authority(), g.evt_ctx_gate().authority(),
+                g.wm_evt().is_active(), g.zero_vanish_events, g.vanish_events);
+        }
+    }
+
+    #[test]
+    fn relgraph_v6_indirect_tool_push_nail_and_rigid_both_modes() {
+        let (p_box, p_goal, p_wall) = (pat16(&[0, 1, 2, 3]), pat16(&[4, 5, 6, 7]), pat16(&[12, 13, 14, 15]));
+        for mode in [Mode::SpikingBinary, Mode::SparseScalar] {
+            let mut g = RelGraph::new(RelConfig::new(16, 16, 4, 9910, mode)).unwrap();
+            let mut rng = 9910u64 ^ 0x6620;
+            let mut nu = || -> u32 {
+                rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                (rng >> 32) as u32
+            };
+            let (w, h) = (7i32, 7i32);
+            let walls = [(0i32, 0i32), (6, 0), (0, 6), (6, 6)];
+            let (mut sx, mut sy) = (1i32, 3i32);
+            let (mut bx, mut by, mut bid) = (3i32, 3i32, 1u32);
+            let (mut gx, mut gy, mut gid) = (5i32, 3i32, 2u32);
+            let mut next_id = 10u32;
+
+            let mk = |sx: i32, sy: i32, bx: i32, by: i32, bid: u32, gx: i32, gy: i32, gid: u32| -> (Vec<EntityObs>, Vec<PairRelObs>) {
+                let mut coords: Vec<(u32, i32, i32, Vec<u8>)> = vec![
+                    (bid, bx, by, p_box.clone()),
+                    (gid, gx, gy, p_goal.clone()),
+                ];
+                for (wi, &(wx, wy)) in walls.iter().enumerate() {
+                    coords.push((1_000_000 + wi as u32, wx, wy, p_wall.clone()));
+                }
+                let ents: Vec<EntityObs> = coords.iter().map(|(id, x, y, c)| EntityObs {
+                    id: *id, content: c.clone(), rel: mk_rel_2d(*x - sx, *y - sy),
+                }).collect();
+                let mut pairs = Vec::new();
+                for (i, &(id1, x1, y1, _)) in coords.iter().enumerate() {
+                    for (j, &(id2, x2, y2, _)) in coords.iter().enumerate() {
+                        if i != j {
+                            pairs.push(PairRelObs { src_id: id1, dst_id: id2, rel: mk_rel_2d(x2 - x1, y2 - y1) });
+                        }
+                    }
+                }
+                (ents, pairs)
+            };
+
+            let (e0, _) = mk(sx, sy, bx, by, bid, gx, gy, gid);
+            g.reconnect(&e0, None).unwrap();
+            let (mut pa, mut u) = (None::<u16>, 0.0f32);
+            let mut clears = 0u32;
+            for t in 0..900usize {
+                let (ents, pairs) = mk(sx, sy, bx, by, bid, gx, gy, gid);
+                g.step_relational(Some(&ents), Some(&pairs), None, None, pa, u, 0.0, true).unwrap();
+                let eps = if t < 120 { 85 } else { 8 };
+                let r = nu();
+                let a = if (r % 100) < eps {
+                    ((r >> 8) % 4) as u16
+                } else {
+                    g.query_plan_relational(&ents, Some(&pairs)).unwrap().map_or(((r >> 8) % 4) as u16, |p| p.best_action)
+                };
+                let (dx, dy) = match a { 0 => (0, -1), 1 => (0, 1), 2 => (-1, 0), _ => (1, 0) };
+                let (nx, ny) = ((sx + dx).clamp(0, w - 1), (sy + dy).clamp(0, h - 1));
+                u = 0.0;
+                if nx == bx && ny == by {
+                    let (nbx, nby) = (bx + dx, by + dy);
+                    if (1..w - 1).contains(&nbx) && (1..h - 1).contains(&nby) && !walls.contains(&(nbx, nby)) {
+                        sx = nx; sy = ny; bx = nbx; by = nby;
+                        if bx == gx && by == gy {
+                            u = 1.0;
+                            clears += 1;
+                            // Respawn box on interior `(2..=4, 2..=4)` and goal away from box/self.
+                            for _ in 0..64 {
+                                let x = 2 + (nu() % 3) as i32;
+                                let y = 2 + (nu() % 3) as i32;
+                                if (x, y) != (sx, sy) { bx = x; by = y; break; }
+                            }
+                            for _ in 0..64 {
+                                let x = 1 + (nu() % 5) as i32;
+                                let y = 1 + (nu() % 5) as i32;
+                                if (x, y) != (sx, sy) && (x, y) != (bx, by) && !walls.contains(&(x, y)) {
+                                    gx = x; gy = y; break;
+                                }
+                            }
+                            bid = next_id; next_id += 1;
+                            gid = next_id; next_id += 1;
+                        }
+                    }
+                } else if !walls.contains(&(nx, ny)) {
+                    sx = nx; sy = ny;
+                }
+                pa = Some(a);
+            }
+            let auth_p1 = g.tool_gate().authority();
+            let (wall_tv, _) = g.query_tool_ctrl(&p_wall).unwrap();
+            assert!(clears >= 5 && auth_p1 >= 0.60 && wall_tv <= 0.10,
+                "{mode:?}: P1 clears={clears} tool_auth={auth_p1:.2} t_w={} t_l={} t_ret={} streak={} wall_tv={wall_tv:.2} box_tv={:?} box_sol={:?} ind_val={:?} rel_auth={:.2} pp_n={:?} van={} auto={:?} rigid={:?}",
+                g.tool_gate().wins, g.tool_gate().losses, g.tool_gate().retractions, g.tool_stall_streak,
+                g.query_tool_ctrl(&p_box).unwrap(), g.query_content_solid(&p_box).unwrap(),
+                g.query_indirect_val(&p_box, &p_goal).unwrap(), g.rel_max_auth(),
+                g.slots[g.active_slot].push_pose_n, g.vanish_events, g.auto_moved_ids, g.rigid_suspect);
+
+            // Phase 2: Nailed-box falsification (box nailed in place — no mid-run teleport!).
+            let rets_before = g.tool_gate().retractions;
+            for _ in 0..250usize {
+                let (ents, pairs) = mk(sx, sy, bx, by, bid, gx, gy, gid);
+                g.step_relational(Some(&ents), Some(&pairs), None, None, pa, 0.0, 0.0, true).unwrap();
+                let r = nu();
+                let a = if (r % 100) < 10 {
+                    ((r >> 8) % 4) as u16
+                } else {
+                    g.query_plan_relational(&ents, Some(&pairs)).unwrap().map_or(((r >> 8) % 4) as u16, |p| p.best_action)
+                };
+                let (dx, dy) = match a { 0 => (0, -1), 1 => (0, 1), 2 => (-1, 0), _ => (1, 0) };
+                let (nx, ny) = ((sx + dx).clamp(0, w - 1), (sy + dy).clamp(0, h - 1));
+                if !(nx == bx && ny == by) && !walls.contains(&(nx, ny)) {
+                    sx = nx; sy = ny;
+                }
+                pa = Some(a);
+            }
+            assert!(g.tool_gate().retractions > rets_before && g.tool_gate().authority() < 0.35,
+                "{mode:?}: nail falsification failed rets={}->{}, auth={:.2}, box_tv={:?}, streak={}, t_l={}, mask={:#b}, s=({sx},{sy}) b=({bx},{by}) g=({gx},{gy}) pp={:?}",
+                rets_before, g.tool_gate().retractions, g.tool_gate().authority(), g.query_tool_ctrl(&p_box).unwrap(),
+                g.tool_stall_streak, g.tool_gate().losses, g.tool_stall_mask, g.slots[g.active_slot].push_pose_n);
+
+            // Phase 3: Rigid-follow companion falsification (glued at offset `(+1, 0)` from self!).
+            let mut gr = RelGraph::new(RelConfig::new(16, 16, 4, 9915, mode)).unwrap();
+            let (mut rsx, mut rsy) = (2i32, 3i32);
+            let mk_r = |sx: i32, sy: i32| -> (Vec<EntityObs>, Vec<PairRelObs>) {
+                let (rx, ry, lx, ly) = (sx + 1, sy, 5i32, 1i32);
+                let ents = vec![
+                    EntityObs { id: 1, content: p_box.clone(), rel: mk_rel_2d(rx - sx, ry - sy) },
+                    EntityObs { id: 2, content: p_wall.clone(), rel: mk_rel_2d(lx - sx, ly - sy) },
+                ];
+                let pairs = vec![
+                    PairRelObs { src_id: 1, dst_id: 2, rel: mk_rel_2d(lx - rx, ly - ry) },
+                    PairRelObs { src_id: 2, dst_id: 1, rel: mk_rel_2d(rx - lx, ry - ly) },
+                ];
+                (ents, pairs)
+            };
+            let (re0, _) = mk_r(rsx, rsy);
+            gr.reconnect(&re0, None).unwrap();
+            let mut rpa = None;
+            for _ in 0..200usize {
+                let (ents, pairs) = mk_r(rsx, rsy);
+                gr.step_relational(Some(&ents), Some(&pairs), None, None, rpa, 0.0, 0.0, true).unwrap();
+                let a = (nu() % 4) as u16;
+                let (dx, dy) = match a { 0 => (0, -1), 1 => (0, 1), 2 => (-1, 0), _ => (1, 0) };
+                rsx = (rsx + dx).clamp(0, 5);
+                rsy = (rsy + dy).clamp(0, 6);
+                rpa = Some(a);
+            }
+            assert!(gr.tool_gate().authority() <= 0.15,
+                "{mode:?}: rigid-follow falsely granted tool authority={:.2}", gr.tool_gate().authority());
         }
     }
 }

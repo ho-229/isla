@@ -1,0 +1,1433 @@
+//! Domain-agnostic indirect entity-to-entity causality for [`super::RelGraph`]:
+//! - **M1 (`use_subgoal`)**: Endogenous event working memory (`wm_evt`) + conditional episodic
+//!   unlock/valence memory (`epi_evt`, `solid_evt`) + Rescorla-Wagner instrumental subgoal credit
+//!   (`subgoal_mem`) competing against unconditional plain valence on `evt_ctx_gate` / `subgoal_gate`.
+//! - **M2 (`use_indirect_tool`)**: Anonymous directed pairwise relations (`PairRelObs`) +
+//!   conditional detachable tool discovery (`tool_mem`, `tool_gate`) with static-wall, nailed-tool,
+//!   rigid-follow, and autonomous-motion falsification + indirect `(tool, target)` utility
+//!   attribution (`indirect_val_mem`, `tool_goal_gate`) + pure-relational push-pose navigation.
+//!
+//! Contains **ZERO** 2D coordinates, pixels, grids, or object labels.
+
+use super::{
+    ELIG_LAMBDA, ELIG_LEN, EV_ALPHA, EntityObs, H_ACT, LR_ADV, LR_LIN, LR_V, PairRelObs, RelGraph,
+    SUCC_GAMMA,
+};
+use super::slot::MotorSlot;
+use crate::CoreError;
+use crate::ops::{brier_scaled, val_bin_obs};
+use std::collections::{HashSet, VecDeque};
+
+pub(super) const SUBGOAL_TTL: u16 = 96;
+
+/// Result of per-step pairwise tool analysis before utility attribution.
+pub(super) struct ToolStepInfo {
+    pub(super) pushed_tool_id: Option<u32>,
+    pub(super) pushed_tool_prev_idx: Option<usize>,
+    pub(super) any_tool_hce: bool,
+}
+
+impl RelGraph {
+    /// Strictly read-only instrumental subgoal value `(val in [-1, 1], conf in [0, 1])` for `content`.
+    pub fn query_subgoal_val(&self, content: &[u8]) -> Result<(f32, f32), CoreError> {
+        val_bin_obs(content, usize::from(self.config.content_dim))?;
+        Ok(self.subgoal_mem.query_signed(content))
+    }
+
+    /// Strictly read-only conditional tool controllability belief `(val in [-1, 1], conf in [0, 1])`.
+    pub fn query_tool_ctrl(&self, content: &[u8]) -> Result<(f32, f32), CoreError> {
+        val_bin_obs(content, usize::from(self.config.content_dim))?;
+        Ok(self.tool_mem.query_signed(content))
+    }
+
+    /// Strictly read-only indirect utility `(val in [-1, 1], conf in [0, 1])` for bringing `tool_content`
+    /// into contact with `target_content`.
+    pub fn query_indirect_val(&self, tool_content: &[u8], target_content: &[u8]) -> Result<(f32, f32), CoreError> {
+        let c = usize::from(self.config.content_dim);
+        val_bin_obs(tool_content, c)?;
+        val_bin_obs(target_content, c)?;
+        let mut key = Vec::with_capacity(2 * c);
+        key.extend_from_slice(tool_content);
+        key.extend_from_slice(target_content);
+        Ok(self.indirect_val_mem.query_signed(&key))
+    }
+
+    pub(super) fn join_pair_content(a: &[u8], b: &[u8]) -> Vec<u8> {
+        let mut k = Vec::with_capacity(a.len() + b.len());
+        k.extend_from_slice(a);
+        k.extend_from_slice(b);
+        k
+    }
+
+    #[inline]
+    pub(super) fn is_entity_auto_moved(&self, id: u32) -> bool {
+        self.auto_moved_ids.iter().any(|&(eid, cnt)| eid == id && cnt >= 2)
+    }
+
+    #[inline]
+    pub(super) fn is_entity_rigid_suspect(&self, id: u32) -> bool {
+        self.rigid_suspect.iter().any(|&(eid, cnt)| eid == id && cnt >= 2)
+    }
+
+    #[inline]
+    fn bump_counter(list: &mut Vec<(u32, u8)>, id: u32) {
+        if let Some((_, cnt)) = list.iter_mut().find(|(eid, _)| *eid == id) {
+            *cnt = cnt.saturating_add(1).min(16);
+        } else {
+            if list.len() >= 64 { list.remove(0); }
+            list.push((id, 1));
+        }
+    }
+
+    /// Update M1 endogenous working-memory & Rescorla-Wagner subgoal credit on `utility != 0.0`.
+    /// Returns `(hce, suppress_plain_overwrite)` where `suppress_plain_overwrite` is true when
+    /// a previously-solid barrier unlocked ONLY under active `wm_evt` (preventing `epi_plain` /
+    /// `solid_mem` from erasing the locked state when `wm_evt` is absent).
+    pub(super) fn update_subgoal_on_utility(
+        &mut self,
+        target_content: &[u8],
+        plain_pre: f32,
+        utility: f32,
+        learn: bool,
+    ) -> (bool, bool) {
+        if !self.config.use_subgoal || self.has_signed_mode() || !self.wm_evt.is_active() {
+            return (false, false);
+        }
+        let wm_bits = self.wm_evt.active_bits();
+        let key = Self::join_pair_content(&wm_bits, target_content);
+        let (ev_pre, ev_conf) = self.epi_evt.query_signed(&key);
+        let (sg_pre, sg_conf) = self.subgoal_mem.query_signed(&wm_bits);
+        let was_solid = self.entity_solid_prob(target_content) >= 0.25;
+        let u_cl = utility.clamp(-1.0, 1.0);
+        let wrong_evt = ev_conf >= 0.45 && ev_pre.abs() >= 0.25 && ev_pre * u_cl < 0.0;
+        let mut hce = wrong_evt;
+
+        if learn {
+            let plain_eff = if was_solid { 0.0 } else { plain_pre };
+            let err_evt = (ev_pre - u_cl).powi(2).min(1.0);
+            let err_plain = (plain_eff - u_cl).powi(2).min(1.0);
+            if ev_conf >= 0.20 || (self.evt_ctx_gate.authority() >= 0.30 && err_evt > err_plain + 0.05) {
+                self.evt_ctx_gate.observe(self.tick, err_evt, err_plain, ev_conf.max(0.50), wrong_evt, Some(f64::from(err_evt)));
+                if wrong_evt && err_evt >= 0.65 && (err_plain - err_evt).abs() <= 0.05 && self.evt_ctx_gate.authority() >= 0.30 {
+                    self.evt_ctx_gate.decay_absent(0.75);
+                }
+            } else {
+                self.evt_ctx_gate.observe_uncomparable(ev_conf, wrong_evt, Some(f64::from(err_evt)));
+            }
+            let (_, _, e_hce) = self.epi_evt.write_signed(&key, u_cl);
+            hce |= e_hce;
+
+            if u_cl > 0.0 {
+                self.solid_evt.write_signed(&key, -1.0);
+                // Rescorla-Wagner blocking: credit the zero-utility precondition `wm_bits` strictly
+                // by the positive outcome NOT already predicted unconditionally by `plain_eff`.
+                let delta = (u_cl - plain_eff.max(0.0)).max(0.0);
+                if delta >= 0.15 {
+                    let err_sub = (sg_pre - delta).powi(2).min(1.0);
+                    let err_null = (delta * delta).min(1.0);
+                    let wrong_sg = sg_conf >= 0.45 && sg_pre <= -0.25;
+                    if sg_conf >= 0.20 {
+                        self.subgoal_gate.observe(self.tick, err_sub, err_null, sg_conf.max(0.50), wrong_sg, Some(f64::from(err_sub)));
+                    } else {
+                        self.subgoal_gate.observe_uncomparable(sg_conf, wrong_sg, Some(f64::from(err_sub)));
+                    }
+                    let (_, _, s_hce) = self.subgoal_mem.write_signed(&wm_bits, delta.clamp(0.0, 1.0));
+                    hce |= s_hce;
+                }
+            }
+        }
+        // Clear endogenous precondition memory after consuming the positive terminal outcome.
+        if u_cl > 0.0 {
+            self.wm_evt.clear();
+            self.wm_evt_ttl = 0;
+        }
+        // Never pollute unconditional `epi_plain`/`solid_mem` when the outcome occurred under an
+        // active endogenous precondition `wm_evt` (unconditional foods still learn when `wm_evt` is empty).
+        (hce, u_cl > 0.0)
+    }
+
+    /// Update M1 on entity stall: record locked state when `wm_evt` is empty (clearing stale
+    /// `epi_plain`), or falsify/retract `wm_evt` when an expected unlock fails (key swap / decoy!).
+    pub(super) fn update_subgoal_on_stall(&mut self, target_content: &[u8], ents: &[EntityObs], adv_toward: f32) -> bool {
+        if !self.config.use_subgoal || self.has_signed_mode() {
+            return false;
+        }
+        if !self.wm_evt.is_active() {
+            // Bumping a solid barrier without any precondition proves unconditional utility is 0.
+            let (pv, pc) = self.plain_content_val(target_content);
+            if pc >= 0.15 && pv > 0.10 {
+                self.epi_plain.write_signed(target_content, 0.0);
+            }
+            return false;
+        }
+        let wm_bits = self.wm_evt.active_bits();
+        let key = Self::join_pair_content(&wm_bits, target_content);
+        let (ev_pre, ev_conf) = self.epi_evt.query_signed(&key);
+        let (sg_pre, sg_conf) = self.subgoal_mem.query_signed(&wm_bits);
+
+        // Direct contradiction ONLY when `(wm_evt, target_content)` was specifically expected to
+        // unlock! Bumping an unrelated static wall while carrying a key only marks `(key, wall)`
+        // solid without revoking the key or clearing `wm_evt`.
+        let expected_this_unlock = ev_conf >= 0.20 && ev_pre >= 0.25;
+        let is_confirmed_barrier = self.entity_solid_prob(target_content) >= 0.25;
+        if self.slots[self.active_slot].rel_only_auth() < 0.35
+            || (!expected_this_unlock && (!is_confirmed_barrier || (adv_toward < 0.10 && self.vanish_events < 3)))
+        {
+            return false;
+        }
+        self.solid_evt.write_signed(&key, 1.0);
+        let mut hce = false;
+        if expected_this_unlock {
+            let wrong_evt = ev_conf >= 0.45 && ev_pre >= 0.25;
+            let wrong_sg = sg_conf >= 0.45 && sg_pre >= 0.25;
+            hce = wrong_evt || wrong_sg;
+            self.epi_evt.write_signed(&key, -0.50);
+            self.evt_ctx_gate.observe(self.tick, 1.0, 0.0, ev_conf.max(0.70), wrong_evt, Some(1.0));
+            if self.evt_ctx_gate.authority() >= 0.30 {
+                self.evt_ctx_gate.decay_absent(0.15);
+            }
+            self.subgoal_mem.write_signed(&wm_bits, -0.60);
+            self.subgoal_gate.observe(self.tick, 1.0, 0.0, sg_conf.max(0.70), wrong_sg, Some(1.0));
+            if self.subgoal_gate.authority() >= 0.30 {
+                self.subgoal_gate.decay_absent(0.15);
+            }
+            // Release failed precondition so the agent immediately seeks an alternative precondition.
+            self.wm_evt.clear();
+            self.wm_evt_ttl = 0;
+        } else if is_confirmed_barrier {
+            // Check whether ANY other solid barrier in the current scene remains untested under `wm_bits`.
+            let any_other_untested_solid = ents.iter().any(|e| {
+                if e.content == target_content || self.entity_solid_prob(&e.content) < 0.25 {
+                    return false;
+                }
+                let k2 = Self::join_pair_content(&wm_bits, &e.content);
+                let (s2, c2) = self.solid_evt.query_signed(&k2);
+                c2 < 0.20 || s2 <= 0.0
+            });
+            if !any_other_untested_solid && !(sg_conf >= 0.25 && sg_pre >= 0.25) {
+                // First-time decoy discovery: every known barrier stayed solid under `wm_bits` ->
+                // mark decoy negative in `subgoal_mem` without penalizing `subgoal_gate` for an
+                // unpredicted cold-start probe!
+                self.subgoal_mem.write_signed(&wm_bits, -0.35);
+                self.subgoal_gate.observe_uncomparable(sg_conf, false, None);
+                self.wm_evt.clear();
+                self.wm_evt_ttl = 0;
+            }
+        }
+        hce
+    }
+
+    /// Advance `wm_evt_ttl` on zero-utility ticks and latch clean zero-utility contact vanishes
+    /// (or content state changes at contact) into `wm_evt`.
+    pub(super) fn update_wm_evt_zero_step(
+        &mut self,
+        ents: &[EntityObs],
+        matched: &[(usize, usize)],
+        vanished: &[usize],
+        prev_action: Option<u16>,
+        self_stalled: bool,
+        learn: bool,
+    ) {
+        if !self.config.use_subgoal || self.has_signed_mode() {
+            return;
+        }
+        if self.wm_evt.is_active() {
+            // Only tick down endogenous precondition TTL once the agent has experienced at least
+            // one terminal reward and matured motor navigation (prevents cold-start warmup timeout
+            // from dropping the very first key pickup and polluting `epi_plain(Door) = +1.0`!).
+            let can_nav = self.vanish_pos_events >= 1 && self.slots[self.active_slot].rel_only_auth() >= 0.30;
+            if can_nav && self.wm_evt_ttl > 0 {
+                self.wm_evt_ttl = self.wm_evt_ttl.saturating_sub(1);
+            }
+            if can_nav && self.wm_evt_ttl == 0 {
+                if learn {
+                    let wm_bits = self.wm_evt.active_bits();
+                    let (sg_pre, sg_conf) = self.subgoal_mem.query_signed(&wm_bits);
+                    if sg_conf >= 0.20 && sg_pre >= 0.25 {
+                        self.subgoal_mem.write_signed(&wm_bits, -0.20);
+                        self.subgoal_gate.observe(self.tick, 0.85, 0.25, sg_conf.max(0.55), sg_conf >= 0.45, Some(0.75));
+                    }
+                }
+                self.wm_evt.clear();
+            }
+        }
+        let Some(a) = prev_action else { return; };
+        if self_stalled || ents.is_empty() {
+            return;
+        }
+        // 1. Clean single-entity zero-utility contact vanish (e.g. picking up a key/token).
+        let mut latched: Option<(Vec<u8>, Vec<u8>, Vec<Vec<(usize, f32)>>)> = None;
+        if vanished.len() == 1 {
+            let pi = vanished[0];
+            let pe = &self.prev_entities[pi];
+            let (pv_z, pc_z) = self.plain_content_val(&pe.content);
+            let known_direct_val = pc_z >= 0.25 && pv_z.abs() >= 0.25;
+            if !pe.is_chaotic() && pe.age >= 1 && pe.content_flip_ema < 0.20 && !known_direct_val {
+                // During early multi-directional contact bootstrapping (`vanish_events < 6`),
+                // accept any clean single-entity vanish on a non-stalled executed action; known
+                // direct-utility items (`known_direct_val`) never latch into `wm_evt`.
+                let prox_ok = self.vanish_events < 6
+                    || self.event_score(&pe.rel) >= 0.20
+                    || self.predict_v(&pe.rel) >= 0.65;
+                if prox_ok {
+                    latched = Some((pe.content.clone(), pe.rel.clone(), pe.v_elig.clone()));
+                }
+            }
+        }
+        // 2. Non-vanishing state switch at contact (strictly for discrete symbolic inputs so 2D
+        //    pixel 4-connected adjacency jitter never fabricates phantom key pickups).
+        if latched.is_none() && self.config.proprio_dim == 0 {
+            for &(pi, ci) in matched {
+                let pe = &self.prev_entities[pi];
+                if pe.is_chaotic() || pe.age < 3 || pe.content_flip_ema >= 0.20 { continue; }
+                if pe.content != ents[ci].content {
+                    let prox_ok = self.vanish_events == 0
+                        || self.event_score(&pe.rel) >= 0.30
+                        || self.predict_v(&pe.rel) >= 0.72;
+                    if prox_ok {
+                        latched = Some((pe.content.clone(), pe.rel.clone(), pe.v_elig.clone()));
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some((ct, pe_rel, pe_v_elig)) = latched {
+            let keep_existing_key = self.wm_evt.is_active() && {
+                let old_bits = self.wm_evt.active_bits();
+                let (sv_old, sc_old) = self.subgoal_mem.query_signed(&old_bits);
+                let (sv_new, sc_new) = self.subgoal_mem.query_signed(&ct);
+                sc_old >= 0.20 && sv_old >= 0.20 && sc_new >= 0.20 && sv_new <= -0.15
+            };
+            if !keep_existing_key {
+                self.wm_evt.clear();
+                self.wm_evt.step(&ct);
+                self.wm_evt_ttl = SUBGOAL_TTL;
+            }
+            if learn {
+                self.zero_vanish_events = self.zero_vanish_events.saturating_add(1);
+                if let Some(sm) = self.solid_mem.as_mut() {
+                    sm.write_signed(&ct, -1.0);
+                }
+                // Bootstrap emergent contact prototype (`vanish_rel`) & `V(rel)` even before the
+                // very first terminal `+1.0` reward so the agent learns what contact looks like.
+                self.vanish_events = self.vanish_events.saturating_add(1);
+                let alpha = if self.vanish_events == 1 { 1.0 } else { EV_ALPHA * 0.5 };
+                for (dst, &b) in self.vanish_rel.iter_mut().zip(&pe_rel) {
+                    *dst = (1.0 - alpha) * *dst + alpha * f32::from(b);
+                }
+                let v0 = self.encode_v(&pe_rel);
+                let mut v_chain: Vec<Vec<(usize, f32)>> = Vec::with_capacity(pe_v_elig.len() + 1);
+                if !v0.is_empty() { v_chain.push(v0); }
+                for sp in pe_v_elig.iter().rev() {
+                    if !sp.is_empty() { v_chain.push(sp.clone()); }
+                }
+                let (mut disc, mut lam) = (1.0f32, 1.0f32);
+                for spikes in &v_chain {
+                    let norm = spikes.iter().map(|&(_, v)| v * v).sum::<f32>().max(1e-6);
+                    let pred = self.predict_v_from(spikes);
+                    let step = (LR_V * 1.1 * lam / norm) * (disc - pred);
+                    for &(j, v) in spikes { self.w_out_v[j] = (self.w_out_v[j] + step * v).clamp(-0.2, 1.5); }
+                    disc *= SUCC_GAMMA;
+                    lam *= ELIG_LAMBDA;
+                }
+                let (ai, r, na, mode, ed) = (
+                    usize::from(a),
+                    usize::from(self.config.rel_dim),
+                    usize::from(self.config.num_actions),
+                    self.config.mode,
+                    self.config.use_event_driven,
+                );
+                let slot = &mut self.slots[self.active_slot];
+                let act_v = slot.encode_val(&pe_rel, ai, r, mode, ed);
+                if !act_v.is_empty() {
+                    let norm = act_v.iter().map(|&(_, v)| v * v).sum::<f32>().max(1e-6);
+                    let row = ai * H_ACT;
+                    let hid = act_v.iter().map(|&(j, v)| slot.w_out_succ[row + j] * v).sum::<f32>().clamp(-1.0, 1.0);
+                    let step = (LR_ADV * 1.1 / norm) * (1.0 - hid);
+                    for &(j, v) in &act_v { slot.w_out_succ[row + j] = (slot.w_out_succ[row + j] + step * v).clamp(-1.5, 1.5); }
+                    MotorSlot::update_lin(&mut slot.w_lin_adv, &pe_rel, ai, na, r, 1.0, LR_LIN);
+                }
+            }
+        }
+    }
+
+    /// M1 read-only modulation inside `query_plan`: applies conditional unlock (`epi_evt` / `solid_evt`)
+    /// when `wm_evt` is active, or instrumental subgoal pull (`subgoal_mem`) when `wm_evt` is empty.
+    pub(super) fn apply_subgoal_plan_modulation(
+        &self,
+        entities: &[EntityObs],
+        vals: &mut [(f32, f32, f32)],
+        solids: &mut [f32],
+        eff_vals: &mut [f32],
+    ) {
+        if !self.config.use_subgoal || self.has_signed_mode() {
+            return;
+        }
+        if self.wm_evt.is_active() {
+            let wm_bits = self.wm_evt.active_bits();
+            let (sg_w, sg_wc) = self.subgoal_mem.query_signed(&wm_bits);
+            let ca = self.evt_ctx_gate.authority();
+            let distrust = self.evt_ctx_gate.losses >= 3 && ca < 0.15 && self.evt_ctx_gate.expected_err() > 0.35;
+            let mut is_wm_target = vec![false; entities.len()];
+            let mut any_wm_target = false;
+            for (ei, e) in entities.iter().enumerate() {
+                if self.is_entity_chaotic(e.id) { continue; }
+                let key = Self::join_pair_content(&wm_bits, &e.content);
+                let (ev, ec) = self.epi_evt.query_signed(&key);
+                let (sev, sec) = self.solid_evt.query_signed(&key);
+                let s_stale = self.solid_evt.query_staleness(&key);
+                if !distrust && ec >= 0.20 && ev >= 0.25 {
+                    let alpha = if ca >= 0.25 { ca.max(0.75) } else { (0.85 * ec.sqrt()).min(0.85) };
+                    let blended = (alpha * ev + (1.0 - alpha) * vals[ei].0).clamp(-1.0, 1.0);
+                    vals[ei] = (blended, ec.max(vals[ei].1), self.epi_evt.query_staleness(&key));
+                    solids[ei] = 0.0;
+                    eff_vals[ei] = blended.max(eff_vals[ei]);
+                    is_wm_target[ei] = true;
+                    any_wm_target = true;
+                } else if solids[ei] >= 0.25 {
+                    let untested_under_wm = sec < 0.20 || sev <= 0.0;
+                    let any_ret = self.evt_ctx_gate.retractions > 0 || self.subgoal_gate.retractions > 0
+                        || (sg_wc >= 0.20 && sg_w <= -0.15);
+                    let stale_reprobe = self.ticks_since_pos >= 12 && (s_stale > 0.0 || any_ret);
+                    if untested_under_wm || stale_reprobe {
+                        // Epistemic unlock test: previously-solid barrier has not been confirmed
+                        // solid under the new endogenous `wm_evt` state (or is being re-probed
+                        // after starvation / key swap) -> probe it once!
+                        solids[ei] = 0.0;
+                        eff_vals[ei] = eff_vals[ei].max(0.55);
+                        is_wm_target[ei] = true;
+                        any_wm_target = true;
+                    }
+                }
+            }
+            if any_wm_target {
+                // While carrying a precondition toward a known or untested unlock target, suppress
+                // cold-start curiosity pull on unrelated zero-utility items (prevents detouring onto
+                // decoys/other keys and overwriting `wm_evt` before reaching the door!).
+                for (ei, &is_tgt) in is_wm_target.iter().enumerate() {
+                    if !is_tgt && vals[ei].0 < 0.15 {
+                        eff_vals[ei] = 0.0;
+                    }
+                }
+            }
+            return;
+        }
+        // `wm_evt` is empty: apply instrumental subgoal value to known preconditions (strictly below
+        // direct terminal rewards when a direct positive entity is already available).
+        let any_direct_pos = (0..entities.len()).any(|i| vals[i].0 >= 0.25 && vals[i].1 >= 0.20 && solids[i] < 0.25);
+        let sa = self.subgoal_gate.authority();
+        let mut sub_infos: Vec<(f32, f32, f32)> = Vec::with_capacity(entities.len());
+        let mut any_pos_sub = false;
+        let mut max_neg_sub_stale = 0.0f32;
+        for (ei, e) in entities.iter().enumerate() {
+            let (sv, sc) = self.subgoal_mem.query_signed(&e.content);
+            let st = self.subgoal_mem.query_staleness(&e.content);
+            if sc >= 0.20 && sv >= 0.20 && solids[ei] < 0.25 { any_pos_sub = true; }
+            if sc >= 0.20 && sv <= -0.15 && solids[ei] < 0.25 { max_neg_sub_stale = max_neg_sub_stale.max(st); }
+            sub_infos.push((sv, sc, st));
+        }
+        for (ei, e) in entities.iter().enumerate() {
+            if self.is_entity_chaotic(e.id) || solids[ei] >= 0.25 { continue; }
+            let (sv, sc, stale) = sub_infos[ei];
+            if sc >= 0.20 && sv >= 0.20 {
+                let gate_mul = if sa >= 0.25 {
+                    0.60 + 0.40 * sa
+                } else if !any_direct_pos {
+                    0.85 * sc.sqrt()
+                } else {
+                    0.0
+                };
+                if gate_mul > 0.0 {
+                    eff_vals[ei] = eff_vals[ei].max(0.88 * sv * gate_mul);
+                }
+            } else if sc >= 0.20 && sv <= -0.15 {
+                // Known useless decoy: suppress cold-start exploration pull unless starving & stalest
+                // (enables automatic key-swap recovery when the old key just failed!).
+                if !any_direct_pos && !any_pos_sub && self.ticks_since_pos >= 12
+                    && stale >= max_neg_sub_stale - 0.05
+                {
+                    eff_vals[ei] = eff_vals[ei].max(0.48);
+                } else if vals[ei].0.abs() < 0.15 {
+                    eff_vals[ei] = 0.0;
+                }
+            } else if !any_direct_pos && any_pos_sub && sc < 0.20 && vals[ei].1 < 0.20 {
+                // When a confirmed positive subgoal already exists, do not let untested zero-utility
+                // distractors outscore it via proximity-weighted cold-start curiosity!
+                eff_vals[ei] = 0.0;
+            }
+        }
+        // Starvation escape when NO non-solid entities remain in the scene (e.g. every key already
+        // consumed before a timeout): allow probing solid barriers so the agent cannot loop forever.
+        if !any_direct_pos && !any_pos_sub && self.ticks_since_pos >= 24 && eff_vals.iter().all(|&v| v <= 0.0) {
+            for (ei, e) in entities.iter().enumerate() {
+                if !self.is_entity_chaotic(e.id) && solids[ei] >= 0.25 {
+                    solids[ei] = 0.0;
+                    eff_vals[ei] = 0.42;
+                }
+            }
+        }
+    }
+
+    // ===================== M2: Pairwise Conditional Tool Causality =====================
+
+    fn find_pair<'a>(pairs: &'a [PairRelObs], src: u32, dst: u32) -> Option<&'a [u8]> {
+        pairs.iter().find(|p| p.src_id == src && p.dst_id == dst).map(|p| p.rel.as_slice())
+    }
+
+    /// Detect conditional tool push, autonomous-motion falsification, rigid-follow falsification,
+    /// and nailed-tool retraction from `prev_pairs -> cur_pairs`.
+    pub(super) fn update_indirect_tool_step(
+        &mut self,
+        ents: &[EntityObs],
+        pairs: &[PairRelObs],
+        matched: &[(usize, usize)],
+        prev_action: Option<u16>,
+        self_stalled: bool,
+        proprio_moved: bool,
+        utility: f32,
+        learn: bool,
+    ) -> ToolStepInfo {
+        let mut info = ToolStepInfo { pushed_tool_id: None, pushed_tool_prev_idx: None, any_tool_hce: false };
+        if !self.config.use_indirect_tool || !learn || self.prev_pairs.is_empty() || pairs.is_empty() {
+            return info;
+        }
+        let r = usize::from(self.config.rel_dim);
+        let na = usize::from(self.config.num_actions);
+        let (mode, ed) = (self.config.mode, self.config.use_event_driven);
+
+        // Identify matched entities whose relation to `self` changed (or proprioception confirmed motion).
+        let self_moved_world = prev_action.is_some() && !self_stalled
+            && (proprio_moved
+                || matched.iter().any(|&(pi, ci)| !self.prev_entities[pi].is_chaotic() && self.prev_entities[pi].rel != ents[ci].rel));
+
+        // Skip autonomous/push/rigid detection on `utility != 0.0` respawn ticks (handled by
+        // `try_indirect_utility_attribution`) so teleporting respawns never spoof tool motion!
+        if utility != 0.0 {
+            return info;
+        }
+        // 1. Autonomous motion check: if an entity `A` changed `pair_rel(A, L)` relative to a stationary
+        //    reference `L` when no action occurred, or `self` stalled, or `A` wasn't co-moving with `self`,
+        //    mark `A` as autonomous (falsifies conditional contact tool!).
+        let prev_pairs_snap = self.prev_pairs.clone();
+        for &(pi, ci) in matched {
+            let aid = ents[ci].id;
+            let pe_a = &self.prev_entities[pi];
+            if pe_a.is_chaotic() { continue; }
+            let mut changed_refs = 0u32;
+            let mut total_refs = 0u32;
+            for &(lpi, lci) in matched {
+                let lid = ents[lci].id;
+                if lid == aid || self.prev_entities[lpi].is_chaotic() || self.is_entity_auto_moved(lid) { continue; }
+                if let (Some(pr0), Some(pr1)) = (Self::find_pair(&prev_pairs_snap, aid, lid), Self::find_pair(pairs, aid, lid)) {
+                    total_refs += 1;
+                    if pr0 != pr1 { changed_refs += 1; }
+                }
+            }
+            if total_refs == 0 || changed_refs == 0 { continue; }
+            let stayed_with_self = prev_action.is_some() && !self_stalled && pe_a.rel == ents[ci].rel;
+            if !stayed_with_self && (prev_action.is_none() || self_stalled || changed_refs * 2 >= total_refs) {
+                // Only flag autonomous if `A` itself moved (not because the sole reference `L` moved).
+                let other_moved_majority = total_refs == 1 && matched.iter().any(|&(lpi, lci)| {
+                    ents[lci].id != aid && self.prev_entities[lpi].rel == ents[lci].rel && prev_action.is_some() && !self_stalled
+                });
+                if !other_moved_majority {
+                    Self::bump_counter(&mut self.auto_moved_ids, aid);
+                    if self.is_entity_auto_moved(aid) {
+                        let (tv, tc) = self.tool_mem.query_signed(&pe_a.content);
+                        let ct_auto = pe_a.content.clone();
+                        self.tool_mem.write_signed(&ct_auto, -0.8);
+                        if tc >= 0.20 && tv > 0.15 {
+                            self.tool_gate.observe(self.tick, 1.0, 0.0, tc.max(0.65), tc >= 0.45, Some(1.0));
+                            if self.tool_gate.authority() >= 0.25 {
+                                self.tool_gate.decay_absent(0.15);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let Some(a) = prev_action else { return info; };
+        let ai = usize::from(a);
+
+        // 2. Active push detection vs Rigid-Follow falsification when `self` genuinely moved!
+        //    Collect ALL co-moving candidates first and credit ONLY the single most proximal
+        //    counterfactual contact candidate (prevents a distant stationary `Goal` sitting in a
+        //    coarse `d >= 5` bin from hijacking `Box`'s push when `Goal` appears earlier in `matched`!).
+        if self_moved_world {
+            struct PushCand {
+                pi: usize,
+                aid: u32,
+                score: f32,
+                err_tool_sum: f32,
+                err_null_sum: f32,
+                conf_sum: f32,
+                n_eval: u32,
+            }
+            let mut best_push: Option<PushCand> = None;
+            for &(pi, ci) in matched {
+                let aid = ents[ci].id;
+                let pe_a = &self.prev_entities[pi];
+                if pe_a.is_chaotic() || pe_a.content_flip_ema >= 0.20 || self.is_entity_auto_moved(aid) {
+                    continue;
+                }
+                let (pv_a, pc_a) = self.plain_content_val(&pe_a.content);
+                if pc_a >= 0.25 && pv_a.abs() >= 0.25 {
+                    continue;
+                }
+                if pe_a.rel != ents[ci].rel {
+                    // `self` moved cleanly away from / sideways relative to `A` -> proves detachability!
+                    self.rigid_suspect.retain(|&(eid, _)| eid != aid);
+                    // Direct causal falsification of a false non-contact `push_pose[ai]`: if `self`
+                    // executed `ai` cleanly (`!self_stalled`) from `push_pose[ai]` (`pm >= 0.86`)
+                    // yet `A` did NOT co-move with `self`, `push_pose[ai]` was a spurious distant pose
+                    // (e.g. a coarse-bin stationary landmark on Push #1) -> immediately retract it!
+                    let pm_fail = self.slots[self.active_slot].push_pose_match(&pe_a.rel, ai, r);
+                    if pm_fail >= 0.86 {
+                        let (tv, tc) = self.tool_mem.query_signed(&pe_a.content);
+                        if tc >= 0.20 && tv >= 0.25 {
+                            let ct = pe_a.content.clone();
+                            self.tool_mem.write_signed(&ct, -0.60);
+                            if self.slots[self.active_slot].push_pose_n[ai] <= 3 || self.tool_gate.authority() < 0.35 {
+                                self.slots[self.active_slot].push_pose_n[ai] = 0;
+                                let row = ai * r;
+                                for k in 0..r { self.slots[self.active_slot].push_pose[row + k] = 0.0; }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                let slot = &self.slots[self.active_slot];
+                let pm_a = slot.push_pose_match(&pe_a.rel, ai, r);
+                let ev_a = self.event_score(&pe_a.rel);
+                let vp_a = self.predict_v(&pe_a.rel);
+                // Counterfactual coarse-bin filter: a genuinely pushed object violates `H_act`'s
+                // stationary-object transition prediction (`pred_rel != pe_a.rel`), whereas a
+                // distant stationary landmark in a coarse `d >= 5` bin simply obeys `pred_rel == pe_a.rel`!
+                let act_sa = slot.encode_sep(&pe_a.rel, ai, r, mode, ed);
+                let pr_a = slot.predict_rel_from(&act_sa, &pe_a.rel, ai, r);
+                let h_expects_change = pr_a.iter().zip(&pe_a.rel).any(|(&p, &b)| (p >= 0.5) != (b == 1));
+                let r_ap = self.imagine_step_rel(slot, &pe_a.rel, ai);
+                let ones_now = pe_a.rel.iter().filter(|&&b| b != 0).count();
+                let ones_ap = r_ap.iter().filter(|&&b| b != 0).count();
+                let collapses = ones_ap < ones_now;
+                if self.vanish_events >= 1 && !h_expects_change && !collapses && pm_a < 0.75 && ev_a < 0.22 && vp_a < 0.35 {
+                    continue;
+                }
+                if self.vanish_events >= 2 && ev_a < 0.22 && vp_a < 0.55 && pm_a < 0.75 && !collapses {
+                    continue;
+                }
+                // `rel(self, A)` stayed constant while `self` moved relative to other entities!
+                // Verify `A` actually moved relative to stationary landmarks `L`
+                // AND compare `MotorSlot::predict_rel(pair(A, L), a)` against stationary null `M_null`.
+                let (mut err_tool_sum, mut err_null_sum, mut conf_sum, mut n_eval, mut moved_l, mut stat_l) =
+                    (0.0f32, 0.0f32, 0.0f32, 0u32, 0u32, 0u32);
+                for &(lpi, lci) in matched {
+                    let lid = ents[lci].id;
+                    if lid == aid || self.prev_entities[lpi].is_chaotic()
+                        || (!proprio_moved && self.prev_entities[lpi].rel == ents[lci].rel)
+                    {
+                        continue;
+                    }
+                    if let (Some(pr0), Some(pr1)) = (Self::find_pair(&prev_pairs_snap, aid, lid), Self::find_pair(pairs, aid, lid)) {
+                        stat_l += 1;
+                        if pr0 != pr1 { moved_l += 1; }
+                        let act_s = slot.encode_sep(pr0, ai, r, mode, ed);
+                        let mut pred = slot.predict_rel_from(&act_s, pr0, ai, r);
+                        let all_same_pred = pred.iter().zip(pr0).all(|(&p, &b)| (p - f32::from(b)).abs() < 0.08);
+                        if all_same_pred {
+                            pred = slot.predict_rel_lin(pr0, ai, r);
+                        }
+                        for k in 0..r {
+                            if pr0[k] == pr1[k] && (pred[k] - f32::from(pr0[k])).abs() < 0.25 { continue; }
+                            let y = f32::from(pr1[k]);
+                            err_tool_sum += brier_scaled(pred[k], y);
+                            err_null_sum += brier_scaled(f32::from(pr0[k]), y);
+                            conf_sum += (2.0 * pred[k] - 1.0).abs();
+                            n_eval += 1;
+                        }
+                    }
+                }
+                if moved_l == 0 {
+                    continue;
+                }
+                let _ = stat_l;
+                // Rank candidate by counterfactual contact proximity (avoiding distant coarse-bin landmarks).
+                let (tv, tc) = self.tool_mem.query_signed(&pe_a.content);
+                let tool_prior = if tc >= 0.20 && tv >= 0.25 { 0.80 } else { 0.0 };
+                let cand_sc = 2.0 * pm_a + 1.5 * ev_a + vp_a + tool_prior
+                    + if collapses { 1.2 } else { 0.0 }
+                    + if h_expects_change { 0.8 } else { 0.0 }
+                    + if pe_a.has_prev_rel && pe_a.rel != pe_a.prev_rel { 0.40 } else { 0.0 }
+                    + 0.25 * pe_a.rel_flip_ema;
+                if best_push.as_ref().is_none_or(|bp| cand_sc > bp.score) {
+                    best_push = Some(PushCand { pi, aid, score: cand_sc, err_tool_sum, err_null_sum, conf_sum, n_eval });
+                }
+            }
+            if let Some(cand) = best_push {
+                let (pi, aid) = (cand.pi, cand.aid);
+                let pe_a = self.prev_entities[pi].clone();
+                let (err_tool_sum, err_null_sum, conf_sum, n_eval) =
+                    (cand.err_tool_sum, cand.err_null_sum, cand.conf_sum, cand.n_eval);
+                // Rigid-follow falsification: from the SAME `pe_a.rel`, a detachable pushable object
+                // can ONLY move under ONE pushing action; moving under >= 2 distinct actions from the
+                // exact same `pe_a.rel` proves `A` is rigidly glued to `self`!
+                let mut rigid_detected = false;
+                if let Some((_, prev_rel_seen, prev_act_seen)) = self.last_comove_pose.iter_mut().find(|x| x.0 == aid) {
+                    if *prev_rel_seen == pe_a.rel && *prev_act_seen != a {
+                        rigid_detected = true;
+                    } else {
+                        *prev_rel_seen = pe_a.rel.clone();
+                        *prev_act_seen = a;
+                    }
+                } else {
+                    if self.last_comove_pose.len() >= 32 { self.last_comove_pose.remove(0); }
+                    self.last_comove_pose.push((aid, pe_a.rel.clone(), a));
+                }
+                if rigid_detected {
+                    Self::bump_counter(&mut self.rigid_suspect, aid);
+                    Self::bump_counter(&mut self.rigid_suspect, aid);
+                    let ct = pe_a.content.clone();
+                    let (tv, tc) = self.tool_mem.query_signed(&ct);
+                    self.tool_mem.write_signed(&ct, -1.0);
+                    if tc >= 0.20 && tv > 0.15 {
+                        self.tool_gate.observe(self.tick, 1.0, 0.0, tc.max(0.75), tc >= 0.45, Some(1.0));
+                        if self.tool_gate.authority() >= 0.25 { self.tool_gate.decay_absent(0.45); }
+                        info.any_tool_hce = true;
+                    }
+                } else if !self.is_entity_rigid_suspect(aid) {
+                    // Confirmed detachable conditional push!
+                    let ct = pe_a.content.clone();
+                    let rl = pe_a.rel.clone();
+                    let pe_v_elig = pe_a.v_elig.clone();
+                    self.tool_stall_streak = 0;
+                    self.tool_stall_mask = 0;
+                    info.pushed_tool_id = Some(aid);
+                    info.pushed_tool_prev_idx = Some(pi);
+                    self.slots[self.active_slot].update_push_pose(ai, &rl, r);
+                    self.tool_mem.write_signed(&ct, 1.0);
+                    if let Some(sm) = self.solid_mem.as_mut() {
+                        sm.write_signed(&ct, -1.0);
+                    }
+                    if n_eval > 0 {
+                        let et = (err_tool_sum / n_eval as f32).clamp(0.0, 1.0);
+                        let en = (err_null_sum / n_eval as f32).clamp(0.0, 1.0);
+                        let cf = (conf_sum / n_eval as f32).clamp(0.35, 1.0);
+                        self.tool_gate.observe(self.tick, et, en, cf, false, Some(f64::from(et)));
+                    } else {
+                        // Cold-start before `H_act` is confident: record clean distinguishable movement vs null.
+                        self.tool_gate.observe(self.tick, 0.15, 0.90, 0.55, false, Some(0.15));
+                    }
+                    // Bootstrap isotropic contact prototype (`vanish_rel`), `V(rel)`, and `A_event`
+                    // BALANCED across push directions (`push_pose_n[ai] <= 2`) before the first indirect
+                    // rewards: prevents 50 repeated pushes along a single axis from biasing `vanish_rel`
+                    // asymmetrically and inverting `V(rel)` / `A_event` on the opposite axis!
+                    if self.vanish_pos_events < 4 && self.slots[self.active_slot].push_pose_n[ai] <= 2 {
+                        self.vanish_events = self.vanish_events.saturating_add(1);
+                        let alpha = if self.vanish_events == 1 { 1.0 } else { (1.0 / self.vanish_events as f32).max(EV_ALPHA) };
+                        for (dst, &b) in self.vanish_rel.iter_mut().zip(&rl) {
+                            *dst = (1.0 - alpha) * *dst + alpha * f32::from(b);
+                        }
+                        let v0 = self.encode_v(&rl);
+                        let mut v_chain: Vec<Vec<(usize, f32)>> = Vec::with_capacity(pe_v_elig.len() + 1);
+                        if !v0.is_empty() { v_chain.push(v0); }
+                        for sp in pe_v_elig.iter().rev() {
+                            if !sp.is_empty() { v_chain.push(sp.clone()); }
+                        }
+                        let (mut disc, mut lam) = (1.0f32, 1.0f32);
+                        for spikes in &v_chain {
+                            let norm = spikes.iter().map(|&(_, v)| v * v).sum::<f32>().max(1e-6);
+                            let pred = self.predict_v_from(spikes);
+                            let step = (LR_V * 1.1 * lam / norm) * (disc - pred);
+                            for &(j, v) in spikes { self.w_out_v[j] = (self.w_out_v[j] + step * v).clamp(-0.2, 1.5); }
+                            disc *= SUCC_GAMMA;
+                            lam *= ELIG_LAMBDA;
+                        }
+                        let slot = &mut self.slots[self.active_slot];
+                        let act_v = slot.encode_val(&rl, ai, r, mode, ed);
+                        if !act_v.is_empty() {
+                            let norm = act_v.iter().map(|&(_, v)| v * v).sum::<f32>().max(1e-6);
+                            let row = ai * H_ACT;
+                            let hid = act_v.iter().map(|&(j, v)| slot.w_out_succ[row + j] * v).sum::<f32>().clamp(-1.0, 1.0);
+                            let step = (LR_ADV * 1.1 / norm) * (1.0 - hid);
+                            for &(j, v) in &act_v { slot.w_out_succ[row + j] = (slot.w_out_succ[row + j] + step * v).clamp(-1.5, 1.5); }
+                            MotorSlot::update_lin(&mut slot.w_lin_adv, &rl, ai, na, r, 1.0, LR_LIN);
+                        }
+                    }
+                    // Also run TD-0 proximity update on moved pairs `(A, L)` so `V(rel)` & `A_event` learn cleanly!
+                    if self.vanish_events > 0 {
+                        for &(lpi, lci) in matched {
+                            let lid = ents[lci].id;
+                            if lid == aid || self.prev_entities[lpi].is_chaotic() { continue; }
+                            if let (Some(pr0), Some(pr1)) = (Self::find_pair(&prev_pairs_snap, aid, lid), Self::find_pair(pairs, aid, lid))
+                                && pr0 != pr1
+                            {
+                                let vp0 = self.encode_v(pr0);
+                                let v0 = self.predict_v_from(&vp0);
+                                let v1 = self.predict_v(pr1);
+                                if !vp0.is_empty() {
+                                    let norm = vp0.iter().map(|&(_, v)| v * v).sum::<f32>().max(1e-6);
+                                    let ev1 = self.event_score(pr1);
+                                    let tgt = SUCC_GAMMA * v1.max(if ev1 >= 0.55 { 0.85 * ev1 } else { 0.0 });
+                                    let step = (LR_V * 0.20 / norm) * (tgt - v0);
+                                    for &(j, v) in &vp0 {
+                                        self.w_out_v[j] = (self.w_out_v[j] + step * v).clamp(-0.2, 1.5);
+                                    }
+                                }
+                                let dv = v1 - v0;
+                                if dv.abs() > 0.012 {
+                                    let slot = &mut self.slots[self.active_slot];
+                                    let act_v = slot.encode_val(pr0, ai, r, mode, ed);
+                                    if !act_v.is_empty() {
+                                        let norm = act_v.iter().map(|&(_, v)| v * v).sum::<f32>().max(1e-6);
+                                        let row = ai * H_ACT;
+                                        let hid = act_v.iter().map(|&(j, v)| slot.w_out_succ[row + j] * v).sum::<f32>().clamp(-1.0, 1.0);
+                                        let tgt_adv = (dv * 9.0).clamp(-1.0, 1.0);
+                                        let step = (LR_ADV / norm) * (tgt_adv - hid);
+                                        for &(j, v) in &act_v {
+                                            slot.w_out_succ[row + j] = (slot.w_out_succ[row + j] + step * v).clamp(-1.5, 1.5);
+                                        }
+                                        MotorSlot::update_lin(&mut slot.w_lin_adv, pr0, ai, na, r, tgt_adv, LR_LIN);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if self_stalled && utility == 0.0 {
+            // 3. Nailed-tool / stuck-tool falsification: `self` stalled right at `push_pose[a]`
+            //    against a previously-believed tool `A` while NO known solid obstacle blocks `A` along `a`!
+            for &(pi, ci) in matched {
+                let aid = ents[ci].id;
+                let pe_a = &self.prev_entities[pi];
+                let (tv, tc) = self.tool_mem.query_signed(&pe_a.content);
+                if tc < 0.20 || tv <= 0.25 { continue; }
+                let pm = self.slots[self.active_slot].push_pose_match(&pe_a.rel, ai, r);
+                let ready_z = self.slots[self.active_slot].push_pose_n[ai] == 0
+                    && self.event_score(&pe_a.rel) >= 0.45
+                    && {
+                        let av = self.slots[self.active_slot].encode_val(&pe_a.rel, ai, r, mode, ed);
+                        self.slots[self.active_slot].predict_adv_from(&av, &pe_a.rel, ai, r) >= 0.25
+                    };
+                if pm < 0.80 && !ready_z { continue; }
+                // Check whether ANY non-goal entity (known solid OR newly-discovered solid barrier!)
+                // sits directly ahead of `A` along `a`: pushing `A` into a static wall discovers
+                // `wall` as solid indirectly, whereas stalling right in front of a KNOWN rewarding
+                // indirect goal (`indirect_val_mem(A || B) >= 0.25`) proves `A` itself is nailed!
+                let mut hit_direct_blocker: Option<Vec<u8>> = None;
+                for &(wpi, wci) in matched {
+                    let wid = ents[wci].id;
+                    if wid == aid { continue; }
+                    let key_aw = Self::join_pair_content(&pe_a.content, &self.prev_entities[wpi].content);
+                    let (iv_w, ic_w) = self.indirect_val_mem.query_signed(&key_aw);
+                    if ic_w >= 0.20 && iv_w >= 0.25 { continue; }
+                    if let Some(pr) = Self::find_pair(&prev_pairs_snap, aid, wid) {
+                        let pm_w = self.slots[self.active_slot].push_pose_match(pr, ai, r);
+                        let direct_ahead = if pm_w >= 0.80 {
+                            true
+                        } else if self.event_score(pr) >= 0.50 {
+                            let as_w = self.slots[self.active_slot].encode_sep(pr, ai, r, mode, ed);
+                            let av_w = self.slots[self.active_slot].encode_val(pr, ai, r, mode, ed);
+                            self.slots[self.active_slot].predict_block_from(&as_w, ai) >= 0.30
+                                || self.slots[self.active_slot].predict_adv_from(&av_w, pr, ai, r) >= 0.25
+                        } else {
+                            false
+                        };
+                        if direct_ahead {
+                            hit_direct_blocker = Some(self.prev_entities[wpi].content.clone());
+                            break;
+                        }
+                    }
+                }
+                if let Some(blk_ct) = hit_direct_blocker {
+                    let key_ab = Self::join_pair_content(&pe_a.content, &blk_ct);
+                    self.indirect_val_mem.write_signed(&key_ab, -0.40);
+                    if let Some(sm) = self.solid_mem.as_mut() {
+                        let (iv, ic) = self.indirect_val_mem.query_signed(&key_ab);
+                        if !(ic >= 0.20 && iv > 0.20) {
+                            sm.write_signed(&blk_ct, 1.0);
+                        }
+                    }
+                    continue;
+                }
+                // Distinguish a 1- or 2-direction arena corner/boundary stall during Phase 1
+                // pushing from genuine nailed-tool failure (stalling across >= 3 distinct push
+                // directions, or sustained repeated failures >= 4..6 consecutive stalls once mature).
+                self.tool_stall_streak = self.tool_stall_streak.saturating_add(1).min(20);
+                self.tool_stall_mask |= 1u32 << (ai.min(31));
+                let distinct_dirs = self.tool_stall_mask.count_ones();
+                let mature_fail = self.tool_gate.authority() >= 0.40
+                    && (self.tool_stall_streak >= 4 || (distinct_dirs >= 2 && self.tool_stall_streak >= 3));
+                let multi_dir_fail = distinct_dirs >= 3 && self.tool_stall_streak >= 3;
+                if mature_fail || multi_dir_fail {
+                    let wrong = tc >= 0.45 && tv >= 0.35;
+                    self.tool_gate.observe(self.tick, 1.0, 0.0, tc.max(0.75), wrong, Some(1.0));
+                    if (distinct_dirs >= 3 || self.tool_stall_streak >= 5) && self.tool_gate.authority() >= 0.25 {
+                        self.tool_gate.decay_absent(0.55);
+                    }
+                    let revoke = multi_dir_fail
+                        || (self.tool_gate.retractions > 0 && self.tool_gate.authority() < 0.35)
+                        || (mature_fail && (self.tool_stall_streak >= 6 || (distinct_dirs >= 2 && self.tool_stall_streak >= 4)));
+                    if revoke {
+                        let ct = pe_a.content.clone();
+                        self.tool_mem.write_signed(&ct, -0.80);
+                        // Keep `tool_gate` coherent with confirmed tool revocation (even after
+                        // high-volume Phase 1 pushes where `win_m ~ 24` would survive a single 0.55 decay).
+                        if self.tool_gate.authority() >= 0.25 {
+                            self.tool_gate.decay_absent(0.15);
+                        }
+                    }
+                    info.any_tool_hce = wrong;
+                }
+            }
+        }
+        info
+    }
+
+    /// Check whether `utility != 0.0` was produced by an indirect `tool A -> target B` contact
+    /// (rather than direct `self -> B`). If so, writes `indirect_val_mem(A || B)`, updates
+    /// `tool_goal_gate`, bootstraps `vanish_rel` / `V(rel)` / `A_event` from `pair_rel(A, B)`,
+    /// and returns `Some(hce)` so direct `epi_plain(B)` is not falsely credited.
+    pub(super) fn try_indirect_utility_attribution(
+        &mut self,
+        ents: &[EntityObs],
+        vanished: &[usize],
+        prev_action: Option<u16>,
+        utility: f32,
+        tool_info: &ToolStepInfo,
+        learn: bool,
+    ) -> Option<bool> {
+        if !self.config.use_indirect_tool || utility == 0.0 || self.prev_pairs.is_empty() {
+            return None;
+        }
+        let a = prev_action?;
+        let ai = usize::from(a);
+        let (r, na, mode, ed) = (
+            usize::from(self.config.rel_dim),
+            usize::from(self.config.num_actions),
+            self.config.mode,
+            self.config.use_event_driven,
+        );
+        // Candidate tool `A` in `prev_entities`: either detected as pushed on this tick, at
+        // `push_pose[a]`, or forming a collinear 1-step push chain `self -> A -> B` (`pair(A, B) == rel(self, A)`).
+        let cand_a_idx = tool_info.pushed_tool_prev_idx.or_else(|| {
+            self.prev_entities.iter().enumerate()
+                .filter(|&(ai_p, pe)| {
+                    if pe.is_chaotic() || self.is_entity_auto_moved(pe.id) || self.is_entity_rigid_suspect(pe.id) {
+                        return false;
+                    }
+                    let (tv, tc) = self.tool_mem.query_signed(&pe.content);
+                    let known_tool = tc >= 0.20 && tv >= 0.20;
+                    let pose_ok = self.slots[self.active_slot].push_pose_match(&pe.rel, ai, r) >= 0.80
+                        || (self.vanish_events > 0 && self.event_score(&pe.rel) >= 0.45 && {
+                            let av = self.slots[self.active_slot].encode_val(&pe.rel, ai, r, mode, ed);
+                            self.slots[self.active_slot].predict_adv_from(&av, &pe.rel, ai, r) >= 0.25
+                        });
+                    let exact_chain_van = self.prev_entities.iter().enumerate().any(|(bi_p, pb)| {
+                        bi_p != ai_p && !pb.is_chaotic()
+                            && pb.rel != pe.rel
+                            && Self::find_pair(&self.prev_pairs, pe.id, pb.id) == Some(pe.rel.as_slice())
+                            && (known_tool || vanished.contains(&bi_p) || !ents.iter().any(|e| e.id == pb.id))
+                    });
+                    let step_collapse = exact_chain_van && {
+                        let slot = &self.slots[self.active_slot];
+                        let ones_now = pe.rel.iter().filter(|&&b| b != 0).count();
+                        let r_ap = self.imagine_step_rel(slot, &pe.rel, ai);
+                        r_ap.iter().filter(|&&b| b != 0).count() < ones_now
+                    };
+                    (pose_ok && (known_tool || self.slots[self.active_slot].push_pose_n[ai] >= 1))
+                        || (exact_chain_van && (known_tool || step_collapse))
+                })
+                .max_by(|(_, p1), (_, p2)| {
+                    let s1 = self.slots[self.active_slot].push_pose_match(&p1.rel, ai, r) + self.event_score(&p1.rel);
+                    let s2 = self.slots[self.active_slot].push_pose_match(&p2.rel, ai, r) + self.event_score(&p2.rel);
+                    s1.total_cmp(&s2)
+                })
+                .map(|(i, _)| i)
+        })?;
+
+        let pe_a = self.prev_entities[cand_a_idx].clone();
+        // Find target entity `B != A` (preferring vanished, or matched stationary non-solid entity)
+        // whose `prev_pair_rel(A, B)` was in push-contact along `a` while `self` itself was NOT contacting `B`.
+        let mut best_b: Option<(usize, Vec<u8>, f32)> = None;
+        for (bi, pe_b) in self.prev_entities.iter().enumerate() {
+            if bi == cand_a_idx || pe_b.is_chaotic() { continue; }
+            let Some(pr_ab) = Self::find_pair(&self.prev_pairs, pe_a.id, pe_b.id) else { continue; };
+            let exact_push_chain = pr_ab == pe_a.rel.as_slice() && pe_b.rel != pe_a.rel;
+            let pm_ab = self.slots[self.active_slot].push_pose_match(pr_ab, ai, r);
+            let ev_ab = self.event_score(pr_ab);
+            let ev_sb = self.event_score(&pe_b.rel);
+            let ab_contact = exact_push_chain
+                || pm_ab >= 0.80
+                || (ev_ab >= 0.45 && ev_ab > ev_sb + 0.08 && {
+                    let av = self.slots[self.active_slot].encode_val(pr_ab, ai, r, mode, ed);
+                    self.slots[self.active_slot].predict_adv_from(&av, pr_ab, ai, r) >= 0.20
+                });
+            // Never steal direct `self -> B` contact when `self` was equally close to `B`.
+            if !ab_contact || (!exact_push_chain && ev_sb >= 0.55 && ev_sb >= ev_ab) {
+                continue;
+            }
+            let is_van = vanished.contains(&bi) || !ents.iter().any(|e| e.id == pe_b.id);
+            let sc = if exact_push_chain { 3.0 } else { 1.0 }
+                + if is_van { 1.0 } else { 0.0 }
+                + pm_ab + ev_ab;
+            if best_b.as_ref().is_none_or(|x| sc > x.2) {
+                best_b = Some((bi, pr_ab.to_vec(), sc));
+            }
+        }
+        let (bi, pr_ab, _) = best_b?;
+        let pe_b = self.prev_entities[bi].clone();
+        let key_ab = Self::join_pair_content(&pe_a.content, &pe_b.content);
+        let (ind_pre, ind_conf) = self.indirect_val_mem.query_signed(&key_ab);
+        let (plain_pre, _) = self.plain_content_val(&pe_b.content);
+        let u_cl = utility.clamp(-1.0, 1.0);
+        let wrong_ind = ind_conf >= 0.45 && ind_pre.abs() >= 0.25 && ind_pre * u_cl < 0.0;
+        let mut hce = wrong_ind;
+
+        if learn {
+            let err_ind = (ind_pre - u_cl).powi(2).min(1.0);
+            let err_plain = (plain_pre - u_cl).powi(2).min(1.0);
+            if ind_conf >= 0.20 {
+                self.tool_goal_gate.observe(self.tick, err_ind, err_plain, ind_conf.max(0.50), wrong_ind, Some(f64::from(err_ind)));
+            } else {
+                self.tool_goal_gate.observe_uncomparable(ind_conf, wrong_ind, Some(f64::from(err_ind)));
+            }
+            let (_, _, ihce) = self.indirect_val_mem.write_signed(&key_ab, u_cl);
+            hce |= ihce;
+            // Confirm `A` as a pushable tool and record `push_pose[a]` even when `A` & `B` respawned simultaneously!
+            self.slots[self.active_slot].update_push_pose(ai, &pe_a.rel, r);
+            self.tool_mem.write_signed(&pe_a.content, 1.0);
+            if let Some(sm) = self.solid_mem.as_mut() {
+                sm.write_signed(&pe_a.content, -1.0);
+                sm.write_signed(&pe_b.content, -1.0);
+            }
+            // Bootstrap `vanish_rel`, `V(rel)`, and `A_event` directly from `pr_ab`!
+            self.vanish_events = self.vanish_events.saturating_add(1);
+            if u_cl > 0.0 { self.vanish_pos_events = self.vanish_pos_events.saturating_add(1); }
+            let alpha = if self.vanish_events == 1 { 1.0 } else { EV_ALPHA };
+            for (dst, &b) in self.vanish_rel.iter_mut().zip(&pr_ab) {
+                *dst = (1.0 - alpha) * *dst + alpha * f32::from(b);
+            }
+            let v0 = self.encode_v(&pr_ab);
+            let mut v_chain: Vec<Vec<(usize, f32)>> = Vec::new();
+            if !v0.is_empty() { v_chain.push(v0); }
+            if let Some((_, _, trace)) = self.prev_pair_v_elig.iter().find(|(s, d, _)| *s == pe_a.id && *d == pe_b.id) {
+                for sp in trace.iter().rev() {
+                    if !sp.is_empty() { v_chain.push(sp.clone()); }
+                }
+            }
+            let (mut disc, mut lam) = (1.0f32, 1.0f32);
+            for spikes in &v_chain {
+                let norm = spikes.iter().map(|&(_, v)| v * v).sum::<f32>().max(1e-6);
+                let pred = self.predict_v_from(spikes);
+                let step = (LR_V * 1.4 * lam / norm) * (disc - pred);
+                for &(j, v) in spikes { self.w_out_v[j] = (self.w_out_v[j] + step * v).clamp(-0.2, 1.5); }
+                disc *= SUCC_GAMMA;
+                lam *= ELIG_LAMBDA;
+            }
+            let slot = &mut self.slots[self.active_slot];
+            let act_v = slot.encode_val(&pr_ab, ai, r, mode, ed);
+            if !act_v.is_empty() {
+                let norm = act_v.iter().map(|&(_, v)| v * v).sum::<f32>().max(1e-6);
+                let row = ai * H_ACT;
+                let hid = act_v.iter().map(|&(j, v)| slot.w_out_succ[row + j] * v).sum::<f32>().clamp(-1.0, 1.0);
+                let step = (LR_ADV * 1.5 / norm) * (1.0 - hid);
+                for &(j, v) in &act_v { slot.w_out_succ[row + j] = (slot.w_out_succ[row + j] + step * v).clamp(-1.5, 1.5); }
+                MotorSlot::update_lin(&mut slot.w_lin_adv, &pr_ab, ai, na, r, 1.0, LR_LIN * 1.4);
+            }
+        }
+        Some(hce)
+    }
+
+    /// Maintain local `V(pair_rel)` eligibility traces for tracked entity pairs on `learn == true`.
+    pub(super) fn advance_pair_traces(&mut self, pairs: &[PairRelObs], learn: bool) {
+        if !self.config.use_indirect_tool {
+            return;
+        }
+        if learn && !pairs.is_empty() {
+            let mut next_elig: Vec<(u32, u32, Vec<Vec<(usize, f32)>>)> = Vec::new();
+            for p in pairs {
+                let old_pair = Self::find_pair(&self.prev_pairs, p.src_id, p.dst_id);
+                let changed = old_pair.is_some_and(|op| op != p.rel.as_slice());
+                let old_tr = self.prev_pair_v_elig.iter()
+                    .find(|(s, d, _)| *s == p.src_id && *d == p.dst_id)
+                    .map(|(_, _, tr)| tr.clone());
+                if changed || old_tr.is_some() {
+                    let mut tr = old_tr.unwrap_or_default();
+                    if changed {
+                        let sp = self.encode_v(&p.rel);
+                        if !sp.is_empty() {
+                            if tr.len() >= ELIG_LEN { tr.remove(0); }
+                            tr.push(sp);
+                        }
+                    }
+                    if !tr.is_empty() {
+                        next_elig.push((p.src_id, p.dst_id, tr));
+                    }
+                }
+            }
+            self.prev_pair_v_elig = next_elig;
+        } else {
+            self.prev_pair_v_elig.clear();
+        }
+        self.prev_pairs = pairs.to_vec();
+    }
+
+        pub(super) fn imagine_step_rel(&self, slot: &MotorSlot, rel: &[u8], action: usize) -> Vec<u8> {
+        let r = usize::from(self.config.rel_dim);
+        let act_s = slot.encode_sep(rel, action, r, self.config.mode, self.config.use_event_driven);
+        let pr = slot.predict_rel_from(&act_s, rel, action, r);
+        let mut out: Vec<u8> = pr.iter().map(|&p| u8::from(p >= 0.5)).collect();
+        if out.as_slice() == rel && !slot.is_passive_action(action) {
+            let pl = slot.predict_rel_lin(rel, action, r);
+            for k in 0..r { out[k] = u8::from(pl[k] >= 0.5); }
+        }
+        out
+    }
+
+    /// Pure-relational read-only indirect tool push planner (`query_plan_relational`):
+    /// 1. Selects the best `(tool A, target B)` indirect goal (learned or cold-start exploratory);
+    /// 2. Picks the best unblocked push action `a_push` over `pair_rel(A, B)` via `MotorSlot`;
+    /// 3. If `rel(self, A)` matches `push_pose[a_push]`, directly executes `a_push`;
+    /// 4. Otherwise uses depth-1..3 `H_act` relational imagination to navigate `rel(self, A)`
+    ///    around `A` and walls to `push_pose[a_push]` (zero 2D coordinates, zero 2D BFS!).
+    pub(super) fn query_tool_push_scores(
+        &self,
+        entities: &[EntityObs],
+        pairs: &[PairRelObs],
+        vals: &[(f32, f32, f32)],
+        solids: &[f32],
+        p_blk1: &[f32],
+        apply_wm: bool,
+    ) -> Option<(Vec<f32>, Vec<u16>)> {
+        if !self.config.use_indirect_tool || pairs.is_empty() || self.has_signed_mode() {
+            return None;
+        }
+        let (r, na) = (usize::from(self.config.rel_dim), usize::from(self.config.num_actions));
+        let (mode, ed) = (self.config.mode, self.config.use_event_driven);
+        let slot = &self.slots[self.active_slot];
+        let rel_auth = slot.rel_only_auth();
+        if rel_auth < 0.25 {
+            return None;
+        }
+        let any_direct_pos = (0..entities.len()).any(|i| vals[i].0 >= 0.25 && vals[i].1 >= 0.20 && solids[i] < 0.25);
+        if any_direct_pos {
+            return None;
+        }
+        let t_auth = self.tool_gate.authority();
+        let tg_auth = self.tool_goal_gate.authority();
+
+        // Collect ranked `(tool_idx, target_idx, goal_weight, r_ab)` indirect pairs.
+        // During cold-start exploration (`vanish_pos_events == 0`), periodically rotate exploratory
+        // target preference every 24 ticks so a single boundary-adjacent wall cannot monopolize all ticks!
+        let mut goal_cands: Vec<(usize, usize, f32, &[u8])> = Vec::new();
+        for (ai_e, ea) in entities.iter().enumerate() {
+            if self.is_entity_chaotic(ea.id) || self.is_entity_auto_moved(ea.id) || self.is_entity_rigid_suspect(ea.id) {
+                continue;
+            }
+            if vals[ai_e].1 >= 0.25 && vals[ai_e].0.abs() >= 0.25 {
+                continue;
+            }
+            let (tv, tc) = self.tool_mem.query_signed(&ea.content);
+            if tc < 0.20 || tv < 0.25 { continue; }
+            for (bi_e, eb) in entities.iter().enumerate() {
+                if bi_e == ai_e || self.is_entity_chaotic(eb.id) { continue; }
+                let Some(r_ab) = Self::find_pair(pairs, ea.id, eb.id) else { continue; };
+                let key_ab = Self::join_pair_content(&ea.content, &eb.content);
+                let (iv, ic) = self.indirect_val_mem.query_signed(&key_ab);
+                if ic >= 0.20 && iv <= -0.15 { continue; }
+                let (g_w, is_expl) = if ic >= 0.20 && iv >= 0.25 {
+                    let g_mul = if tg_auth >= 0.25 { 0.60 + 0.40 * tg_auth } else { 0.85 * ic.sqrt() };
+                    (iv * g_mul * (0.50 + 0.50 * t_auth), false)
+                } else if ic < 0.20 && self.vanish_pos_events == 0
+                    && (t_auth >= 0.15 || self.tool_gate.wins >= 1 || slot.push_pose_n.iter().any(|&n| n >= 1))
+                {
+                    // Prefer passable targets first, but still allow probing a target that is
+                    // solid to `self` (e.g. a 2D pixel delivery bin that only accepts the box!).
+                    let solid_mul = if solids[bi_e] >= 0.25 { 0.35 } else { 1.0 };
+                    (0.50 * tc.sqrt() * solid_mul, true)
+                } else {
+                    (0.0, false)
+                };
+                if g_w > 0.05 {
+                    let prox = 0.35 + 0.65 * self.predict_v(r_ab);
+                    let rot = if is_expl {
+                        let phase = ((self.tick / 24) as u32).wrapping_add(eb.id);
+                        0.80 + 0.40 * (((phase.wrapping_mul(2_654_435_761)) >> 24) as f32 / 255.0)
+                    } else {
+                        1.0
+                    };
+                    goal_cands.push((ai_e, bi_e, g_w * prox * rot, r_ab));
+                }
+            }
+        }
+        if goal_cands.is_empty() {
+            return None;
+        }
+        goal_cands.sort_by(|a, b| b.2.total_cmp(&a.2));
+
+        // Helper: does `r_self_a` match the push-ready pose for action `ap`?
+        let is_ready_pose = |r_sa: &[u8], ap: usize| -> (bool, f32) {
+            if slot.push_pose_n[ap] >= 1 {
+                let pm = slot.push_pose_match(r_sa, ap, r);
+                (pm >= 0.86, pm)
+            } else {
+                let ev = self.event_score(r_sa);
+                let vp = self.predict_v(r_sa);
+                let av = slot.encode_val(r_sa, ap, r, mode, ed);
+                let adv = slot.predict_adv_from(&av, r_sa, ap, r);
+                let true_contact = ev >= 0.42 && vp >= 0.65;
+                let mut max_other = f32::NEG_INFINITY;
+                let mut n_other = 0usize;
+                for oa in 0..na {
+                    if oa == ap || slot.is_passive_action(oa) { continue; }
+                    let avo = slot.encode_val(r_sa, oa, r, mode, ed);
+                    let ao = slot.predict_adv_from(&avo, r_sa, oa, r);
+                    if ao > max_other { max_other = ao; }
+                    n_other += 1;
+                }
+                let unique_contact_act = true_contact && adv >= -0.05 && n_other >= 2 && adv >= max_other + 0.14;
+                // Orthogonal zero-shot contact detection via pure `H_act` unique overlap collapse:
+                // even if ALL prior pushes were strictly perpendicular (so `ev ~ 0.25`), stepping
+                // straight into `A` along `ap` uniquely collapses `r_sa` to strictly fewer active bits
+                // than both `r_sa` and every other action's imagined next relation!
+                let unique_collapse = if !unique_contact_act && ev >= 0.22 && adv >= max_other - 0.05 {
+                    let ones_now = r_sa.iter().filter(|&&b| b != 0).count();
+                    let r_ap = self.imagine_step_rel(slot, r_sa, ap);
+                    let ones_ap = r_ap.iter().filter(|&&b| b != 0).count();
+                    if ones_ap < ones_now {
+                        let mut min_other_ones = usize::MAX;
+                        for oa in 0..na {
+                            if oa == ap { continue; }
+                            let ro = self.imagine_step_rel(slot, r_sa, oa);
+                            let oo = ro.iter().filter(|&&b| b != 0).count();
+                            if oo < min_other_ones { min_other_ones = oo; }
+                        }
+                        ones_ap < min_other_ones
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                let ok = (true_contact && adv >= 0.25) || unique_contact_act || unique_collapse;
+                let sc = (0.50 * ev + 0.50 * adv.max(if ok { 0.80 } else { 0.0 })).clamp(0.0, 1.0);
+                (ok, sc)
+            }
+        };
+
+        // Pick the highest-ranked `(A, B)` pair that has an unblocked, non-IOR-stalled push action!
+        let mut chosen: Option<(usize, f32, usize)> = None;
+        for &(ti_c, gi_c, g_w_c, r_ab_c) in &goal_cands {
+            let ea_c = &entities[ti_c];
+            let tool_push_blocked = |ap: usize| -> bool {
+                entities.iter().enumerate().any(|(wi, ew)| {
+                    // Never treat the target `gi_c` itself as a blocking wall against pushing `A` into `gi_c`!
+                    if wi == ti_c || wi == gi_c || solids[wi] < 0.25 { return false; }
+                    Self::find_pair(pairs, ea_c.id, ew.id).is_some_and(|pr| {
+                        let pm = slot.push_pose_match(pr, ap, r);
+                        if pm >= 0.80 { return true; }
+                        if self.event_score(pr) < 0.40 { return false; }
+                        let as_w = slot.encode_sep(pr, ap, r, mode, ed);
+                        let av_w = slot.encode_val(pr, ap, r, mode, ed);
+                        slot.predict_block_from(&as_w, ap) >= 0.30 || slot.predict_adv_from(&av_w, pr, ap, r) >= 0.25
+                    })
+                })
+            };
+            let v_ab0 = self.predict_v(r_ab_c);
+            let mut push_cands: Vec<(usize, f32)> = Vec::with_capacity(na);
+            let mut stall_escape_cands: Vec<(usize, f32)> = Vec::with_capacity(na);
+            for ap in 0..na {
+                if tool_push_blocked(ap) { continue; }
+                let av = slot.encode_val(r_ab_c, ap, r, mode, ed);
+                let adv_full = slot.predict_adv_from(&av, r_ab_c, ap, r);
+                let adv_lin = MotorSlot::predict_lin(&slot.w_lin_adv, r_ab_c, ap, r);
+                // Far from target (`v_ab0 < 0.45`), lean more on compositional zero-mean linear
+                // directional features (`w_lin_adv`); near target, blend nonlinear `w_out_succ` & `V`.
+                let (w_lin, w_mod) = if v_ab0 < 0.45 { (0.65, 0.20) } else { (0.50, 0.35) };
+                let adv_dir = w_lin * adv_lin + (1.0 - w_lin) * adv_full;
+                let (ab_win_push, _) = is_ready_pose(r_ab_c, ap);
+                let mut prog = if ab_win_push {
+                    1.25
+                } else if self.vanish_events >= 1 {
+                    let r_ab1 = self.imagine_step_rel(slot, r_ab_c, ap);
+                    if r_ab1 == r_ab_c {
+                        // Far peripheral bin where `H_act` stays in the same bin: trust `A_event` gradient!
+                        adv_dir
+                    } else {
+                        let v_ab1 = self.predict_v(&r_ab1);
+                        let adv_mod = if v_ab0 >= 0.78 && adv_dir > 0.20 {
+                            adv_dir
+                        } else {
+                            ((v_ab1 - v_ab0) * 5.0).clamp(-1.0, 1.0)
+                        };
+                        (1.0 - w_mod) * adv_dir + w_mod * adv_mod
+                    }
+                } else {
+                    let r_ab1 = self.imagine_step_rel(slot, r_ab_c, ap);
+                    let max_p0 = (0..na).map(|a| slot.push_pose_match(r_ab_c, a, r)).fold(0.0f32, f32::max);
+                    let max_p1 = (0..na).map(|a| slot.push_pose_match(&r_ab1, a, r)).fold(0.0f32, f32::max);
+                    (max_p1 - max_p0) * 3.0 + 0.25 * adv_dir
+                };
+                // Only apply a gentle alignment tie-break when `ap` ALREADY has strong positive progress
+                // (never boost a noisy wrong-way direction over the true push direction!).
+                let (rdy, pm_now) = is_ready_pose(&ea_c.rel, ap);
+                if prog >= 0.25 && rdy { prog += 0.06; } else if prog >= 0.20 { prog += 0.02 * pm_now; }
+                if prog > 0.05 {
+                    push_cands.push((ap, prog));
+                } else if self.tool_stall_mask != 0 && (self.tool_stall_mask & (1u32 << ap.min(31))) == 0 && prog > -0.15 {
+                    stall_escape_cands.push((ap, prog));
+                }
+            }
+            push_cands.sort_by(|a, b| b.1.total_cmp(&a.1));
+            stall_escape_cands.sort_by(|a, b| b.1.total_cmp(&a.1));
+            let ok_push = |ap: usize| -> bool {
+                let (rdy, _) = is_ready_pose(&ea_c.rel, ap);
+                let ior = if apply_wm { 0.75 * self.wm_inhibit.get(ap).copied().unwrap_or(0.0) } else { 0.0 };
+                !(rdy && (p_blk1[ap] >= 0.45 || ior >= 0.45))
+            };
+            // Prefer non-stalled push directions (`tool_stall_mask` bit == 0) so orbiting around
+            // a border-blocked box stays committed to an alternate push axis instead of oscillating back!
+            let picked = push_cands.iter().copied()
+                .find(|&(ap, _)| (self.tool_stall_mask & (1u32 << ap.min(31))) == 0 && ok_push(ap))
+                .or_else(|| stall_escape_cands.iter().copied().find(|&(ap, _)| ok_push(ap)))
+                .or_else(|| push_cands.iter().copied().find(|&(ap, _)| ok_push(ap)));
+            if let Some((ap_ok, _)) = picked {
+                chosen = Some((ti_c, g_w_c, ap_ok));
+                break;
+            }
+        }
+        let (ti, g_weight, a_push) = chosen?;
+        let ea = &entities[ti];
+
+        // 2. If `self` is ALREADY at `push_pose[a_push]` relative to `A`, PUSH NOW!
+        let (ready_now, _) = is_ready_pose(&ea.rel, a_push);
+        let ior_push = if apply_wm { 0.75 * self.wm_inhibit.get(a_push).copied().unwrap_or(0.0) } else { 0.0 };
+        if ready_now && p_blk1[a_push] < 0.45 && ior_push < 0.45 {
+            let mut sc = vec![-0.10f32; na];
+            sc[a_push] = (1.10 * g_weight).max(0.35) - self.act_effort[a_push] - ior_push;
+            return Some((sc, Vec::new()));
+        }
+
+        // 3. Otherwise navigate `rel(self, A)` to `push_pose[a_push]` WITHOUT pushing `A` the wrong way!
+        //    Score any imagined relation `r_sa` by closeness to `push_pose[a_push]` + approach `V(r_sa)`.
+        let pose_potential = |r_sa: &[u8]| -> f32 {
+            let (rdy, sim) = is_ready_pose(r_sa, a_push);
+            let v_prox = self.predict_v(r_sa);
+            if rdy {
+                1.60 + 0.40 * sim
+            } else if slot.push_pose_n[a_push] >= 1 {
+                // Blend bit-level similarity to target push pose with general proximity to `A`
+                // so `self` both approaches `A` from afar AND orbits to the exact pushing side when near!
+                0.75 * sim + 0.40 * v_prox
+            } else {
+                // Zero-shot fallback when `a_push` hasn't been pushed yet: approach `A` toward
+                // contact relations where `predict_adv(_, a_push) > 0`.
+                let av = slot.encode_val(r_sa, a_push, r, mode, ed);
+                let adv_p = slot.predict_adv_from(&av, r_sa, a_push, r);
+                0.55 * adv_p + 0.50 * v_prox
+            }
+        };
+
+        // Check if taking action `a` from `r_sa` would accidentally push `A` in a wrong direction!
+        // Strictly triggers ONLY at true contact poses (`is_ready_pose(r_sa, a) == true`), never
+        // blocking approach from `d >= 2`!
+        let hits_tool_wrong = |r_sa: &[u8], a: usize| -> bool {
+            let (rdy_a, _) = is_ready_pose(r_sa, a);
+            rdy_a && a != a_push
+        };
+
+        let pot0 = pose_potential(&ea.rel);
+        let mut scores = vec![-1.20f32; na];
+        let mut best_suf: Vec<Vec<u16>> = vec![Vec::new(); na];
+        // Pure-relational `H_act` mental-simulation BFS (depth 1..=5, <= 48 unique `rel` states,
+        // ZERO 2D coordinates!): finds exact opposite-side orbits around `A` to `push_pose[a_push]`
+        // without accidentally pushing `A` in the wrong direction or getting stuck in bit-overlap traps!
+        let mut goal_path: Option<Vec<u16>> = None;
+        let mut best_branch_pot = vec![f32::NEG_INFINITY; na];
+        let mut best_branch_suf: Vec<Vec<u16>> = vec![Vec::new(); na];
+        let mut visited: HashSet<Vec<u8>> = HashSet::with_capacity(64);
+        visited.insert(ea.rel.clone());
+        let mut queue: VecDeque<(Vec<u8>, usize, Vec<u16>, f32)> = VecDeque::with_capacity(64);
+        for a1 in 0..na {
+            if p_blk1[a1] >= 0.45 || hits_tool_wrong(&ea.rel, a1) {
+                scores[a1] = -1.20 - self.act_effort[a1];
+                continue;
+            }
+            let av1 = slot.encode_val(&ea.rel, a1, r, mode, ed);
+            let adv1 = slot.predict_adv_from(&av1, &ea.rel, a1, r);
+            let r1 = self.imagine_step_rel(slot, &ea.rel, a1);
+            if r1 == ea.rel {
+                // Coarse peripheral bin (`d >= 5` / far periphery): `H_act` stays in the same bin,
+                // so rely on `A_event` direct approach gradient to stride toward `A` until close!
+                best_branch_pot[a1] = 0.65 * adv1;
+                continue;
+            }
+            let (rdy1, _) = is_ready_pose(&r1, a_push);
+            let p1 = pose_potential(&r1);
+            best_branch_pot[a1] = (p1 - pot0).max(0.50 * adv1);
+            if rdy1 {
+                goal_path = Some(vec![a1 as u16]);
+                break;
+            }
+            if visited.insert(r1.clone()) {
+                queue.push_back((r1, a1, vec![a1 as u16], 0.90));
+            }
+        }
+        let mut expanded = 0usize;
+        while goal_path.is_none() && expanded < 96 && let Some((rc, first_a, path, disc)) = queue.pop_front() {
+            expanded += 1;
+            if path.len() >= 6 { continue; }
+            for an in 0..na {
+                if hits_tool_wrong(&rc, an) { continue; }
+                let rn = self.imagine_step_rel(slot, &rc, an);
+                if rn == rc || !visited.insert(rn.clone()) { continue; }
+                let mut next_path = path.clone();
+                next_path.push(an as u16);
+                let (rdy_n, _) = is_ready_pose(&rn, a_push);
+                if rdy_n {
+                    goal_path = Some(next_path);
+                    break;
+                }
+                let pn = pose_potential(&rn);
+                let val_n = disc * (pn - pot0);
+                if val_n > best_branch_pot[first_a] {
+                    best_branch_pot[first_a] = val_n;
+                    best_branch_suf[first_a] = next_path[1..].to_vec();
+                }
+                queue.push_back((rn, first_a, next_path, disc * 0.90));
+            }
+        }
+        if let Some(gp) = goal_path {
+            let a_win = usize::from(gp[0]);
+            for a in 0..na {
+                let ior = if apply_wm { 0.75 * self.wm_inhibit.get(a).copied().unwrap_or(0.0) } else { 0.0 };
+                if a == a_win {
+                    scores[a] = (1.05 * g_weight).max(0.35) - self.act_effort[a] - ior;
+                } else if best_branch_pot[a].is_finite() {
+                    scores[a] = 0.25 * g_weight * best_branch_pot[a].clamp(-1.0, 1.0) - self.act_effort[a] - ior;
+                } else {
+                    scores[a] = -1.20 - self.act_effort[a];
+                }
+            }
+            best_suf[a_win] = gp[1..].to_vec();
+        } else {
+            for a1 in 0..na {
+                if !best_branch_pot[a1].is_finite() { continue; }
+                let ior = if apply_wm { 0.75 * self.wm_inhibit.get(a1).copied().unwrap_or(0.0) } else { 0.0 };
+                scores[a1] = g_weight * best_branch_pot[a1] - self.act_effort[a1] - ior;
+                best_suf[a1] = best_branch_suf[a1].clone();
+            }
+        }
+        let (mut bi, mut mx, mut mn) = (0usize, f32::NEG_INFINITY, f32::INFINITY);
+        for (i, &s) in scores.iter().enumerate() {
+            if s > mx { mx = s; bi = i; }
+            if s < mn { mn = s; }
+        }
+        if mx - mn <= 0.01 {
+            return None;
+        }
+        Some((scores, best_suf[bi].clone()))
+    }
+}

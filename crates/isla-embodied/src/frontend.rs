@@ -11,7 +11,7 @@
 use crate::SensoryInput;
 use isla_core::CoreError;
 use isla_core::memory::PATCH_DIM;
-use isla_core::relation::EntityObs;
+use isla_core::relation::{EntityObs, PairRelObs};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
@@ -211,6 +211,29 @@ impl VisualFrontend {
         patch
     }
 
+    fn encode_track_pair_rel(src: &Track, dst: &Track, scale: f32) -> Vec<u8> {
+        let ux_raw = (dst.cx2 - src.cx2) as f32 * 0.5 / scale;
+        let uy_raw = (dst.cy2 - src.cy2) as f32 * 0.5 / scale;
+        let sep_x = dst.min_x > src.max_x || src.min_x > dst.max_x;
+        let sep_y = dst.min_y > src.max_y || src.min_y > dst.max_y;
+        let cont_gx = if dst.min_x > src.max_x {
+            (f32::from(dst.min_x) - f32::from(src.max_x) - 1.0).max(0.0) / scale
+        } else if src.min_x > dst.max_x {
+            (f32::from(src.min_x) - f32::from(dst.max_x) - 1.0).max(0.0) / scale
+        } else {
+            0.0
+        };
+        let cont_gy = if dst.min_y > src.max_y {
+            (f32::from(dst.min_y) - f32::from(src.max_y) - 1.0).max(0.0) / scale
+        } else if src.min_y > dst.max_y {
+            (f32::from(src.min_y) - f32::from(dst.max_y) - 1.0).max(0.0) / scale
+        } else {
+            0.0
+        };
+        let cardinal_contact = cont_gx <= 0.15 && cont_gy <= 0.15 && !(sep_x && sep_y);
+        Self::encode_rel_log_scale(ux_raw, uy_raw, cardinal_contact)
+    }
+
     /// Strictly read-only anonymous entity-relation extraction returning `(resolved_self_id, entities)`.
     pub fn extract_rel_entities_with_hint(&self, self_hint: Option<(i32, i32)>, last_self_id: Option<u32>) -> (Option<u32>, Vec<EntityObs>) {
         let Some(st) = self.resolve_rel_self(self_hint, last_self_id) else {
@@ -220,29 +243,30 @@ impl VisualFrontend {
         let mut out = Vec::new();
         for tr in &self.tracks {
             if tr.id == st.id { continue; }
-            let ux_raw = (tr.cx2 - st.cx2) as f32 * 0.5 / scale;
-            let uy_raw = (tr.cy2 - st.cy2) as f32 * 0.5 / scale;
-            let sep_x = tr.min_x > st.max_x || st.min_x > tr.max_x;
-            let sep_y = tr.min_y > st.max_y || st.min_y > tr.max_y;
-            let cont_gx = if tr.min_x > st.max_x {
-                (f32::from(tr.min_x) - f32::from(st.max_x) - 1.0).max(0.0) / scale
-            } else if st.min_x > tr.max_x {
-                (f32::from(st.min_x) - f32::from(tr.max_x) - 1.0).max(0.0) / scale
-            } else {
-                0.0
-            };
-            let cont_gy = if tr.min_y > st.max_y {
-                (f32::from(tr.min_y) - f32::from(st.max_y) - 1.0).max(0.0) / scale
-            } else if st.min_y > tr.max_y {
-                (f32::from(st.min_y) - f32::from(tr.max_y) - 1.0).max(0.0) / scale
-            } else {
-                0.0
-            };
-            let cardinal_contact = cont_gx <= 0.15 && cont_gy <= 0.15 && !(sep_x && sep_y);
-            let rel = Self::encode_rel_log_scale(ux_raw, uy_raw, cardinal_contact);
+            let rel = Self::encode_track_pair_rel(st, tr, scale);
             out.push(EntityObs { id: tr.id, content: self.scale_norm_patch(tr), rel });
         }
         (Some(st.id), out)
+    }
+
+    /// Strictly read-only anonymous directed pairwise relations `rel(src, dst)` among non-self
+    /// tracks, reusing the exact same resolution-invariant `REL_OBS_DIM = 25` coding space.
+    pub fn extract_pair_rels(&self, self_hint: Option<(i32, i32)>, last_self_id: Option<u32>) -> Vec<PairRelObs> {
+        let self_id = self.resolve_rel_self(self_hint, last_self_id).map(|t| t.id);
+        let scale = self.rel_scale();
+        let mut out = Vec::new();
+        for src in &self.tracks {
+            if Some(src.id) == self_id { continue; }
+            for dst in &self.tracks {
+                if dst.id == src.id || Some(dst.id) == self_id { continue; }
+                out.push(PairRelObs {
+                    src_id: src.id,
+                    dst_id: dst.id,
+                    rel: Self::encode_track_pair_rel(src, dst, scale),
+                });
+            }
+        }
+        out
     }
 
     pub fn track_center_cell(&self, id: u32) -> Option<(i32, i32)> {
@@ -542,19 +566,63 @@ impl VisualFrontend {
             let mut dirs = Vec::with_capacity(5);
             if let Some(pd) = self.last_pred_dir && pd != (0, 0) { dirs.push(pd); }
             for d in [(-1, 0), (1, 0), (0, -1), (0, 1)] { if !dirs.contains(&d) { dirs.push(d); } }
-            for (dx, dy) in dirs {
-                let mut shifted = Vec::with_capacity(st.cells.len());
-                let mut ok = true;
-                for &c in &st.cells {
-                    let (nx, ny) = ((usize::from(c) % w) as i32 + dx, (usize::from(c) / w) as i32 + dy);
-                    if nx < 0 || ny < 0 || nx >= w as i32 || ny >= h as i32 { ok = false; break; }
-                    let ni = ny as usize * w + nx as usize;
-                    if cells[ni] == 0 || self.blocked_cells[ni] >= 1 { ok = false; break; }
-                    shifted.push(ni);
+            let shifted_track_lit = |oid: u32, dx: i32, dy: i32| -> Option<Vec<usize>> {
+                let ot = self.tracks.iter().find(|t| t.id == oid)?;
+                let mut dst = Vec::with_capacity(ot.cells.len());
+                for &oc in &ot.cells {
+                    let (ox, oy) = ((usize::from(oc) % w) as i32 + dx, (usize::from(oc) / w) as i32 + dy);
+                    if ox < 0 || oy < 0 || ox >= w as i32 || oy >= h as i32 { return None; }
+                    let oi = oy as usize * w + ox as usize;
+                    if cells[oi] == 0 { return None; }
+                    dst.push(oi);
                 }
-                if ok {
-                    for ni in shifted { seed[ni] = st.id; }
-                    break;
+                Some(dst)
+            };
+            'self_shift: for allow_blocked in [false, true] {
+                for &(dx, dy) in &dirs {
+                    let mut shifted = Vec::with_capacity(st.cells.len());
+                    let mut pushed_owners: Vec<(u32, Vec<usize>)> = Vec::new();
+                    let mut ok = true;
+                    for &c in &st.cells {
+                        let (nx, ny) = ((usize::from(c) % w) as i32 + dx, (usize::from(c) / w) as i32 + dy);
+                        if nx < 0 || ny < 0 || nx >= w as i32 || ny >= h as i32 { ok = false; break; }
+                        let ni = ny as usize * w + nx as usize;
+                        if cells[ni] == 0 { ok = false; break; }
+                        let oid = self.prev_owner[ni];
+                        let pushed_ok = if oid != 0 && oid != st.id {
+                            if let Some((_, existing)) = pushed_owners.iter().find(|(id, _)| *id == oid) {
+                                !existing.is_empty()
+                            } else if let Some(dst) = shifted_track_lit(oid, dx, dy)
+                                && dst.iter().any(|&oi| self.prev_owner[oi] != oid && self.prev_owner[oi] != st.id)
+                            {
+                                pushed_owners.push((oid, dst));
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if self.blocked_cells[ni] >= 1 && !pushed_ok {
+                            let intact_blocked_owner = oid != 0 && oid != st.id
+                                && self.tracks.iter().find(|t| t.id == oid)
+                                    .is_some_and(|ot| ot.cells.iter().all(|&oc| cells[usize::from(oc)] != 0));
+                            if !allow_blocked || intact_blocked_owner {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        shifted.push(ni);
+                    }
+                    if ok {
+                        for ni in shifted { seed[ni] = st.id; }
+                        for (oid, dst) in pushed_owners {
+                            for oi in dst {
+                                if seed[oi] == 0 { seed[oi] = oid; }
+                            }
+                        }
+                        break 'self_shift;
+                    }
                 }
             }
         }
@@ -624,7 +692,9 @@ impl VisualFrontend {
                         && tj.vx_ema.hypot(tj.vy_ema) >= 0.08
                         && (ti.vx_ema - tj.vx_ema).abs() <= 0.06
                         && (ti.vy_ema - tj.vy_ema).abs() <= 0.06;
-                    if same_inst || same_ema {
+                    let distinct_self_pair = (self.self_id == Some(ti.id) || self.self_id == Some(tj.id))
+                        && ti.age >= 3 && tj.age >= 3;
+                    if (same_inst || same_ema) && !distinct_self_pair {
                         let dst = remap[i];
                         let src = remap[j];
                         for r in &mut remap { if *r == src { *r = dst; } }

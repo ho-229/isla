@@ -1,8 +1,9 @@
-//! Confirmatory benchmark suite for Direction 2 (`relgraph-v5`: topological anti-shatter
-//! connected components, inertial coasting isolation, controllable-subspace peak-preserving
-//! Rescorla-Wagner LMS, and modular `RelGraph` core + Direction 1 symbol-context substrate).
+//! Confirmatory benchmark suite for Direction 2 (`relgraph-v6`: pure `RelGraph` native
+//! indirect entity-to-entity causality — endogenous zero-utility event working memory &
+//! Rescorla-Wagner subgoal credit (`M1`) + anonymous pairwise entity relations `PairRelObs`
+//! & detachable conditional tool causality (`M2`), zero 2D hacks / zero `Planner2D`).
 //!
-//! Frozen unseen confirmatory seeds: `9540..=9551` (`docs/relgraph-v5-prereg-zh.md`).
+//! Frozen unseen confirmatory seeds: `9640..=9651` (`docs/relgraph-v6-prereg-zh.md`).
 //! Primary acceptance line: `Mode::SpikingBinary` (1-bit sparse spikes);
 //! `Mode::SparseScalar` is reported strictly as reference.
 
@@ -11,12 +12,12 @@ use crate::env::sandbox::{PHASE_TICKS, SANDBOX_H, SANDBOX_LEN, SANDBOX_W, Sandbo
 use crate::env::{Environment, RETINA_LEN};
 use isla_core::Mode;
 use isla_core::ops::{sm_unit, sparse_topk_inner};
-use isla_core::relation::{EntityObs, RelConfig, RelGraph};
+use isla_core::relation::{EntityObs, PairRelObs, RelConfig, RelGraph};
 use isla_embodied::{EmbodiedAgent, PlayerConfig, SensoryInput, StepInput};
 use serde::Serialize;
 use std::time::Instant;
 
-const SEEDS: [u64; 12] = [9540, 9541, 9542, 9543, 9544, 9545, 9546, 9547, 9548, 9549, 9550, 9551];
+const SEEDS: [u64; 12] = [9640, 9641, 9642, 9643, 9644, 9645, 9646, 9647, 9648, 9649, 9650, 9651];
 
 #[derive(Clone, Serialize)]
 pub struct GateRow { pub id: String, pub pass: bool, pub detail: String }
@@ -507,23 +508,36 @@ fn run_rg5_seed(seed: u64, mode: Mode) -> Rg5Seed {
     let s0 = pat16(&[0, 3, 7, 11]);
     let blank = vec![0u8; 16];
 
-    // 1. ED parity + RO query + mid-run checkpoint + frozen learn=false.
+    // 1. ED parity + RO query + mid-run checkpoint + frozen learn=false (with PairRelObs + M1/M2 active).
     let c0 = RelConfig::new(16, 16, 4, seed, mode).with_context(16).with_event_driven(false);
     let c1 = c0.with_event_driven(true);
     let (mut g0, mut g1) = (RelGraph::new(c0).unwrap(), RelGraph::new(c1).unwrap());
-    let mut env = RelWorld::new(seed, pa.clone(), pb);
+    let mut env = RelWorld::new(seed, pa.clone(), pb.clone());
     let mut rng = seed ^ 0x5050;
+    let mk_pairs = |w: &RelWorld| -> Vec<PairRelObs> {
+        let mut out = Vec::new();
+        for (i, o1) in w.objs.iter().enumerate() {
+            for (j, o2) in w.objs.iter().enumerate() {
+                if i != j {
+                    out.push(PairRelObs { src_id: o1.0, dst_id: o2.0, rel: mk_rel_2d(o2.1 - o1.1, o2.2 - o1.2) });
+                }
+            }
+        }
+        out
+    };
     let o0 = env.obs();
     g0.reconnect(&o0, Some(&s0)).unwrap();
     g1.reconnect(&o0, Some(&s0)).unwrap();
     let (mut pa_act, mut u, mut ed_parity) = (None, 0.0f32, true);
     for t in 0..160usize {
         let ents = env.obs();
+        let pairs = mk_pairs(&env);
         let miss = t == 55;
         let eo = (!miss).then_some(ents.as_slice());
+        let po = (!miss).then_some(pairs.as_slice());
         let co = if miss { None } else if t % 40 == 0 { Some(s0.as_slice()) } else { Some(blank.as_slice()) };
-        let r0 = g0.step(eo, co, pa_act, u, 0.01, true).unwrap();
-        let r1 = g1.step(eo, co, pa_act, u, 0.01, true).unwrap();
+        let r0 = g0.step_relational(eo, po, co, None, pa_act, u, 0.01, true).unwrap();
+        let r1 = g1.step_relational(eo, po, co, None, pa_act, u, 0.01, true).unwrap();
         if r0 != r1 { ed_parity = false; }
         let a = choose_rel_act(&g1, &ents, &mut rng, 40);
         u = env.step(a);
@@ -532,50 +546,80 @@ fn run_rg5_seed(seed: u64, mode: Mode) -> Rg5Seed {
     let snap = g1.save_bytes().unwrap();
     let fp0 = g1.learned_fingerprint_bytes().unwrap();
     let cur = env.obs();
-    let mut ro_ckpt = g1.query_plan(&cur).is_ok()
+    let cur_p = mk_pairs(&env);
+    let mut ro_ckpt = g1.query_plan_relational(&cur, Some(&cur_p)).is_ok()
         && g1.query_curiosity(&cur).is_ok()
         && g1.query_transition(&cur[0].rel, 0).is_ok()
         && g1.query_world_rollout(cur[0].id, &cur[0].rel, 4).is_ok()
         && g1.query_content_val(&pa).is_ok()
         && g1.query_content_solid(&pa).is_ok()
+        && g1.query_subgoal_val(&pa).is_ok()
+        && g1.query_tool_ctrl(&pa).is_ok()
+        && g1.query_indirect_val(&pa, &pb).is_ok()
         && g1.save_bytes().unwrap() == snap;
     let mut g_ck = RelGraph::load_bytes(&snap).unwrap();
     let mut g_fr = RelGraph::load_bytes(&snap).unwrap();
     for _ in 0..40usize {
         let ents = env.obs();
+        let pairs = mk_pairs(&env);
         let a = (nu(&mut rng) % 4) as u16;
-        let r1 = g1.step(Some(&ents), Some(&blank), Some(a), u, 0.01, true).unwrap();
-        let r2 = g_ck.step(Some(&ents), Some(&blank), Some(a), u, 0.01, true).unwrap();
+        let r1 = g1.step_relational(Some(&ents), Some(&pairs), Some(&blank), None, Some(a), u, 0.01, true).unwrap();
+        let r2 = g_ck.step_relational(Some(&ents), Some(&pairs), Some(&blank), None, Some(a), u, 0.01, true).unwrap();
         if r1 != r2 { ro_ckpt = false; }
-        let _ = g_fr.step(Some(&ents), Some(&blank), Some(a), 1.0, 0.01, false).unwrap();
+        let _ = g_fr.step_relational(Some(&ents), Some(&pairs), Some(&blank), None, Some(a), 1.0, 0.01, false).unwrap();
         u = env.step(a);
     }
     if g1.save_bytes().unwrap() != g_ck.save_bytes().unwrap() { ro_ckpt = false; }
     let frozen_learn_false = g_fr.learned_fingerprint_bytes().unwrap() == fp0;
 
-    // 2. Actionless wall, pure white-noise silence, deterministic uncontrollable movie silence.
+    // 2. Actionless wall, pure white-noise silence, deterministic uncontrollable movie silence (with PairRelObs).
     let mut ga = RelGraph::new(RelConfig::new(16, 16, 4, seed ^ 1, mode)).unwrap();
     let mut gn = RelGraph::new(RelConfig::new(16, 16, 4, seed ^ 2, mode)).unwrap();
     let mut gm = RelGraph::new(RelConfig::new(16, 16, 4, seed ^ 3, mode)).unwrap();
-    let init = vec![EntityObs { id: 1, content: pa.clone(), rel: mk_rel_2d(2, 0) }];
+    let init = vec![
+        EntityObs { id: 1, content: pa.clone(), rel: mk_rel_2d(2, 0) },
+        EntityObs { id: 2, content: pb.clone(), rel: mk_rel_2d(-2, 1) },
+    ];
     ga.reconnect(&init, None).unwrap();
     gn.reconnect(&init, None).unwrap();
     gm.reconnect(&init, None).unwrap();
     for t in 1..=250usize {
-        let mut nr = vec![0u8; 16];
-        let mut nc = vec![0u8; 16];
-        for v in &mut nr { *v = (nu(&mut rng) & 1) as u8; }
-        for v in &mut nc { *v = (nu(&mut rng) & 1) as u8; }
-        let en = vec![EntityObs { id: 1, content: nc, rel: nr }];
-        let em = vec![EntityObs { id: 1, content: pa.clone(), rel: mk_rel_2d(((t % 5) as i32) - 2, ((t % 3) as i32) - 1) }];
+        let (mut nr1, mut nr2, mut np12, mut nc1, mut nc2) = (vec![0u8; 16], vec![0u8; 16], vec![0u8; 16], vec![0u8; 16], vec![0u8; 16]);
+        for k in 0..16 {
+            nr1[k] = (nu(&mut rng) & 1) as u8;
+            nr2[k] = (nu(&mut rng) & 1) as u8;
+            np12[k] = (nu(&mut rng) & 1) as u8;
+            nc1[k] = (nu(&mut rng) & 1) as u8;
+            nc2[k] = (nu(&mut rng) & 1) as u8;
+        }
+        let en = vec![
+            EntityObs { id: 1, content: nc1, rel: nr1 },
+            EntityObs { id: 2, content: nc2, rel: nr2 },
+        ];
+        let pn = vec![PairRelObs { src_id: 1, dst_id: 2, rel: np12 }];
+        let (mx, my) = (((t % 5) as i32) - 2, ((t % 3) as i32) - 1);
+        let em = vec![
+            EntityObs { id: 1, content: pa.clone(), rel: mk_rel_2d(mx, my) },
+            EntityObs { id: 2, content: pb.clone(), rel: mk_rel_2d(2, 1) },
+        ];
+        let pm = vec![PairRelObs { src_id: 1, dst_id: 2, rel: mk_rel_2d(2 - mx, 1 - my) }];
         let a = (nu(&mut rng) % 4) as u16;
-        ga.step(Some(&em), None, None, 0.0, 0.0, true).unwrap();
-        gn.step(Some(&en), None, Some(a), 0.0, 0.0, true).unwrap();
-        gm.step(Some(&em), None, Some(a), 0.0, 0.0, true).unwrap();
+        ga.step_relational(Some(&em), Some(&pm), None, None, None, 0.0, 0.0, true).unwrap();
+        gn.step_relational(Some(&en), Some(&pn), None, None, Some(a), 0.0, 0.0, true).unwrap();
+        gm.step_relational(Some(&em), Some(&pm), None, None, Some(a), 0.0, 0.0, true).unwrap();
     }
-    let actionless_wall = ga.action_updates() == 0 && ga.rel_max_auth() == 0.0;
-    let noise_silence = gn.rel_max_auth() <= 0.05 && gn.world_max_auth() <= 0.05 && gn.valence_gate().authority() <= 0.05;
-    let movie_silence = gm.rel_max_auth() <= 0.05;
+    let actionless_wall = ga.action_updates() == 0
+        && ga.rel_max_auth() == 0.0
+        && ga.tool_gate().authority() == 0.0
+        && ga.subgoal_gate().authority() == 0.0;
+    let noise_silence = gn.rel_max_auth() <= 0.05
+        && gn.world_max_auth() <= 0.05
+        && gn.valence_gate().authority() <= 0.05
+        && gn.tool_gate().authority() <= 0.05
+        && gn.subgoal_gate().authority() <= 0.05;
+    let movie_silence = gm.rel_max_auth() <= 0.05
+        && gm.tool_gate().authority() <= 0.05
+        && gm.subgoal_gate().authority() <= 0.05;
 
     Rg5Seed { seed, ed_parity, ro_ckpt, noise_silence, movie_silence, actionless_wall, frozen_learn_false }
 }
@@ -889,14 +933,468 @@ fn run_rg8_seed(seed: u64, mode: Mode) -> Rg8Seed {
     Rg8Seed { seed, hires_pong_r2, hires_world_auth, scale_align_32, scale_align_64, hires_pass, transfer_pass }
 }
 
+// ---------- RG9: Zero-utility endogenous working memory subgoal & Key-Door (9a core + 9b 2D pixels) ----------
+#[derive(Clone, Serialize)]
+struct Rg9Seed {
+    seed: u64,
+    p1_clears: f64,
+    p2_swap_clears: f64,
+    retractions: u64,
+    total_clears: f64,
+    ablated_clears: f64,
+    core_pass: bool,
+    emb_clears: f64,
+    emb_ablated: f64,
+    emb_pass: bool,
+}
+
+fn run_rg9a_arm(seed: u64, mode: Mode, use_subgoal: bool) -> (f64, f64, u64) {
+    let (p_key, p_dec, p_door) = (pat16(&[0, 1, 2, 3]), pat16(&[4, 5, 6, 7]), pat16(&[12, 13, 14, 15]));
+    let mut g = RelGraph::new(RelConfig::new(16, 16, 4, seed ^ 0x9a00, mode).with_subgoal(use_subgoal)).unwrap();
+    let mut rng = seed ^ 0x9a11;
+    let (w, h) = (7i32, 7i32);
+    let (mut sx, mut sy) = (3i32, 3i32);
+    let (mut kx, mut ky, mut kid, mut k_alive) = (1i32, 1i32, 1u32, true);
+    let (mut dxp, mut dyp, mut did, mut d_alive) = (5i32, 1i32, 2u32, true);
+    let (mut door_x, mut door_y, mut door_id) = (3i32, 5i32, 3u32);
+    let mut next_id = 4u32;
+    let mut unlocked = false;
+    let mut swapped = false;
+
+    let pick_pos = |r: &mut u64, avoid: &[(i32, i32)]| -> (i32, i32) {
+        for _ in 0..64 {
+            let x = (nu(r) % w as u32) as i32;
+            let y = (nu(r) % h as u32) as i32;
+            if !avoid.contains(&(x, y)) { return (x, y); }
+        }
+        (0, 0)
+    };
+    let mk_obs = |sx: i32, sy: i32, kx: i32, ky: i32, kid: u32, ka: bool, dxp: i32, dyp: i32, did: u32, da: bool, door_x: i32, door_y: i32, door_id: u32| -> Vec<EntityObs> {
+        let mut v = Vec::new();
+        if ka { v.push(EntityObs { id: kid, content: p_key.clone(), rel: mk_rel_2d(kx - sx, ky - sy) }); }
+        if da { v.push(EntityObs { id: did, content: p_dec.clone(), rel: mk_rel_2d(dxp - sx, dyp - sy) }); }
+        v.push(EntityObs { id: door_id, content: p_door.clone(), rel: mk_rel_2d(door_x - sx, door_y - sy) });
+        v
+    };
+
+    let o0 = mk_obs(sx, sy, kx, ky, kid, k_alive, dxp, dyp, did, d_alive, door_x, door_y, door_id);
+    g.reconnect(&o0, None).unwrap();
+    let (mut pa, mut u) = (None::<u16>, 0.0f32);
+    let (mut p1_clears, mut p2_clears) = (0u32, 0u32);
+    let mut rets_at_swap = 0u64;
+
+    for t in 0..1200usize {
+        if t == 600 {
+            swapped = true;
+            unlocked = false;
+            if !k_alive {
+                let p = pick_pos(&mut rng, &[(sx, sy), (dxp, dyp), (door_x, door_y)]);
+                kx = p.0; ky = p.1; kid = next_id; next_id += 1; k_alive = true;
+            }
+            if !d_alive {
+                let p = pick_pos(&mut rng, &[(sx, sy), (kx, ky), (door_x, door_y)]);
+                dxp = p.0; dyp = p.1; did = next_id; next_id += 1; d_alive = true;
+            }
+            rets_at_swap = g.evt_ctx_gate().retractions + g.subgoal_gate().retractions;
+        }
+        let ents = mk_obs(sx, sy, kx, ky, kid, k_alive, dxp, dyp, did, d_alive, door_x, door_y, door_id);
+        g.step(Some(&ents), None, pa, u, 0.0, true).unwrap();
+        let eps = if t < 100 { 80 } else { 8 };
+        let a = choose_rel_act(&g, &ents, &mut rng, eps);
+        let (ddx, ddy) = match a { 0 => (0, -1), 1 => (0, 1), 2 => (-1, 0), _ => (1, 0) };
+        let (nx, ny) = ((sx + ddx).clamp(0, w - 1), (sy + ddy).clamp(0, h - 1));
+        u = 0.0;
+        if nx == door_x && ny == door_y {
+            if unlocked {
+                sx = nx; sy = ny;
+                u = 1.0;
+                unlocked = false;
+                if t < 600 { p1_clears += 1; } else { p2_clears += 1; }
+                let p = pick_pos(&mut rng, &[(sx, sy)]);
+                door_x = p.0; door_y = p.1; door_id = next_id; next_id += 1;
+                let p2 = pick_pos(&mut rng, &[(sx, sy), (door_x, door_y)]);
+                kx = p2.0; ky = p2.1; kid = next_id; next_id += 1; k_alive = true;
+                let p3 = pick_pos(&mut rng, &[(sx, sy), (door_x, door_y), (kx, ky)]);
+                dxp = p3.0; dyp = p3.1; did = next_id; next_id += 1; d_alive = true;
+            }
+        } else {
+            sx = nx; sy = ny;
+            if k_alive && sx == kx && sy == ky {
+                k_alive = false;
+                if !swapped { unlocked = true; }
+            }
+            if d_alive && sx == dxp && sy == dyp {
+                d_alive = false;
+                if swapped { unlocked = true; }
+            }
+        }
+        pa = Some(a);
+    }
+    let swap_rets = (g.evt_ctx_gate().retractions + g.subgoal_gate().retractions).saturating_sub(rets_at_swap);
+    (f64::from(p1_clears), f64::from(p2_clears), swap_rets)
+}
+
+fn rect_sep(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> bool {
+    a.0 + a.2 + 1 <= b.0 || b.0 + b.2 + 1 <= a.0 || a.1 + a.3 + 1 <= b.1 || b.1 + b.3 + 1 <= a.1
+}
+
+fn rect_hit(x: i32, y: i32, r: (i32, i32, i32, i32)) -> bool {
+    x >= r.0 && x < r.0 + r.2 && y >= r.1 && y < r.1 + r.3
+}
+
+fn run_rg9b_arm(seed: u64, mode: Mode, use_subgoal: bool) -> f64 {
+    let (w, h) = (10i32, 8i32);
+    let cfg = PlayerConfig::new(w as u16, h as u16, 4, seed ^ 0x9b00)
+        .with_mode(mode)
+        .with_subgoal(use_subgoal)
+        .with_indirect_tool(false);
+    let mut ag = EmbodiedAgent::new(cfg).unwrap();
+    let mut rng = seed ^ 0x9b11;
+    let (mut sx, mut sy) = (4i32, 3i32);
+    let (mut kx, mut ky, mut k_alive) = (1i32, 1i32, true);
+    let (mut dxp, mut dyp, mut d_alive) = (8i32, 1i32, true);
+    let (mut drx, mut dry) = (4i32, 6i32);
+    let mut unlocked = false;
+
+    let spawn_rect = |r: &mut u64, rw: i32, rh: i32, avoid: &[(i32, i32, i32, i32)]| -> (i32, i32) {
+        for _ in 0..128 {
+            let x = (nu(r) % (w - rw + 1) as u32) as i32;
+            let y = (nu(r) % (h - rh + 1) as u32) as i32;
+            let cand = (x, y, rw, rh);
+            if avoid.iter().all(|&o| rect_sep(cand, o)) { return (x, y); }
+        }
+        for y in 0..=(h - rh) {
+            for x in 0..=(w - rw) {
+                let cand = (x, y, rw, rh);
+                if avoid.iter().all(|&o| rect_sep(cand, o)) { return (x, y); }
+            }
+        }
+        (0, 0)
+    };
+    let render = |sx: i32, sy: i32, kx: i32, ky: i32, ka: bool, dxp: i32, dyp: i32, da: bool, drx: i32, dry: i32, buf: &mut [u8]| {
+        buf.fill(0);
+        buf[(sy * w + sx) as usize] = 1;
+        if ka {
+            buf[(ky * w + kx) as usize] = 1;
+            buf[(ky * w + kx + 1) as usize] = 1;
+        }
+        if da {
+            buf[(dyp * w + dxp) as usize] = 1;
+            buf[((dyp + 1) * w + dxp) as usize] = 1;
+        }
+        for dy in 0..2 {
+            for dx in 0..2 {
+                buf[((dry + dy) * w + (drx + dx)) as usize] = 1;
+            }
+        }
+    };
+
+    let mut buf = vec![0u8; (w * h) as usize];
+    render(sx, sy, kx, ky, k_alive, dxp, dyp, d_alive, drx, dry, &mut buf);
+    ag.reconnect(SensoryInput::new(w as u16, h as u16, &buf)).unwrap();
+    let (mut pa, mut u, mut clears) = (None::<u16>, 0.0f32, 0u32);
+    for _ in 0..1600usize {
+        render(sx, sy, kx, ky, k_alive, dxp, dyp, d_alive, drx, dry, &mut buf);
+        let (a, _) = ag.step(StepInput { frame: Some(SensoryInput::new(w as u16, h as u16, &buf)), prev_action: pa, utility: u, effort: 0.0 }, true).unwrap();
+        let (ddx, ddy) = match a { 0 => (0, -1), 1 => (0, 1), 2 => (-1, 0), _ => (1, 0) };
+        let (nx, ny) = ((sx + ddx).clamp(0, w - 1), (sy + ddy).clamp(0, h - 1));
+        u = 0.0;
+        if rect_hit(nx, ny, (drx, dry, 2, 2)) {
+            if unlocked {
+                sx = nx; sy = ny;
+                u = 1.0;
+                unlocked = false;
+                clears += 1;
+                let s_r = (sx, sy, 1, 1);
+                let p_dr = spawn_rect(&mut rng, 2, 2, &[s_r]);
+                drx = p_dr.0; dry = p_dr.1;
+                let dr_r = (drx, dry, 2, 2);
+                let p_k = spawn_rect(&mut rng, 2, 1, &[s_r, dr_r]);
+                kx = p_k.0; ky = p_k.1; k_alive = true;
+                let k_r = (kx, ky, 2, 1);
+                let p_d = spawn_rect(&mut rng, 1, 2, &[s_r, dr_r, k_r]);
+                dxp = p_d.0; dyp = p_d.1; d_alive = true;
+            }
+        } else {
+            sx = nx; sy = ny;
+            if k_alive && rect_hit(sx, sy, (kx, ky, 2, 1)) {
+                k_alive = false;
+                unlocked = true;
+            }
+            if d_alive && rect_hit(sx, sy, (dxp, dyp, 1, 2)) {
+                d_alive = false;
+            }
+        }
+        pa = Some(a);
+    }
+    f64::from(clears)
+}
+
+fn run_rg9_seed(seed: u64, mode: Mode) -> Rg9Seed {
+    let (p1_clears, p2_swap_clears, retractions) = run_rg9a_arm(seed, mode, true);
+    let (ab_p1, ab_p2, _) = run_rg9a_arm(seed, mode, false);
+    let total_clears = p1_clears + p2_swap_clears;
+    let ablated_clears = ab_p1 + ab_p2;
+    let core_pass = p1_clears >= 6.0 && p2_swap_clears >= 4.0 && retractions >= 1 && total_clears >= ablated_clears + 6.0;
+    let emb_clears = run_rg9b_arm(seed, mode, true);
+    let emb_ablated = run_rg9b_arm(seed, mode, false);
+    let emb_pass = emb_clears >= 5.0 && emb_clears >= emb_ablated + 3.0;
+    Rg9Seed { seed, p1_clears, p2_swap_clears, retractions, total_clears, ablated_clears, core_pass, emb_clears, emb_ablated, emb_pass }
+}
+
+// ---------- RG10: Indirect entity-to-entity tool push & triple falsification (10a core + 10b 2D pixels) ----------
+#[derive(Clone, Serialize)]
+struct Rg10Seed {
+    seed: u64,
+    push_clears: f64,
+    ablated_clears: f64,
+    tool_auth: f32,
+    wall_tool_val: f32,
+    nail_retracted: bool,
+    nail_end_auth: f32,
+    rigid_end_auth: f32,
+    rigid_rejected: bool,
+    core_pass: bool,
+    emb_push_clears: f64,
+    emb_ablated: f64,
+    emb_pass: bool,
+}
+
+fn run_rg10a_arm(seed: u64, mode: Mode, use_indirect_tool: bool) -> (f64, f32, f32, bool, f32) {
+    let (p_box, p_goal, p_wall) = (pat16(&[0, 1, 2, 3]), pat16(&[4, 5, 6, 7]), pat16(&[12, 13, 14, 15]));
+    let mut g = RelGraph::new(RelConfig::new(16, 16, 4, seed ^ 0xa000, mode).with_indirect_tool(use_indirect_tool)).unwrap();
+    let mut rng = seed ^ 0xa011;
+    let (w, h) = (7i32, 7i32);
+    let walls = [(0i32, 0i32), (6, 0), (0, 6), (6, 6)];
+    let (mut sx, mut sy) = (1i32, 3i32);
+    let (mut bx, mut by, mut bid) = (3i32, 3i32, 1u32);
+    let (mut gx, mut gy, mut gid) = (5i32, 3i32, 2u32);
+    let mut next_id = 10u32;
+
+    let mk = |sx: i32, sy: i32, bx: i32, by: i32, bid: u32, gx: i32, gy: i32, gid: u32| -> (Vec<EntityObs>, Vec<PairRelObs>) {
+        let mut coords: Vec<(u32, i32, i32, Vec<u8>)> = vec![
+            (bid, bx, by, p_box.clone()),
+            (gid, gx, gy, p_goal.clone()),
+        ];
+        for (wi, &(wx, wy)) in walls.iter().enumerate() {
+            coords.push((1_000_000 + wi as u32, wx, wy, p_wall.clone()));
+        }
+        let ents: Vec<EntityObs> = coords.iter().map(|(id, x, y, c)| EntityObs {
+            id: *id, content: c.clone(), rel: mk_rel_2d(*x - sx, *y - sy),
+        }).collect();
+        let mut pairs = Vec::new();
+        for (i, &(id1, x1, y1, _)) in coords.iter().enumerate() {
+            for (j, &(id2, x2, y2, _)) in coords.iter().enumerate() {
+                if i != j {
+                    pairs.push(PairRelObs { src_id: id1, dst_id: id2, rel: mk_rel_2d(x2 - x1, y2 - y1) });
+                }
+            }
+        }
+        (ents, pairs)
+    };
+
+    let (e0, _) = mk(sx, sy, bx, by, bid, gx, gy, gid);
+    g.reconnect(&e0, None).unwrap();
+    let (mut pa, mut u, mut clears) = (None::<u16>, 0.0f32, 0u32);
+    for t in 0..900usize {
+        let (ents, pairs) = mk(sx, sy, bx, by, bid, gx, gy, gid);
+        let po = use_indirect_tool.then_some(pairs.as_slice());
+        g.step_relational(Some(&ents), po, None, None, pa, u, 0.0, true).unwrap();
+        let eps = if t < 120 { 85 } else { 8 };
+        let r = nu(&mut rng);
+        let a = if (r % 100) < eps {
+            ((r >> 8) % 4) as u16
+        } else {
+            g.query_plan_relational(&ents, po).unwrap().map_or(((r >> 8) % 4) as u16, |p| p.best_action)
+        };
+        let (dx, dy) = match a { 0 => (0, -1), 1 => (0, 1), 2 => (-1, 0), _ => (1, 0) };
+        let (nx, ny) = ((sx + dx).clamp(0, w - 1), (sy + dy).clamp(0, h - 1));
+        u = 0.0;
+        if nx == bx && ny == by {
+            let (nbx, nby) = (bx + dx, by + dy);
+            if (1..w - 1).contains(&nbx) && (1..h - 1).contains(&nby) && !walls.contains(&(nbx, nby)) {
+                sx = nx; sy = ny; bx = nbx; by = nby;
+                if bx == gx && by == gy {
+                    u = 1.0;
+                    clears += 1;
+                    for _ in 0..64 {
+                        let x = 2 + (nu(&mut rng) % 3) as i32;
+                        let y = 2 + (nu(&mut rng) % 3) as i32;
+                        if (x, y) != (sx, sy) { bx = x; by = y; break; }
+                    }
+                    for _ in 0..64 {
+                        let x = 1 + (nu(&mut rng) % 5) as i32;
+                        let y = 1 + (nu(&mut rng) % 5) as i32;
+                        if (x, y) != (sx, sy) && (x, y) != (bx, by) && !walls.contains(&(x, y)) {
+                            gx = x; gy = y; break;
+                        }
+                    }
+                    bid = next_id; next_id += 1;
+                    gid = next_id; next_id += 1;
+                }
+            }
+        } else if !walls.contains(&(nx, ny)) {
+            sx = nx; sy = ny;
+        }
+        pa = Some(a);
+    }
+    let tool_auth = g.tool_gate().authority();
+    let (wall_tool_val, _) = g.query_tool_ctrl(&p_wall).unwrap();
+    if !use_indirect_tool {
+        return (f64::from(clears), tool_auth, wall_tool_val, false, 0.0);
+    }
+    // Phase 2: Nailed-box falsification in place (250 ticks).
+    let rets_before = g.tool_gate().retractions;
+    for _ in 0..250usize {
+        let (ents, pairs) = mk(sx, sy, bx, by, bid, gx, gy, gid);
+        g.step_relational(Some(&ents), Some(&pairs), None, None, pa, 0.0, 0.0, true).unwrap();
+        let r = nu(&mut rng);
+        let a = if (r % 100) < 10 {
+            ((r >> 8) % 4) as u16
+        } else {
+            g.query_plan_relational(&ents, Some(&pairs)).unwrap().map_or(((r >> 8) % 4) as u16, |p| p.best_action)
+        };
+        let (dx, dy) = match a { 0 => (0, -1), 1 => (0, 1), 2 => (-1, 0), _ => (1, 0) };
+        let (nx, ny) = ((sx + dx).clamp(0, w - 1), (sy + dy).clamp(0, h - 1));
+        if !(nx == bx && ny == by) && !walls.contains(&(nx, ny)) {
+            sx = nx; sy = ny;
+        }
+        pa = Some(a);
+    }
+    let nail_end_auth = g.tool_gate().authority();
+    let nail_retracted = g.tool_gate().retractions > rets_before && nail_end_auth < 0.35;
+    (f64::from(clears), tool_auth, wall_tool_val, nail_retracted, nail_end_auth)
+}
+
+fn run_rg10a_rigid(seed: u64, mode: Mode) -> f32 {
+    let (p_box, p_wall) = (pat16(&[0, 1, 2, 3]), pat16(&[12, 13, 14, 15]));
+    let mut gr = RelGraph::new(RelConfig::new(16, 16, 4, seed ^ 0xa300, mode)).unwrap();
+    let mut rng = seed ^ 0xa311;
+    let (mut sx, mut sy) = (2i32, 3i32);
+    let mk_r = |sx: i32, sy: i32| -> (Vec<EntityObs>, Vec<PairRelObs>) {
+        let (rx, ry, lx, ly) = (sx + 1, sy, 5i32, 1i32);
+        let ents = vec![
+            EntityObs { id: 1, content: p_box.clone(), rel: mk_rel_2d(rx - sx, ry - sy) },
+            EntityObs { id: 2, content: p_wall.clone(), rel: mk_rel_2d(lx - sx, ly - sy) },
+        ];
+        let pairs = vec![
+            PairRelObs { src_id: 1, dst_id: 2, rel: mk_rel_2d(lx - rx, ly - ry) },
+            PairRelObs { src_id: 2, dst_id: 1, rel: mk_rel_2d(rx - lx, ry - ly) },
+        ];
+        (ents, pairs)
+    };
+    let (e0, _) = mk_r(sx, sy);
+    gr.reconnect(&e0, None).unwrap();
+    let mut pa = None;
+    for _ in 0..200usize {
+        let (ents, pairs) = mk_r(sx, sy);
+        gr.step_relational(Some(&ents), Some(&pairs), None, None, pa, 0.0, 0.0, true).unwrap();
+        let a = (nu(&mut rng) % 4) as u16;
+        let (dx, dy) = match a { 0 => (0, -1), 1 => (0, 1), 2 => (-1, 0), _ => (1, 0) };
+        sx = (sx + dx).clamp(0, 5);
+        sy = (sy + dy).clamp(0, 6);
+        pa = Some(a);
+    }
+    gr.tool_gate().authority()
+}
+
+fn run_rg10b_arm(seed: u64, mode: Mode, use_indirect_tool: bool) -> f64 {
+    let (w, h) = (10i32, 8i32);
+    let cfg = PlayerConfig::new(w as u16, h as u16, 4, seed ^ 0xab00)
+        .with_mode(mode)
+        .with_subgoal(false)
+        .with_indirect_tool(use_indirect_tool);
+    let mut ag = EmbodiedAgent::new(cfg).unwrap();
+    let mut rng = seed ^ 0xab11;
+    let (mut sx, mut sy) = (1i32, 3i32);
+    let (mut bx, mut by) = (3i32, 3i32);
+    let (mut gx, mut gy) = (7i32, 3i32);
+
+    let spawn_box_goal = |r: &mut u64, sx: i32, sy: i32| -> ((i32, i32), (i32, i32)) {
+        let s_r = (sx, sy, 1, 1);
+        let mut bp = (4i32, 3i32);
+        for _ in 0..128 {
+            let x = 2 + (nu(r) % 5) as i32; // bx in 2..=6 (2x1 inside 1..=8)
+            let y = 2 + (nu(r) % 4) as i32; // by in 2..=5
+            if rect_sep((x, y, 2, 1), s_r) { bp = (x, y); break; }
+        }
+        let b_r = (bp.0, bp.1, 2, 1);
+        let mut gp = (7i32, 3i32);
+        for _ in 0..128 {
+            let x = 1 + (nu(r) % 8) as i32; // gx in 1..=8
+            let y = 1 + (nu(r) % 5) as i32; // gy in 1..=5 (1x2 inside 1..=6)
+            if rect_sep((x, y, 1, 2), s_r) && rect_sep((x, y, 1, 2), b_r) { gp = (x, y); break; }
+        }
+        (bp, gp)
+    };
+    let render = |sx: i32, sy: i32, bx: i32, by: i32, gx: i32, gy: i32, buf: &mut [u8]| {
+        buf.fill(0);
+        buf[(sy * w + sx) as usize] = 1;
+        buf[(by * w + bx) as usize] = 1;
+        buf[(by * w + bx + 1) as usize] = 1;
+        buf[(gy * w + gx) as usize] = 1;
+        buf[((gy + 1) * w + gx) as usize] = 1;
+    };
+
+    let mut buf = vec![0u8; (w * h) as usize];
+    render(sx, sy, bx, by, gx, gy, &mut buf);
+    ag.reconnect(SensoryInput::new(w as u16, h as u16, &buf)).unwrap();
+    let (mut pa, mut u, mut clears) = (None::<u16>, 0.0f32, 0u32);
+    for _ in 0..1600usize {
+        render(sx, sy, bx, by, gx, gy, &mut buf);
+        let (a, _) = ag.step(StepInput { frame: Some(SensoryInput::new(w as u16, h as u16, &buf)), prev_action: pa, utility: u, effort: 0.0 }, true).unwrap();
+        let (dx, dy) = match a { 0 => (0, -1), 1 => (0, 1), 2 => (-1, 0), _ => (1, 0) };
+        let (nx, ny) = ((sx + dx).clamp(0, w - 1), (sy + dy).clamp(0, h - 1));
+        u = 0.0;
+        if rect_hit(nx, ny, (bx, by, 2, 1)) {
+            let (nbx, nby) = (bx + dx, by + dy);
+            if nbx >= 1 && nbx + 1 <= w - 2 && nby >= 1 && nby <= h - 2 {
+                sx = nx; sy = ny; bx = nbx; by = nby;
+                let hit_goal = rect_hit(bx, by, (gx, gy, 1, 2)) || rect_hit(bx + 1, by, (gx, gy, 1, 2));
+                if hit_goal {
+                    u = 1.0;
+                    clears += 1;
+                    let ((nbx2, nby2), (ngx2, ngy2)) = spawn_box_goal(&mut rng, sx, sy);
+                    bx = nbx2; by = nby2; gx = ngx2; gy = ngy2;
+                }
+            }
+        } else if !rect_hit(nx, ny, (gx, gy, 1, 2)) {
+            sx = nx; sy = ny;
+        }
+        pa = Some(a);
+    }
+    f64::from(clears)
+}
+
+fn run_rg10_seed(seed: u64, mode: Mode) -> Rg10Seed {
+    let (push_clears, tool_auth, wall_tool_val, nail_retracted, nail_end_auth) = run_rg10a_arm(seed, mode, true);
+    let (ablated_clears, _, _, _, _) = run_rg10a_arm(seed, mode, false);
+    let rigid_end_auth = run_rg10a_rigid(seed, mode);
+    let rigid_rejected = rigid_end_auth <= 0.15;
+    let core_pass = push_clears >= 5.0
+        && push_clears >= ablated_clears + 3.5
+        && tool_auth >= 0.60
+        && wall_tool_val <= 0.10
+        && nail_retracted
+        && rigid_rejected;
+    let emb_push_clears = run_rg10b_arm(seed, mode, true);
+    let emb_ablated = run_rg10b_arm(seed, mode, false);
+    let emb_pass = emb_push_clears >= 4.0 && emb_push_clears >= emb_ablated + 2.5;
+    Rg10Seed {
+        seed, push_clears, ablated_clears, tool_auth, wall_tool_val,
+        nail_retracted, nail_end_auth, rigid_end_auth, rigid_rejected, core_pass,
+        emb_push_clears, emb_ablated, emb_pass,
+    }
+}
+
 fn bench_tp(mode: Mode) -> Vec<TpRow> {
     let mname = format!("{mode:?}");
     let mut rows = Vec::new();
-    // 1. Pure core RelGraph throughput.
+    // 1. Pure core RelGraph throughput (design seed 9910).
     let (pa, pb) = (pat16(&[0, 1, 2, 3]), pat16(&[4, 5, 6, 7]));
-    let mut env = RelWorld::new(9540, pa, pb);
-    let mut g = RelGraph::new(RelConfig::new(16, 16, 4, 9540, mode)).unwrap();
-    let mut rng = 9540u64 ^ 0x7777;
+    let mut env = RelWorld::new(9910, pa, pb);
+    let mut g = RelGraph::new(RelConfig::new(16, 16, 4, 9910, mode)).unwrap();
+    let mut rng = 9910u64 ^ 0x7777;
     let o0 = env.obs(); g.reconnect(&o0, None).unwrap();
     let (mut pa_act, mut u) = (None, 0.0f32);
     let t0 = Instant::now();
@@ -910,8 +1408,8 @@ fn bench_tp(mode: Mode) -> Vec<TpRow> {
     rows.push(TpRow { mode: mname.clone(), task: "relgraph_core".into(), ticks: 4_000, ticks_per_sec: 4_000.0 / dt, us_per_tick: dt * 1e6 / 4_000.0 });
 
     // 2. Embodied RelGraph throughput on SandboxWorld.
-    let mut sw = SandboxWorld::new(9540);
-    let cfg = PlayerConfig::new(SANDBOX_W, SANDBOX_H, 4, 9540).with_mode(mode);
+    let mut sw = SandboxWorld::new(9910);
+    let cfg = PlayerConfig::new(SANDBOX_W, SANDBOX_H, 4, 9910).with_mode(mode);
     let mut ag = EmbodiedAgent::new(cfg).unwrap();
     let mut buf = vec![0u8; SANDBOX_LEN];
     ag.reconnect(sw.sensory_view(&mut buf)).unwrap();
@@ -940,6 +1438,8 @@ struct ModeReport {
     rg6: Vec<Rg6Seed>,
     rg7: Vec<Rg7Seed>,
     rg8: Vec<Rg8Seed>,
+    rg9: Vec<Rg9Seed>,
+    rg10: Vec<Rg10Seed>,
     throughput: Vec<TpRow>,
 }
 
@@ -962,6 +1462,8 @@ fn eval_mode(mode: Mode, threads: usize) -> ModeReport {
     let rg6 = pmap(&SEEDS, threads, |&s| run_rg6_seed(s, mode));
     let rg7 = pmap(&SEEDS, threads, |&s| run_rg7_seed(s, mode));
     let rg8 = pmap(&SEEDS, threads, |&s| run_rg8_seed(s, mode));
+    let rg9 = pmap(&SEEDS, threads, |&s| run_rg9_seed(s, mode));
+    let rg10 = pmap(&SEEDS, threads, |&s| run_rg10_seed(s, mode));
     let throughput = bench_tp(mode);
 
     let g1_tx = mean(&rg1.iter().map(|r| r.tx_u).collect::<Vec<_>>());
@@ -1037,6 +1539,32 @@ fn eval_mode(mode: Mode, threads: usize) -> ModeReport {
     let g8_tok = rg8.iter().filter(|r| r.transfer_pass).count();
     let g8_pass = g8_hr >= 0.45 && g8_hok >= 9 && g8_a32 >= 0.80 && g8_a64 >= 0.75 && g8_tok >= 10;
 
+    let g9_p1 = mean(&rg9.iter().map(|r| r.p1_clears).collect::<Vec<_>>());
+    let g9_p2 = mean(&rg9.iter().map(|r| r.p2_swap_clears).collect::<Vec<_>>());
+    let g9_ret = rg9.iter().filter(|r| r.retractions >= 1).count();
+    let g9_tot = mean(&rg9.iter().map(|r| r.total_clears).collect::<Vec<_>>());
+    let g9_ab = mean(&rg9.iter().map(|r| r.ablated_clears).collect::<Vec<_>>());
+    let g9_cok = rg9.iter().filter(|r| r.core_pass).count();
+    let g9_ec = mean(&rg9.iter().map(|r| r.emb_clears).collect::<Vec<_>>());
+    let g9_ea = mean(&rg9.iter().map(|r| r.emb_ablated).collect::<Vec<_>>());
+    let g9_eok = rg9.iter().filter(|r| r.emb_pass).count();
+    let g9_pass = g9_p1 >= 6.0 && g9_p2 >= 4.0 && g9_ret >= 9 && g9_tot >= g9_ab + 6.0 && g9_cok >= 9
+        && g9_ec >= 5.0 && g9_ec >= g9_ea + 3.0 && g9_eok >= 9;
+
+    let g10_pc = mean(&rg10.iter().map(|r| r.push_clears).collect::<Vec<_>>());
+    let g10_ab = mean(&rg10.iter().map(|r| r.ablated_clears).collect::<Vec<_>>());
+    let g10_ta = mean(&rg10.iter().map(|r| f64::from(r.tool_auth)).collect::<Vec<_>>());
+    let g10_wv = mean(&rg10.iter().map(|r| f64::from(r.wall_tool_val)).collect::<Vec<_>>());
+    let g10_nr = rg10.iter().filter(|r| r.nail_retracted).count();
+    let g10_rr = rg10.iter().filter(|r| r.rigid_rejected).count();
+    let g10_cok = rg10.iter().filter(|r| r.core_pass).count();
+    let g10_ec = mean(&rg10.iter().map(|r| r.emb_push_clears).collect::<Vec<_>>());
+    let g10_ea = mean(&rg10.iter().map(|r| r.emb_ablated).collect::<Vec<_>>());
+    let g10_eok = rg10.iter().filter(|r| r.emb_pass).count();
+    let g10_pass = g10_pc >= 5.0 && g10_pc >= g10_ab + 3.5 && g10_ta >= 0.60 && g10_wv <= 0.10
+        && g10_nr >= 10 && g10_rr >= 11 && g10_cok >= 9
+        && g10_ec >= 4.0 && g10_ec >= g10_ea + 2.5 && g10_eok >= 9;
+
     let gates = vec![
         GateRow {
             id: "RG1_factorized_zeroshot_transfer".into(), pass: g1_pass,
@@ -1070,11 +1598,19 @@ fn eval_mode(mode: Mode, threads: usize) -> ModeReport {
             id: "RG8_resolution_invariance_and_scale_transfer".into(), pass: g8_pass,
             detail: format!("hires32_r2={g8_hr:.3} wa={g8_wa:.2} ({g8_hok}/12>=0.35) | scale32={g8_a32:.3} scale64={g8_a64:.3} ({g8_tok}/12)"),
         },
+        GateRow {
+            id: "RG9_zero_utility_subgoal_and_key_door".into(), pass: g9_pass,
+            detail: format!("p1={g9_p1:.2} p2={g9_p2:.2} ret={g9_ret}/12 tot={g9_tot:.2} vs ab={g9_ab:.2} ({g9_cok}/12) | emb2d={g9_ec:.2} vs ab={g9_ea:.2} ({g9_eok}/12)"),
+        },
+        GateRow {
+            id: "RG10_indirect_tool_push_and_falsification".into(), pass: g10_pass,
+            detail: format!("push={g10_pc:.2} vs ab={g10_ab:.2} tauth={g10_ta:.2} wall={g10_wv:.2} nail={g10_nr}/12 rigid={g10_rr}/12 ({g10_cok}/12) | emb2d={g10_ec:.2} vs ab={g10_ea:.2} ({g10_eok}/12)"),
+        },
     ];
     ModeReport {
         mode: format!("{mode:?}"),
         primary_acceptance: mode == Mode::SpikingBinary,
-        gates, rg1, rg2, rg3, rg4, rg5, rg6, rg7, rg8, throughput,
+        gates, rg1, rg2, rg3, rg4, rg5, rg6, rg7, rg8, rg9, rg10, throughput,
     }
 }
 
@@ -1082,8 +1618,8 @@ pub fn run_relgraph(out: Option<&str>, threads: usize) -> Result<(), String> {
     let t0 = Instant::now();
     let modes = vec![eval_mode(Mode::SpikingBinary, threads), eval_mode(Mode::SparseScalar, threads)];
     let rep = RelGraphReport {
-        suite: "relgraph-v5".into(),
-        prereg: "docs/relgraph-v5-prereg-zh.md".into(),
+        suite: "relgraph-v6".into(),
+        prereg: "docs/relgraph-v6-prereg-zh.md".into(),
         seeds: SEEDS.to_vec(),
         local_cycle_capability: "UnavailableNoLocalCycle".into(),
         elapsed_sec: t0.elapsed().as_secs_f64(),
@@ -1091,7 +1627,7 @@ pub fn run_relgraph(out: Option<&str>, threads: usize) -> Result<(), String> {
     };
     for m in &rep.modes {
         let passed = m.gates.iter().filter(|g| g.pass).count();
-        println!("=== relgraph-v5 {} ({}) [{passed}/{}] ===", m.mode, if m.primary_acceptance { "PRIMARY" } else { "REF" }, m.gates.len());
+        println!("=== relgraph-v6 {} ({}) [{passed}/{}] ===", m.mode, if m.primary_acceptance { "PRIMARY" } else { "REF" }, m.gates.len());
         for g in &m.gates {
             println!("  [{}] {}: {}", if g.pass { "PASS" } else { "FAIL" }, g.id, g.detail);
         }
@@ -1112,9 +1648,9 @@ pub fn run_relgraph(out: Option<&str>, threads: usize) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    /// Fast design-seed (`9910`, NEVER confirmatory `9540..=9551`) invariant smoke test for RG5/RG6/RG7.
+    /// Fast design-seed (`9910`, NEVER confirmatory `9640..=9651`) invariant smoke test for RG5/RG6/RG7/RG9/RG10.
     #[test]
-    fn relgraph_v5_safety_walls_and_design_smoke() {
+    fn relgraph_v6_safety_walls_and_design_smoke() {
         for mode in [Mode::SpikingBinary, Mode::SparseScalar] {
             let r5 = run_rg5_seed(9910, mode);
             assert!(

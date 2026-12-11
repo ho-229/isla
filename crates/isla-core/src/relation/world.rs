@@ -71,6 +71,24 @@ impl RelGraph {
         if den <= 1e-4 { 0.0 } else { (num / den).clamp(0.0, 1.0) }
     }
 
+    /// True if `rel` satisfies every near-universal rare contact bit (`vanish_rel[k] >= 0.85`,
+    /// `bg_rel[k] < 0.15`, and `w[k] >= 0.88 * max_w`) once `bg_rel` has warmed up (`tick >= 60`).
+    /// Prevents distant partial-sign matches from spoofing true contact without ever rejecting
+    /// orthogonal wall collisions on common axis bits during early cold start.
+    pub(super) fn has_contact_peak_bits(&self, rel: &[u8]) -> bool {
+        if self.vanish_events == 0 { return false; }
+        let w = self.event_rel_weights();
+        let max_w = w.iter().copied().fold(0.0f32, f32::max);
+        if max_w < 0.30 { return true; }
+        let thr = 0.88 * max_w;
+        for (k, (&wk, (&vr, &bg))) in w.iter().zip(self.vanish_rel.iter().zip(&self.bg_rel)).enumerate() {
+            if vr >= 0.85 && bg < 0.20 && wk >= thr && rel.get(k).copied().unwrap_or(0) == 0 {
+                return false;
+            }
+        }
+        true
+    }
+
     pub(super) fn signed_event_score(&self, rel: &[u8]) -> f32 {
         let w = self.signed_rel_weights();
         let (mut num, mut den) = (0.0f32, 0.0f32);

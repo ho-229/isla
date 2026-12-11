@@ -10,7 +10,7 @@ use crate::agency::{AgencyConfig, AgencyMode, ReafferenceField};
 use crate::frontend::{PROPRIO_DIM, REL_OBS_DIM, VisualFrontend};
 use crate::{SensoryInput, StepInput};
 use isla_core::memory::PATCH_DIM;
-use isla_core::relation::{EntityObs, RelConfig, RelCuriosityPlan, RelGraph, RelPlan};
+use isla_core::relation::{EntityObs, PairRelObs, RelConfig, RelCuriosityPlan, RelGraph, RelPlan};
 use isla_core::{AuthoritySource, CoreError, Mode};
 use serde::{Deserialize, Serialize};
 
@@ -42,6 +42,8 @@ pub struct PlayerConfig {
     pub base_hold: u8,
     pub graph_mode: Mode,
     pub use_event_driven: bool,
+    pub use_subgoal: bool,
+    pub use_indirect_tool: bool,
 }
 
 impl PlayerConfig {
@@ -54,11 +56,15 @@ impl PlayerConfig {
             base_hold: 1,
             graph_mode: Mode::SpikingBinary,
             use_event_driven: true,
+            use_subgoal: true,
+            use_indirect_tool: true,
         }
     }
     #[inline] pub fn with_hold(mut self, base_hold: u8) -> Self { self.base_hold = base_hold; self }
     #[inline] pub fn with_mode(mut self, mode: Mode) -> Self { self.graph_mode = mode; self }
     #[inline] pub fn with_event_driven(mut self, enabled: bool) -> Self { self.use_event_driven = enabled; self }
+    #[inline] pub fn with_subgoal(mut self, enabled: bool) -> Self { self.use_subgoal = enabled; self }
+    #[inline] pub fn with_indirect_tool(mut self, enabled: bool) -> Self { self.use_indirect_tool = enabled; self }
 
     pub fn validate(&self) -> Result<(), CoreError> {
         let n = usize::from(self.width) * usize::from(self.height);
@@ -129,7 +135,9 @@ impl EmbodiedAgent {
             config.graph_mode,
         )
         .with_proprio(PROPRIO_DIM as u16)
-        .with_event_driven(config.use_event_driven);
+        .with_event_driven(config.use_event_driven)
+        .with_subgoal(config.use_subgoal)
+        .with_indirect_tool(config.use_indirect_tool);
         let rel_graph = RelGraph::new(rcfg)?;
         Ok(Self {
             config,
@@ -180,10 +188,19 @@ impl EmbodiedAgent {
     #[inline] pub fn net_utility(&self) -> f64 { self.cumulative_utility - self.cumulative_effort }
     #[inline] pub fn self_found(&self) -> bool { self.agency.local_gate.authority() >= 0.30 && self.agency.belief_peak().is_some() }
 
+    fn extract_pairs(&self, eff_hint: Option<(i32, i32)>, ents: &[EntityObs]) -> Option<Vec<PairRelObs>> {
+        if !self.config.use_indirect_tool || ents.len() < 2 || self.rel_graph.has_signed_mode() {
+            return None;
+        }
+        let p = self.vision.extract_pair_rels(eff_hint, self.rel_last_self_id);
+        (!p.is_empty()).then_some(p)
+    }
+
     /// Strictly read-only prospective plan from the core [`RelGraph`].
     pub fn query_rel_plan(&self) -> Result<Option<RelPlan>, CoreError> {
         let (_, ents) = self.vision.extract_rel_entities_with_hint(self.rel_last_self_hint, self.rel_last_self_id);
-        self.rel_graph.query_plan(&ents)
+        let pairs = self.extract_pairs(self.rel_last_self_hint, &ents);
+        self.rel_graph.query_plan_relational(&ents, pairs.as_deref())
     }
 
     /// Strictly read-only epistemic curiosity plan from the core [`RelGraph`].
@@ -353,8 +370,10 @@ impl EmbodiedAgent {
                     None
                 };
                 let proprio = self.vision.self_proprio_bits_with_hint(self_hint, self.rel_last_self_id);
-                let r_out = self.rel_graph.step_with_proprio(
+                let pairs = self.extract_pairs(eff_hint, &ents);
+                let r_out = self.rel_graph.step_relational(
                     Some(&ents),
+                    pairs.as_deref(),
                     None,
                     proprio.as_ref().map(|p| p.as_slice()),
                     eff_pa,
@@ -435,13 +454,14 @@ impl EmbodiedAgent {
                 (self.rel_plan_held_act, AuthoritySource::UpperProposal, self.rel_graph.rel_max_auth())
             } else {
                 let (_, ents) = self.vision.extract_rel_entities_with_hint(self.rel_last_self_hint, self.rel_last_self_id);
+                let pairs = self.extract_pairs(self.rel_last_self_hint, &ents);
                 let rg_auth = self.rel_graph.rel_max_auth();
                 let slot_upd = self.rel_graph.active_slot_updates();
                 let sign_upd = self.rel_graph.active_slot_sign_updates();
                 let has_sg = self.rel_graph.has_signed_mode();
                 let tot_ev = self.rel_graph.total_events();
                 let epi_on = self.rel_graph.is_verifying_motor();
-                if let Some(plan) = self.rel_graph.query_plan(&ents).ok().flatten() {
+                if let Some(plan) = self.rel_graph.query_plan_relational(&ents, pairs.as_deref()).ok().flatten() {
                     let warm_sign = has_sg && (sign_upd < 55 || tot_ev < 8);
                     let eps_pct: u32 = if epi_on && plan.authority < 0.35 {
                         4
@@ -630,5 +650,76 @@ mod tests {
         let f_touch = mk(8, 4, 8, 7);
         vf.observe(SensoryInput::new(16, 9, &f_touch), (0, 0), Some((9, 8)), 0.0, 0.0, true, false).unwrap();
         assert!(vf.tracks().len() <= 2, "contact spawned splinter: {}", vf.tracks().len());
+    }
+
+    #[test] fn box_push_keeps_separate_tracks_and_pair_rels_both_modes() {
+        let mut vf = VisualFrontend::new(10, 8, true).unwrap();
+        let mk = |sx: usize, sy: usize, bx: usize, by: usize, gx: usize, gy: usize| -> Vec<u8> {
+            let mut b = vec![0u8; 10 * 8];
+            b[sy * 10 + sx] = 1;
+            b[by * 10 + bx] = 1;
+            b[by * 10 + bx + 1] = 1;
+            b[gy * 10 + gx] = 1;
+            b[(gy + 1) * 10 + gx] = 1;
+            b
+        };
+        let f0 = mk(1, 3, 3, 3, 7, 3);
+        vf.reconnect(SensoryInput::new(10, 8, &f0)).unwrap();
+        assert_eq!(vf.tracks().len(), 3);
+        // Age tracks for 3 ticks before pushing so all bodies are established distinct objects.
+        for _ in 0..3 {
+            vf.observe(SensoryInput::new(10, 8, &f0), (0, 0), Some((1, 3)), 0.0, 0.0, true, false).unwrap();
+        }
+        // Step right into contact with 2x1 box, then push it 3 consecutive ticks until touching 1x2 goal.
+        let seq = [(2, 3, 3, 3), (3, 3, 4, 3), (4, 3, 5, 3)];
+        for (sx, sy, bx, by) in seq {
+            vf.set_last_pred_dir(Some((1, 0)));
+            let f = mk(sx, sy, bx, by, 7, 3);
+            let vs = vf.observe(SensoryInput::new(10, 8, &f), (0, 0), Some((sx as i32, sy as i32)), 0.0, 0.0, true, false).unwrap();
+            assert!(vs.self_moved);
+            assert_eq!(vf.tracks().len(), 3, "push merged self/box/goal at sx={sx}, bx={bx}");
+        }
+        let pairs = vf.extract_pair_rels(Some((4, 3)), None);
+        assert_eq!(pairs.len(), 2, "expected 2 directed non-self pair relations");
+        assert!(pairs.iter().all(|p| p.rel.len() == REL_OBS_DIM));
+        assert!(pairs.iter().any(|p| p.rel[6] == 1), "pushed 2x1 box at x=5..6 must be in cardinal contact with goal at x=7");
+
+        // Verify EmbodiedAgent ED parity + RO + checkpoint with PairRelObs & M1/M2 active in both modes.
+        for mode in [Mode::SpikingBinary, Mode::SparseScalar] {
+            let c0 = PlayerConfig::new(10, 8, 4, 9910).with_mode(mode).with_event_driven(false);
+            let c1 = PlayerConfig::new(10, 8, 4, 9910).with_mode(mode).with_event_driven(true);
+            let (mut a0, mut a1) = (EmbodiedAgent::new(c0).unwrap(), EmbodiedAgent::new(c1).unwrap());
+            let (mut sx, mut sy, mut bx, mut by) = (1i32, 3i32, 4i32, 3i32);
+            let (gx, gy) = (7i32, 3i32);
+            let f_init = mk(sx as usize, sy as usize, bx as usize, by as usize, gx as usize, gy as usize);
+            a0.reconnect(SensoryInput::new(10, 8, &f_init)).unwrap();
+            a1.reconnect(SensoryInput::new(10, 8, &f_init)).unwrap();
+            let (mut pa, mut u) = (None, 0.0f32);
+            for _ in 0..60 {
+                let f = mk(sx as usize, sy as usize, bx as usize, by as usize, gx as usize, gy as usize);
+                let inp = StepInput { frame: Some(SensoryInput::new(10, 8, &f)), prev_action: pa, utility: u, effort: 0.0 };
+                let r0 = a0.step(inp, true).unwrap();
+                let r1 = a1.step(inp, true).unwrap();
+                assert_eq!(r0, r1, "multi-entity PairRel ED parity mismatch in {mode:?}");
+                let (dx, dy) = match r1.0 { 0 => (0, -1), 1 => (0, 1), 2 => (-1, 0), _ => (1, 0) };
+                let (nx, ny) = ((sx + dx).clamp(0, 9), (sy + dy).clamp(0, 7));
+                u = 0.0;
+                if ny == by && (nx == bx || nx == bx + 1) {
+                    let (nbx, nby) = (bx + dx, by + dy);
+                    if nbx >= 0 && nbx + 1 <= 9 && nby >= 0 && nby <= 7 {
+                        sx = nx; sy = ny; bx = nbx; by = nby;
+                        if (bx == gx || bx + 1 == gx) && (by == gy || by == gy + 1) {
+                            u = 1.0; bx = 4; by = 3;
+                        }
+                    }
+                } else if !(nx == gx && (ny == gy || ny == gy + 1)) {
+                    sx = nx; sy = ny;
+                }
+                pa = Some(r1.0);
+            }
+            let snap = a1.save_bytes().unwrap();
+            let _ = a1.query_rel_plan().unwrap();
+            assert_eq!(a1.save_bytes().unwrap(), snap, "query_rel_plan with pairs mutated state");
+        }
     }
 }
