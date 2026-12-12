@@ -188,7 +188,12 @@ impl EpisodicMemory {
         self.writes = self.writes.saturating_add(1);
         let norm = act.iter().map(|&(_, v)| v * v).sum::<f32>().max(1.0);
         for (o, &sc) in scores.iter().enumerate() { let (step, row) = ((if o == target { 1.0 } else { 0.0 } - sc) / norm, o * self.feat_dim); for &(j, v) in &act { self.w_mem[row + j] = (self.w_mem[row + j] + step * v).clamp(-2.0, 2.0); } }
-        for &(j, _) in &act { if hce { self.conflict[j] += 1.0; self.fam[j] *= 0.5; } else { self.conflict[j] *= 0.7; } self.fam[j] = (self.fam[j] + 1.0).min(100.0); }
+        if self.last_write.len() != self.feat_dim { self.last_write = vec![0; self.feat_dim]; }
+        for &(j, _) in &act {
+            if hce { self.conflict[j] += 1.0; self.fam[j] *= 0.5; } else { self.conflict[j] *= 0.7; }
+            self.fam[j] = (self.fam[j] + 1.0).min(100.0);
+            self.last_write[j] = self.writes;
+        }
         if hce { self.high_conf_errors += 1; } (pre_arg, pre_conf, hce)
     }
     pub fn query_signed(&self, key: &[u8]) -> (f32, f32) { if self.out_dim < 2 || key.len() != self.key_dim || (self.use_event_driven && self.writes == 0) { (0.0, 0.0) } else { let (sc, cf) = self.query(key); ((sc[1] - sc[0]).clamp(-1.0, 1.0), cf) } }
@@ -432,6 +437,21 @@ mod tests {
             assert!(a.predict(&p1).0 > 0.5 && a.predict(&p2).0 < -0.5 && a.rf_updates() == 16);
             for _ in 0..4 { a.update(&p1, -1.0); }
             assert!(a.predict(&p1).0 < -0.2);
+        }
+    }
+
+    #[test] fn episodic_write_updates_staleness_both_modes() {
+        let (mut k1, mut k2) = ([0u8; 16], [0u8; 16]);
+        k1[0] = 1; k1[2] = 1; k1[4] = 1; k1[6] = 1;
+        k2[1] = 1; k2[3] = 1; k2[5] = 1; k2[7] = 1;
+        for mode in [Mode::SpikingBinary, Mode::SparseScalar] {
+            let mut em = EpisodicMemory::new(16, 3, 7442, mode, true).with_event_driven(true);
+            em.write(&k1, 1);
+            assert_eq!(em.query_staleness(&k1), 0.0);
+            for _ in 0..5 { em.write(&k2, 2); }
+            assert!(em.query_staleness(&k1) >= 4.0);
+            em.write(&k1, 1);
+            assert_eq!(em.query_staleness(&k1), 0.0);
         }
     }
 }

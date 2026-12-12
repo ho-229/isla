@@ -1,13 +1,15 @@
-//! `isla-core`: pure domain-agnostic, zero-GPU, zero-backprop sparse event-driven online
-//! causal learner core (`RelGraph` architecture).
+//! `isla-core`: domain-agnostic, CPU-only, backprop-free sparse event-driven online
+//! causal learner core (`RelGraph` + optional `SymbolCortex`).
 //!
-//! Contains **ZERO** 2D retina, pixel, coordinate, window, or visual-frontend coupling:
+//! Contains no 2D retina, pixel, coordinate, window, or visual-frontend coupling:
 //! - [`ops`]: sparse top-k projection, PRNG, validation, and math helpers;
-//! - [`authority`]: `L3` developmental 2nd-order Page-CUSUM/LCB [`authority::AuthorityGate`];
-//! - [`memory`]: [`memory::EpisodicMemory`] (DG/CA3 + spontaneous neural replay),
-//!   [`memory::PlasticValenceNet`] (backprop-free Hebbian + homeostasis + 3rd-factor repulsion),
+//! - [`authority`]: developmental 2nd-order Page-CUSUM/LCB [`authority::AuthorityGate`];
+//! - [`memory`]: [`memory::EpisodicMemory`] (DG/CA3 1-shot pattern separation + spontaneous neural replay),
+//!   [`memory::PlasticValenceNet`] (local competitive Hebbian + homeostasis + 3rd-factor repulsion),
 //!   and [`memory::ContextMemoryZone`] (event-gated slow working memory);
-//! - [`relation`]: unified factorized Entity-Relation Spiking World Model ([`relation::RelGraph`]).
+//! - [`relation`]: factorized Entity-Relation Spiking World Model ([`relation::RelGraph`]);
+//! - [`symbol`]: optional proto-language / inter-agent communication cortex ([`symbol::SymbolCortex`]),
+//!   decoupled from physical RX/TX transducers (`vocab_size == 0` disables it completely).
 
 pub mod authority;
 pub mod memory;

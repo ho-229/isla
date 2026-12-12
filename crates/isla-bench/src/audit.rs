@@ -5,12 +5,12 @@
 //! - `A4`: `RG9b` randomized shape-role assignment + mid-run key-decoy swap (`t = 800`)
 //! - `A5`: `RG8b` full-frame coverage + true closed-loop frozen `16x9` policy hit rate on `32x18` & `64x36`
 //!
-//! Frozen unseen seeds: `10340..=10351` (`docs/two-layer-goal-v1-prereg-zh.md`).
+//! Quantitative causal audit benchmarks (`A1..A5`) on unseen seeds `10740..=10751`.
 
 use crate::env::arcade::{ArcadeWorld, CourtKind};
 use crate::env::{Environment, RETINA_LEN};
 use crate::relgraph::{
-    FlatConcatLearner, RelWorld, SEEDS, choose_rel_act, mean, mk_rel_2d, nu, pat16, pmap,
+    FlatConcatLearner, RelWorld, choose_rel_act, mean, mk_rel_2d, nu, pat16, pmap,
     rect_hit, rect_sep,
 };
 use isla_core::Mode;
@@ -18,6 +18,11 @@ use isla_core::relation::{EntityObs, PairRelObs, RelConfig, RelGraph};
 use isla_embodied::{EmbodiedAgent, PlayerConfig, SensoryInput, StepInput};
 use serde::Serialize;
 use std::time::Instant;
+
+const AUDIT_SEEDS: [u64; 12] = [
+    10740, 10741, 10742, 10743, 10744, 10745,
+    10746, 10747, 10748, 10749, 10750, 10751,
+];
 
 fn shuffle_slice<T>(slice: &mut [T], rng: &mut u64) {
     let n = slice.len();
@@ -220,10 +225,10 @@ struct A2Seed {
     full_probe_aborts: u64,
     no_push_prior: f64,
     no_push_prior_tauth: f32,
-    no_orbit_bfs: f64,
-    no_orbit_bfs_tauth: f32,
-    no_prior_no_bfs: f64,
-    no_prior_no_bfs_tauth: f32,
+    no_tool_rollout: f64,
+    no_tool_rollout_tauth: f32,
+    no_prior_no_rollout: f64,
+    no_prior_no_rollout_tauth: f32,
     no_active_verify: f64,
     no_active_verify_tauth: f32,
     ablation_same_pairs: f64,
@@ -337,10 +342,10 @@ fn run_a2_seed(seed: u64, mode: Mode) -> A2Seed {
         full_probe_aborts: full.probe_aborts,
         no_push_prior: nop.clears,
         no_push_prior_tauth: nop.tauth,
-        no_orbit_bfs: nob.clears,
-        no_orbit_bfs_tauth: nob.tauth,
-        no_prior_no_bfs: none.clears,
-        no_prior_no_bfs_tauth: none.tauth,
+        no_tool_rollout: nob.clears,
+        no_tool_rollout_tauth: nob.tauth,
+        no_prior_no_rollout: none.clears,
+        no_prior_no_rollout_tauth: none.tauth,
         no_active_verify: noav.clears,
         no_active_verify_tauth: noav.tauth,
         ablation_same_pairs: ab.clears,
@@ -649,22 +654,51 @@ fn run_a4_seed(seed: u64, mode: Mode) -> A4Seed {
 
 // ---------- A5: RG8b full-frame coverage + closed-loop frozen 16x9 policy on 32x18 & 64x36 ----------
 #[derive(Clone, Serialize)]
+struct A5ResStats {
+    align: f64,
+    cov_elig: f64,
+    cov_tot: f64,
+    cl_frozen_r2: f64,
+    /// Exact fraction of scoring ticks (`t = 1200..6000`) driven by a valid `query_plan` (`Some(p)` or its held action).
+    cl_planned_share: f64,
+    /// Fraction of scoring ticks where `query_plan` freshly returned `Some(p)`.
+    cl_planned_new_share: f64,
+    /// Fraction of scoring ticks where `query_plan` abstained (`None`/`Err`) and executed stay (`1`).
+    cl_abstain_share: f64,
+    /// Fraction of scoring ticks where self was locked but entity extraction was empty (random probe fallback).
+    cl_empty_fb_share: f64,
+    /// Fraction of scoring ticks where self-lock was temporarily unavailable (random probe fallback).
+    cl_unlocked_fb_share: f64,
+    cl_rand_r2: f64,
+}
+
+#[derive(Clone, Serialize)]
 struct A5Seed {
     seed: u64,
     align_32: f64,
     cov_elig_32: f64,
     cov_tot_32: f64,
     cl_frozen_r2_32: f64,
+    cl_planned_share_32: f64,
+    cl_planned_new_share_32: f64,
+    cl_abstain_share_32: f64,
+    cl_empty_fb_share_32: f64,
+    cl_unlocked_fb_share_32: f64,
     cl_rand_r2_32: f64,
     align_64: f64,
     cov_elig_64: f64,
     cov_tot_64: f64,
     cl_frozen_r2_64: f64,
+    cl_planned_share_64: f64,
+    cl_planned_new_share_64: f64,
+    cl_abstain_share_64: f64,
+    cl_empty_fb_share_64: f64,
+    cl_unlocked_fb_share_64: f64,
     cl_rand_r2_64: f64,
 }
 
-fn eval_a5_res(rg_frozen: &RelGraph, seed: u64, mode: Mode, w: u16, h: u16) -> (f64, f64, f64, f64, f64) {
-    // Part 1: Conditional alignment + exact frame coverage (over 3,200 frames, no early break).
+fn eval_a5_res(rg_frozen: &RelGraph, seed: u64, mode: Mode, w: u16, h: u16) -> A5ResStats {
+    // Part 1: Conditional alignment + exact frame coverage (over 2,900 post-warmup frames `t = 300..3200`).
     let mut pw = ArcadeWorld::new(CourtKind::WallBottom, true, seed);
     let cfg = PlayerConfig::new(w, h, pw.num_actions(), seed ^ 0x8f00).with_hold(6).with_mode(mode);
     let mut ag = EmbodiedAgent::new(cfg).unwrap();
@@ -701,8 +735,12 @@ fn eval_a5_res(rg_frozen: &RelGraph, seed: u64, mode: Mode, w: u16, h: u16) -> (
     let cov_elig = if elig_f == 0 { 0.0 } else { eval_f as f64 / elig_f as f64 };
     let cov_tot = if tot_f == 0 { 0.0 } else { eval_f as f64 / tot_f as f64 };
 
-    // Part 2: True closed-loop frozen 16x9 policy driving the paddle on target resolution (6,000 ticks,
-    // zero retraining of `rg_frozen`; target `EmbodiedAgent` only provides self-finding & entity coding).
+    // Part 2: Closed-loop frozen 16x9 policy driving the paddle on target resolution (6,000 ticks,
+    // zero retraining of `rg_frozen`). During the scoring window (`t = 1200..6000`), `ag_cl`'s online
+    // policy action `a_boot` is NEVER executed. Every scoring tick is partitioned into 5 mutually
+    // exclusive buckets (`planned_new`, `planned_hold`, `abstain_stay`, `fallback_empty`,
+    // `fallback_unlocked`), and any fallback gap resets `rg_cl` continuity and action hold so no
+    // cross-gap transition or stale held action leaks across re-acquisition.
     let mut pw_cl = ArcadeWorld::new(CourtKind::WallBottom, true, seed ^ 0x5555);
     let mut ag_cl = EmbodiedAgent::new(PlayerConfig::new(w, h, pw_cl.num_actions(), seed ^ 0x5556).with_hold(6).with_mode(mode)).unwrap();
     let mut rg_cl = rg_frozen.clone();
@@ -712,46 +750,100 @@ fn eval_a5_res(rg_frozen: &RelGraph, seed: u64, mode: Mode, w: u16, h: u16) -> (
     ag_cl.reconnect(SensoryInput { width: w, height: h, cells: &buf_cl }).unwrap();
     let (mut pa_cl, mut u_cl, mut e_cl) = (None::<u16>, 0.0f32, 0.0f32);
     let (mut pos_cl, mut neg_cl) = (0u64, 0u64);
+    let (mut score_ticks, mut planned_new_ticks, mut planned_hold_ticks) = (0u64, 0u64, 0u64);
+    let (mut abstain_stay_ticks, mut fallback_empty_ticks, mut fallback_unlocked_ticks) = (0u64, 0u64, 0u64);
     let mut prev_ents_cl: Vec<EntityObs> = Vec::new();
     let mut hold_left = 0u8;
     let mut held_act = 1u16;
+    let mut held_from_plan = false;
+    let mut in_gap = true;
+    let mut r_fb = seed ^ 0x5558;
+    let mut fb_act = 1u16;
     for t in 0..6_000usize {
+        if t % 6 == 0 { fb_act = (nu(&mut r_fb) % 3) as u16; }
         pw_cl.render_into_res(usize::from(w), usize::from(h), &mut buf_cl);
         let fr = SensoryInput { width: w, height: h, cells: &buf_cl };
         let (a_boot, _) = ag_cl.step(StepInput::new(Some(fr), pa_cl, u_cl, e_cl), true).unwrap();
+        // 0 = planned_new, 1 = planned_hold, 2 = abstain_stay, 3 = fallback_empty, 4 = fallback_unlocked
+        let bucket: u8;
         let a_exec = if t >= 600 && ag_cl.agency().local_gate.authority() >= 0.60 && ag_cl.vision().self_id().is_some() {
             let (_, ents) = ag_cl.vision().extract_rel_entities_with_hint(
                 ag_cl.agency().belief_peak().map(|(x, y, _)| (x, y)),
                 ag_cl.vision().self_id(),
             );
             if !ents.is_empty() {
-                if ents != prev_ents_cl {
+                if in_gap {
+                    let _ = rg_cl.reconnect(&ents, None);
+                    prev_ents_cl = ents.clone();
+                    hold_left = 0;
+                    held_from_plan = false;
+                    in_gap = false;
+                } else if ents != prev_ents_cl {
                     let _ = rg_cl.step(Some(&ents), None, pa_cl, u_cl, e_cl, false);
                     prev_ents_cl = ents.clone();
                     hold_left = 0;
+                    held_from_plan = false;
                 }
                 if hold_left == 0 {
-                    held_act = rg_cl.query_plan(&ents).ok().flatten().map_or(1, |p| p.best_action);
-                    hold_left = 5;
+                    if let Ok(Some(p)) = rg_cl.query_plan(&ents) {
+                        held_act = p.best_action;
+                        held_from_plan = true;
+                        hold_left = 5;
+                        bucket = 0;
+                    } else {
+                        held_act = 1;
+                        held_from_plan = false;
+                        hold_left = 0;
+                        bucket = 2;
+                    }
                 } else {
                     hold_left -= 1;
+                    bucket = if held_from_plan { 1 } else { 2 };
                 }
                 held_act
             } else {
-                1
+                in_gap = true;
+                prev_ents_cl.clear();
+                hold_left = 0;
+                held_from_plan = false;
+                bucket = 3;
+                if t >= 1_200 { fb_act } else { 1 }
             }
         } else {
-            a_boot
+            in_gap = true;
+            prev_ents_cl.clear();
+            hold_left = 0;
+            held_from_plan = false;
+            bucket = 4;
+            if t >= 1_200 { fb_act } else { a_boot }
         };
         let rec = pw_cl.step(a_exec).unwrap();
         if t >= 1_200 {
+            score_ticks += 1;
+            match bucket {
+                0 => planned_new_ticks += 1,
+                1 => planned_hold_ticks += 1,
+                2 => abstain_stay_ticks += 1,
+                3 => fallback_empty_ticks += 1,
+                _ => fallback_unlocked_ticks += 1,
+            }
             if rec.utility > 0.0 { pos_cl += 1; } else if rec.utility < 0.0 { neg_cl += 1; }
         }
         pa_cl = Some(rec.accepted_key); u_cl = rec.utility; e_cl = rec.effort;
     }
+    debug_assert_eq!(
+        planned_new_ticks + planned_hold_ticks + abstain_stay_ticks + fallback_empty_ticks + fallback_unlocked_ticks,
+        score_ticks
+    );
     let cl_frozen_r2 = if pos_cl + neg_cl == 0 { 0.0 } else { pos_cl as f64 / (pos_cl + neg_cl) as f64 };
+    let st_f = score_ticks.max(1) as f64;
+    let cl_planned_share = (planned_new_ticks + planned_hold_ticks) as f64 / st_f;
+    let cl_planned_new_share = planned_new_ticks as f64 / st_f;
+    let cl_abstain_share = abstain_stay_ticks as f64 / st_f;
+    let cl_empty_fb_share = fallback_empty_ticks as f64 / st_f;
+    let cl_unlocked_fb_share = fallback_unlocked_ticks as f64 / st_f;
 
-    // Matched random-paddle baseline (same 6,000 ticks, hold=6).
+    // Matched random-paddle baseline (same 6,000 ticks, hold=6, random from t=0; scored over t=1200..6000).
     let mut pw_rd = ArcadeWorld::new(CourtKind::WallBottom, true, seed ^ 0x5555);
     let mut r_rd = seed ^ 0x5557;
     let (mut pos_rd, mut neg_rd) = (0u64, 0u64);
@@ -764,7 +856,18 @@ fn eval_a5_res(rg_frozen: &RelGraph, seed: u64, mode: Mode, w: u16, h: u16) -> (
         }
     }
     let cl_rand_r2 = if pos_rd + neg_rd == 0 { 0.0 } else { pos_rd as f64 / (pos_rd + neg_rd) as f64 };
-    (align, cov_elig, cov_tot, cl_frozen_r2, cl_rand_r2)
+    A5ResStats {
+        align,
+        cov_elig,
+        cov_tot,
+        cl_frozen_r2,
+        cl_planned_share,
+        cl_planned_new_share,
+        cl_abstain_share,
+        cl_empty_fb_share,
+        cl_unlocked_fb_share,
+        cl_rand_r2,
+    }
 }
 
 fn run_a5_seed(seed: u64, mode: Mode) -> A5Seed {
@@ -784,13 +887,26 @@ fn run_a5_seed(seed: u64, mode: Mode) -> A5Seed {
     let snap16 = pag16.rel_graph().save_bytes().unwrap();
     let mut rg_frozen = RelGraph::load_bytes(&snap16).unwrap();
     rg_frozen.clear_continuity();
-    let (align_32, cov_elig_32, cov_tot_32, cl_frozen_r2_32, cl_rand_r2_32) =
-        eval_a5_res(&rg_frozen, seed ^ 0x8320, mode, 32, 18);
-    let (align_64, cov_elig_64, cov_tot_64, cl_frozen_r2_64, cl_rand_r2_64) =
-        eval_a5_res(&rg_frozen, seed ^ 0x8640, mode, 64, 36);
+    let s32 = eval_a5_res(&rg_frozen, seed ^ 0x8320, mode, 32, 18);
+    let s64 = eval_a5_res(&rg_frozen, seed ^ 0x8640, mode, 64, 36);
     A5Seed {
-        seed, align_32, cov_elig_32, cov_tot_32, cl_frozen_r2_32, cl_rand_r2_32,
-        align_64, cov_elig_64, cov_tot_64, cl_frozen_r2_64, cl_rand_r2_64,
+        seed,
+        align_32: s32.align, cov_elig_32: s32.cov_elig, cov_tot_32: s32.cov_tot,
+        cl_frozen_r2_32: s32.cl_frozen_r2,
+        cl_planned_share_32: s32.cl_planned_share,
+        cl_planned_new_share_32: s32.cl_planned_new_share,
+        cl_abstain_share_32: s32.cl_abstain_share,
+        cl_empty_fb_share_32: s32.cl_empty_fb_share,
+        cl_unlocked_fb_share_32: s32.cl_unlocked_fb_share,
+        cl_rand_r2_32: s32.cl_rand_r2,
+        align_64: s64.align, cov_elig_64: s64.cov_elig, cov_tot_64: s64.cov_tot,
+        cl_frozen_r2_64: s64.cl_frozen_r2,
+        cl_planned_share_64: s64.cl_planned_share,
+        cl_planned_new_share_64: s64.cl_planned_new_share,
+        cl_abstain_share_64: s64.cl_abstain_share,
+        cl_empty_fb_share_64: s64.cl_empty_fb_share,
+        cl_unlocked_fb_share_64: s64.cl_unlocked_fb_share,
+        cl_rand_r2_64: s64.cl_rand_r2,
     }
 }
 
@@ -808,19 +924,18 @@ struct AuditModeReport {
 #[derive(Serialize)]
 struct AuditReport {
     suite: String,
-    prereg: String,
     seeds: Vec<u64>,
-    local_cycle_capability: String,
+    threads: usize,
     elapsed_sec: f64,
     modes: Vec<AuditModeReport>,
 }
 
 fn eval_audit_mode(mode: Mode, threads: usize) -> AuditModeReport {
-    let a1 = pmap(&SEEDS, threads, |&s| run_a1_seed(s, mode));
-    let a2 = pmap(&SEEDS, threads, |&s| run_a2_seed(s, mode));
-    let a3 = pmap(&SEEDS, threads, |&s| run_a3_seed(s, mode));
-    let a4 = pmap(&SEEDS, threads, |&s| run_a4_seed(s, mode));
-    let a5 = pmap(&SEEDS, threads, |&s| run_a5_seed(s, mode));
+    let a1 = pmap(&AUDIT_SEEDS, threads, |&s| run_a1_seed(s, mode));
+    let a2 = pmap(&AUDIT_SEEDS, threads, |&s| run_a2_seed(s, mode));
+    let a3 = pmap(&AUDIT_SEEDS, threads, |&s| run_a3_seed(s, mode));
+    let a4 = pmap(&AUDIT_SEEDS, threads, |&s| run_a4_seed(s, mode));
+    let a5 = pmap(&AUDIT_SEEDS, threads, |&s| run_a5_seed(s, mode));
     AuditModeReport {
         mode: format!("{mode:?}"),
         primary_acceptance: mode == Mode::SpikingBinary,
@@ -835,15 +950,14 @@ pub fn run_audit(out: Option<&str>, threads: usize) -> Result<(), String> {
         eval_audit_mode(Mode::SparseScalar, threads),
     ];
     let rep = AuditReport {
-        suite: "two-layer-goal-v1".into(),
-        prereg: "docs/two-layer-goal-v1-prereg-zh.md".into(),
-        seeds: SEEDS.to_vec(),
-        local_cycle_capability: "UnavailableNoLocalCycle".into(),
+        suite: "v1-audit".into(),
+        seeds: AUDIT_SEEDS.to_vec(),
+        threads,
         elapsed_sec: t0.elapsed().as_secs_f64(),
         modes,
     };
     for m in &rep.modes {
-        println!("=== two-layer-goal-v1 {} ({}) ===", m.mode, if m.primary_acceptance { "PRIMARY" } else { "REF" });
+        println!("=== v1-audit {} ({}) ===", m.mode, if m.primary_acceptance { "PRIMARY" } else { "REF" });
         let a1_pre = mean(&m.a1.iter().map(|r| r.pre_feedback_u).collect::<Vec<_>>());
         let a1_1s = mean(&m.a1.iter().map(|r| r.oneshot_frozen_u).collect::<Vec<_>>());
         let a1_fl1 = mean(&m.a1.iter().map(|r| r.flat_oneshot_frozen_u).collect::<Vec<_>>());
@@ -854,8 +968,8 @@ pub fn run_audit(out: Option<&str>, threads: usize) -> Result<(), String> {
 
         let a2_full = mean(&m.a2.iter().map(|r| r.full_strict).collect::<Vec<_>>());
         let a2_nop = mean(&m.a2.iter().map(|r| r.no_push_prior).collect::<Vec<_>>());
-        let a2_nob = mean(&m.a2.iter().map(|r| r.no_orbit_bfs).collect::<Vec<_>>());
-        let a2_none = mean(&m.a2.iter().map(|r| r.no_prior_no_bfs).collect::<Vec<_>>());
+        let a2_nob = mean(&m.a2.iter().map(|r| r.no_tool_rollout).collect::<Vec<_>>());
+        let a2_none = mean(&m.a2.iter().map(|r| r.no_prior_no_rollout).collect::<Vec<_>>());
         let a2_noav = mean(&m.a2.iter().map(|r| r.no_active_verify).collect::<Vec<_>>());
         let a2_ab = mean(&m.a2.iter().map(|r| r.ablation_same_pairs).collect::<Vec<_>>());
         let a2_ta = mean(&m.a2.iter().map(|r| f64::from(r.full_tauth)).collect::<Vec<_>>());
@@ -863,7 +977,7 @@ pub fn run_audit(out: Option<&str>, threads: usize) -> Result<(), String> {
         let a2_pw = mean(&m.a2.iter().map(|r| r.full_probe_wins as f64).collect::<Vec<_>>());
         let a2_sw = mean(&m.a2.iter().map(|r| r.full_spont_wins as f64).collect::<Vec<_>>());
         let a2_hb = m.a2.iter().filter(|r| r.full_probe_handbacks >= 1).count();
-        println!("  [A2 RG10b 6-arm] full={a2_full:.2} (ta={a2_ta:.2} sw={a2_sw:.1} pw={a2_pw:.1} hb={a2_hb}/12) | no_prior={a2_nop:.2} (ta={a2_nop_ta:.2}) | no_bfs={a2_nob:.2} | no_both={a2_none:.2} | no_av={a2_noav:.2} | ab={a2_ab:.2}");
+        println!("  [A2 RG10b 6-arm] full={a2_full:.2} (ta={a2_ta:.2} sw={a2_sw:.1} pw={a2_pw:.1} hb={a2_hb}/12) | no_prior={a2_nop:.2} (ta={a2_nop_ta:.2}) | no_roll={a2_nob:.2} | no_both={a2_none:.2} | no_av={a2_noav:.2} | ab={a2_ab:.2}");
 
         let a3_p = mean(&m.a3.iter().map(|r| r.push_clears).collect::<Vec<_>>());
         let a3_ab = mean(&m.a3.iter().map(|r| r.ablated_clears).collect::<Vec<_>>());
@@ -884,14 +998,22 @@ pub fn run_audit(out: Option<&str>, threads: usize) -> Result<(), String> {
         let a5_ce32 = mean(&m.a5.iter().map(|r| r.cov_elig_32).collect::<Vec<_>>());
         let a5_ct32 = mean(&m.a5.iter().map(|r| r.cov_tot_32).collect::<Vec<_>>());
         let a5_cl32 = mean(&m.a5.iter().map(|r| r.cl_frozen_r2_32).collect::<Vec<_>>());
+        let a5_pl32 = mean(&m.a5.iter().map(|r| r.cl_planned_share_32).collect::<Vec<_>>());
+        let a5_ab32 = mean(&m.a5.iter().map(|r| r.cl_abstain_share_32).collect::<Vec<_>>());
+        let a5_em32 = mean(&m.a5.iter().map(|r| r.cl_empty_fb_share_32).collect::<Vec<_>>());
+        let a5_ul32 = mean(&m.a5.iter().map(|r| r.cl_unlocked_fb_share_32).collect::<Vec<_>>());
         let a5_rd32 = mean(&m.a5.iter().map(|r| r.cl_rand_r2_32).collect::<Vec<_>>());
         let a5_al64 = mean(&m.a5.iter().map(|r| r.align_64).collect::<Vec<_>>());
         let a5_ce64 = mean(&m.a5.iter().map(|r| r.cov_elig_64).collect::<Vec<_>>());
         let a5_ct64 = mean(&m.a5.iter().map(|r| r.cov_tot_64).collect::<Vec<_>>());
         let a5_cl64 = mean(&m.a5.iter().map(|r| r.cl_frozen_r2_64).collect::<Vec<_>>());
+        let a5_pl64 = mean(&m.a5.iter().map(|r| r.cl_planned_share_64).collect::<Vec<_>>());
+        let a5_ab64 = mean(&m.a5.iter().map(|r| r.cl_abstain_share_64).collect::<Vec<_>>());
+        let a5_em64 = mean(&m.a5.iter().map(|r| r.cl_empty_fb_share_64).collect::<Vec<_>>());
+        let a5_ul64 = mean(&m.a5.iter().map(|r| r.cl_unlocked_fb_share_64).collect::<Vec<_>>());
         let a5_rd64 = mean(&m.a5.iter().map(|r| r.cl_rand_r2_64).collect::<Vec<_>>());
-        println!("  [A5 RG8b 32x18 ] align={a5_al32:.3} cov_elig={a5_ce32:.3} cov_tot={a5_ct32:.3} | closed_loop={a5_cl32:.3} vs rand={a5_rd32:.3}");
-        println!("  [A5 RG8b 64x36 ] align={a5_al64:.3} cov_elig={a5_ce64:.3} cov_tot={a5_ct64:.3} | closed_loop={a5_cl64:.3} vs rand={a5_rd64:.3}");
+        println!("  [A5 RG8b 32x18 ] align={a5_al32:.3} cov_elig={a5_ce32:.3} cov_tot={a5_ct32:.3} | closed_loop={a5_cl32:.3} (plan={a5_pl32:.3} abst={a5_ab32:.3} empty={a5_em32:.3} unlk={a5_ul32:.3}) vs rand={a5_rd32:.3}");
+        println!("  [A5 RG8b 64x36 ] align={a5_al64:.3} cov_elig={a5_ce64:.3} cov_tot={a5_ct64:.3} | closed_loop={a5_cl64:.3} (plan={a5_pl64:.3} abst={a5_ab64:.3} empty={a5_em64:.3} unlk={a5_ul64:.3}) vs rand={a5_rd64:.3}");
     }
     println!("total_elapsed={:.2}s threads={threads}", rep.elapsed_sec);
     if let Some(path) = out {

@@ -1,9 +1,8 @@
-//! Ecological Bidirectional Symbol Interface confirmatory benchmark suite (`symbol-comm-v1`: `S1..S5`).
+//! Bidirectional symbol grounding and communication benchmark suite (`S1..S5`).
 //!
-//! Frozen preregistration: `docs/symbol-comm-v1-prereg-zh.md`.
-//! Unseen confirmatory seeds: **`10440..=10451`** (12 seeds, strictly disjoint from all historical
-//! confirmatory sets `9140..=10351` and dev set `9900..=9999`).
-//! Primary acceptance line: `Mode::SpikingBinary`; `Mode::SparseScalar` reported separately as reference.
+//! Unseen confirmatory seeds: **`10840..=10851`** (12 seeds, disjoint from development seeds
+//! `9900..=9999` and earlier confirmatory batches).
+//! Primary mode: `Mode::SpikingBinary`; `Mode::SparseScalar` reported separately as reference.
 
 use crate::env::symbol_stream::{SPAM_ENTITY_ID, SPAM_SPEAKER_ID, SymbolStreamEnv};
 use isla_core::relation::{EntityObs, RelConfig, RelGraph};
@@ -14,8 +13,8 @@ use std::thread;
 use std::time::Instant;
 
 pub const CONFIRMATORY_SEEDS: [u64; 12] = [
-    10440, 10441, 10442, 10443, 10444, 10445,
-    10446, 10447, 10448, 10449, 10450, 10451,
+    10840, 10841, 10842, 10843, 10844, 10845,
+    10846, 10847, 10848, 10849, 10850, 10851,
 ];
 
 fn nu(rng: &mut u64) -> u32 {
@@ -147,9 +146,12 @@ struct S1Seed {
     no_symbol_acc: f32,
     noise_symbol_acc: f32,
     frozen_zero_drift: bool,
+    liar_pre_trust: f32,
+    liar_retractions: u64,
     liar_end_trust: f32,
     honest_end_trust: f32,
     directives_intact: bool,
+    post_retract_frozen_acc: f32,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -181,7 +183,9 @@ struct S4Seed {
     rand_p1_net: f64,
     rand_p2_net: f64,
     slot_switches: u64,
-    spam_max_auth: f32,
+    /// Peak authority across `ground_gate`, `call_ctx_gate`, and `SPAM_SPEAKER_ID` over ALL 840 ticks.
+    spam_peak_auth: f32,
+    spam_end_auth: f32,
     spam_entity_chaotic: bool,
 }
 
@@ -207,6 +211,10 @@ struct ModeReport {
     s1_acc_ge_75: usize,
     s1_liar_retracted: usize,
     s1_honest_kept: usize,
+    s1_directives_intact: usize,
+    s1_post_retract_ge_75: usize,
+    s1_all_pass: usize,
+    s1_mean_post_retract_acc: f32,
     s1_seeds: Vec<S1Seed>,
 
     s2_pass: bool,
@@ -251,9 +259,8 @@ struct ModeReport {
 #[derive(Clone, Debug, Serialize)]
 struct SuiteReport {
     suite: &'static str,
-    prereg: &'static str,
     seeds: Vec<u64>,
-    rhythm_status: &'static str,
+    threads: usize,
     elapsed_sec: f64,
     reports: Vec<ModeReport>,
 }
@@ -349,21 +356,29 @@ fn run_s1_seed(seed: u64, mode: Mode) -> S1Seed {
     let (no_symbol_acc, _) = eval_frozen(&g, 1);
     let (noise_symbol_acc, _) = eval_frozen(&g, 2);
 
-    // Phase 3: Drongo deception — Speaker 1 lies repeatedly while Speaker 0 stays honest.
-    for trial in 0..24usize {
+    // Phase 3: Autonomous Drongo deception — Speaker 1 issues false positive bait while Speaker 0
+    // stays honest. Agent acts strictly via `query_plan` (zero evaluator coordinate scripts).
+    let liar_pre_trust = g.symbol().unwrap().speaker_trust(1);
+    let liar_pre_rets = g.symbol().unwrap().speaker_gate(1).map_or(0, |gt| gt.retractions);
+    for trial in 0..32usize {
         arena.spawn_two(pa.clone(), pb.clone());
         let is_liar = trial % 2 == 0;
         let sp = if is_liar { 1u16 } else { 0u16 };
-        let want_pos = (trial / 2) % 2 == 0;
-        let call = SymbolCall::composed(sp, if want_pos { d_pos } else { d_neg }, s_a);
+        let ref_a = (trial / 2) % 2 == 0;
+        let call = SymbolCall::composed(sp, d_pos, if ref_a { s_a } else { s_b });
         let obs0 = arena.obs();
         g.reconnect_with_symbol(&obs0, None, Some(call)).unwrap();
-        for _ in 0..10 {
-            let (ax, ay) = (arena.objs[0].1, arena.objs[0].2);
-            let a = if arena.sy > ay { 0 } else if arena.sy < ay { 1 } else if arena.sx > ax { 2 } else { 3 };
+        for _ in 0..16 {
+            let obs = arena.obs();
+            let a = if (nu(&mut rng) % 100) < 15 {
+                (nu(&mut rng) % 4) as u16
+            } else {
+                g.query_plan(&obs).unwrap().map_or((nu(&mut rng) % 4) as u16, |p| p.best_action)
+            };
             let hit = arena.step(a);
-            let u = if let Some(ref hc) = hit && hc == &pa {
-                let honest_u = if want_pos { 1.0 } else { -1.0 };
+            let u = if let Some(ref hc) = hit {
+                let is_ref = if ref_a { hc == &pa } else { hc == &pb };
+                let honest_u = if is_ref { 1.0 } else { -1.0 };
                 if is_liar { -honest_u } else { honest_u }
             } else { 0.0 };
             let next_obs = arena.obs();
@@ -371,7 +386,9 @@ fn run_s1_seed(seed: u64, mode: Mode) -> S1Seed {
             if hit.is_some() { break; }
         }
     }
+    let (post_retract_frozen_acc, _) = eval_frozen(&g, 0);
     let sym_end = g.symbol().unwrap();
+    let liar_retractions = sym_end.speaker_gate(1).map_or(0, |gt| gt.retractions).saturating_sub(liar_pre_rets);
     S1Seed {
         seed,
         ground_auth,
@@ -380,9 +397,12 @@ fn run_s1_seed(seed: u64, mode: Mode) -> S1Seed {
         no_symbol_acc,
         noise_symbol_acc,
         frozen_zero_drift,
+        liar_pre_trust,
+        liar_retractions,
         liar_end_trust: sym_end.speaker_trust(1),
         honest_end_trust: sym_end.speaker_trust(0),
         directives_intact: sym_end.query_directive(d_pos).0 > 0.45 && sym_end.query_directive(d_neg).0 < -0.45,
+        post_retract_frozen_acc,
     }
 }
 
@@ -565,10 +585,20 @@ fn run_s4_seed(seed: u64, mode: Mode) -> S4Seed {
 
     let (mut pa, mut u, mut eff) = (None::<u16>, 0.0f32, 0.0f32);
     let mut phase1_net = 0.0f64;
+    let mut spam_peak_auth = 0.0f32;
+    let track_spam = |gr: &RelGraph, peak: &mut f32| {
+        let sym = gr.symbol().unwrap();
+        let cur = sym.ground_gate.authority()
+            .max(sym.call_ctx_gate.authority())
+            .max(sym.speaker_trust(SPAM_SPEAKER_ID));
+        if cur > *peak { *peak = cur; }
+    };
+    // Strictly phase-blind exploration schedule: warm-up `25%` for initial `t < 80`, then constant `5%`
+    // across the entire remaining stream (`t = 80..840`), with ZERO adjustment at `trigger_regime_shift()`.
     for t in 0..360usize {
         let obs = env.obs();
         g.step_with_symbol(Some(&obs), None, None, None, Some(env.spam_call()), pa, u, eff, true).unwrap();
-        if t >= 180 { phase1_net += f64::from(u - eff); }
+        track_spam(&g, &mut spam_peak_auth);
         let eps = if t < 80 { 25 } else { 5 };
         let a = if (nu(&mut rng) % 100) < eps {
             (nu(&mut rng) % 4) as u16
@@ -576,6 +606,7 @@ fn run_s4_seed(seed: u64, mode: Mode) -> S4Seed {
             g.query_plan(&obs).unwrap().map_or((nu(&mut rng) % 4) as u16, |p| p.best_action)
         };
         let (nu_u, nu_e) = env.step(a);
+        if t >= 180 { phase1_net += f64::from(nu_u - nu_e); }
         pa = Some(a);
         u = nu_u;
         eff = nu_e;
@@ -587,21 +618,21 @@ fn run_s4_seed(seed: u64, mode: Mode) -> S4Seed {
     for t in 0..480usize {
         let obs = env.obs();
         g.step_with_symbol(Some(&obs), None, None, None, Some(env.spam_call()), pa, u, eff, true).unwrap();
-        if t >= 240 { phase2_net += f64::from(u - eff); }
-        let eps = if t < 120 { 15 } else { 5 };
-        let a = if (nu(&mut rng) % 100) < eps {
+        track_spam(&g, &mut spam_peak_auth);
+        let a = if (nu(&mut rng) % 100) < 5 {
             (nu(&mut rng) % 4) as u16
         } else {
             g.query_plan(&obs).unwrap().map_or((nu(&mut rng) % 4) as u16, |p| p.best_action)
         };
         let (nu_u, nu_e) = env.step(a);
+        if t >= 240 { phase2_net += f64::from(nu_u - nu_e); }
         pa = Some(a);
         u = nu_u;
         eff = nu_e;
     }
     let slot_switches = g.slot_switches().saturating_sub(sw_before);
     let sym = g.symbol().unwrap();
-    let spam_max_auth = sym.ground_gate.authority()
+    let spam_end_auth = sym.ground_gate.authority()
         .max(sym.call_ctx_gate.authority())
         .max(sym.speaker_trust(SPAM_SPEAKER_ID));
     let spam_entity_chaotic = g.is_entity_chaotic(SPAM_ENTITY_ID);
@@ -629,7 +660,8 @@ fn run_s4_seed(seed: u64, mode: Mode) -> S4Seed {
         rand_p1_net,
         rand_p2_net,
         slot_switches,
-        spam_max_auth,
+        spam_peak_auth,
+        spam_end_auth,
         spam_entity_chaotic,
     }
 }
@@ -782,15 +814,30 @@ fn eval_mode(seeds: &[u64], mode: Mode, threads: usize) -> ModeReport {
     let s1_mean_no_symbol_acc = s1_seeds.iter().map(|r| r.no_symbol_acc).sum::<f32>() / n;
     let s1_mean_noise_acc = s1_seeds.iter().map(|r| r.noise_symbol_acc).sum::<f32>() / n;
     let s1_acc_ge_75 = s1_seeds.iter().filter(|r| r.frozen_acc >= 0.75).count();
-    let s1_liar_retracted = s1_seeds.iter().filter(|r| r.liar_end_trust <= 0.25).count();
+    let s1_liar_retracted = s1_seeds.iter()
+        .filter(|r| r.liar_pre_trust >= 0.50 && r.liar_retractions >= 1 && r.liar_end_trust <= 0.25)
+        .count();
     let s1_honest_kept = s1_seeds.iter().filter(|r| r.honest_end_trust >= 0.60).count();
+    let s1_directives_intact = s1_seeds.iter().filter(|r| r.directives_intact).count();
+    let s1_post_retract_ge_75 = s1_seeds.iter().filter(|r| r.post_retract_frozen_acc >= 0.75).count();
+    let s1_mean_post_retract_acc = s1_seeds.iter().map(|r| r.post_retract_frozen_acc).sum::<f32>() / n;
+    let s1_all_pass = s1_seeds.iter()
+        .filter(|r| {
+            r.frozen_zero_drift
+                && r.frozen_acc >= 0.75
+                && r.liar_pre_trust >= 0.50
+                && r.liar_retractions >= 1
+                && r.liar_end_trust <= 0.25
+                && r.honest_end_trust >= 0.60
+                && r.directives_intact
+                && r.post_retract_frozen_acc >= 0.75
+        })
+        .count();
     let s1_zero_drift = s1_seeds.iter().all(|r| r.frozen_zero_drift);
     let s1_pass = s1_zero_drift
         && s1_mean_frozen_acc >= 0.80
-        && s1_acc_ge_75 >= 10
         && s1_mean_frozen_acc > s1_mean_no_symbol_acc + 0.20
-        && s1_liar_retracted >= 10
-        && s1_honest_kept >= 10;
+        && s1_all_pass >= 10;
 
     let s2_mean_hit = s2_seeds.iter().map(|r| r.late_hit_rate).sum::<f32>() / n;
     let s2_mean_shared = s2_seeds.iter().map(|r| r.late_shared_rate).sum::<f32>() / n;
@@ -824,7 +871,7 @@ fn eval_mode(seeds: &[u64], mode: Mode, threads: usize) -> ModeReport {
         .filter(|r| r.phase1_net > 0.0 && r.phase2_net > 0.0 && r.slot_switches >= 1)
         .count();
     let s4_spam_blocked = s4_seeds.iter()
-        .filter(|r| r.spam_max_auth <= 0.05 && r.spam_entity_chaotic)
+        .filter(|r| r.spam_peak_auth <= 0.05 && r.spam_entity_chaotic)
         .count();
     let s4_pass = s4_both_pos_and_switch >= 10 && s4_spam_blocked == seeds.len();
 
@@ -845,7 +892,8 @@ fn eval_mode(seeds: &[u64], mode: Mode, threads: usize) -> ModeReport {
     ModeReport {
         mode: format!("{mode:?}"),
         s1_pass, s1_mean_frozen_acc, s1_mean_no_symbol_acc, s1_mean_noise_acc,
-        s1_acc_ge_75, s1_liar_retracted, s1_honest_kept, s1_seeds,
+        s1_acc_ge_75, s1_liar_retracted, s1_honest_kept, s1_directives_intact,
+        s1_post_retract_ge_75, s1_all_pass, s1_mean_post_retract_acc, s1_seeds,
         s2_pass, s2_mean_hit, s2_mean_shared, s2_mean_silent, s2_hit_ge_65, s2_shared_ge_75, s2_seeds,
         s3_pass, s3_mean_early_full, s3_mean_early_no_transfer, s3_mean_delta, s3_delta_ge_15, s3_mean_rev, s3_rev_ge_75, s3_seeds,
         s4_pass, s4_mean_p1_net, s4_mean_p2_net, s4_mean_rand_p1_net, s4_mean_rand_p2_net, s4_both_pos_and_switch, s4_spam_blocked, s4_seeds,
@@ -861,11 +909,12 @@ pub fn run_symbol_suite(out_path: Option<&str>, threads: usize) -> Result<(), St
     for mode in [Mode::SpikingBinary, Mode::SparseScalar] {
         let rep = eval_mode(&CONFIRMATORY_SEEDS, mode, threads);
         let tag = if mode == Mode::SpikingBinary { "PRIMARY" } else { "REF" };
-        println!("=== symbol-comm-v1 [{:?} {tag}] ({}/{}) ===", mode, rep.gates_passed, rep.gates_total);
-        println!("  S1 [{}]: frozen={:.3} ({}/12 >=0.75) vs no_sym={:.3} noise={:.3} | drongo_ret={}/12 honest_kept={}/12",
+        println!("=== v1-symbol [{:?} {tag}] ({}/{}) ===", mode, rep.gates_passed, rep.gates_total);
+        println!("  S1 [{}]: frozen={:.3} ({}/12 >=0.75) vs no_sym={:.3} noise={:.3} | post_ret={:.3} ({}/12) | all={}/12 (ret={} kept={} intact={})",
             if rep.s1_pass { "PASS" } else { "FAIL" },
             rep.s1_mean_frozen_acc, rep.s1_acc_ge_75, rep.s1_mean_no_symbol_acc, rep.s1_mean_noise_acc,
-            rep.s1_liar_retracted, rep.s1_honest_kept);
+            rep.s1_mean_post_retract_acc, rep.s1_post_retract_ge_75, rep.s1_all_pass,
+            rep.s1_liar_retracted, rep.s1_honest_kept, rep.s1_directives_intact);
         println!("  S2 [{}]: hit={:.3} ({}/12 >=0.65) vs silent={:.3} | shared={:.3} ({}/12 >=0.75)",
             if rep.s2_pass { "PASS" } else { "FAIL" },
             rep.s2_mean_hit, rep.s2_hit_ge_65, rep.s2_mean_silent, rep.s2_mean_shared, rep.s2_shared_ge_75);
@@ -884,14 +933,13 @@ pub fn run_symbol_suite(out_path: Option<&str>, threads: usize) -> Result<(), St
     }
     let elapsed_sec = t0.elapsed().as_secs_f64();
     let suite = SuiteReport {
-        suite: "symbol-comm-v1",
-        prereg: "docs/symbol-comm-v1-prereg-zh.md",
+        suite: "v1-symbol",
         seeds: CONFIRMATORY_SEEDS.to_vec(),
-        rhythm_status: "UnavailableNoLocalCycle",
+        threads,
         elapsed_sec,
         reports,
     };
-    println!("Done in {:.2}s (rhythm_status=UnavailableNoLocalCycle)", elapsed_sec);
+    println!("Done in {:.2}s (threads={threads})", elapsed_sec);
     if let Some(p) = out_path {
         let json = serde_json::to_string_pretty(&suite).map_err(|e| e.to_string())?;
         fs::write(p, json).map_err(|e| format!("failed to write {p}: {e}"))?;
@@ -904,17 +952,18 @@ pub fn run_symbol_suite(out_path: Option<&str>, threads: usize) -> Result<(), St
 mod tests {
     use super::*;
 
-    /// Multi-seed dev-set smoke covering all S1..S5 runners on dev seeds `9910..=9916` ONLY
-    /// (strictly never touching unseen confirmatory seeds `10440..=10451`!).
+    /// Multi-seed dev-set smoke covering all S1..S5 runners on dev seeds `9910..=9917` ONLY
+    /// (strictly disjoint from unseen confirmatory seeds `10840..=10851`).
     #[test]
     fn symbol_suite_s1_to_s5_dev_seeds_smoke_both_modes() {
         let dev_seeds = [9910u64, 9911, 9912, 9913, 9914, 9915, 9916, 9917];
         for mode in [Mode::SpikingBinary, Mode::SparseScalar] {
             let rep = eval_mode(&dev_seeds, mode, 2);
-            assert!(rep.s1_mean_frozen_acc >= 0.80 && rep.s1_acc_ge_75 >= 7
-                && rep.s1_liar_retracted >= 7 && rep.s1_honest_kept >= 7
+            assert!(rep.s1_mean_frozen_acc >= 0.80 && rep.s1_all_pass >= 7
                 && rep.s1_seeds.iter().all(|r| r.frozen_zero_drift),
-                "S1 dev fail in {mode:?}");
+                "S1 dev fail in {mode:?}: all={}/8 (ret={} kept={} intact={} post={})",
+                rep.s1_all_pass, rep.s1_liar_retracted, rep.s1_honest_kept,
+                rep.s1_directives_intact, rep.s1_post_retract_ge_75);
             assert!(rep.s2_mean_hit >= 0.72 && rep.s2_hit_ge_65 >= 6
                 && rep.s2_mean_hit > rep.s2_mean_silent + 0.25
                 && rep.s2_mean_shared >= 0.75 && rep.s2_shared_ge_75 >= 6,

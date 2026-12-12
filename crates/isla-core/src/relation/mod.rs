@@ -643,8 +643,24 @@ impl RelGraph {
             sym.validate_call(call)?;
         }
         self.clear_continuity();
+        self.attach_opening_frame(entities, context, symbol_call);
+        Ok(())
+    }
+
+    /// Attach the opening observation frame after continuity was cleared, without wiping
+    /// context or symbol working memory that was already seeded during `reconnect`.
+    fn attach_opening_frame(
+        &mut self,
+        entities: &[EntityObs],
+        context: Option<&[u8]>,
+        symbol_call: Option<SymbolCall>,
+    ) {
         if let (Some(ch), Some(ctx)) = (self.ctx_channel.as_mut(), context) { ch.step_context(ctx); }
-        let sal_ct = self.salient_entity_for_symbol(entities).map(|e| e.content.clone());
+        let sal_ct = if self.symbol.is_some() {
+            self.salient_entity_for_symbol(entities).map(|e| e.content.clone())
+        } else {
+            None
+        };
         if let Some(sym) = self.symbol.as_mut() {
             if let Some(call) = symbol_call {
                 let _ = sym.seed_call(call);
@@ -656,7 +672,6 @@ impl RelGraph {
         let r = usize::from(self.config.rel_dim);
         self.prev_entities = entities.iter().map(|e| TrackedPrev::fresh(e, r)).collect();
         self.has_prev = true;
-        Ok(())
     }
 
     fn salient_entity_for_symbol<'a>(&self, entities: &'a [EntityObs]) -> Option<&'a EntityObs> {
@@ -768,7 +783,7 @@ impl RelGraph {
         };
         if utility > 0.0 { self.ticks_since_pos = 0; } else { self.ticks_since_pos = self.ticks_since_pos.saturating_add(1); }
         if !self.has_prev {
-            self.reconnect_with_symbol(ents, context, symbol_call)?;
+            self.attach_opening_frame(ents, context, symbol_call);
             if let Some(ps) = pairs { self.tool.prev_pairs = ps.to_vec(); }
             return Ok(RelStepOut {
                 tick: self.tick, transition_valid: false, action_transition_valid: false,
@@ -1319,17 +1334,19 @@ impl RelGraph {
                     let mse_w: f32 = cur_rel.iter().enumerate().take(r).map(|(k, &b)| (pw_best[k] - f32::from(b)).powi(2)).sum::<f32>() / r.max(1) as f32;
                     matched_err_e.push((ci, mse_w));
                 }
-                // Gentle TD-0 maintenance on action-independent `V(rel)` and `V_signed(rel)`
-                // strictly across genuine state transitions (never self-loop `V(s) <- γ V(s)`
-                // when stalled against walls/borders or when only uncontrollable channels moved!).
+                // Gentle TD-0 maintenance on action-independent `V(rel)` (skips stationary/stalled
+                // self-loops while preserving contact anchoring at `ev_cur >= 0.55`) and `V_signed(rel)`
+                // (strictly gated on controllable-subspace motion `ctrl_moved` or contact anchoring).
                 if !v_act_prev.is_empty() {
                     let norm = v_act_prev.iter().map(|&(_, v)| v * v).sum::<f32>().max(1e-6);
                     if self.vanish_events > 0 {
                         let ev_cur = self.event_score(cur_rel);
-                        let tgt = SUCC_GAMMA * v_cur.max(if ev_cur >= 0.55 { 0.85 * ev_cur } else { 0.0 });
-                        let step = (LR_V * 0.16 / norm) * (tgt - v_prev);
-                        for &(j, v) in &v_act_prev {
-                            self.w_out_v[j] = (self.w_out_v[j] + step * v).clamp(-0.2, 1.5);
+                        if ev_cur >= 0.55 || (!self_stalled && cur_rel != pe_rel.as_slice()) {
+                            let tgt = SUCC_GAMMA * v_cur.max(if ev_cur >= 0.55 { 0.85 * ev_cur } else { 0.0 });
+                            let step = (LR_V * 0.16 / norm) * (tgt - v_prev);
+                            for &(j, v) in &v_act_prev {
+                                self.w_out_v[j] = (self.w_out_v[j] + step * v).clamp(-0.2, 1.5);
+                            }
                         }
                     }
                     if self.has_signed_mode() {
@@ -2621,9 +2638,9 @@ mod tests {
                 pa = Some(a);
             }
             assert!(g.tool_gate().retractions > rets_before && g.tool_gate().authority() < 0.35,
-                "{mode:?}: nail falsification failed rets={}->{}, auth={:.2}, box_tv={:?}, streak={}, t_l={}, mask={:#b}, s=({sx},{sy}) b=({bx},{by}) g=({gx},{gy}) pp={:?}",
+                "{mode:?}: nail falsification failed rets={}->{}, auth={:.2}, box_tv={:?}, streak={}, t_l={}, stalled={:?}, s=({sx},{sy}) b=({bx},{by}) g=({gx},{gy}) pp={:?}",
                 rets_before, g.tool_gate().retractions, g.tool_gate().authority(), g.query_tool_ctrl(&p_box).unwrap(),
-                g.tool.tool_stall_streak, g.tool_gate().losses, g.tool.tool_stall_mask, g.slots[g.active_slot].push_pose_n);
+                g.tool.tool_stall_streak, g.tool_gate().losses, g.tool.tool_stall_actions, g.slots[g.active_slot].push_pose_n);
 
             // Phase 3: Rigid-follow companion falsification (glued at offset `(+1, 0)` from self!).
             let mut gr = RelGraph::new(RelConfig::new(16, 16, 4, 9915, mode)).unwrap();

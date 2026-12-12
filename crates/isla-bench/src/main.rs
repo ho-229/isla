@@ -193,11 +193,11 @@ fn main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("info") | None => {
-            println!("isla v0.3 (pure RelGraph 3-crate workspace: isla-core + isla-embodied + isla-bench)");
-            println!("  isla-core:     domain-agnostic factorized Entity-Relation Spiking World Model (0 2D coupling)");
-            println!("  isla-embodied: ReafferenceField + anti-shatter VisualFrontend + pure RelGraph EmbodiedAgent");
-            println!("  isla-bench:    invariant verifier + RG1..RG10 + A1..A5 audit + S1..S5 symbol suite");
-            println!("commands: info | verify | relgraph [--out PATH] [--threads N] | audit [--out PATH] [--threads N] | symbol [--out PATH] [--threads N]");
+            println!("isla v0.2 (research prototype: isla-core + isla-embodied + isla-bench)");
+            println!("  isla-core:     domain-agnostic sparse spiking RelGraph + optional SymbolCortex (no 2D coupling)");
+            println!("  isla-embodied: 2D MotionCompLayer + ReafferenceField + VisualFrontend + EmbodiedAgent");
+            println!("  isla-bench:    verify | relgraph (RG1..RG10) | audit (A1..A5) | symbol (S1..S5)");
+            println!("commands: info | verify | relgraph|audit|symbol [--out PATH] [--threads N]");
             Ok(())
         }
         Some("verify") => run_verify(),

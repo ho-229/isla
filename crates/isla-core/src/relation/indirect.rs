@@ -72,7 +72,7 @@ pub(super) struct ToolCausalityState {
     #[serde(default)]
     pub(super) tool_stall_streak: u8,
     #[serde(default)]
-    pub(super) tool_stall_mask: u32,
+    pub(super) tool_stall_actions: Vec<u16>,
     #[serde(default)]
     pub(super) rigid_suspect: Vec<(u32, u8)>,
     #[serde(default)]
@@ -113,7 +113,7 @@ impl ToolCausalityState {
                 .with_event_driven(use_event_driven),
             tool_goal_gate: AuthorityGate::with_window(1, 0.96, 3.5),
             tool_stall_streak: 0,
-            tool_stall_mask: 0,
+            tool_stall_actions: Vec::new(),
             rigid_suspect: Vec::new(),
             auto_moved_ids: Vec::new(),
             last_comove_pose: Vec::new(),
@@ -132,13 +132,31 @@ impl ToolCausalityState {
 
     pub(super) fn clear_continuity(&mut self) {
         self.tool_stall_streak = 0;
-        self.tool_stall_mask = 0;
+        self.tool_stall_actions.clear();
         self.prev_pairs.clear();
         self.prev_pair_v_elig.clear();
         self.rigid_suspect.clear();
         self.auto_moved_ids.clear();
         self.last_comove_pose.clear();
         self.reset_probe_on_slot_switch();
+    }
+
+    #[inline]
+    pub(super) fn mark_tool_stalled(&mut self, act: usize) {
+        let a = u16::try_from(act).unwrap_or(u16::MAX);
+        if !self.tool_stall_actions.contains(&a) {
+            self.tool_stall_actions.push(a);
+        }
+    }
+
+    #[inline]
+    pub(super) fn is_tool_stalled(&self, act: usize) -> bool {
+        u16::try_from(act).is_ok_and(|a| self.tool_stall_actions.contains(&a))
+    }
+
+    #[inline]
+    pub(super) fn tool_stall_dirs(&self) -> usize {
+        self.tool_stall_actions.len()
     }
 
     pub(super) fn reset_probe_on_slot_switch(&mut self) {
@@ -899,7 +917,7 @@ impl RelGraph {
                     let rl = pe_a.rel.clone();
                     let pe_v_elig = pe_a.v_elig.clone();
                     self.tool.tool_stall_streak = 0;
-                    self.tool.tool_stall_mask = 0;
+                    self.tool.tool_stall_actions.clear();
                     info.pushed_tool_id = Some(aid);
                     info.pushed_tool_prev_idx = Some(pi);
                     self.slots[self.active_slot].update_push_pose(ai, &rl, r);
@@ -1068,13 +1086,13 @@ impl RelGraph {
                 // pushing from genuine nailed-tool failure (stalling across >= 3 distinct push
                 // directions, or sustained repeated failures >= 4..6 consecutive stalls once mature).
                 self.tool.tool_stall_streak = self.tool.tool_stall_streak.saturating_add(1).min(20);
-                self.tool.tool_stall_mask |= 1u32 << (ai.min(31));
+                self.tool.mark_tool_stalled(ai);
                 if was_probing && !closed_probe && self.tool.tool_stall_streak >= 3 && self.tool.tool_gate.authority() < 0.10 {
                     self.tool.tool_probe_budget = 0;
                     self.tool.tool_probe_aborts = self.tool.tool_probe_aborts.saturating_add(1);
                     closed_probe = true;
                 }
-                let distinct_dirs = self.tool.tool_stall_mask.count_ones();
+                let distinct_dirs = self.tool.tool_stall_dirs();
                 let mature_fail = self.tool.tool_gate.authority() >= 0.40
                     && (self.tool.tool_stall_streak >= 4 || (distinct_dirs >= 2 && self.tool.tool_stall_streak >= 3));
                 let multi_dir_fail = distinct_dirs >= 3 && self.tool.tool_stall_streak >= 3;
@@ -1512,7 +1530,7 @@ impl RelGraph {
                 if prog >= 0.25 && rdy { prog += 0.06; } else if prog >= 0.20 { prog += 0.02 * pm_now; }
                 if prog > 0.05 {
                     push_cands.push((ap, prog));
-                } else if self.tool.tool_stall_mask != 0 && (self.tool.tool_stall_mask & (1u32 << ap.min(31))) == 0 && prog > -0.15 {
+                } else if !self.tool.tool_stall_actions.is_empty() && !self.tool.is_tool_stalled(ap) && prog > -0.15 {
                     stall_escape_cands.push((ap, prog));
                 }
             }
@@ -1523,10 +1541,10 @@ impl RelGraph {
                 let ior = if apply_wm { 0.75 * self.wm_inhibit.get(ap).copied().unwrap_or(0.0) } else { 0.0 };
                 !(rdy && (p_blk1[ap] >= 0.45 || ior >= 0.45))
             };
-            // Prefer non-stalled push directions (`tool_stall_mask` bit == 0) so orbiting around
+            // Prefer non-stalled push directions so orbiting around
             // a border-blocked box stays committed to an alternate push axis instead of oscillating back!
             let picked = push_cands.iter().copied()
-                .find(|&(ap, _)| (self.tool.tool_stall_mask & (1u32 << ap.min(31))) == 0 && ok_push(ap))
+                .find(|&(ap, _)| !self.tool.is_tool_stalled(ap) && ok_push(ap))
                 .or_else(|| stall_escape_cands.iter().copied().find(|&(ap, _)| ok_push(ap)))
                 .or_else(|| push_cands.iter().copied().find(|&(ap, _)| ok_push(ap)));
             if let Some((ap_ok, _)) = picked {
@@ -1694,7 +1712,7 @@ impl RelGraph {
             if same_over { d_sc -= 0.60; }
             if slot.push_pose_n[ap] == 0 { d_sc += 0.20; }
             if rdy && !same_over { d_sc += 0.30; }
-            if (self.tool.tool_stall_mask & (1u32 << ap.min(31))) != 0 { d_sc -= 0.80; }
+            if self.tool.is_tool_stalled(ap) { d_sc -= 0.80; }
             if best_dir.is_none_or(|(_, b)| d_sc > b) {
                 best_dir = Some((ap, d_sc));
             }

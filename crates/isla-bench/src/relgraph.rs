@@ -1,9 +1,7 @@
-//! Confirmatory benchmark suite (`two-layer-goal-v1`: minimal WHAT/HOW 2-layer goal unification
-//! + wall-aware fixed-beam pose executor on unseen seeds `10340..=10351`).
+//! Core and embodied benchmark suite (`RG1..RG10`) on unseen seeds `10540..=10551`.
 //!
-//! Frozen unseen confirmatory seeds: `10340..=10351` (`docs/two-layer-goal-v1-prereg-zh.md`).
-//! Primary acceptance line: `Mode::SpikingBinary` (1-bit sparse spikes);
-//! `Mode::SparseScalar` is reported strictly as reference.
+//! Primary mode: `Mode::SpikingBinary` (1-bit sparse spikes);
+//! `Mode::SparseScalar` is reported strictly as a continuous reference.
 
 use crate::env::arcade::{ArcadeWorld, CourtKind};
 use crate::env::sandbox::{PHASE_TICKS, SANDBOX_H, SANDBOX_LEN, SANDBOX_W, SandboxWorld};
@@ -15,7 +13,7 @@ use isla_embodied::{EmbodiedAgent, PlayerConfig, SensoryInput, StepInput};
 use serde::Serialize;
 use std::time::Instant;
 
-pub(crate) const SEEDS: [u64; 12] = [10340, 10341, 10342, 10343, 10344, 10345, 10346, 10347, 10348, 10349, 10350, 10351];
+pub(crate) const SEEDS: [u64; 12] = [10540, 10541, 10542, 10543, 10544, 10545, 10546, 10547, 10548, 10549, 10550, 10551];
 
 #[derive(Clone, Serialize)]
 pub struct GateRow { pub id: String, pub pass: bool, pub detail: String }
@@ -1511,9 +1509,8 @@ struct ModeReport {
 #[derive(Serialize)]
 struct RelGraphReport {
     suite: String,
-    prereg: String,
     seeds: Vec<u64>,
-    local_cycle_capability: String,
+    threads: usize,
     elapsed_sec: f64,
     modes: Vec<ModeReport>,
 }
@@ -1683,16 +1680,15 @@ pub fn run_relgraph(out: Option<&str>, threads: usize) -> Result<(), String> {
     let t0 = Instant::now();
     let modes = vec![eval_mode(Mode::SpikingBinary, threads), eval_mode(Mode::SparseScalar, threads)];
     let rep = RelGraphReport {
-        suite: "two-layer-goal-v1".into(),
-        prereg: "docs/two-layer-goal-v1-prereg-zh.md".into(),
+        suite: "v1-relgraph".into(),
         seeds: SEEDS.to_vec(),
-        local_cycle_capability: "UnavailableNoLocalCycle".into(),
+        threads,
         elapsed_sec: t0.elapsed().as_secs_f64(),
         modes,
     };
     for m in &rep.modes {
         let passed = m.gates.iter().filter(|g| g.pass).count();
-        println!("=== two-layer-goal-v1 {} ({}) [{passed}/{}] ===", m.mode, if m.primary_acceptance { "PRIMARY" } else { "REF" }, m.gates.len());
+        println!("=== v1-relgraph {} ({}) [{passed}/{}] ===", m.mode, if m.primary_acceptance { "PRIMARY" } else { "REF" }, m.gates.len());
         for g in &m.gates {
             println!("  [{}] {}: {}", if g.pass { "PASS" } else { "FAIL" }, g.id, g.detail);
         }

@@ -394,7 +394,7 @@ impl EmbodiedAgent {
             let stay_sample = self.config.base_hold > 1 && vs.unobstructed_stay
                 && self.since_self_move >= 22 && self.key_streak >= 22 && self.key_streak.is_multiple_of(22);
             let feed_action = ((vs.clean_self_move && !coast_ambig) || stay_sample) && eff_clean && clean_pa.is_some();
-            if feed_action && let Some(a) = clean_pa {
+            if learn && feed_action && let Some(a) = clean_pa {
                 self.action_obs[usize::from(a)] = self.action_obs[usize::from(a)].saturating_add(1);
             }
 
@@ -851,5 +851,87 @@ mod tests {
             assert_eq!(a1.step(inp, true).unwrap(), ack.step(inp, true).unwrap());
             assert_eq!(a1.save_bytes().unwrap(), ack.save_bytes().unwrap());
         }
+    }
+
+    #[test] fn embodied_reconnect_preserves_opening_cues_and_frozen_preserves_action_obs() {
+        let mk = |ax: i32, ay: i32, fx: i32, fy: i32| -> Vec<u8> {
+            let mut c = vec![0u8; 10 * 8];
+            c[ay as usize * 10 + ax as usize] = 1;
+            c[fy as usize * 10 + fx as usize] = 1;
+            c
+        };
+        let cfg = PlayerConfig::new(10, 8, 4, 9915)
+            .with_context(4)
+            .with_symbol(SymbolConfig::new(6));
+        let mut ag = EmbodiedAgent::new(cfg).unwrap();
+        let (mut ax, mut ay, mut pa) = (2i32, 3i32, None::<u16>);
+        let f_start = mk(ax, ay, 7, 3);
+        ag.reconnect(SensoryInput::new(10, 8, &f_start)).unwrap();
+        // Warm up body localization so `vision.self_id()` binds reliably and `RelGraph` receives non-empty entities.
+        for t in 0..160usize {
+            let f = mk(ax, ay, 7, 3);
+            let _ = ag.step(StepInput::new(Some(SensoryInput::new(10, 8, &f)), pa, 0.0, 0.0), true).unwrap();
+            if ag.vision().self_id().is_some() && ag.rel_graph().tick() >= 2 { break; }
+            let a = ((t / 2) % 4) as u16;
+            let (dx, dy) = match a { 0 => (0, -1), 1 => (0, 1), 2 => (-1, 0), _ => (1, 0) };
+            ax = (ax + dx).clamp(0, 9);
+            ay = (ay + dy).clamp(0, 7);
+            pa = Some(a);
+        }
+        assert!(ag.vision().self_id().is_some(), "warm-up failed to bind self_id");
+        let open_ctx = [1u8, 0, 1, 0];
+        let open_call = SymbolCall::single(0, 2);
+        let f_re = mk(ax, ay, 7, 3);
+        ag.reconnect_multimodal(SensoryInput::new(10, 8, &f_re), Some(&open_ctx), Some(open_call)).unwrap();
+        let rg_tick_before = ag.rel_graph().tick();
+        // Step with genuine motion (and `context: None, symbol: None`) until `RelGraph::step_with_symbol`
+        // executes both its `!has_prev` opening-frame path and a subsequent transition with non-empty entities;
+        // BOTH opening cues (`open_call` and `open_ctx`) must survive.
+        let mut pa_re = None::<u16>;
+        for t in 0..16usize {
+            let f = mk(ax, ay, 7, 3);
+            let _ = ag.step(StepInput::new(Some(SensoryInput::new(10, 8, &f)), pa_re, 0.0, 0.0), true).unwrap();
+            if ag.rel_graph().tick() > rg_tick_before { break; }
+            let a = if (t / 2) % 2 == 0 {
+                if ax < 5 { 3u16 } else { 2u16 }
+            } else if ay < 4 {
+                1u16
+            } else {
+                0u16
+            };
+            let (dx, dy) = match a { 0 => (0, -1), 1 => (0, 1), 2 => (-1, 0), _ => (1, 0) };
+            ax = (ax + dx).clamp(0, 9);
+            ay = (ay + dy).clamp(0, 7);
+            pa_re = Some(a);
+        }
+        assert!(ag.rel_graph().tick() > rg_tick_before, "reconnect test never triggered RelGraph::step_with_symbol");
+        assert_eq!(ag.rel_graph().symbol().unwrap().active_call(), Some(open_call));
+        assert_eq!(ag.rel_graph().wm_ctx().unwrap().active_bits(), open_ctx);
+
+        // Verify `learn = false` never mutates `action_obs`.
+        let mut ag_f = EmbodiedAgent::new(PlayerConfig::new(10, 8, 4, 9916)).unwrap();
+        let (mut ax, mut ay, mut pa) = (3i32, 3i32, None::<u16>);
+        let f_init = mk(ax, ay, 8, 3);
+        ag_f.reconnect(SensoryInput::new(10, 8, &f_init)).unwrap();
+        for t in 0..12usize {
+            let f = mk(ax, ay, 8, 3);
+            let _ = ag_f.step(StepInput::new(Some(SensoryInput::new(10, 8, &f)), pa, 0.0, 0.0), true).unwrap();
+            let a = (t % 4) as u16;
+            let (dx, dy) = match a { 0 => (0, -1), 1 => (0, 1), 2 => (-1, 0), _ => (1, 0) };
+            ax = (ax + dx).clamp(0, 9);
+            ay = (ay + dy).clamp(0, 7);
+            pa = Some(a);
+        }
+        let obs_before = ag_f.action_obs.clone();
+        for t in 0..12usize {
+            let f = mk(ax, ay, 8, 3);
+            let _ = ag_f.step(StepInput::new(Some(SensoryInput::new(10, 8, &f)), pa, 0.0, 0.0), false).unwrap();
+            let a = (t % 4) as u16;
+            let (dx, dy) = match a { 0 => (0, -1), 1 => (0, 1), 2 => (-1, 0), _ => (1, 0) };
+            ax = (ax + dx).clamp(0, 9);
+            ay = (ay + dy).clamp(0, 7);
+            pa = Some(a);
+        }
+        assert_eq!(ag_f.action_obs, obs_before, "learn=false mutated action_obs");
     }
 }

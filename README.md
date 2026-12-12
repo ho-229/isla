@@ -1,38 +1,48 @@
-# ISLA (v0.3 — Pure `RelGraph` Sparse Event-Driven Online Causal Learner)
+# ISLA (Research Prototype v1)
 
-Pure-CPU, GPU-free, backprop-free online causal learner workspace (`serde = "=1.0.229"` + `serde_json = "=1.0.137"` ONLY) organized into 3 clean crates with a single unified `RelGraph` architecture:
+ISLA is a backpropagation-free, sparse 1-bit spiking, event-gated online causal learner implemented in Rust (`serde` and `serde_json` are the only external dependencies). It separates a domain-agnostic relational world model and proto-language cortex (`isla-core`) from an explicit 2D binary-retina visual/motor adapter (`isla-embodied`), allowing inductive priors, event-gated local plasticity, and online-learned dynamics to be inspected and ablated independently.
 
-- **`crates/isla-core`** (pure domain-agnostic core graph & cognitive primitives; **ZERO** 2D/vision/pixel/window coupling):
-  - `ops`: sparse top-k projection, PRNG, validation, and shared math helpers;
-  - `authority`: `L3` developmental 2nd-order Page-CUSUM/LCB `AuthorityGate`;
-  - `memory`: `EpisodicMemory` (DG/CA3 1-shot pattern separation + graph-native spontaneous neural replay), `PlasticValenceNet` (backprop-free competitive Hebbian + firing-rate homeostasis + 3rd-factor repulsion), and `ContextMemoryZone` (event-gated slow working memory);
-  - `relation` (`mod.rs`, `slot.rs`, `world.rs`, `plan.rs`, `indirect.rs`): factorized Entity-Relation Spiking World Model (`RelGraph`) unifying multi-slot motor control, controllable-subspace Rescorla-Wagner LMS, asynchronous `H_exit` world rollout, multi-step obstacle detour imagination, opportunistic epistemic curiosity, symbol-context modulation, endogenous subgoal memory (`M1`), and conditional tool causality (`M2`).
-- **`crates/isla-embodied`** (2D visual/motor frontend + pure-`RelGraph` embodied player, depends on `isla-core`):
-  - `motion` (`MotionCompLayer`): 2D global integer camera-shift compensation;
-  - `agency` (`ReafferenceField`): zero-object-tracker dual-pathway reafference-cancellation body/ego agency field;
-  - `frontend` (`VisualFrontend`): topological anti-shatter 4-connected contour tracker & resolution-invariant foveal log-scale entity-relation encoder;
-  - `agent`: unified pure-`RelGraph` closed-loop player (`EmbodiedAgent` and `PlayerConfig`).
-- **`crates/isla-bench`** (invariant verification, `RG1..RG10` confirmatory suite, and `A1..A5` causal-attribution audit):
-  - `info`: workspace architecture summary;
-  - `verify`: 16 embodied environments (default `SpikingBinary` config) + synthetic `RelGraph` checks across both `Mode::SpikingBinary` and `Mode::SparseScalar` for read-only query, checkpoint continuation, missingness, and efference invariants;
-  - `relgraph`: 10-gate confirmatory suite (`RG1..RG10`) + single-core throughput across both `Mode::SpikingBinary` (primary) and `Mode::SparseScalar` (reference);
-  - `audit`: 5-part causal-attribution suite (`A1..A5`) separating 1-shot frozen transfer, frontend push-segmentation prior, procedural orbit BFS, interior-wall/ID-shuffled tool stress, randomized-role key-swap, and closed-loop frozen cross-resolution Pong.
+> **Authorship Disclosure**: The codebase, unit tests, benchmark harnesses, and technical documentation in this repository were primarily authored by Large Language Models (LLMs) under human direction covering research goals, architectural boundaries, inductive priors, and stage-level decisions.
+
+## Workspace Structure and Inductive Priors
+
+- **`crates/isla-core`** (~8,700 lines including tests and comments; production code has zero 2D/pixel/environment dependencies and zero `HashSet`/`VecDeque`)
+  - *Structural priors*: forward temporal causality with executed efference copies (`prev_action`); entity-level factorization into anonymous binary `content` and `rel` vectors (plus optional directed `PairRelObs`, `context`, `proprio`, and `SymbolCall`); sparse `top-k` competition (1-bit `Mode::SpikingBinary` primary, paired with a continuous-amplitude `Mode::SparseScalar` reference mode) and DG/CA3 pattern separation; competitive second-order authority gating (`AuthorityGate`); local TD proximity propagation and event-gated working memory (`ContextMemoryZone`); WHAT/HOW two-layer goal-execution separation with bounded `K = 2` rollout; and optional discrete symbol/speaker slots with documented pre-maturity exploration biases (`SymbolCortex`).
+  - *Learned online*: action-conditioned relation transitions and multi-slot motor remappings, passive asynchronous CSR exit trajectory models (`H_exit`), entity content valences and solidity, zero-utility precondition subgoals, pairwise tool causality, cross-modal symbol grounding, compositional `[Directive, Referent]` modulation, per-speaker trust retraction, and expressive communicative policies.
+- **`crates/isla-embodied`** (~2,480 lines including tests and comments; explicit 2D visual/motor frontend)
+  - *Physical/visual priors*: 2D grid topology and rigid integer camera-shift compensation (`MotionCompLayer`); local onset/offset reafference-cancellation body discovery (`ReafferenceField`); 4-connected contour tracking with quiet-frame short-circuiting, common-fate healing, Voronoi multi-owner contact propagation (`VecDeque`), and optional `use_push_prior` (`VisualFrontend`); 25-bit ego-centered foveal log-scale spatial encoding (`REL_OBS_DIM = 25`), scale-normalized `4x4` shape patches (`PATCH_DIM = 16`), and 4-bit proprioceptive motion direction (`PROPRIO_DIM = 4`).
+- **`crates/isla-bench`** (Verification and benchmark CLI)
+  - Subcommands: `info`, `verify`, `relgraph`, `audit`, and `symbol` (evaluates primary 1-bit `Mode::SpikingBinary` alongside the continuous-amplitude `Mode::SparseScalar` reference mode).
 
 ## Quick Start
 
 ```bash
+# Run all 39 unit tests across the workspace
 RUSTFLAGS="-D warnings" cargo test --workspace --offline -j 2 -- --test-threads=1
-cargo run --release --offline -j 2 -p isla-bench -- verify
-cargo run --release --offline -j 2 -p isla-bench -- relgraph --threads 6
-cargo run --release --offline -j 2 -p isla-bench -- audit --threads 6
+
+# Build release binary and verify invariants across 16 2D environment configurations + RelGraph + SymbolCortex
+RUSTFLAGS="-D warnings" cargo build --release --offline -j 2 -p isla-bench
+./target/release/isla-bench verify
+
+# Run benchmark suites (pass --out /tmp/... to save JSON without overwriting docs/evidence/)
+./target/release/isla-bench relgraph --threads 6
+./target/release/isla-bench audit --threads 6
+./target/release/isla-bench symbol --threads 6
 ```
 
-## Governance & Historical Archives
+## Summary of Benchmark Results (`SpikingBinary` Primary and `SparseScalar` Reference)
 
-- **Independent Audit**: see [docs/codex-audit-relgraph-v6-v2-zh.md](docs/codex-audit-relgraph-v6-v2-zh.md) for the adversarial external audit of `relgraph-v6-v2`, and [docs/audit-cleanup-v1-prereg-zh.md](docs/audit-cleanup-v1-prereg-zh.md) for P0 cleanup and attribution decomposition.
-- **`unification-v1` dual-track archive** (`Planner2D`, `SparseGraph`, `StreamStack`, `LatentAssemblyZone`, `ContactToolTracker`, `regress 5/5`, `sandbox`, plus `relgraph-v5`): preserved verbatim on branch `archive/unification-v1-dual` (`tag: relgraph-v5`). Retrieve anytime in a separate worktree without touching `master`:
-  ```bash
-  git worktree add ../isla-legacy archive/unification-v1-dual
-  ```
-- **Stages 1–9 complete scripts & sealed records**: preserved verbatim on branch `archive/stages-1-to-9` (`tag: stage9-0-v1`) and in `docs/stage*`.
-- **Pre-reset 2026-12-07 snapshots**: untouched at `../isla-legacy-20261207` and `../isla-pong2`.
+Raw JSON outputs are stored in `docs/evidence/`. Full protocol definitions, causal ablations (`A1..A5`), mode comparisons, per-seed outliers, and limitations are documented in [docs/benchmarks.md](docs/benchmarks.md).
+
+| Suite | Unseen Seeds | `SpikingBinary` (1-bit primary) | `SparseScalar` (continuous ref) | Passed (1-bit) | Below Threshold (1-bit) |
+|---|---|---|---|---|---|
+| `relgraph` (`RG1..RG10`) | `10540..=10551` | 4 / 10 | 4 / 10 | `RG1, RG2, RG3, RG5` | `RG4, RG6, RG7, RG8, RG9, RG10` |
+| `symbol` (`S1..S5`) | `10840..=10851` | 5 / 5 | 4 / 5 | `S1, S2, S3, S4, S5` | None (`SparseScalar`: `S2` `shared 8/12` vs `9/12`) |
+
+Single-core throughput (`SpikingBinary`, release build on Intel Core i5-11320H @ 3.20GHz, `rustc 1.99.0-nightly`, timing includes benchmark step/environment loop on seed `9910`): `relgraph_core` (4,000 ticks) `6,917 ticks/s` (`144.6 us/tick`); `relgraph_embodied_2d` (2,000 ticks) `1,442 ticks/s` (`693.4 us/tick`).
+
+## Documentation
+
+- [docs/architecture.md](docs/architecture.md): Separate breakdown of `isla-core` and `isla-embodied`, event-driven boundaries, explicit prior tables (including pre-maturity biases and branching heuristics), core primitives, and a 5-entry code reading map.
+- [docs/benchmarks.md](docs/benchmarks.md): Complete `RG1..RG10`, `A1..A5`, and `S1..S5` tables, exact protocol scopes, ablations, and failure analysis.
+- [docs/provenance.md](docs/provenance.md): Authorship disclosure, evidence SHA-256 checksums, reproducibility notes, and archive branch index.

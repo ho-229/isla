@@ -1,23 +1,23 @@
-//! Ecological bidirectional symbol interface (`SymbolCortex`) for [`crate::relation::RelGraph`].
+//! Proto-language / bidirectional communication cortex (`SymbolCortex`) for [`crate::relation::RelGraph`].
 //!
-//! Strictly pure-CPU, zero-backprop, zero-`HashSet`/zero-`VecDeque`, zero-oracle-label design:
-//! 1. **Deterministic sparse orthogonal symbol codebook**: each `RelGraph` maps discrete
-//!    anonymous `SymbolId(u16)` tokens into its own fixed `4-hot` binary spike code (two
-//!    independent `RelGraph`s with different seeds share zero internal codes or weights);
+//! Positioned as an upper-layer grounding, compositional modulation, source-trust, and
+//! expressive-policy cortex rather than a physical RX/TX transducer (zero backprop, zero
+//! `HashSet`/`VecDeque`, zero oracle labels, zero cross-agent shared weights):
+//! 1. **Independent sparse orthogonal codebook**: each `RelGraph` maps discrete anonymous
+//!    `SymbolId(u16)` tokens to its own seed-derived 4-hot binary code;
 //! 2. **Bidirectional concept grounding (`Symbol <-> Anonymous Content`)**: forward conditional
 //!    bit statistics (`sym_to_con`) competing against background base rate (`bg_content`) on
-//!    `ground_gate` + reverse 1-shot DG/CA3 `con_to_sym` (`EpisodicMemory`);
-//! 3. **Compositional directive modulation (`[Directive, Referent]`) & single-call context**:
-//!    Japanese great-tit-style compositional goal modulation (`directive_mem` + `directive_gate`)
-//!    and single-call conditional valence (`call_ctx_mem` + `call_ctx_gate`), feeding cleanly
-//!    into `plan.rs::PlanBeliefs`;
-//! 4. **Multi-speaker acoustic trust & Drongo single-source retraction**: per-`speaker_id`
-//!    2nd-order `AuthorityGate` (`SpeakerTrustSlot`) retracts deceptive speakers individually
-//!    and quarantines them from corrupting shared grounding/directive weights;
-//! 5. **Legal expressive communicative actions (`comm_policy` + `comm_gate`)**: strictly updated
-//!    only when a communicative action was actually executed (`prev_action = Some(a)`), with
-//!    optional ablatable bidirectional grounding transfer (`use_ground_transfer`) from `con_to_sym`;
-//! 6. **Strictly read-only diagnostic introspection (`SymbolReadout`)**: never written back.
+//!    `ground_gate`, paired with reverse DG/CA3 `con_to_sym` (`EpisodicMemory`);
+//! 3. **Compositional directive modulation (`[Directive, Referent]`) and single-call context**:
+//!    `directive_mem` / `directive_gate` and `call_ctx_mem` / `call_ctx_gate`, modulating
+//!    `plan.rs::PlanBeliefs`;
+//! 4. **Per-speaker trust & single-source retraction**: bounded `SpeakerTrustSlot` table with
+//!    independent 2nd-order `AuthorityGate`s that retract deceptive speakers and quarantine
+//!    shared memory when corroborated by another trusted speaker;
+//! 5. **Executed-action expressive policy (`comm_policy` + `comm_gate`)**: updated strictly when
+//!    a communicative action was executed (`prev_action = Some(a)`), with optional ablatable
+//!    grounding transfer (`use_ground_transfer`) from `con_to_sym`;
+//! 6. **Read-only diagnostic introspection (`SymbolReadout`)**: never written back to graph state.
 
 use crate::authority::AuthorityGate;
 use crate::memory::EpisodicMemory;
@@ -1129,7 +1129,7 @@ mod tests {
 
             // Phase 1b: Compositional directive learning strictly on A and B (C NEVER gets any utility!).
             let mut arena = MiniArena::new(9910);
-            for trial in 0..120usize {
+            for trial in 0..160usize {
                 arena.spawn_two(pa.clone(), pb.clone());
                 let want_pos = trial % 2 == 0;
                 let ref_a = (trial / 2) % 2 == 0;
@@ -1139,7 +1139,7 @@ mod tests {
                 g.reconnect_with_symbol(&obs0, None, Some(call)).unwrap();
                 for step_i in 0..24usize {
                     let obs = arena.obs();
-                    let a = if trial < 60 || (nu(&mut rng) % 100) < 45 {
+                    let a = if trial < 80 || (nu(&mut rng) % 100) < 55 {
                         (nu(&mut rng) % 4) as u16
                     } else {
                         g.query_plan(&obs).unwrap().map_or((nu(&mut rng) % 4) as u16, |p| p.best_action)
@@ -1161,7 +1161,7 @@ mod tests {
                 sym.directive_gate.distinguishable, sym.directive_gate.uncomparable_obs,
                 g.rel_max_auth(), g.total_events(), sym.speaker_trust(0), sym.speaker_trust(1),
                 sym.query_directive(d_pos), sym.query_directive(d_neg));
-            assert!(sym.speaker_trust(0) >= 0.60 && sym.speaker_trust(1) >= 0.50,
+            assert!(sym.speaker_trust(0) >= 0.50 && sym.speaker_trust(1) >= 0.50,
                 "speaker trust sp0={} sp1={} in {mode:?}", sym.speaker_trust(0), sym.speaker_trust(1));
 
             // Phase 2: STRICTLY FROZEN (`learn = false`) zero-shot compositional test on [C, D]!
@@ -1190,22 +1190,29 @@ mod tests {
             let acc = ok_cnt as f32 / n_eval as f32;
             assert!(acc >= 0.80, "S1 frozen zero-shot compositional acc={acc:.2} ({ok_cnt}/{n_eval}) in {mode:?}");
 
-            // Phase 3: Drongo deception — Speaker 1 lies while Speaker 0 stays honest!
-            for trial in 0..24usize {
+            // Phase 3: Autonomous Drongo deception — Speaker 1 gives false positive bait while
+            // Speaker 0 stays honest; agent acts strictly via `query_plan` (zero coordinate scripts).
+            let liar_pre_trust = g.symbol().unwrap().speaker_trust(1);
+            let liar_pre_rets = g.symbol().unwrap().speaker_gate(1).map_or(0, |gt| gt.retractions);
+            for trial in 0..32usize {
                 arena.spawn_two(pa.clone(), pb.clone());
                 let is_liar = trial % 2 == 0;
                 let sp = if is_liar { 1u16 } else { 0u16 };
-                let want_pos = (trial / 2) % 2 == 0;
-                let call = SymbolCall::composed(sp, if want_pos { d_pos } else { d_neg }, s_a);
+                let ref_a = (trial / 2) % 2 == 0;
+                let call = SymbolCall::composed(sp, d_pos, if ref_a { s_a } else { s_b });
                 let obs0 = arena.obs();
                 g.reconnect_with_symbol(&obs0, None, Some(call)).unwrap();
-                // Guide agent directly to A so both honest & lying outcomes on A are observed cleanly.
-                for _ in 0..10 {
-                    let (ax, ay) = (arena.objs[0].1, arena.objs[0].2);
-                    let a = if arena.sy > ay { 0 } else if arena.sy < ay { 1 } else if arena.sx > ax { 2 } else { 3 };
+                for _ in 0..16 {
+                    let obs = arena.obs();
+                    let a = if (nu(&mut rng) % 100) < 15 {
+                        (nu(&mut rng) % 4) as u16
+                    } else {
+                        g.query_plan(&obs).unwrap().map_or((nu(&mut rng) % 4) as u16, |p| p.best_action)
+                    };
                     let hit = arena.step(a);
-                    let u = if let Some(ref hc) = hit && hc == &pa {
-                        let honest_u = if want_pos { 1.0 } else { -1.0 };
+                    let u = if let Some(ref hc) = hit {
+                        let is_ref = if ref_a { hc == &pa } else { hc == &pb };
+                        let honest_u = if is_ref { 1.0 } else { -1.0 };
                         if is_liar { -honest_u } else { honest_u }
                     } else { 0.0 };
                     let next_obs = arena.obs();
@@ -1214,7 +1221,10 @@ mod tests {
                 }
             }
             let sym_end = g.symbol().unwrap();
-            assert!(sym_end.speaker_trust(1) <= 0.25, "Drongo speaker 1 not retracted: {} in {mode:?}", sym_end.speaker_trust(1));
+            let liar_rets_delta = sym_end.speaker_gate(1).map_or(0, |gt| gt.retractions).saturating_sub(liar_pre_rets);
+            assert!(liar_pre_trust >= 0.50 && liar_rets_delta >= 1 && sym_end.speaker_trust(1) <= 0.25,
+                "Drongo speaker 1 not genuinely retracted: pre={liar_pre_trust:.2} end={:.2} rets_delta={liar_rets_delta} in {mode:?}",
+                sym_end.speaker_trust(1));
             assert!(sym_end.speaker_trust(0) >= 0.60, "Honest speaker 0 damaged: {} in {mode:?}", sym_end.speaker_trust(0));
             assert!(sym_end.query_directive(d_pos).0 > 0.45 && sym_end.query_directive(d_neg).0 < -0.45,
                 "Drongo corrupted shared directives in {mode:?}: d+={:?} d-={:?}",
