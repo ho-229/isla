@@ -24,9 +24,10 @@ RUSTFLAGS="-D warnings" cargo test --workspace --offline -j 2 -- --test-threads=
 RUSTFLAGS="-D warnings" cargo build --release --offline -j 2 -p isla-bench
 ./target/release/isla-bench verify
 
-# Run the interactive 2D binary-retina sandbox (or pass -- --demo for a 4-stage showcase)
+# Run interactive 2D binary-retina examples (pass -- --demo for automated showcases)
 cargo run --release -p isla-embodied --example interactive_sandbox
-cargo run --release -p isla-embodied --example interactive_sandbox -- --demo
+cargo run --release -p isla-embodied --example interactive_pong
+cargo run --release -p isla-embodied --example interactive_pong -- --demo
 
 # Run benchmark suites (pass --out /tmp/... to save JSON without overwriting docs/evidence/)
 ./target/release/isla-bench relgraph --threads 6
