@@ -8,7 +8,7 @@
   - `crates/isla-bench`: environments, verification checks, and benchmark suites (`info`, `verify`, `relgraph`, `audit`, `symbol`).
 - **Implemented guarantees vs. future engineering targets**:
   - *Enforced today*: zero external ML dependencies, both `Mode::SpikingBinary` (primary) and `Mode::SparseScalar` (continuous-amplitude reference) verified on all structural/invariance checks (`RG5`, `S5`), read-only `query_*(&self)` APIs, same-version mid-run `save_bytes`/`load_bytes` byte-identical continuation (cross-version schema additions rely on `serde(default)`), zero action-conditioned credit when `prev_action == None`, and clean continuity reset on `missing` / `reconnect`.
-  - *Future optimization targets (not yet implemented)*: zero-allocation per-tick hot paths in `isla-core`, smaller core implementation footprint (currently ~13,400 `rustfmt`-formatted lines including ~2,375 lines of unit tests and comments), and asynchronous hardware-native event queues.
+  - *Future optimization targets (not yet implemented)*: zero-allocation per-tick hot paths in `isla-core`, smaller core implementation footprint (currently ~13,400 `rustfmt`-formatted lines including 2,375 lines in `relation/tests.rs` and `symbol/tests.rs`, plus inline module tests and comments), and asynchronous hardware-native event queues.
 
 ## Learning and Input Contracts
 

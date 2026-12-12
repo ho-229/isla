@@ -42,8 +42,7 @@ pub(super) enum GoalProposal {
     },
 }
 
-/// M1 optional endogenous-subgoal state (flattened into `RelGraph` serialization for `RG5` parity).
-
+/// M2 + E3 optional pairwise indirect-tool state (flattened into `RelGraph` serialization for `RG5` parity).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(super) struct ToolCausalityState {
     #[serde(default)]
@@ -172,6 +171,7 @@ pub(super) struct ToolStepInfo {
 }
 
 impl RelGraph {
+    /// Strictly read-only conditional tool controllability belief `(val in [-1, 1], conf in [0, 1])`.
     pub fn query_tool_ctrl(&self, content: &[u8]) -> Result<(f32, f32), CoreError> {
         val_bin_obs(content, usize::from(self.config.content_dim))?;
         Ok(self.tool.tool_mem.query_signed(content))
@@ -227,10 +227,6 @@ impl RelGraph {
             list.push((id, 1));
         }
     }
-
-    /// Update M1 endogenous working-memory & Rescorla-Wagner subgoal credit on `utility != 0.0`.
-    /// Returns `(hce, suppress_plain_overwrite)` where `suppress_plain_overwrite` is true when
-    /// a previously-solid barrier unlocked ONLY under active `wm_evt` (preventing `epi_plain` /
 
     fn find_pair<'a>(pairs: &'a [PairRelObs], src: u32, dst: u32) -> Option<&'a [u8]> {
         pairs

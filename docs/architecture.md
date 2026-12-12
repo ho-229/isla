@@ -17,7 +17,7 @@ flowchart LR
 
 ## Part I: Domain-Agnostic Core (`isla-core`)
 
-`isla-core` (~13,400 `rustfmt`-formatted lines including ~2,375 lines of unit tests and comments) depends only on `serde` and `serde_json`. Its production code contains no 2D coordinates, pixel grids, image processing, object class labels, backpropagation, `HashSet`, or `VecDeque` (unit tests under `#[cfg(test)]` use small synthetic fixtures).
+`isla-core` (~13,400 `rustfmt`-formatted lines including 2,375 lines in `relation/tests.rs` and `symbol/tests.rs`, plus inline module tests and comments) depends only on `serde` and `serde_json`. Its production code contains no 2D coordinates, pixel grids, image processing, object class labels, backpropagation, `HashSet`, or `VecDeque` (unit tests under `#[cfg(test)]` use small synthetic fixtures).
 
 ### 1.1 Explicit Inductive Priors and Pre-Maturity Heuristics of `isla-core`
 

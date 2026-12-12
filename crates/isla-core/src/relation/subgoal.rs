@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 
 pub(super) const SUBGOAL_TTL: u16 = 96;
 
+/// M1 optional endogenous-subgoal state (flattened into `RelGraph` serialization for `RG5` parity).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(super) struct SubgoalState {
     pub(super) wm_evt: ContextMemoryZone,
@@ -50,7 +51,6 @@ impl SubgoalState {
     }
 }
 
-/// M2 + E3 optional pairwise indirect-tool state (flattened into `RelGraph` serialization for `RG5` parity).
 impl RelGraph {
     /// Strictly read-only instrumental subgoal value `(val in [-1, 1], conf in [0, 1])` for `content`.
     pub fn query_subgoal_val(&self, content: &[u8]) -> Result<(f32, f32), CoreError> {
@@ -58,8 +58,9 @@ impl RelGraph {
         Ok(self.subgoal.subgoal_mem.query_signed(content))
     }
 
-    /// Strictly read-only conditional tool controllability belief `(val in [-1, 1], conf in [0, 1])`.
-
+    /// Update M1 endogenous working-memory & Rescorla-Wagner subgoal credit on `utility != 0.0`.
+    /// Returns `(hce, suppress_plain_overwrite)` where `suppress_plain_overwrite` is true when
+    /// a previously-solid barrier unlocked ONLY under active `wm_evt` (preventing `epi_plain` /
     /// `solid_mem` from erasing the locked state when `wm_evt` is absent).
     pub(super) fn update_subgoal_on_utility(
         &mut self,

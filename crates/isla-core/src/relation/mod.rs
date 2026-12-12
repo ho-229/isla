@@ -7,7 +7,7 @@
 //!   `H_world(r_{t-1}, r_t)` via per-channel 2nd-order `AuthorityGate`s, plus emergent
 //!   event-relation discovery (`w_rel_abs`, `w_rel_signed`) and local TD event-proximity /
 //!   alignment value (`S_event(r, a)`, `S_signed(r, a)`) with multi-slot motor context switching;
-//! - **Content pathway (`RelValenceSystem`)**: 1-shot DG/CA3 `EpisodicMemory` (with spontaneous
+//! - **Content pathway (`epi_plain`, `PlasticValenceNet`, `ContextChannel`)**: 1-shot DG/CA3 `EpisodicMemory` (with spontaneous
 //!   neural replay `w_rec`) + backprop-free `PlasticValenceNet` + event-gated `ContextMemoryZone`
 //!   and `context_gate` (native substrate for Direction-1 sparse symbolic/language conditioning
 //!   with automatic liar-source retraction);

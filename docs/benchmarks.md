@@ -1,8 +1,8 @@
 # ISLA Benchmarks, Ablations, and Failure Analysis
 
-This document reports the verified JSON outputs in `docs/evidence/` for the primary 1-bit sparse spiking mode (`Mode::SpikingBinary`) alongside the paired continuous-amplitude reference mode (`Mode::SparseScalar`, which differs at 3 production sites: sigmoid winner output in `ops.rs:83`, `sigmoid(4m - 1)` in `memory.rs:270`, and `1 / 0.72` initial `w_out_world` scaling in `relation/mod.rs:388`; single-projection `top-k` winners match given identical state, while online plasticity produces distinct weight/action trajectories). All runs used the release build (`rustc 1.99.0-nightly`) on an Intel Core i5-11320H @ 3.20GHz (4 cores / 8 threads) with `--threads 6`.
+This document reports the verified JSON outputs in `docs/evidence/` for the primary 1-bit sparse spiking mode (`Mode::SpikingBinary`) alongside the paired continuous-amplitude reference mode (`Mode::SparseScalar`, which differs at 3 production sites: sigmoid winner output in `ops.rs:171`, `sigmoid(4m - 1)` in `memory.rs:674`, and `1 / 0.72` initial `w_out_world` scaling in `relation/mod.rs:448`; single-projection `top-k` winners match given identical state, while online plasticity produces distinct weight/action trajectories). All runs used the release build (`rustc 1.99.0-nightly`) on an Intel Core i5-11320H @ 3.20GHz (4 cores / 8 threads) with `--threads 6`.
 
-- `v1-relgraph.json` (`RG1..RG10`): existing v1 baseline run on seeds `10540..=10551` (12 seeds; retained unchanged because `isla-core` and `relgraph.rs` logic did not change).
+- `v1-relgraph.json` (`RG1..RG10`): existing v1 baseline run on seeds `10540..=10551` (12 seeds; retained unchanged because `isla-core` and `relgraph/{mod,extended}.rs` logic did not change).
 - `v1-audit.json` (`A1..A5`): fresh unseen seeds `10740..=10751` (12 seeds, run after the `A5` 5-bucket and gap-reset upgrade).
 - `v1-symbol.json` (`S1..S5`): fresh unseen seeds `10940..=10951` (12 seeds, run after the `S1` intersection/post-retract and `S4` blind-exploration/post-shift switch-baseline upgrades).
 

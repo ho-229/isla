@@ -7,7 +7,7 @@ use crate::CoreError;
 use crate::ops::{sm_unit, val_act_id, val_bin_obs};
 
 /// Shared read-only per-entity scene beliefs modulated in-place before action scoring
-/// (unified seam for `M1` endogenous subgoals and the upcoming Symbol Interface).
+/// (unified seam for `M1` endogenous subgoals and `SymbolCortex`).
 pub(super) struct PlanBeliefs<'a> {
     pub(super) entities: &'a [EntityObs],
     pub(super) vals: Vec<(f32, f32, f32)>,
