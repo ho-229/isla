@@ -204,7 +204,10 @@ mod tests {
         let r0 = g_id.step(0).unwrap(); // up -> (2, 3)
         let r1 = g_rot.step(0).unwrap(); // rotated -> right -> (3, 4)
         let r2 = g_rev.step(0).unwrap(); // reversed -> down -> (2, 5)
-        assert_eq!((r0.accepted_key, r1.accepted_key, r2.accepted_key), (0, 0, 0));
+        assert_eq!(
+            (r0.accepted_key, r1.accepted_key, r2.accepted_key),
+            (0, 0, 0)
+        );
         assert_eq!(g_id.agent, (2, 3));
         assert_eq!(g_rot.agent, (3, 4));
         assert_eq!(g_rev.agent, (2, 5));
@@ -225,7 +228,10 @@ mod tests {
         let saved = serde_json::to_vec(&a).unwrap();
         let mut copy: GridProbe = serde_json::from_slice(&saved).unwrap();
         for t in 0..40u16 {
-            assert_eq!(a.step((t * 3) % 4).unwrap(), copy.step((t * 3) % 4).unwrap());
+            assert_eq!(
+                a.step((t * 3) % 4).unwrap(),
+                copy.step((t * 3) % 4).unwrap()
+            );
         }
         assert_eq!(a, copy);
         assert!(b.step(4).is_err());

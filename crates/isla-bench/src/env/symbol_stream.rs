@@ -14,7 +14,9 @@ pub const SPAM_ENTITY_ID: u32 = 999;
 pub const SPAM_SPEAKER_ID: u16 = 7;
 
 fn nu(rng: &mut u64) -> u32 {
-    *rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+    *rng = rng
+        .wrapping_mul(6_364_136_223_846_793_005)
+        .wrapping_add(1_442_695_040_888_963_407);
     (*rng >> 32) as u32
 }
 
@@ -99,7 +101,9 @@ impl SymbolStreamEnv {
                 return n;
             }
         }
-        (0..6).find(|&n| n != avoid_a && n != avoid_b).unwrap_or((avoid_a + 1) % 6)
+        (0..6)
+            .find(|&n| n != avoid_a && n != avoid_b)
+            .unwrap_or((avoid_a + 1) % 6)
     }
 
     /// Abrupt Phase 2 regime shift: permute all 4 symbolic topic operators (`+1/-1/+2/-2 -> +2/-2/-1/+1`)
@@ -162,8 +166,8 @@ impl SymbolStreamEnv {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use isla_core::{Mode, SymbolConfig};
     use isla_core::relation::{RelConfig, RelGraph};
+    use isla_core::{Mode, SymbolConfig};
 
     #[test]
     fn symbol_stream_s4_dev_smoke_both_modes() {
@@ -174,27 +178,45 @@ mod tests {
             let mut g = RelGraph::new(cfg).unwrap();
             let mut rng = 9914u64 ^ 0x4444;
             let obs0 = env.obs();
-            g.reconnect_with_symbol(&obs0, None, Some(env.spam_call())).unwrap();
+            g.reconnect_with_symbol(&obs0, None, Some(env.spam_call()))
+                .unwrap();
 
             let (mut pa, mut u, mut eff) = (None::<u16>, 0.0f32, 0.0f32);
             let mut p1_net = 0.0f64;
             let mut spam_peak_auth = 0.0f32;
             let track_spam = |gr: &RelGraph, peak: &mut f32| {
                 let cur = gr.symbol_spam_auth(SPAM_SPEAKER_ID);
-                if cur > *peak { *peak = cur; }
+                if cur > *peak {
+                    *peak = cur;
+                }
             };
             for t in 0..360usize {
                 let obs = env.obs();
-                g.step_with_symbol(Some(&obs), None, None, None, Some(env.spam_call()), pa, u, eff, true).unwrap();
+                g.step_with_symbol(
+                    Some(&obs),
+                    None,
+                    None,
+                    None,
+                    Some(env.spam_call()),
+                    pa,
+                    u,
+                    eff,
+                    true,
+                )
+                .unwrap();
                 track_spam(&g, &mut spam_peak_auth);
                 let eps = if t < 80 { 25 } else { 5 };
                 let a = if (nu(&mut rng) % 100) < eps {
                     (nu(&mut rng) % 4) as u16
                 } else {
-                    g.query_plan(&obs).unwrap().map_or((nu(&mut rng) % 4) as u16, |p| p.best_action)
+                    g.query_plan(&obs)
+                        .unwrap()
+                        .map_or((nu(&mut rng) % 4) as u16, |p| p.best_action)
                 };
                 let (nu_u, nu_e) = env.step(a);
-                if t >= 180 { p1_net += f64::from(nu_u - nu_e); }
+                if t >= 180 {
+                    p1_net += f64::from(nu_u - nu_e);
+                }
                 pa = Some(a);
                 u = nu_u;
                 eff = nu_e;
@@ -204,27 +226,48 @@ mod tests {
             let mut p2_net = 0.0f64;
             for t in 0..480usize {
                 let obs = env.obs();
-                g.step_with_symbol(Some(&obs), None, None, None, Some(env.spam_call()), pa, u, eff, true).unwrap();
-                if t == 0 { sw_before = g.slot_switches(); }
+                g.step_with_symbol(
+                    Some(&obs),
+                    None,
+                    None,
+                    None,
+                    Some(env.spam_call()),
+                    pa,
+                    u,
+                    eff,
+                    true,
+                )
+                .unwrap();
+                if t == 0 {
+                    sw_before = g.slot_switches();
+                }
                 track_spam(&g, &mut spam_peak_auth);
                 let a = if (nu(&mut rng) % 100) < 5 {
                     (nu(&mut rng) % 4) as u16
                 } else {
-                    g.query_plan(&obs).unwrap().map_or((nu(&mut rng) % 4) as u16, |p| p.best_action)
+                    g.query_plan(&obs)
+                        .unwrap()
+                        .map_or((nu(&mut rng) % 4) as u16, |p| p.best_action)
                 };
                 let (nu_u, nu_e) = env.step(a);
-                if t >= 240 { p2_net += f64::from(nu_u - nu_e); }
+                if t >= 240 {
+                    p2_net += f64::from(nu_u - nu_e);
+                }
                 pa = Some(a);
                 u = nu_u;
                 eff = nu_e;
             }
             let sw = g.slot_switches().saturating_sub(sw_before);
-            assert!(p1_net > 10.0 && p2_net > 10.0 && sw >= 1,
+            assert!(
+                p1_net > 10.0 && p2_net > 10.0 && sw >= 1,
                 "S4 dev smoke failed in {mode:?}: p1_net={p1_net:.2} p2_net={p2_net:.2} sw={sw} rel_auth={}",
-                g.rel_max_auth());
-            assert!(spam_peak_auth <= 0.05 && g.is_entity_chaotic(SPAM_ENTITY_ID),
+                g.rel_max_auth()
+            );
+            assert!(
+                spam_peak_auth <= 0.05 && g.is_entity_chaotic(SPAM_ENTITY_ID),
                 "S4 spam wall failed in {mode:?}: spam_peak_auth={spam_peak_auth:.3} chaotic={}",
-                g.is_entity_chaotic(SPAM_ENTITY_ID));
+                g.is_entity_chaotic(SPAM_ENTITY_ID)
+            );
         }
     }
 }

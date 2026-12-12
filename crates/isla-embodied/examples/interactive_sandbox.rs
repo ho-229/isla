@@ -30,7 +30,9 @@ const SHAPES: [&[(i32, i32)]; 4] = [
 ];
 
 fn next_u32(rng: &mut u64) -> u32 {
-    *rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+    *rng = rng
+        .wrapping_mul(6_364_136_223_846_793_005)
+        .wrapping_add(1_442_695_040_888_963_407);
     (*rng >> 32) as u32
 }
 
@@ -92,7 +94,11 @@ impl MiniSandbox {
     }
 
     fn respawn_item(&mut self, is_food: bool) {
-        let shape = if is_food { self.food_shape() } else { self.poison_shape() };
+        let shape = if is_food {
+            self.food_shape()
+        } else {
+            self.poison_shape()
+        };
         let other = if is_food {
             Self::item_cells(self.px, self.py, self.poison_shape())
         } else {
@@ -102,12 +108,20 @@ impl MiniSandbox {
             let x = 2 + (next_u32(&mut self.rng) % (W as u32 - 5)) as i32;
             let y = 2 + (next_u32(&mut self.rng) % (H as u32 - 5)) as i32;
             let cells = Self::item_cells(x, y, shape);
-            let far_self = cells.iter().all(|&(cx, cy)| (cx - self.sx).abs() + (cy - self.sy).abs() >= 3);
+            let far_self = cells
+                .iter()
+                .all(|&(cx, cy)| (cx - self.sx).abs() + (cy - self.sy).abs() >= 3);
             let far_other = cells.iter().all(|&(cx, cy)| {
-                other.iter().all(|&(ox, oy)| (cx - ox).abs() + (cy - oy).abs() >= 2)
+                other
+                    .iter()
+                    .all(|&(ox, oy)| (cx - ox).abs() + (cy - oy).abs() >= 2)
             });
             if far_self && far_other {
-                if is_food { (self.fx, self.fy) = (x, y); } else { (self.px, self.py) = (x, y); }
+                if is_food {
+                    (self.fx, self.fy) = (x, y);
+                } else {
+                    (self.px, self.py) = (x, y);
+                }
                 return;
             }
         }
@@ -124,8 +138,12 @@ impl MiniSandbox {
             }
         };
         paint(self.sx, self.sy);
-        for &(dx, dy) in self.food_shape() { paint(self.fx + dx, self.fy + dy); }
-        for &(dx, dy) in self.poison_shape() { paint(self.px + dx, self.py + dy); }
+        for &(dx, dy) in self.food_shape() {
+            paint(self.fx + dx, self.fy + dy);
+        }
+        for &(dx, dy) in self.poison_shape() {
+            paint(self.px + dx, self.py + dy);
+        }
     }
 
     /// Render human-only semantic overlay (`@`=self, `+`=positive, `X`=negative) for display.
@@ -138,9 +156,17 @@ impl MiniSandbox {
                 grid[ry as usize * W + rx as usize] = ch;
             }
         };
-        let (f_ch, p_ch) = if self.reversed { ('X', '+') } else { ('+', 'X') };
-        for &(dx, dy) in self.food_shape() { paint(self.fx + dx, self.fy + dy, f_ch); }
-        for &(dx, dy) in self.poison_shape() { paint(self.px + dx, self.py + dy, p_ch); }
+        let (f_ch, p_ch) = if self.reversed {
+            ('X', '+')
+        } else {
+            ('+', 'X')
+        };
+        for &(dx, dy) in self.food_shape() {
+            paint(self.fx + dx, self.fy + dy, f_ch);
+        }
+        for &(dx, dy) in self.poison_shape() {
+            paint(self.px + dx, self.py + dy, p_ch);
+        }
         paint(self.sx, self.sy, '@');
         grid
     }
@@ -215,10 +241,16 @@ impl MiniSandbox {
         self.shape_pair = (self.shape_pair + 1) % 2;
         let f_cells = Self::item_cells(self.fx, self.fy, self.food_shape());
         let p_cells = Self::item_cells(self.px, self.py, self.poison_shape());
-        let f_touch_self = f_cells.iter().any(|&(cx, cy)| (cx - self.sx).abs() + (cy - self.sy).abs() <= 1);
-        let p_touch_self = p_cells.iter().any(|&(cx, cy)| (cx - self.sx).abs() + (cy - self.sy).abs() <= 1);
+        let f_touch_self = f_cells
+            .iter()
+            .any(|&(cx, cy)| (cx - self.sx).abs() + (cy - self.sy).abs() <= 1);
+        let p_touch_self = p_cells
+            .iter()
+            .any(|&(cx, cy)| (cx - self.sx).abs() + (cy - self.sy).abs() <= 1);
         let fp_touch = f_cells.iter().any(|&(fx, fy)| {
-            p_cells.iter().any(|&(px, py)| (fx - px).abs() + (fy - py).abs() <= 1)
+            p_cells
+                .iter()
+                .any(|&(px, py)| (fx - px).abs() + (fy - py).abs() <= 1)
         });
         if f_touch_self {
             self.respawn_item(true);
@@ -226,7 +258,11 @@ impl MiniSandbox {
         if p_touch_self || fp_touch {
             self.respawn_item(false);
         }
-        if self.shape_pair == 0 { "bars" } else { "block+L" }
+        if self.shape_pair == 0 {
+            "bars"
+        } else {
+            "block+L"
+        }
     }
 
     fn toggle_camera_shake(&mut self) -> bool {
@@ -237,7 +273,11 @@ impl MiniSandbox {
     fn world_summary(&self, sym_cue: Option<SymbolCall>) -> String {
         format!(
             "World: shapes={} | valence={} | remap_rot={} | shake={} | sym={:?}",
-            if self.shape_pair == 0 { "bars" } else { "block+L" },
+            if self.shape_pair == 0 {
+                "bars"
+            } else {
+                "block+L"
+            },
             if self.reversed { "REVERSED" } else { "normal" },
             self.remap_rot,
             if self.camera_shake { "ON" } else { "off" },
@@ -278,7 +318,11 @@ fn render_screen(
     let drift_note = match frozen_fp {
         Some(fp0) => {
             let same = ag.core_fingerprint_bytes().is_ok_and(|fp| fp == fp0);
-            if same { "FROZEN (0 drift)" } else { "FROZEN (DRIFT!)" }
+            if same {
+                "FROZEN (0 drift)"
+            } else {
+                "FROZEN (DRIFT!)"
+            }
         }
         None => "LEARNING (online)",
     };
@@ -350,8 +394,13 @@ fn step_n(
 ) {
     for _ in 0..n {
         env.render_retina(retina);
-        let inp = StepInput::new(Some(SensoryInput::new(W as u16, H as u16, retina)), *pa, *u, *eff)
-            .with_symbol(sym_cue);
+        let inp = StepInput::new(
+            Some(SensoryInput::new(W as u16, H as u16, retina)),
+            *pa,
+            *u,
+            *eff,
+        )
+        .with_symbol(sym_cue);
         let (act, _) = ag.step(inp, learn).expect("EmbodiedAgent::step failed");
         let (nu, ne) = env.step(act);
         *pa = Some(act);
@@ -413,30 +462,91 @@ fn main() {
 
     if demo_mode {
         println!(">> [Stage 1] Online self-discovery & foraging (500 ticks)...");
-        step_n(500, &mut env, &mut ag, &mut retina, &mut pa, &mut u, &mut eff, true, None, 0, None);
+        step_n(
+            500,
+            &mut env,
+            &mut ag,
+            &mut retina,
+            &mut pa,
+            &mut u,
+            &mut eff,
+            true,
+            None,
+            0,
+            None,
+        );
         render_screen(&env, &ag, &retina, pa, u, true, None, None);
 
         println!("\n>> [Stage 2] Silent valence reversal (food <-> poison, 300 ticks)...");
         env.toggle_reversal();
-        step_n(300, &mut env, &mut ag, &mut retina, &mut pa, &mut u, &mut eff, true, None, 0, None);
+        step_n(
+            300,
+            &mut env,
+            &mut ag,
+            &mut retina,
+            &mut pa,
+            &mut u,
+            &mut eff,
+            true,
+            None,
+            0,
+            None,
+        );
         render_screen(&env, &ag, &retina, pa, u, true, None, None);
 
         println!("\n>> [Stage 3] Silent motor remap (rotate 4 keys, 400 ticks)...");
         env.rotate_motor_remap();
-        step_n(400, &mut env, &mut ag, &mut retina, &mut pa, &mut u, &mut eff, true, None, 0, None);
+        step_n(
+            400,
+            &mut env,
+            &mut ag,
+            &mut retina,
+            &mut pa,
+            &mut u,
+            &mut eff,
+            true,
+            None,
+            0,
+            None,
+        );
         render_screen(&env, &ag, &retina, pa, u, true, None, None);
 
         println!("\n>> [Stage 4] Frozen learn=false verification (80 ticks)...");
         let fp0 = ag.core_fingerprint_bytes().expect("fp0");
-        step_n(80, &mut env, &mut ag, &mut retina, &mut pa, &mut u, &mut eff, false, None, 0, Some(&fp0));
+        step_n(
+            80,
+            &mut env,
+            &mut ag,
+            &mut retina,
+            &mut pa,
+            &mut u,
+            &mut eff,
+            false,
+            None,
+            0,
+            Some(&fp0),
+        );
         render_screen(&env, &ag, &retina, pa, u, false, None, Some(&fp0));
-        assert_eq!(ag.core_fingerprint_bytes().expect("fp1"), fp0, "frozen drift detected");
+        assert_eq!(
+            ag.core_fingerprint_bytes().expect("fp1"),
+            fp0,
+            "frozen drift detected"
+        );
         println!("\nDEMO_OK");
         return;
     }
 
     print_help();
-    render_screen(&env, &ag, &retina, pa, u, learn, sym_cue, frozen_fp.as_deref());
+    render_screen(
+        &env,
+        &ag,
+        &retina,
+        pa,
+        u,
+        learn,
+        sym_cue,
+        frozen_fp.as_deref(),
+    );
 
     let stdin = io::stdin();
     let mut line = String::new();
@@ -450,38 +560,136 @@ fn main() {
         let parts: Vec<&str> = line.split_whitespace().collect();
         match parts.first().copied() {
             None => {
-                step_n(1, &mut env, &mut ag, &mut retina, &mut pa, &mut u, &mut eff, learn, sym_cue, 0, frozen_fp.as_deref());
-                render_screen(&env, &ag, &retina, pa, u, learn, sym_cue, frozen_fp.as_deref());
+                step_n(
+                    1,
+                    &mut env,
+                    &mut ag,
+                    &mut retina,
+                    &mut pa,
+                    &mut u,
+                    &mut eff,
+                    learn,
+                    sym_cue,
+                    0,
+                    frozen_fp.as_deref(),
+                );
+                render_screen(
+                    &env,
+                    &ag,
+                    &retina,
+                    pa,
+                    u,
+                    learn,
+                    sym_cue,
+                    frozen_fp.as_deref(),
+                );
             }
             Some("s") => {
-                let n = parts.get(1).and_then(|s| s.parse::<usize>().ok()).unwrap_or(1).max(1);
-                step_n(n, &mut env, &mut ag, &mut retina, &mut pa, &mut u, &mut eff, learn, sym_cue, 0, frozen_fp.as_deref());
-                render_screen(&env, &ag, &retina, pa, u, learn, sym_cue, frozen_fp.as_deref());
+                let n = parts
+                    .get(1)
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(1)
+                    .max(1);
+                step_n(
+                    n,
+                    &mut env,
+                    &mut ag,
+                    &mut retina,
+                    &mut pa,
+                    &mut u,
+                    &mut eff,
+                    learn,
+                    sym_cue,
+                    0,
+                    frozen_fp.as_deref(),
+                );
+                render_screen(
+                    &env,
+                    &ag,
+                    &retina,
+                    pa,
+                    u,
+                    learn,
+                    sym_cue,
+                    frozen_fp.as_deref(),
+                );
             }
             Some("w") => {
-                let n = parts.get(1).and_then(|s| s.parse::<usize>().ok()).unwrap_or(40).max(1);
-                step_n(n, &mut env, &mut ag, &mut retina, &mut pa, &mut u, &mut eff, learn, sym_cue, 45, frozen_fp.as_deref());
+                let n = parts
+                    .get(1)
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(40)
+                    .max(1);
+                step_n(
+                    n,
+                    &mut env,
+                    &mut ag,
+                    &mut retina,
+                    &mut pa,
+                    &mut u,
+                    &mut eff,
+                    learn,
+                    sym_cue,
+                    45,
+                    frozen_fp.as_deref(),
+                );
             }
             Some("r") => {
                 let rev = env.toggle_reversal();
                 println!("Toggled valence reversal -> reversed={rev}");
-                render_screen(&env, &ag, &retina, pa, u, learn, sym_cue, frozen_fp.as_deref());
+                render_screen(
+                    &env,
+                    &ag,
+                    &retina,
+                    pa,
+                    u,
+                    learn,
+                    sym_cue,
+                    frozen_fp.as_deref(),
+                );
             }
             Some("m") => {
                 let rot = env.rotate_motor_remap();
                 println!("Applied silent motor remap -> remap_rot={rot}");
-                render_screen(&env, &ag, &retina, pa, u, learn, sym_cue, frozen_fp.as_deref());
+                render_screen(
+                    &env,
+                    &ag,
+                    &retina,
+                    pa,
+                    u,
+                    learn,
+                    sym_cue,
+                    frozen_fp.as_deref(),
+                );
             }
             Some("n") => {
                 let label = env.swap_shapes();
                 println!("Swapped object shapes -> {label}");
                 env.render_retina(&mut retina);
-                render_screen(&env, &ag, &retina, pa, u, learn, sym_cue, frozen_fp.as_deref());
+                render_screen(
+                    &env,
+                    &ag,
+                    &retina,
+                    pa,
+                    u,
+                    learn,
+                    sym_cue,
+                    frozen_fp.as_deref(),
+                );
             }
             Some("c") => {
                 let shake = env.toggle_camera_shake();
                 println!("Toggled camera shake -> {shake}");
-                render_screen(&env, &ag, &retina, pa, u, learn, sym_cue, frozen_fp.as_deref());
+                render_screen(
+                    &env,
+                    &ag,
+                    &retina,
+                    pa,
+                    u,
+                    learn,
+                    sym_cue,
+                    frozen_fp.as_deref(),
+                );
             }
             Some("f") => {
                 learn = !learn;
@@ -491,17 +699,37 @@ fn main() {
                     Some(ag.core_fingerprint_bytes().expect("fp"))
                 };
                 println!("Toggled learn -> {learn}");
-                render_screen(&env, &ag, &retina, pa, u, learn, sym_cue, frozen_fp.as_deref());
+                render_screen(
+                    &env,
+                    &ag,
+                    &retina,
+                    pa,
+                    u,
+                    learn,
+                    sym_cue,
+                    frozen_fp.as_deref(),
+                );
             }
             Some("x") => {
                 for _ in 0..3 {
-                    let _ = ag.step(StepInput::new(None, pa, 0.0, 0.0), learn).expect("missing step");
+                    let _ = ag
+                        .step(StepInput::new(None, pa, 0.0, 0.0), learn)
+                        .expect("missing step");
                     pa = None;
                     u = 0.0;
                     eff = 0.0;
                 }
                 println!("Injected 3-tick missing-frame blackout (continuity cleared).");
-                render_screen(&env, &ag, &retina, pa, u, learn, sym_cue, frozen_fp.as_deref());
+                render_screen(
+                    &env,
+                    &ag,
+                    &retina,
+                    pa,
+                    u,
+                    learn,
+                    sym_cue,
+                    frozen_fp.as_deref(),
+                );
             }
             Some("k") => {
                 sym_cue = match parts.get(1).copied() {
@@ -510,7 +738,16 @@ fn main() {
                     _ => None,
                 };
                 println!("Set anonymous symbol cue -> {sym_cue:?}");
-                render_screen(&env, &ag, &retina, pa, u, learn, sym_cue, frozen_fp.as_deref());
+                render_screen(
+                    &env,
+                    &ag,
+                    &retina,
+                    pa,
+                    u,
+                    learn,
+                    sym_cue,
+                    frozen_fp.as_deref(),
+                );
             }
             Some("h") | Some("?") => print_help(),
             Some("q") | Some("quit") | Some("exit") => break,

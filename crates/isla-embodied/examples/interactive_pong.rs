@@ -120,12 +120,19 @@ impl MiniPong {
         let transverse = 90.0 + self.random_unit().abs() * 130.0;
         self.velocity = [
             -420.0,
-            if self.random_unit() >= 0.0 { transverse } else { -transverse },
+            if self.random_unit() >= 0.0 {
+                transverse
+            } else {
+                -transverse
+            },
         ];
     }
 
     fn screen(depth: f32, transverse: f32) -> [f64; 2] {
-        [f64::from(transverse) / f64::from(SPAN), 1.0 - f64::from(depth) / f64::from(DEPTH)]
+        [
+            f64::from(transverse) / f64::from(SPAN),
+            1.0 - f64::from(depth) / f64::from(DEPTH),
+        ]
     }
 
     fn collision(&self, delta: [f32; 2]) -> Option<(f32, Contact)> {
@@ -136,7 +143,11 @@ impl MiniPong {
             }
         };
         if delta[1] != 0.0 {
-            let edge = if delta[1] < 0.0 { RADIUS } else { SPAN - RADIUS };
+            let edge = if delta[1] < 0.0 {
+                RADIUS
+            } else {
+                SPAN - RADIUS
+            };
             offer((edge - self.ball[1]) / delta[1], Contact::Wall(1));
         }
         if delta[0] > 0.0 {
@@ -172,7 +183,8 @@ impl MiniPong {
                     self.hits += 1;
                     self.recent.push_back(true);
                     let offset = ((self.ball[1] - self.paddle) / PADDLE_HALF).clamp(-1.0, 1.0);
-                    let speed = (self.velocity[0].hypot(self.velocity[1]).max(320.0) + 200.0).min(5000.0);
+                    let speed =
+                        (self.velocity[0].hypot(self.velocity[1]).max(320.0) + 200.0).min(5000.0);
                     self.velocity = [speed * (1.0 - 0.30 * offset.abs()), speed * 0.62 * offset];
                 }
                 Contact::Miss => {
@@ -234,12 +246,20 @@ impl MiniPong {
                 }
             };
             let pc = Self::screen(PADDLE_DEPTH, self.paddle);
-            let (px, py) = ((pc[0] * (wf - 1.0)).round() as i32, (pc[1] * (hf - 1.0)).round() as i32);
-            let hx = ((f64::from(PADDLE_HALF) / f64::from(SPAN)) * wf).round().max(1.0) as i32;
+            let (px, py) = (
+                (pc[0] * (wf - 1.0)).round() as i32,
+                (pc[1] * (hf - 1.0)).round() as i32,
+            );
+            let hx = ((f64::from(PADDLE_HALF) / f64::from(SPAN)) * wf)
+                .round()
+                .max(1.0) as i32;
             let hy = (self.h as i32 / 18).max(0);
             paint_box(px, py, hx, hy);
             let bc = Self::screen(self.ball[0], self.ball[1]);
-            let (bx, by) = ((bc[0] * (wf - 1.0)).round() as i32, (bc[1] * (hf - 1.0)).round() as i32);
+            let (bx, by) = (
+                (bc[0] * (wf - 1.0)).round() as i32,
+                (bc[1] * (hf - 1.0)).round() as i32,
+            );
             let br = ((self.w.max(self.h) as i32) / 32).max(1);
             paint_box(bx, by, br, br);
         }
@@ -257,18 +277,30 @@ impl MiniPong {
             }
         };
         let pc = Self::screen(PADDLE_DEPTH, self.paddle);
-        let (px, py) = ((pc[0] * (wf - 1.0)).round() as i32, (pc[1] * (hf - 1.0)).round() as i32);
-        let hx = ((f64::from(PADDLE_HALF) / f64::from(SPAN)) * wf).round().max(1.0) as i32;
+        let (px, py) = (
+            (pc[0] * (wf - 1.0)).round() as i32,
+            (pc[1] * (hf - 1.0)).round() as i32,
+        );
+        let hx = ((f64::from(PADDLE_HALF) / f64::from(SPAN)) * wf)
+            .round()
+            .max(1.0) as i32;
         paint_box(px, py, hx, 0, '=');
         let bc = Self::screen(self.ball[0], self.ball[1]);
-        let (bx, by) = ((bc[0] * (wf - 1.0)).round() as i32, (bc[1] * (hf - 1.0)).round() as i32);
+        let (bx, by) = (
+            (bc[0] * (wf - 1.0)).round() as i32,
+            (bc[1] * (hf - 1.0)).round() as i32,
+        );
         paint_box(bx, by, 0, 0, 'o');
         grid
     }
 
     fn hit_rate(&self) -> f64 {
         let tot = self.hits + self.misses;
-        if tot == 0 { 0.0 } else { self.hits as f64 / tot as f64 }
+        if tot == 0 {
+            0.0
+        } else {
+            self.hits as f64 / tot as f64
+        }
     }
 
     fn recent_hit_rate(&self) -> (usize, usize, f64) {
@@ -296,7 +328,11 @@ impl MiniPong {
         let (rh, rn, rr) = self.recent_hit_rate();
         format!(
             "Court: wall-bottom | polarity={} | hits={} misses={} (r2={:.3}; last {}: {}/{} = {:.3})",
-            if self.polarity > 0 { "+1 (normal)" } else { "-1 (REVERSED)" },
+            if self.polarity > 0 {
+                "+1 (normal)"
+            } else {
+                "-1 (REVERSED)"
+            },
             self.hits,
             self.misses,
             self.hit_rate(),
@@ -450,7 +486,11 @@ fn main() {
         .and_then(|w| w[1].parse::<u64>().ok())
         .unwrap_or(9910);
 
-    let (w, h) = if hires { (32usize, 18usize) } else { (16usize, 9usize) };
+    let (w, h) = if hires {
+        (32usize, 18usize)
+    } else {
+        (16usize, 9usize)
+    };
     let cfg = PlayerConfig::new(w as u16, h as u16, 3, seed)
         .with_hold(6)
         .with_mode(mode);
@@ -467,23 +507,67 @@ fn main() {
 
     if demo_mode {
         println!(">> [Stage 1] Online self-discovery & Pong training (8,000 ticks)...");
-        step_n(8_000, &mut env, &mut ag, &mut retina, &mut pa, &mut u, &mut eff, true, 0, None);
+        step_n(
+            8_000,
+            &mut env,
+            &mut ag,
+            &mut retina,
+            &mut pa,
+            &mut u,
+            &mut eff,
+            true,
+            0,
+            None,
+        );
         render_screen(&env, &ag, &retina, pa, u, true, None);
 
         println!("\n>> [Stage 2] Post-warmup Pong scoring (8,000 ticks, counters reset)...");
         env.reset_stats();
-        step_n(8_000, &mut env, &mut ag, &mut retina, &mut pa, &mut u, &mut eff, true, 0, None);
+        step_n(
+            8_000,
+            &mut env,
+            &mut ag,
+            &mut retina,
+            &mut pa,
+            &mut u,
+            &mut eff,
+            true,
+            0,
+            None,
+        );
         render_screen(&env, &ag, &retina, pa, u, true, None);
 
         println!("\n>> [Stage 3] Silent paddle polarity flip (+1 -> -1, 6,000 ticks)...");
         env.flip_polarity();
         env.reset_stats();
-        step_n(6_000, &mut env, &mut ag, &mut retina, &mut pa, &mut u, &mut eff, true, 0, None);
+        step_n(
+            6_000,
+            &mut env,
+            &mut ag,
+            &mut retina,
+            &mut pa,
+            &mut u,
+            &mut eff,
+            true,
+            0,
+            None,
+        );
         render_screen(&env, &ag, &retina, pa, u, true, None);
 
         println!("\n>> [Stage 4] Frozen learn=false verification (240 ticks)...");
         let fp0 = ag.core_fingerprint_bytes().expect("fp0");
-        step_n(240, &mut env, &mut ag, &mut retina, &mut pa, &mut u, &mut eff, false, 0, Some(&fp0));
+        step_n(
+            240,
+            &mut env,
+            &mut ag,
+            &mut retina,
+            &mut pa,
+            &mut u,
+            &mut eff,
+            false,
+            0,
+            Some(&fp0),
+        );
         render_screen(&env, &ag, &retina, pa, u, false, Some(&fp0));
         assert_eq!(
             ag.core_fingerprint_bytes().expect("fp1"),
@@ -509,17 +593,58 @@ fn main() {
         let parts: Vec<&str> = line.split_whitespace().collect();
         match parts.first().copied() {
             None => {
-                step_n(1, &mut env, &mut ag, &mut retina, &mut pa, &mut u, &mut eff, learn, 0, frozen_fp.as_deref());
+                step_n(
+                    1,
+                    &mut env,
+                    &mut ag,
+                    &mut retina,
+                    &mut pa,
+                    &mut u,
+                    &mut eff,
+                    learn,
+                    0,
+                    frozen_fp.as_deref(),
+                );
                 render_screen(&env, &ag, &retina, pa, u, learn, frozen_fp.as_deref());
             }
             Some("s") => {
-                let n = parts.get(1).and_then(|s| s.parse::<usize>().ok()).unwrap_or(1).max(1);
-                step_n(n, &mut env, &mut ag, &mut retina, &mut pa, &mut u, &mut eff, learn, 0, frozen_fp.as_deref());
+                let n = parts
+                    .get(1)
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(1)
+                    .max(1);
+                step_n(
+                    n,
+                    &mut env,
+                    &mut ag,
+                    &mut retina,
+                    &mut pa,
+                    &mut u,
+                    &mut eff,
+                    learn,
+                    0,
+                    frozen_fp.as_deref(),
+                );
                 render_screen(&env, &ag, &retina, pa, u, learn, frozen_fp.as_deref());
             }
             Some("w") => {
-                let n = parts.get(1).and_then(|s| s.parse::<usize>().ok()).unwrap_or(180).max(1);
-                step_n(n, &mut env, &mut ag, &mut retina, &mut pa, &mut u, &mut eff, learn, 25, frozen_fp.as_deref());
+                let n = parts
+                    .get(1)
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(180)
+                    .max(1);
+                step_n(
+                    n,
+                    &mut env,
+                    &mut ag,
+                    &mut retina,
+                    &mut pa,
+                    &mut u,
+                    &mut eff,
+                    learn,
+                    25,
+                    frozen_fp.as_deref(),
+                );
             }
             Some("p") => {
                 let pol = env.flip_polarity();
@@ -538,7 +663,9 @@ fn main() {
             }
             Some("x") => {
                 for _ in 0..6 {
-                    let _ = ag.step(StepInput::new(None, pa, 0.0, 0.0), learn).expect("missing step");
+                    let _ = ag
+                        .step(StepInput::new(None, pa, 0.0, 0.0), learn)
+                        .expect("missing step");
                     pa = None;
                     u = 0.0;
                     eff = 0.0;

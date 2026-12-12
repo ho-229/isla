@@ -15,15 +15,22 @@ use env::async_grid::{AsyncShapeGrid, ShapePair};
 use env::grid::{ActionMap, GridLayout, GridProbe};
 use env::sandbox::SandboxWorld;
 use env::{Environment, RETINA_LEN};
-use isla_core::{Mode, SymbolCall, SymbolConfig};
 use isla_core::relation::{EntityObs, RelConfig, RelGraph};
+use isla_core::{Mode, SymbolCall, SymbolConfig};
 use isla_embodied::{EmbodiedAgent, PlayerConfig, StepInput};
 
-fn verify_loop<E: Environment + Clone>(label: &str, mut world: E, seed: u64, ticks: usize) -> Result<(), String> {
+fn verify_loop<E: Environment + Clone>(
+    label: &str,
+    mut world: E,
+    seed: u64,
+    ticks: usize,
+) -> Result<(), String> {
     let cfg = PlayerConfig::new(world.width(), world.height(), world.num_actions(), seed);
     let mut agent = EmbodiedAgent::new(cfg).map_err(|e| e.to_string())?;
     let mut buf = Vec::with_capacity(RETINA_LEN);
-    agent.reconnect(world.sensory_view(&mut buf)).map_err(|e| e.to_string())?;
+    agent
+        .reconnect(world.sensory_view(&mut buf))
+        .map_err(|e| e.to_string())?;
 
     let split = ticks / 2;
     let mut prev_action: Option<u16> = None;
@@ -43,10 +50,16 @@ fn verify_loop<E: Environment + Clone>(label: &str, mut world: E, seed: u64, tic
             agent.query_rel_plan().map_err(|e| e.to_string())?;
             agent.query_rel_curiosity().map_err(|e| e.to_string())?;
             if agent.save_bytes().map_err(|e| e.to_string())? != before {
-                return Err(format!("{label}: query_rel_plan/curiosity mutated agent state at tick {t}"));
+                return Err(format!(
+                    "{label}: query_rel_plan/curiosity mutated agent state at tick {t}"
+                ));
             }
         }
-        let frame = if is_missing { None } else { Some(world.sensory_view(&mut buf)) };
+        let frame = if is_missing {
+            None
+        } else {
+            Some(world.sensory_view(&mut buf))
+        };
         let (act, stats) = agent
             .step(StepInput::new(frame, prev_action, utility, effort), true)
             .map_err(|e| e.to_string())?;
@@ -54,30 +67,49 @@ fn verify_loop<E: Environment + Clone>(label: &str, mut world: E, seed: u64, tic
         if receipt.accepted_key != act {
             return Err(format!("{label}: efference mismatch at tick {t}"));
         }
-        prev_action = if is_missing { None } else { Some(receipt.accepted_key) };
+        prev_action = if is_missing {
+            None
+        } else {
+            Some(receipt.accepted_key)
+        };
         utility = receipt.utility;
         effort = receipt.effort;
 
-        if let Some((ref mut s_agent, ref mut s_world, ref mut s_prev, ref mut s_u, ref mut s_e)) = shadow {
+        if let Some((ref mut s_agent, ref mut s_world, ref mut s_prev, ref mut s_u, ref mut s_e)) =
+            shadow
+        {
             let mut s_buf = Vec::with_capacity(RETINA_LEN);
-            let s_frame = if is_missing { None } else { Some(s_world.sensory_view(&mut s_buf)) };
+            let s_frame = if is_missing {
+                None
+            } else {
+                Some(s_world.sensory_view(&mut s_buf))
+            };
             let (s_act, s_stats) = s_agent
                 .step(StepInput::new(s_frame, *s_prev, *s_u, *s_e), true)
                 .map_err(|e| e.to_string())?;
             if s_act != act || s_stats != stats {
-                return Err(format!("{label}: restored continuation diverged at tick {t}"));
+                return Err(format!(
+                    "{label}: restored continuation diverged at tick {t}"
+                ));
             }
             let s_rec = s_world.step(s_act)?;
-            *s_prev = if is_missing { None } else { Some(s_rec.accepted_key) };
+            *s_prev = if is_missing {
+                None
+            } else {
+                Some(s_rec.accepted_key)
+            };
             *s_u = s_rec.utility;
             *s_e = s_rec.effort;
         }
     }
 
     if let Some((s_agent, _, _, _, _)) = shadow
-        && s_agent.save_bytes().map_err(|e| e.to_string())? != agent.save_bytes().map_err(|e| e.to_string())?
+        && s_agent.save_bytes().map_err(|e| e.to_string())?
+            != agent.save_bytes().map_err(|e| e.to_string())?
     {
-        return Err(format!("{label}: final checkpoint bytes differ after mid-run restore"));
+        return Err(format!(
+            "{label}: final checkpoint bytes differ after mid-run restore"
+        ));
     }
     Ok(())
 }
@@ -90,13 +122,22 @@ fn run_verify() -> Result<(), String> {
         verify_loop(kind.label(), rev, 2341, 256)?;
     }
     for layout in [GridLayout::PillarsA, GridLayout::BarB] {
-        for map in [ActionMap::Identity, ActionMap::Rotate90, ActionMap::Reverse180] {
+        for map in [
+            ActionMap::Identity,
+            ActionMap::Rotate90,
+            ActionMap::Reverse180,
+        ] {
             let mut g = GridProbe::new(GridLayout::PillarsA, 2340);
             g.reconfigure(layout, map);
             verify_loop(layout.label(), g, 2340, 256)?;
         }
     }
-    verify_loop("async-shape-saccade", AsyncShapeGrid::new(ShapePair::BarPair, ActionMap::Identity, false, true, 2340), 2340, 256)?;
+    verify_loop(
+        "async-shape-saccade",
+        AsyncShapeGrid::new(ShapePair::BarPair, ActionMap::Identity, false, true, 2340),
+        2340,
+        256,
+    )?;
     verify_loop("continuous-sandbox", SandboxWorld::new(9900), 9900, 256)?;
 
     for mode in [Mode::SpikingBinary, Mode::SparseScalar] {
@@ -109,12 +150,23 @@ fn run_verify() -> Result<(), String> {
             c[4 + (t % 2)] = 1;
             r[(t / 2) % 4] = 1;
             r[4 + (t % 4)] = 1;
-            vec![EntityObs { id: 1, content: c, rel: r }]
+            vec![EntityObs {
+                id: 1,
+                content: c,
+                rel: r,
+            }]
         };
         for t in 0..45usize {
             let ents = mk(t);
-            g.step(Some(&ents), None, (t > 0).then_some((t % 4) as u16), if t % 15 == 14 { 1.0 } else { 0.0 }, 0.0, true)
-                .map_err(|e| e.to_string())?;
+            g.step(
+                Some(&ents),
+                None,
+                (t > 0).then_some((t % 4) as u16),
+                if t % 15 == 14 { 1.0 } else { 0.0 },
+                0.0,
+                true,
+            )
+            .map_err(|e| e.to_string())?;
         }
         let snap = g.save_bytes().map_err(|e| e.to_string())?;
         let probe = mk(45);
@@ -126,8 +178,26 @@ fn run_verify() -> Result<(), String> {
         let mut g2 = RelGraph::load_bytes(&snap).map_err(|e| e.to_string())?;
         for t in 45..100usize {
             let ents = mk(t);
-            let o1 = g.step(Some(&ents), None, Some((t % 4) as u16), 0.0, 0.0, t % 3 != 0).map_err(|e| e.to_string())?;
-            let o2 = g2.step(Some(&ents), None, Some((t % 4) as u16), 0.0, 0.0, t % 3 != 0).map_err(|e| e.to_string())?;
+            let o1 = g
+                .step(
+                    Some(&ents),
+                    None,
+                    Some((t % 4) as u16),
+                    0.0,
+                    0.0,
+                    t % 3 != 0,
+                )
+                .map_err(|e| e.to_string())?;
+            let o2 = g2
+                .step(
+                    Some(&ents),
+                    None,
+                    Some((t % 4) as u16),
+                    0.0,
+                    0.0,
+                    t % 3 != 0,
+                )
+                .map_err(|e| e.to_string())?;
             if o1 != o2 {
                 return Err(format!("RelGraph restore diverged at tick {t} in {mode:?}"));
             }
@@ -140,12 +210,23 @@ fn run_verify() -> Result<(), String> {
         for t in 0..30usize {
             let ents = mk(t);
             let call = Some(SymbolCall::composed(0, (t % 2) as u16, 2 + (t % 2) as u16));
-            sg.step_with_symbol(Some(&ents), None, None, None, call, (t > 0).then_some((t % 4) as u16), if t % 10 == 9 { 1.0 } else { 0.0 }, 0.01, true)
-                .map_err(|e| e.to_string())?;
+            sg.step_with_symbol(
+                Some(&ents),
+                None,
+                None,
+                None,
+                call,
+                (t > 0).then_some((t % 4) as u16),
+                if t % 10 == 9 { 1.0 } else { 0.0 },
+                0.01,
+                true,
+            )
+            .map_err(|e| e.to_string())?;
         }
         let ssnap = sg.save_bytes().map_err(|e| e.to_string())?;
         let sprobe = mk(30);
-        sg.query_symbol_readout(&sprobe).map_err(|e| e.to_string())?;
+        sg.query_symbol_readout(&sprobe)
+            .map_err(|e| e.to_string())?;
         sg.query_plan(&sprobe).map_err(|e| e.to_string())?;
         if sg.save_bytes().map_err(|e| e.to_string())? != ssnap {
             return Err(format!("RelGraph+Symbol query mutated state in {mode:?}"));
@@ -154,20 +235,50 @@ fn run_verify() -> Result<(), String> {
         for t in 30..60usize {
             let ents = mk(t);
             let call = Some(SymbolCall::single(0, (t % 4) as u16));
-            let o1 = sg.step_with_symbol(Some(&ents), None, None, None, call, Some((t % 4) as u16), 0.0, 0.01, t % 2 == 0).map_err(|e| e.to_string())?;
-            let o2 = sg2.step_with_symbol(Some(&ents), None, None, None, call, Some((t % 4) as u16), 0.0, 0.01, t % 2 == 0).map_err(|e| e.to_string())?;
+            let o1 = sg
+                .step_with_symbol(
+                    Some(&ents),
+                    None,
+                    None,
+                    None,
+                    call,
+                    Some((t % 4) as u16),
+                    0.0,
+                    0.01,
+                    t % 2 == 0,
+                )
+                .map_err(|e| e.to_string())?;
+            let o2 = sg2
+                .step_with_symbol(
+                    Some(&ents),
+                    None,
+                    None,
+                    None,
+                    call,
+                    Some((t % 4) as u16),
+                    0.0,
+                    0.01,
+                    t % 2 == 0,
+                )
+                .map_err(|e| e.to_string())?;
             if o1 != o2 {
-                return Err(format!("RelGraph+Symbol restore diverged at tick {t} in {mode:?}"));
+                return Err(format!(
+                    "RelGraph+Symbol restore diverged at tick {t} in {mode:?}"
+                ));
             }
         }
     }
-    println!("VERIFY_OK envs=16 relgraph_modes=2 symbol_modes=2 (4 arcade courts x 2 polarities + 2 grid layouts x 3 maps + async-saccade + continuous-sandbox + RelGraph + SymbolCortex)");
+    println!(
+        "VERIFY_OK envs=16 relgraph_modes=2 symbol_modes=2 (4 arcade courts x 2 polarities + 2 grid layouts x 3 maps + async-saccade + continuous-sandbox + RelGraph + SymbolCortex)"
+    );
     Ok(())
 }
 
 fn parse_out_threads(args: &[String]) -> Result<(Option<String>, usize), String> {
     let mut out: Option<String> = None;
-    let mut threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    let mut threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
     let mut i = 1usize;
     while i < args.len() {
         match args[i].as_str() {
@@ -193,9 +304,15 @@ fn main() -> Result<(), String> {
     match args.first().map(String::as_str) {
         Some("info") | None => {
             println!("isla v0.2 (research prototype: isla-core + isla-embodied + isla-bench)");
-            println!("  isla-core:     domain-agnostic sparse spiking RelGraph + optional SymbolCortex (no 2D coupling)");
-            println!("  isla-embodied: 2D MotionCompLayer + ReafferenceField + VisualFrontend + EmbodiedAgent");
-            println!("  isla-bench:    verify | relgraph (RG1..RG10) | audit (A1..A5) | symbol (S1..S5)");
+            println!(
+                "  isla-core:     domain-agnostic sparse spiking RelGraph + optional SymbolCortex (no 2D coupling)"
+            );
+            println!(
+                "  isla-embodied: 2D MotionCompLayer + ReafferenceField + VisualFrontend + EmbodiedAgent"
+            );
+            println!(
+                "  isla-bench:    verify | relgraph (RG1..RG10) | audit (A1..A5) | symbol (S1..S5)"
+            );
             println!("commands: info | verify | relgraph|audit|symbol [--out PATH] [--threads N]");
             Ok(())
         }
@@ -212,6 +329,8 @@ fn main() -> Result<(), String> {
             let (out, threads) = parse_out_threads(&args)?;
             symbol_bench::run_symbol_suite(out.as_deref(), threads)
         }
-        Some(other) => Err(format!("unknown subcommand `{other}` (expected info | verify | relgraph | audit | symbol)")),
+        Some(other) => Err(format!(
+            "unknown subcommand `{other}` (expected info | verify | relgraph | audit | symbol)"
+        )),
     }
 }

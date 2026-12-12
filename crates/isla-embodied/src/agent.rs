@@ -55,7 +55,9 @@ pub struct StepStats {
     pub context_auth: f32,
 }
 
-fn default_true() -> bool { true }
+fn default_true() -> bool {
+    true
+}
 
 /// Clean single-track configuration for [`EmbodiedAgent`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,30 +102,78 @@ impl PlayerConfig {
             symbol: SymbolConfig::disabled(),
         }
     }
-    #[inline] pub fn with_hold(mut self, base_hold: u8) -> Self { self.base_hold = base_hold; self }
-    #[inline] pub fn with_mode(mut self, mode: Mode) -> Self { self.graph_mode = mode; self }
-    #[inline] pub fn with_event_driven(mut self, enabled: bool) -> Self { self.use_event_driven = enabled; self }
-    #[inline] pub fn with_subgoal(mut self, enabled: bool) -> Self { self.use_subgoal = enabled; self }
-    #[inline] pub fn with_indirect_tool(mut self, enabled: bool) -> Self { self.use_indirect_tool = enabled; self }
-    #[inline] pub fn with_push_prior(mut self, enabled: bool) -> Self { self.use_push_prior = enabled; self }
-    #[inline] pub fn with_tool_rollout(mut self, enabled: bool) -> Self { self.use_tool_rollout = enabled; self }
-    #[inline] pub fn with_active_verify(mut self, enabled: bool) -> Self { self.use_active_verify = enabled; self }
-    #[inline] pub fn with_context(mut self, context_dim: u16) -> Self { self.context_dim = context_dim; self }
-    #[inline] pub fn with_symbol(mut self, symbol: SymbolConfig) -> Self { self.symbol = symbol; self }
+    #[inline]
+    pub fn with_hold(mut self, base_hold: u8) -> Self {
+        self.base_hold = base_hold;
+        self
+    }
+    #[inline]
+    pub fn with_mode(mut self, mode: Mode) -> Self {
+        self.graph_mode = mode;
+        self
+    }
+    #[inline]
+    pub fn with_event_driven(mut self, enabled: bool) -> Self {
+        self.use_event_driven = enabled;
+        self
+    }
+    #[inline]
+    pub fn with_subgoal(mut self, enabled: bool) -> Self {
+        self.use_subgoal = enabled;
+        self
+    }
+    #[inline]
+    pub fn with_indirect_tool(mut self, enabled: bool) -> Self {
+        self.use_indirect_tool = enabled;
+        self
+    }
+    #[inline]
+    pub fn with_push_prior(mut self, enabled: bool) -> Self {
+        self.use_push_prior = enabled;
+        self
+    }
+    #[inline]
+    pub fn with_tool_rollout(mut self, enabled: bool) -> Self {
+        self.use_tool_rollout = enabled;
+        self
+    }
+    #[inline]
+    pub fn with_active_verify(mut self, enabled: bool) -> Self {
+        self.use_active_verify = enabled;
+        self
+    }
+    #[inline]
+    pub fn with_context(mut self, context_dim: u16) -> Self {
+        self.context_dim = context_dim;
+        self
+    }
+    #[inline]
+    pub fn with_symbol(mut self, symbol: SymbolConfig) -> Self {
+        self.symbol = symbol;
+        self
+    }
 
     pub fn validate(&self) -> Result<(), CoreError> {
         let n = usize::from(self.width) * usize::from(self.height);
         if n == 0 || n > usize::from(u16::MAX) {
-            return Err(CoreError::InvalidDimensions { width: self.width, height: self.height });
+            return Err(CoreError::InvalidDimensions {
+                width: self.width,
+                height: self.height,
+            });
         }
         if self.num_actions < 2 {
-            return Err(CoreError::InvalidActionCount { actions: self.num_actions });
+            return Err(CoreError::InvalidActionCount {
+                actions: self.num_actions,
+            });
         }
         if self.base_hold == 0 {
             return Err(CoreError::InvalidHoldLength);
         }
         if self.context_dim > 64 {
-            return Err(CoreError::InvalidDimensions { width: self.context_dim, height: 64 });
+            return Err(CoreError::InvalidDimensions {
+                width: self.context_dim,
+                height: 64,
+            });
         }
         self.symbol.validate(self.num_actions)?;
         Ok(())
@@ -168,7 +218,13 @@ pub struct EmbodiedAgent {
 impl EmbodiedAgent {
     pub fn new(config: PlayerConfig) -> Result<Self, CoreError> {
         config.validate()?;
-        let mut acfg = AgencyConfig::new(config.width, config.height, config.num_actions, config.seed, config.graph_mode);
+        let mut acfg = AgencyConfig::new(
+            config.width,
+            config.height,
+            config.num_actions,
+            config.seed,
+            config.graph_mode,
+        );
         acfg.base_hold = config.base_hold;
         acfg.use_motion_comp = true;
         acfg.use_body_slots = true;
@@ -226,16 +282,46 @@ impl EmbodiedAgent {
         })
     }
 
-    #[inline] pub fn config(&self) -> PlayerConfig { self.config }
-    #[inline] pub fn tick(&self) -> u64 { self.tick }
-    #[inline] pub fn action_transitions(&self) -> u64 { self.action_transitions }
-    #[inline] pub fn missing_ticks(&self) -> u64 { self.missing_ticks }
-    #[inline] pub fn reconnect_count(&self) -> u64 { self.reconnect_count }
-    #[inline] pub fn agency_mode(&self) -> AgencyMode { self.agency.mode() }
-    #[inline] pub fn cumulative_utility(&self) -> f64 { self.cumulative_utility }
-    #[inline] pub fn cumulative_effort(&self) -> f64 { self.cumulative_effort }
-    #[inline] pub fn net_utility(&self) -> f64 { self.cumulative_utility - self.cumulative_effort }
-    #[inline] pub fn self_found(&self) -> bool { self.agency.local_auth() >= 0.30 && self.agency.belief_peak().is_some() }
+    #[inline]
+    pub fn config(&self) -> PlayerConfig {
+        self.config
+    }
+    #[inline]
+    pub fn tick(&self) -> u64 {
+        self.tick
+    }
+    #[inline]
+    pub fn action_transitions(&self) -> u64 {
+        self.action_transitions
+    }
+    #[inline]
+    pub fn missing_ticks(&self) -> u64 {
+        self.missing_ticks
+    }
+    #[inline]
+    pub fn reconnect_count(&self) -> u64 {
+        self.reconnect_count
+    }
+    #[inline]
+    pub fn agency_mode(&self) -> AgencyMode {
+        self.agency.mode()
+    }
+    #[inline]
+    pub fn cumulative_utility(&self) -> f64 {
+        self.cumulative_utility
+    }
+    #[inline]
+    pub fn cumulative_effort(&self) -> f64 {
+        self.cumulative_effort
+    }
+    #[inline]
+    pub fn net_utility(&self) -> f64 {
+        self.cumulative_utility - self.cumulative_effort
+    }
+    #[inline]
+    pub fn self_found(&self) -> bool {
+        self.agency.local_auth() >= 0.30 && self.agency.belief_peak().is_some()
+    }
 
     /// Strictly read-only diagnostic snapshot of frontend and core graph state.
     pub fn telemetry(&self) -> AgentTelemetry {
@@ -278,30 +364,43 @@ impl EmbodiedAgent {
         self.rel_graph.learned_fingerprint_bytes()
     }
 
-    fn extract_pairs(&self, eff_hint: Option<(i32, i32)>, ents: &[EntityObs]) -> Option<Vec<PairRelObs>> {
+    fn extract_pairs(
+        &self,
+        eff_hint: Option<(i32, i32)>,
+        ents: &[EntityObs],
+    ) -> Option<Vec<PairRelObs>> {
         if ents.len() < 2 || self.rel_graph.has_signed_mode() {
             return None;
         }
-        let p = self.vision.extract_pair_rels(eff_hint, self.rel_last_self_id);
+        let p = self
+            .vision
+            .extract_pair_rels(eff_hint, self.rel_last_self_id);
         (!p.is_empty()).then_some(p)
     }
 
     /// Strictly read-only prospective plan from the core [`RelGraph`].
     pub fn query_rel_plan(&self) -> Result<Option<RelPlan>, CoreError> {
-        let (_, ents) = self.vision.extract_rel_entities_with_hint(self.rel_last_self_hint, self.rel_last_self_id);
+        let (_, ents) = self
+            .vision
+            .extract_rel_entities_with_hint(self.rel_last_self_hint, self.rel_last_self_id);
         let pairs = self.extract_pairs(self.rel_last_self_hint, &ents);
-        self.rel_graph.query_plan_relational(&ents, pairs.as_deref())
+        self.rel_graph
+            .query_plan_relational(&ents, pairs.as_deref())
     }
 
     /// Strictly read-only epistemic curiosity plan from the core [`RelGraph`].
     pub fn query_rel_curiosity(&self) -> Result<Option<RelCuriosityPlan>, CoreError> {
-        let (_, ents) = self.vision.extract_rel_entities_with_hint(self.rel_last_self_hint, self.rel_last_self_id);
+        let (_, ents) = self
+            .vision
+            .extract_rel_entities_with_hint(self.rel_last_self_hint, self.rel_last_self_id);
         self.rel_graph.query_curiosity(&ents)
     }
 
     /// Strictly read-only diagnostic projection of the core [`isla_core::SymbolCortex`].
     pub fn query_symbol_readout(&self) -> Result<Option<SymbolReadout>, CoreError> {
-        let (_, ents) = self.vision.extract_rel_entities_with_hint(self.rel_last_self_hint, self.rel_last_self_id);
+        let (_, ents) = self
+            .vision
+            .extract_rel_entities_with_hint(self.rel_last_self_hint, self.rel_last_self_id);
         self.rel_graph.query_symbol_readout(&ents)
     }
 
@@ -326,7 +425,11 @@ impl EmbodiedAgent {
         self.reconnect_with_context(opening, None)
     }
 
-    pub fn reconnect_with_context(&mut self, opening: SensoryInput<'_>, context: Option<&[u8]>) -> Result<(), CoreError> {
+    pub fn reconnect_with_context(
+        &mut self,
+        opening: SensoryInput<'_>,
+        context: Option<&[u8]>,
+    ) -> Result<(), CoreError> {
         self.reconnect_multimodal(opening, context, None)
     }
 
@@ -339,7 +442,12 @@ impl EmbodiedAgent {
         opening.validate(self.config.width, self.config.height)?;
         if let Some(ctx) = context {
             let k = usize::from(self.config.context_dim);
-            if k == 0 { return Err(CoreError::LengthMismatch { expected: 0, got: ctx.len() }); }
+            if k == 0 {
+                return Err(CoreError::LengthMismatch {
+                    expected: 0,
+                    got: ctx.len(),
+                });
+            }
             isla_core::ops::val_bin_obs(ctx, k)?;
         }
         if let Some(call) = symbol {
@@ -367,18 +475,36 @@ impl EmbodiedAgent {
         self.missing_ticks += 1;
     }
 
-    pub fn step(&mut self, input: StepInput<'_>, learn: bool) -> Result<(u16, StepStats), CoreError> {
-        if let Some(a) = input.prev_action && a >= self.config.num_actions {
-            return Err(CoreError::InvalidAction { action: a, num_actions: self.config.num_actions });
+    pub fn step(
+        &mut self,
+        input: StepInput<'_>,
+        learn: bool,
+    ) -> Result<(u16, StepStats), CoreError> {
+        if let Some(a) = input.prev_action
+            && a >= self.config.num_actions
+        {
+            return Err(CoreError::InvalidAction {
+                action: a,
+                num_actions: self.config.num_actions,
+            });
         }
-        if !input.utility.is_finite() { return Err(CoreError::NonFiniteScalar { field: "utility" }); }
-        if !input.effort.is_finite() { return Err(CoreError::NonFiniteScalar { field: "effort" }); }
+        if !input.utility.is_finite() {
+            return Err(CoreError::NonFiniteScalar { field: "utility" });
+        }
+        if !input.effort.is_finite() {
+            return Err(CoreError::NonFiniteScalar { field: "effort" });
+        }
         if let Some(frame) = input.frame {
             frame.validate(self.config.width, self.config.height)?;
         }
         if let Some(ctx) = input.context {
             let k = usize::from(self.config.context_dim);
-            if k == 0 { return Err(CoreError::LengthMismatch { expected: 0, got: ctx.len() }); }
+            if k == 0 {
+                return Err(CoreError::LengthMismatch {
+                    expected: 0,
+                    got: ctx.len(),
+                });
+            }
             isla_core::ops::val_bin_obs(ctx, k)?;
         }
         if let Some(call) = input.symbol {
@@ -386,19 +512,28 @@ impl EmbodiedAgent {
         }
 
         self.tick += 1;
-        let (mut tv, mut atv, mut sf, mut shift, mut hce) = (false, false, false, (0i8, 0i8), false);
+        let (mut tv, mut atv, mut sf, mut shift, mut hce) =
+            (false, false, false, (0i8, 0i8), false);
 
         if let Some(frame) = input.frame {
             tv = self.vision.has_prev();
             atv = tv && input.prev_action.is_some();
-            if learn && atv { self.action_transitions += 1; }
+            if learn && atv {
+                self.action_transitions += 1;
+            }
             self.cumulative_utility += f64::from(input.utility);
             self.cumulative_effort += f64::from(input.effort);
 
             match input.prev_action {
-                Some(a) if self.last_exec_action == Some(a) => self.key_streak = self.key_streak.saturating_add(1),
+                Some(a) if self.last_exec_action == Some(a) => {
+                    self.key_streak = self.key_streak.saturating_add(1)
+                }
                 Some(a) => {
-                    self.prev_key_dir = if self.since_self_move <= 6 { self.last_move_dir } else { (0, 0) };
+                    self.prev_key_dir = if self.since_self_move <= 6 {
+                        self.last_move_dir
+                    } else {
+                        (0, 0)
+                    };
                     if self.since_self_move <= 18 && self.last_move_dir != (0, 0) {
                         self.rel_prev_key_dir = self.last_move_dir;
                     } else {
@@ -423,12 +558,24 @@ impl EmbodiedAgent {
 
             let ast = self.agency.step(Some(frame), input.prev_action, learn)?;
             shift = ast.global_shift;
-            let self_hint = if ast.local_auth >= 0.30 && !ast.occluded { ast.peak_pos } else { None };
+            let self_hint = if ast.local_auth >= 0.30 && !ast.occluded {
+                ast.peak_pos
+            } else {
+                None
+            };
             // Derive visual motion expectation strictly from executed efference copy (`clean_pa`),
             // never from the previous tick's proposed action.
             let pred_dir = clean_pa.and_then(|a| self.agency.cardinal_dir(a));
             let motor_uncertain = self.rel_graph.is_verifying_motor();
-            let vs = self.vision.observe(frame, shift, self_hint, pred_dir, input.utility == 0.0, learn, motor_uncertain)?;
+            let vs = self.vision.observe(
+                frame,
+                shift,
+                self_hint,
+                pred_dir,
+                input.utility == 0.0,
+                learn,
+                motor_uncertain,
+            )?;
             sf = vs.self_found;
 
             let move_dir = vs.move_dir;
@@ -442,12 +589,23 @@ impl EmbodiedAgent {
                 self.since_self_move = self.since_self_move.saturating_add(1);
             }
 
-            let coast_ambig = self.config.base_hold > 1 && self.key_streak < 8 && self.key_moves == 1
-                && self.prev_key_dir != (0, 0) && move_dir == self.prev_key_dir;
-            let stay_sample = self.config.base_hold > 1 && vs.unobstructed_stay
-                && self.since_self_move >= 22 && self.key_streak >= 22 && self.key_streak.is_multiple_of(22);
-            let feed_action = ((vs.clean_self_move && !coast_ambig) || stay_sample) && eff_clean && clean_pa.is_some();
-            if learn && feed_action && let Some(a) = clean_pa {
+            let coast_ambig = self.config.base_hold > 1
+                && self.key_streak < 8
+                && self.key_moves == 1
+                && self.prev_key_dir != (0, 0)
+                && move_dir == self.prev_key_dir;
+            let stay_sample = self.config.base_hold > 1
+                && vs.unobstructed_stay
+                && self.since_self_move >= 22
+                && self.key_streak >= 22
+                && self.key_streak.is_multiple_of(22);
+            let feed_action = ((vs.clean_self_move && !coast_ambig) || stay_sample)
+                && eff_clean
+                && clean_pa.is_some();
+            if learn
+                && feed_action
+                && let Some(a) = clean_pa
+            {
                 self.action_obs[usize::from(a)] = self.action_obs[usize::from(a)].saturating_add(1);
             }
 
@@ -456,7 +614,9 @@ impl EmbodiedAgent {
                 self.rel_last_self_hint = None;
             }
             let eff_hint = self_hint.or(self.rel_last_self_hint);
-            let (sid, ents) = self.vision.extract_rel_entities_with_hint(eff_hint, self.rel_last_self_id);
+            let (sid, ents) = self
+                .vision
+                .extract_rel_entities_with_hint(eff_hint, self.rel_last_self_id);
             if let Some(id) = sid {
                 self.rel_last_self_id = Some(id);
                 if let Some(pos) = self.vision.track_center_cell(id) {
@@ -479,18 +639,33 @@ impl EmbodiedAgent {
                 && self.rel_prev_key_dir != (0, 0)
                 && move_dir == self.rel_prev_key_dir
                 && clean_pa != self.rel_last_move_act;
-            let rel_feed_action = ((vs.clean_self_move && !rel_coast_ambig) || stay_sample) && eff_clean && clean_pa.is_some();
-            if vs.clean_self_move && !rel_coast_ambig && eff_clean && let Some(ca) = clean_pa {
+            let rel_feed_action = ((vs.clean_self_move && !rel_coast_ambig) || stay_sample)
+                && eff_clean
+                && clean_pa.is_some();
+            if vs.clean_self_move
+                && !rel_coast_ambig
+                && eff_clean
+                && let Some(ca) = clean_pa
+            {
                 self.rel_last_move_act = Some(ca);
             }
             let rel_stay_unob = !vs.self_moved
-                && self.vision.rel_action_unobstructed(eff_hint, self.rel_last_self_id, clean_pa.and_then(|a| self.agency.cardinal_dir(a)));
-            let rel_stay = self.config.base_hold > 1 && rel_stay_unob
-                && self.since_self_move >= 12 && self.key_streak >= 12
-                && self.key_streak.is_multiple_of(6) && eff_clean && clean_pa.is_some();
+                && self.vision.rel_action_unobstructed(
+                    eff_hint,
+                    self.rel_last_self_id,
+                    clean_pa.and_then(|a| self.agency.cardinal_dir(a)),
+                );
+            let rel_stay = self.config.base_hold > 1
+                && rel_stay_unob
+                && self.since_self_move >= 12
+                && self.key_streak >= 12
+                && self.key_streak.is_multiple_of(6)
+                && eff_clean
+                && clean_pa.is_some();
 
             let has_ctx_pulse = input.context.is_some_and(|c| c.iter().any(|&b| b != 0));
-            let do_rel = (!ents.is_empty() && (self.config.base_hold <= 1 || rel_changed || rel_stay))
+            let do_rel = (!ents.is_empty()
+                && (self.config.base_hold <= 1 || rel_changed || rel_stay))
                 || input.utility != 0.0
                 || has_ctx_pulse
                 || input.symbol.is_some();
@@ -502,7 +677,9 @@ impl EmbodiedAgent {
                 } else {
                     None
                 };
-                let proprio = self.vision.self_proprio_bits_with_hint(self_hint, self.rel_last_self_id);
+                let proprio = self
+                    .vision
+                    .self_proprio_bits_with_hint(self_hint, self.rel_last_self_id);
                 let pairs = self.extract_pairs(eff_hint, &ents);
                 let r_out = self.rel_graph.step_with_symbol(
                     Some(&ents),
@@ -528,31 +705,42 @@ impl EmbodiedAgent {
             self.missing();
         }
 
-        let (local_action, chosen_action, authority, upper_authority) = self.arbitrate_action(input.frame.is_some(), sf);
+        let (local_action, chosen_action, authority, upper_authority) =
+            self.arbitrate_action(input.frame.is_some(), sf);
 
-        Ok((chosen_action, StepStats {
-            tick: self.tick,
-            transition_valid: tv,
-            action_transition_valid: atv,
-            authority,
-            upper_authority,
-            local_action,
+        Ok((
             chosen_action,
-            shift,
-            high_conf_error: hce,
-            body_auth: self.agency.local_auth(),
-            ego_auth: self.agency.ego_auth(),
-            valence_auth: self.rel_graph.valence_auth(),
-            rel_auth: self.rel_graph.rel_max_auth(),
-            world_auth: self.rel_graph.world_max_auth(),
-            context_auth: self.rel_graph.context_auth(),
-        }))
+            StepStats {
+                tick: self.tick,
+                transition_valid: tv,
+                action_transition_valid: atv,
+                authority,
+                upper_authority,
+                local_action,
+                chosen_action,
+                shift,
+                high_conf_error: hce,
+                body_auth: self.agency.local_auth(),
+                ego_auth: self.agency.ego_auth(),
+                valence_auth: self.rel_graph.valence_auth(),
+                rel_auth: self.rel_graph.rel_max_auth(),
+                world_auth: self.rel_graph.world_max_auth(),
+                context_auth: self.rel_graph.context_auth(),
+            },
+        ))
     }
 
     fn arbitrate_action(&mut self, has_frame: bool, sf: bool) -> (u16, u16, AuthoritySource, f32) {
         let warm_need = if self.config.base_hold <= 1 { 6 } else { 3 };
-        let warm_cap = self.config.num_actions.saturating_mul(u16::from(self.config.base_hold)).saturating_mul(10);
-        let needs_warmup = has_frame && sf && self.action_obs.iter().any(|&c| c < warm_need) && self.warmup_ticks < warm_cap;
+        let warm_cap = self
+            .config
+            .num_actions
+            .saturating_mul(u16::from(self.config.base_hold))
+            .saturating_mul(10);
+        let needs_warmup = has_frame
+            && sf
+            && self.action_obs.iter().any(|&c| c < warm_need)
+            && self.warmup_ticks < warm_cap;
         let local_action = if needs_warmup {
             self.warmup_ticks = self.warmup_ticks.saturating_add(1);
             self.next_round_robin_action()
@@ -560,22 +748,44 @@ impl EmbodiedAgent {
             self.next_exploration_action()
         };
         let offscreen_pk = self.agency.belief_peak().filter(|&(px, py, _)| {
-            self.agency.local_auth() >= 0.30 && self.agency.is_occluded()
-                && (px < 0 || py < 0 || px >= i32::from(self.config.width) || py >= i32::from(self.config.height))
+            self.agency.local_auth() >= 0.30
+                && self.agency.is_occluded()
+                && (px < 0
+                    || py < 0
+                    || px >= i32::from(self.config.width)
+                    || py >= i32::from(self.config.height))
         });
 
         let (chosen, auth, uauth) = if !has_frame {
             (local_action, AuthoritySource::UnknownFallback, 0.0)
         } else if let Some((px, py, _)) = offscreen_pk {
             let (wi, hi) = (i32::from(self.config.width), i32::from(self.config.height));
-            let act = (0..self.config.num_actions).min_by_key(|&a| {
-                let (_, (dx, dy), _) = self.agency.query_local(a).expect("valid action");
-                let (nx, ny) = (px + dx, py + dy);
-                let ox = if nx < 0 { -nx } else if nx >= wi { nx - (wi - 1) } else { 0 };
-                let oy = if ny < 0 { -ny } else if ny >= hi { ny - (hi - 1) } else { 0 };
-                ox + oy
-            }).unwrap_or(local_action);
-            (act, AuthoritySource::UpperProposal, self.agency.local_auth())
+            let act = (0..self.config.num_actions)
+                .min_by_key(|&a| {
+                    let (_, (dx, dy), _) = self.agency.query_local(a).expect("valid action");
+                    let (nx, ny) = (px + dx, py + dy);
+                    let ox = if nx < 0 {
+                        -nx
+                    } else if nx >= wi {
+                        nx - (wi - 1)
+                    } else {
+                        0
+                    };
+                    let oy = if ny < 0 {
+                        -ny
+                    } else if ny >= hi {
+                        ny - (hi - 1)
+                    } else {
+                        0
+                    };
+                    ox + oy
+                })
+                .unwrap_or(local_action);
+            (
+                act,
+                AuthoritySource::UpperProposal,
+                self.agency.local_auth(),
+            )
         } else {
             let has_rel_self = sf || self.rel_last_self_id.is_some();
             let act_out = if !has_rel_self {
@@ -583,9 +793,15 @@ impl EmbodiedAgent {
                 (local_action, AuthoritySource::Exploration, 0.0)
             } else if self.config.base_hold > 1 && self.rel_plan_hold_left > 0 {
                 self.rel_plan_hold_left -= 1;
-                (self.rel_plan_held_act, AuthoritySource::UpperProposal, self.rel_graph.rel_max_auth())
+                (
+                    self.rel_plan_held_act,
+                    AuthoritySource::UpperProposal,
+                    self.rel_graph.rel_max_auth(),
+                )
             } else {
-                let (_, ents) = self.vision.extract_rel_entities_with_hint(self.rel_last_self_hint, self.rel_last_self_id);
+                let (_, ents) = self
+                    .vision
+                    .extract_rel_entities_with_hint(self.rel_last_self_hint, self.rel_last_self_id);
                 let pairs = self.extract_pairs(self.rel_last_self_hint, &ents);
                 let rg_auth = self.rel_graph.rel_max_auth();
                 let slot_upd = self.rel_graph.active_slot_updates();
@@ -593,7 +809,12 @@ impl EmbodiedAgent {
                 let has_sg = self.rel_graph.has_signed_mode();
                 let tot_ev = self.rel_graph.total_events();
                 let epi_on = self.rel_graph.is_verifying_motor();
-                if let Some(plan) = self.rel_graph.query_plan_relational(&ents, pairs.as_deref()).ok().flatten() {
+                if let Some(plan) = self
+                    .rel_graph
+                    .query_plan_relational(&ents, pairs.as_deref())
+                    .ok()
+                    .flatten()
+                {
                     let warm_sign = has_sg && (sign_upd < 55 || tot_ev < 8);
                     let eps_pct: u32 = if epi_on && plan.authority < 0.35 {
                         4
@@ -613,9 +834,14 @@ impl EmbodiedAgent {
                     } else {
                         if self.config.base_hold > 1 {
                             self.rel_plan_held_act = plan.best_action;
-                            self.rel_plan_hold_left = (self.config.base_hold / 2).max(3).saturating_sub(1);
+                            self.rel_plan_hold_left =
+                                (self.config.base_hold / 2).max(3).saturating_sub(1);
                         }
-                        let src = if epi_on && plan.authority < 0.35 { AuthoritySource::Verification } else { AuthoritySource::UpperProposal };
+                        let src = if epi_on && plan.authority < 0.35 {
+                            AuthoritySource::Verification
+                        } else {
+                            AuthoritySource::UpperProposal
+                        };
                         (plan.best_action, src, plan.authority)
                     }
                 } else {
@@ -632,11 +858,15 @@ impl EmbodiedAgent {
     }
 
     pub fn load_bytes(bytes: &[u8]) -> Result<Self, CoreError> {
-        let a: Self = serde_json::from_slice(bytes).map_err(|e| CoreError::Serialization(e.to_string()))?;
+        let a: Self =
+            serde_json::from_slice(bytes).map_err(|e| CoreError::Serialization(e.to_string()))?;
         a.config.validate()?;
         a.agency.config().validate()?;
         if a.action_obs.len() != usize::from(a.config.num_actions) {
-            return Err(CoreError::LengthMismatch { expected: usize::from(a.config.num_actions), got: a.action_obs.len() });
+            return Err(CoreError::LengthMismatch {
+                expected: usize::from(a.config.num_actions),
+                got: a.action_obs.len(),
+            });
         }
         a.vision.validate_state(a.config.width, a.config.height)?;
         a.rel_graph.validate_state()?;
@@ -645,13 +875,19 @@ impl EmbodiedAgent {
 
     #[inline]
     fn next_u32(&mut self) -> u32 {
-        self.rng = self.rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        self.rng = self
+            .rng
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
         (self.rng >> 32) as u32
     }
 
     #[inline]
     fn next_round_robin_action(&mut self) -> u16 {
-        let (na, need) = (self.config.num_actions, if self.config.base_hold <= 1 { 6 } else { 3 });
+        let (na, need) = (
+            self.config.num_actions,
+            if self.config.base_hold <= 1 { 6 } else { 3 },
+        );
         if self.hold_left == 0 {
             for _ in 0..na {
                 let c = self.rr_cursor % na;
@@ -687,33 +923,80 @@ mod tests {
         c
     }
 
-    #[test] fn rejects_invalid_inputs_without_mutating_state() {
+    #[test]
+    fn rejects_invalid_inputs_without_mutating_state() {
         let mut ag = EmbodiedAgent::new(PlayerConfig::new(8, 6, 4, 99)).unwrap();
         let f = dot_frame(8, 6, 4, 3);
         ag.reconnect(SensoryInput::new(8, 6, &f)).unwrap();
         let snap = ag.save_bytes().unwrap();
-        assert!(matches!(ag.reconnect(SensoryInput::new(8, 6, &[2u8; 48])), Err(CoreError::NonBinaryCell { index: 0, value: 2 })));
-        assert!(matches!(ag.step(StepInput::new(Some(SensoryInput::new(8, 6, &[0u8; 5])), None, 0.0, 0.0), true), Err(CoreError::LengthMismatch { expected: 48, got: 5 })));
-        assert!(matches!(ag.step(StepInput::new(Some(SensoryInput::new(8, 6, &f)), Some(4), 0.0, 0.0), true), Err(CoreError::InvalidAction { action: 4, num_actions: 4 })));
-        assert!(matches!(ag.step(StepInput::new(Some(SensoryInput::new(8, 6, &f)), None, f32::NAN, 0.0), true), Err(CoreError::NonFiniteScalar { field: "utility" })));
+        assert!(matches!(
+            ag.reconnect(SensoryInput::new(8, 6, &[2u8; 48])),
+            Err(CoreError::NonBinaryCell { index: 0, value: 2 })
+        ));
+        assert!(matches!(
+            ag.step(
+                StepInput::new(Some(SensoryInput::new(8, 6, &[0u8; 5])), None, 0.0, 0.0),
+                true
+            ),
+            Err(CoreError::LengthMismatch {
+                expected: 48,
+                got: 5
+            })
+        ));
+        assert!(matches!(
+            ag.step(
+                StepInput::new(Some(SensoryInput::new(8, 6, &f)), Some(4), 0.0, 0.0),
+                true
+            ),
+            Err(CoreError::InvalidAction {
+                action: 4,
+                num_actions: 4
+            })
+        ));
+        assert!(matches!(
+            ag.step(
+                StepInput::new(Some(SensoryInput::new(8, 6, &f)), None, f32::NAN, 0.0),
+                true
+            ),
+            Err(CoreError::NonFiniteScalar { field: "utility" })
+        ));
         assert_eq!(ag.save_bytes().unwrap(), snap);
     }
 
-    #[test] fn no_action_transition_without_executed_action() {
+    #[test]
+    fn no_action_transition_without_executed_action() {
         let mut a = EmbodiedAgent::new(PlayerConfig::new(6, 5, 3, 42)).unwrap();
         for t in 0..32usize {
             let f = dot_frame(6, 5, t % 6, (t / 2) % 5);
-            let (_, s) = a.step(StepInput::new(Some(SensoryInput::new(6, 5, &f)), None, if t % 5 == 0 { 1.0 } else { 0.0 }, 0.0), true).unwrap();
+            let (_, s) = a
+                .step(
+                    StepInput::new(
+                        Some(SensoryInput::new(6, 5, &f)),
+                        None,
+                        if t % 5 == 0 { 1.0 } else { 0.0 },
+                        0.0,
+                    ),
+                    true,
+                )
+                .unwrap();
             assert!(!s.action_transition_valid);
         }
         assert_eq!(a.action_transitions(), 0);
     }
 
-    #[test] fn embodied_rel_graph_ed_parity_ro_and_checkpoint_both_modes() {
+    #[test]
+    fn embodied_rel_graph_ed_parity_ro_and_checkpoint_both_modes() {
         for mode in [Mode::SpikingBinary, Mode::SparseScalar] {
-            let c0 = PlayerConfig::new(12, 8, 4, 9910).with_mode(mode).with_event_driven(false);
-            let c1 = PlayerConfig::new(12, 8, 4, 9910).with_mode(mode).with_event_driven(true);
-            let (mut a0, mut a1) = (EmbodiedAgent::new(c0).unwrap(), EmbodiedAgent::new(c1).unwrap());
+            let c0 = PlayerConfig::new(12, 8, 4, 9910)
+                .with_mode(mode)
+                .with_event_driven(false);
+            let c1 = PlayerConfig::new(12, 8, 4, 9910)
+                .with_mode(mode)
+                .with_event_driven(true);
+            let (mut a0, mut a1) = (
+                EmbodiedAgent::new(c0).unwrap(),
+                EmbodiedAgent::new(c1).unwrap(),
+            );
             let (mut ax, mut ay, mut fx, mut fy) = (3i32, 4i32, 8i32, 4i32);
             let mk = |ax: i32, ay: i32, fx: i32, fy: i32| -> Vec<u8> {
                 let mut b = vec![0u8; 12 * 8];
@@ -731,16 +1014,35 @@ mod tests {
                 let inp = StepInput::new(Some(SensoryInput::new(12, 8, &f)), pa, u, 0.0);
                 let r0 = a0.step(inp, true).unwrap();
                 let r1 = a1.step(inp, true).unwrap();
-                assert_eq!(r0, r1, "Embodied RelGraph ED parity mismatch at t={t} in {mode:?}");
-                let (dx, dy) = match r1.0 { 0 => (0, -1), 1 => (0, 1), 2 => (-1, 0), _ => (1, 0) };
-                ax = (ax + dx).clamp(0, 11); ay = (ay + dy).clamp(0, 7);
-                if (ax == fx || ax == (fx + 1).min(11)) && ay == fy { u = 1.0; fx = if ax < 6 { 9 } else { 1 }; fy = ((t as i32 * 3) % 6) + 1; } else { u = 0.0; }
+                assert_eq!(
+                    r0, r1,
+                    "Embodied RelGraph ED parity mismatch at t={t} in {mode:?}"
+                );
+                let (dx, dy) = match r1.0 {
+                    0 => (0, -1),
+                    1 => (0, 1),
+                    2 => (-1, 0),
+                    _ => (1, 0),
+                };
+                ax = (ax + dx).clamp(0, 11);
+                ay = (ay + dy).clamp(0, 7);
+                if (ax == fx || ax == (fx + 1).min(11)) && ay == fy {
+                    u = 1.0;
+                    fx = if ax < 6 { 9 } else { 1 };
+                    fy = ((t as i32 * 3) % 6) + 1;
+                } else {
+                    u = 0.0;
+                }
                 pa = Some(r1.0);
             }
             let snap = a1.save_bytes().unwrap();
             let _ = a1.query_rel_plan().unwrap();
             let _ = a1.query_rel_curiosity().unwrap();
-            assert_eq!(a1.save_bytes().unwrap(), snap, "query_rel_plan/curiosity mutated agent");
+            assert_eq!(
+                a1.save_bytes().unwrap(),
+                snap,
+                "query_rel_plan/curiosity mutated agent"
+            );
             let mut ack = EmbodiedAgent::load_bytes(&snap).unwrap();
             for t in 80..115usize {
                 if t == 95 {
@@ -755,36 +1057,81 @@ mod tests {
                 let r1 = a1.step(inp, t % 2 == 0).unwrap();
                 let rck = ack.step(inp, t % 2 == 0).unwrap();
                 assert_eq!(r1, rck);
-                let (dx, dy) = match r1.0 { 0 => (0, -1), 1 => (0, 1), 2 => (-1, 0), _ => (1, 0) };
-                ax = (ax + dx).clamp(0, 11); ay = (ay + dy).clamp(0, 7); u = 0.0;
+                let (dx, dy) = match r1.0 {
+                    0 => (0, -1),
+                    1 => (0, 1),
+                    2 => (-1, 0),
+                    _ => (1, 0),
+                };
+                ax = (ax + dx).clamp(0, 11);
+                ay = (ay + dy).clamp(0, 7);
+                u = 0.0;
                 pa = frame.map(|_| r1.0);
             }
             assert_eq!(a1.save_bytes().unwrap(), ack.save_bytes().unwrap());
         }
     }
 
-    #[test] fn no_shatter_blobs_keeps_moving_bar_intact_and_separates_contact() {
+    #[test]
+    fn no_shatter_blobs_keeps_moving_bar_intact_and_separates_contact() {
         let mut vf = VisualFrontend::new(16, 9, true).unwrap();
         let mk = |px: usize, pw: usize, bx: usize, by: usize| -> Vec<u8> {
             let mut b = vec![0u8; 16 * 9];
-            for x in px..(px + pw) { b[8 * 16 + x] = 1; }
+            for x in px..(px + pw) {
+                b[8 * 16 + x] = 1;
+            }
             b[by * 16 + bx] = 1;
             b
         };
         let f0 = mk(4, 4, 2, 2);
         vf.reconnect(SensoryInput::new(16, 9, &f0)).unwrap();
         assert_eq!(vf.tracks().len(), 2);
-        for &(px, pw, by) in &[(4, 4, 2), (5, 3, 3), (5, 4, 4), (6, 4, 5), (7, 3, 6), (8, 4, 7)] {
+        for &(px, pw, by) in &[
+            (4, 4, 2),
+            (5, 3, 3),
+            (5, 4, 4),
+            (6, 4, 5),
+            (7, 3, 6),
+            (8, 4, 7),
+        ] {
             let f = mk(px, pw, 2, by);
-            vf.observe(SensoryInput::new(16, 9, &f), (0, 0), Some((px as i32 + 1, 8)), None, true, true, false).unwrap();
-            assert_eq!(vf.tracks().len(), 2, "bar shattered at px={px}, pw={pw}: {:?}", vf.tracks().iter().map(|t| t.area).collect::<Vec<_>>());
+            vf.observe(
+                SensoryInput::new(16, 9, &f),
+                (0, 0),
+                Some((px as i32 + 1, 8)),
+                None,
+                true,
+                true,
+                false,
+            )
+            .unwrap();
+            assert_eq!(
+                vf.tracks().len(),
+                2,
+                "bar shattered at px={px}, pw={pw}: {:?}",
+                vf.tracks().iter().map(|t| t.area).collect::<Vec<_>>()
+            );
         }
         let f_touch = mk(8, 4, 8, 7);
-        vf.observe(SensoryInput::new(16, 9, &f_touch), (0, 0), Some((9, 8)), None, true, true, false).unwrap();
-        assert!(vf.tracks().len() <= 2, "contact spawned splinter: {}", vf.tracks().len());
+        vf.observe(
+            SensoryInput::new(16, 9, &f_touch),
+            (0, 0),
+            Some((9, 8)),
+            None,
+            true,
+            true,
+            false,
+        )
+        .unwrap();
+        assert!(
+            vf.tracks().len() <= 2,
+            "contact spawned splinter: {}",
+            vf.tracks().len()
+        );
     }
 
-    #[test] fn box_push_keeps_separate_tracks_and_pair_rels_both_modes() {
+    #[test]
+    fn box_push_keeps_separate_tracks_and_pair_rels_both_modes() {
         let mut vf = VisualFrontend::new(10, 8, true).unwrap();
         let mk = |sx: usize, sy: usize, bx: usize, by: usize, gx: usize, gy: usize| -> Vec<u8> {
             let mut b = vec![0u8; 10 * 8];
@@ -800,61 +1147,131 @@ mod tests {
         assert_eq!(vf.tracks().len(), 3);
         // Age tracks for 3 ticks before pushing so all bodies are established distinct objects.
         for _ in 0..3 {
-            vf.observe(SensoryInput::new(10, 8, &f0), (0, 0), Some((1, 3)), None, true, true, false).unwrap();
+            vf.observe(
+                SensoryInput::new(10, 8, &f0),
+                (0, 0),
+                Some((1, 3)),
+                None,
+                true,
+                true,
+                false,
+            )
+            .unwrap();
         }
         // Step right into contact with 2x1 box, then push it 3 consecutive ticks until touching 1x2 goal.
         let seq = [(2, 3, 3, 3), (3, 3, 4, 3), (4, 3, 5, 3)];
         for (sx, sy, bx, by) in seq {
             let f = mk(sx, sy, bx, by, 7, 3);
-            let vs = vf.observe(SensoryInput::new(10, 8, &f), (0, 0), Some((sx as i32, sy as i32)), Some((1, 0)), true, true, false).unwrap();
+            let vs = vf
+                .observe(
+                    SensoryInput::new(10, 8, &f),
+                    (0, 0),
+                    Some((sx as i32, sy as i32)),
+                    Some((1, 0)),
+                    true,
+                    true,
+                    false,
+                )
+                .unwrap();
             assert!(vs.self_moved);
-            assert_eq!(vf.tracks().len(), 3, "push merged self/box/goal at sx={sx}, bx={bx}");
+            assert_eq!(
+                vf.tracks().len(),
+                3,
+                "push merged self/box/goal at sx={sx}, bx={bx}"
+            );
         }
         let pairs = vf.extract_pair_rels(Some((4, 3)), None);
-        assert_eq!(pairs.len(), 2, "expected 2 directed non-self pair relations");
+        assert_eq!(
+            pairs.len(),
+            2,
+            "expected 2 directed non-self pair relations"
+        );
         assert!(pairs.iter().all(|p| p.rel.len() == REL_OBS_DIM));
-        assert!(pairs.iter().any(|p| p.rel[6] == 1), "pushed 2x1 box at x=5..6 must be in cardinal contact with goal at x=7");
+        assert!(
+            pairs.iter().any(|p| p.rel[6] == 1),
+            "pushed 2x1 box at x=5..6 must be in cardinal contact with goal at x=7"
+        );
 
         // Verify EmbodiedAgent ED parity + RO + checkpoint with PairRelObs & M1/M2 active in both modes.
         for mode in [Mode::SpikingBinary, Mode::SparseScalar] {
-            let c0 = PlayerConfig::new(10, 8, 4, 9910).with_mode(mode).with_event_driven(false);
-            let c1 = PlayerConfig::new(10, 8, 4, 9910).with_mode(mode).with_event_driven(true);
-            let (mut a0, mut a1) = (EmbodiedAgent::new(c0).unwrap(), EmbodiedAgent::new(c1).unwrap());
+            let c0 = PlayerConfig::new(10, 8, 4, 9910)
+                .with_mode(mode)
+                .with_event_driven(false);
+            let c1 = PlayerConfig::new(10, 8, 4, 9910)
+                .with_mode(mode)
+                .with_event_driven(true);
+            let (mut a0, mut a1) = (
+                EmbodiedAgent::new(c0).unwrap(),
+                EmbodiedAgent::new(c1).unwrap(),
+            );
             let (mut sx, mut sy, mut bx, mut by) = (1i32, 3i32, 4i32, 3i32);
             let (gx, gy) = (7i32, 3i32);
-            let f_init = mk(sx as usize, sy as usize, bx as usize, by as usize, gx as usize, gy as usize);
+            let f_init = mk(
+                sx as usize,
+                sy as usize,
+                bx as usize,
+                by as usize,
+                gx as usize,
+                gy as usize,
+            );
             a0.reconnect(SensoryInput::new(10, 8, &f_init)).unwrap();
             a1.reconnect(SensoryInput::new(10, 8, &f_init)).unwrap();
             let (mut pa, mut u) = (None, 0.0f32);
             for _ in 0..60 {
-                let f = mk(sx as usize, sy as usize, bx as usize, by as usize, gx as usize, gy as usize);
+                let f = mk(
+                    sx as usize,
+                    sy as usize,
+                    bx as usize,
+                    by as usize,
+                    gx as usize,
+                    gy as usize,
+                );
                 let inp = StepInput::new(Some(SensoryInput::new(10, 8, &f)), pa, u, 0.0);
                 let r0 = a0.step(inp, true).unwrap();
                 let r1 = a1.step(inp, true).unwrap();
-                assert_eq!(r0, r1, "multi-entity PairRel ED parity mismatch in {mode:?}");
-                let (dx, dy) = match r1.0 { 0 => (0, -1), 1 => (0, 1), 2 => (-1, 0), _ => (1, 0) };
+                assert_eq!(
+                    r0, r1,
+                    "multi-entity PairRel ED parity mismatch in {mode:?}"
+                );
+                let (dx, dy) = match r1.0 {
+                    0 => (0, -1),
+                    1 => (0, 1),
+                    2 => (-1, 0),
+                    _ => (1, 0),
+                };
                 let (nx, ny) = ((sx + dx).clamp(0, 9), (sy + dy).clamp(0, 7));
                 u = 0.0;
                 if ny == by && (nx == bx || nx == bx + 1) {
                     let (nbx, nby) = (bx + dx, by + dy);
                     if nbx >= 0 && nbx + 1 <= 9 && nby >= 0 && nby <= 7 {
-                        sx = nx; sy = ny; bx = nbx; by = nby;
+                        sx = nx;
+                        sy = ny;
+                        bx = nbx;
+                        by = nby;
                         if (bx == gx || bx + 1 == gx) && (by == gy || by == gy + 1) {
-                            u = 1.0; bx = 4; by = 3;
+                            u = 1.0;
+                            bx = 4;
+                            by = 3;
                         }
                     }
                 } else if !(nx == gx && (ny == gy || ny == gy + 1)) {
-                    sx = nx; sy = ny;
+                    sx = nx;
+                    sy = ny;
                 }
                 pa = Some(r1.0);
             }
             let snap = a1.save_bytes().unwrap();
             let _ = a1.query_rel_plan().unwrap();
-            assert_eq!(a1.save_bytes().unwrap(), snap, "query_rel_plan with pairs mutated state");
+            assert_eq!(
+                a1.save_bytes().unwrap(),
+                snap,
+                "query_rel_plan with pairs mutated state"
+            );
         }
     }
 
-    #[test] fn embodied_multimodal_symbol_ed_ro_ckpt_and_validation_both_modes() {
+    #[test]
+    fn embodied_multimodal_symbol_ed_ro_ckpt_and_validation_both_modes() {
         let mk = |ax: i32, ay: i32, fx: i32, fy: i32| -> Vec<u8> {
             let mut c = vec![0u8; 10 * 8];
             c[ay as usize * 10 + ax as usize] = 1;
@@ -863,32 +1280,78 @@ mod tests {
         };
         for mode in [Mode::SpikingBinary, Mode::SparseScalar] {
             let scfg = SymbolConfig::new(6);
-            let c0 = PlayerConfig::new(10, 8, 4, 9914).with_mode(mode).with_symbol(scfg).with_event_driven(false);
+            let c0 = PlayerConfig::new(10, 8, 4, 9914)
+                .with_mode(mode)
+                .with_symbol(scfg)
+                .with_event_driven(false);
             let c1 = c0.with_event_driven(true);
-            let (mut a0, mut a1) = (EmbodiedAgent::new(c0).unwrap(), EmbodiedAgent::new(c1).unwrap());
+            let (mut a0, mut a1) = (
+                EmbodiedAgent::new(c0).unwrap(),
+                EmbodiedAgent::new(c1).unwrap(),
+            );
             let f0 = mk(2, 3, 7, 3);
-            a0.reconnect_multimodal(SensoryInput::new(10, 8, &f0), None, Some(SymbolCall::single(0, 1))).unwrap();
-            a1.reconnect_multimodal(SensoryInput::new(10, 8, &f0), None, Some(SymbolCall::single(0, 1))).unwrap();
+            a0.reconnect_multimodal(
+                SensoryInput::new(10, 8, &f0),
+                None,
+                Some(SymbolCall::single(0, 1)),
+            )
+            .unwrap();
+            a1.reconnect_multimodal(
+                SensoryInput::new(10, 8, &f0),
+                None,
+                Some(SymbolCall::single(0, 1)),
+            )
+            .unwrap();
 
             // Invalid out-of-range symbol call must fail atomically without mutating state.
             let pre_err = a1.save_bytes().unwrap();
-            assert!(a1.step(StepInput::new(Some(SensoryInput::new(10, 8, &f0)), None, 0.0, 0.0).with_symbol(Some(SymbolCall::single(0, 99))), true).is_err());
+            assert!(
+                a1.step(
+                    StepInput::new(Some(SensoryInput::new(10, 8, &f0)), None, 0.0, 0.0)
+                        .with_symbol(Some(SymbolCall::single(0, 99))),
+                    true
+                )
+                .is_err()
+            );
             assert_eq!(a1.save_bytes().unwrap(), pre_err);
 
             let (mut ax, mut ay, mut pa) = (2i32, 3i32, None::<u16>);
             for t in 0..45usize {
                 let f = mk(ax, ay, 7, 3);
                 let miss = t == 20;
-                let sym = if miss { None } else if t % 5 == 0 { Some(SymbolCall::composed(0, 0, 2)) } else { None };
-                let inp = StepInput::new((!miss).then_some(SensoryInput::new(10, 8, &f)), pa, 0.0, 0.0).with_symbol(sym);
+                let sym = if miss {
+                    None
+                } else if t % 5 == 0 {
+                    Some(SymbolCall::composed(0, 0, 2))
+                } else {
+                    None
+                };
+                let inp = StepInput::new(
+                    (!miss).then_some(SensoryInput::new(10, 8, &f)),
+                    pa,
+                    0.0,
+                    0.0,
+                )
+                .with_symbol(sym);
                 let r0 = a0.step(inp, true).unwrap();
                 let r1 = a1.step(inp, true).unwrap();
-                assert_eq!(r0, r1, "embodied multimodal symbol ED mismatch at tick {t} in {mode:?}");
-                assert_eq!(a0.query_symbol_readout().unwrap(), a1.query_symbol_readout().unwrap());
+                assert_eq!(
+                    r0, r1,
+                    "embodied multimodal symbol ED mismatch at tick {t} in {mode:?}"
+                );
+                assert_eq!(
+                    a0.query_symbol_readout().unwrap(),
+                    a1.query_symbol_readout().unwrap()
+                );
                 if miss {
                     assert_eq!(a1.rel_graph.symbol_status().unwrap().active_call, None);
                 }
-                let (dx, dy) = match r1.0 { 0 => (0, -1), 1 => (0, 1), 2 => (-1, 0), _ => (1, 0) };
+                let (dx, dy) = match r1.0 {
+                    0 => (0, -1),
+                    1 => (0, 1),
+                    2 => (-1, 0),
+                    _ => (1, 0),
+                };
                 ax = (ax + dx).clamp(0, 9);
                 ay = (ay + dy).clamp(0, 7);
                 pa = (!miss).then_some(r1.0);
@@ -896,16 +1359,22 @@ mod tests {
             let snap = a1.save_bytes().unwrap();
             let _ = a1.query_symbol_readout().unwrap();
             let _ = a1.query_rel_plan().unwrap();
-            assert_eq!(a1.save_bytes().unwrap(), snap, "query_symbol_readout mutated EmbodiedAgent");
+            assert_eq!(
+                a1.save_bytes().unwrap(),
+                snap,
+                "query_symbol_readout mutated EmbodiedAgent"
+            );
             let mut ack = EmbodiedAgent::load_bytes(&snap).unwrap();
             let f = mk(ax, ay, 7, 3);
-            let inp = StepInput::new(Some(SensoryInput::new(10, 8, &f)), pa, 0.0, 0.0).with_symbol(Some(SymbolCall::single(1, 3)));
+            let inp = StepInput::new(Some(SensoryInput::new(10, 8, &f)), pa, 0.0, 0.0)
+                .with_symbol(Some(SymbolCall::single(1, 3)));
             assert_eq!(a1.step(inp, true).unwrap(), ack.step(inp, true).unwrap());
             assert_eq!(a1.save_bytes().unwrap(), ack.save_bytes().unwrap());
         }
     }
 
-    #[test] fn embodied_reconnect_preserves_opening_cues_and_frozen_preserves_action_obs() {
+    #[test]
+    fn embodied_reconnect_preserves_opening_cues_and_frozen_preserves_action_obs() {
         let mk = |ax: i32, ay: i32, fx: i32, fy: i32| -> Vec<u8> {
             let mut c = vec![0u8; 10 * 8];
             c[ay as usize * 10 + ax as usize] = 1;
@@ -922,19 +1391,39 @@ mod tests {
         // Warm up body localization so `vision.self_id()` binds reliably and `RelGraph` receives non-empty entities.
         for t in 0..160usize {
             let f = mk(ax, ay, 7, 3);
-            let _ = ag.step(StepInput::new(Some(SensoryInput::new(10, 8, &f)), pa, 0.0, 0.0), true).unwrap();
-            if ag.vision.self_id().is_some() && ag.rel_graph.tick() >= 2 { break; }
+            let _ = ag
+                .step(
+                    StepInput::new(Some(SensoryInput::new(10, 8, &f)), pa, 0.0, 0.0),
+                    true,
+                )
+                .unwrap();
+            if ag.vision.self_id().is_some() && ag.rel_graph.tick() >= 2 {
+                break;
+            }
             let a = ((t / 2) % 4) as u16;
-            let (dx, dy) = match a { 0 => (0, -1), 1 => (0, 1), 2 => (-1, 0), _ => (1, 0) };
+            let (dx, dy) = match a {
+                0 => (0, -1),
+                1 => (0, 1),
+                2 => (-1, 0),
+                _ => (1, 0),
+            };
             ax = (ax + dx).clamp(0, 9);
             ay = (ay + dy).clamp(0, 7);
             pa = Some(a);
         }
-        assert!(ag.vision.self_id().is_some(), "warm-up failed to bind self_id");
+        assert!(
+            ag.vision.self_id().is_some(),
+            "warm-up failed to bind self_id"
+        );
         let open_ctx = [1u8, 0, 1, 0];
         let open_call = SymbolCall::single(0, 2);
         let f_re = mk(ax, ay, 7, 3);
-        ag.reconnect_multimodal(SensoryInput::new(10, 8, &f_re), Some(&open_ctx), Some(open_call)).unwrap();
+        ag.reconnect_multimodal(
+            SensoryInput::new(10, 8, &f_re),
+            Some(&open_ctx),
+            Some(open_call),
+        )
+        .unwrap();
         let rg_tick_before = ag.rel_graph.tick();
         // Step with genuine motion (and `context: None, symbol: None`) until `RelGraph::step_with_symbol`
         // executes BOTH its `!has_prev` opening-frame step (`+1`) and a subsequent transition (`+2`) with
@@ -942,8 +1431,15 @@ mod tests {
         let mut pa_re = None::<u16>;
         for t in 0..16usize {
             let f = mk(ax, ay, 7, 3);
-            let _ = ag.step(StepInput::new(Some(SensoryInput::new(10, 8, &f)), pa_re, 0.0, 0.0), true).unwrap();
-            if ag.rel_graph.tick() >= rg_tick_before + 2 { break; }
+            let _ = ag
+                .step(
+                    StepInput::new(Some(SensoryInput::new(10, 8, &f)), pa_re, 0.0, 0.0),
+                    true,
+                )
+                .unwrap();
+            if ag.rel_graph.tick() >= rg_tick_before + 2 {
+                break;
+            }
             let a = if (t / 2) % 2 == 0 {
                 if ax < 5 { 3u16 } else { 2u16 }
             } else if ay < 4 {
@@ -951,13 +1447,24 @@ mod tests {
             } else {
                 0u16
             };
-            let (dx, dy) = match a { 0 => (0, -1), 1 => (0, 1), 2 => (-1, 0), _ => (1, 0) };
+            let (dx, dy) = match a {
+                0 => (0, -1),
+                1 => (0, 1),
+                2 => (-1, 0),
+                _ => (1, 0),
+            };
             ax = (ax + dx).clamp(0, 9);
             ay = (ay + dy).clamp(0, 7);
             pa_re = Some(a);
         }
-        assert!(ag.rel_graph.tick() >= rg_tick_before + 2, "reconnect test never completed opening + transition RelGraph steps");
-        assert_eq!(ag.rel_graph.symbol_status().unwrap().active_call, Some(open_call));
+        assert!(
+            ag.rel_graph.tick() >= rg_tick_before + 2,
+            "reconnect test never completed opening + transition RelGraph steps"
+        );
+        assert_eq!(
+            ag.rel_graph.symbol_status().unwrap().active_call,
+            Some(open_call)
+        );
         assert_eq!(ag.rel_graph.context_active_bits().unwrap(), open_ctx);
 
         // Verify `learn = false` never mutates `action_obs`.
@@ -967,9 +1474,19 @@ mod tests {
         ag_f.reconnect(SensoryInput::new(10, 8, &f_init)).unwrap();
         for t in 0..12usize {
             let f = mk(ax, ay, 8, 3);
-            let _ = ag_f.step(StepInput::new(Some(SensoryInput::new(10, 8, &f)), pa, 0.0, 0.0), true).unwrap();
+            let _ = ag_f
+                .step(
+                    StepInput::new(Some(SensoryInput::new(10, 8, &f)), pa, 0.0, 0.0),
+                    true,
+                )
+                .unwrap();
             let a = (t % 4) as u16;
-            let (dx, dy) = match a { 0 => (0, -1), 1 => (0, 1), 2 => (-1, 0), _ => (1, 0) };
+            let (dx, dy) = match a {
+                0 => (0, -1),
+                1 => (0, 1),
+                2 => (-1, 0),
+                _ => (1, 0),
+            };
             ax = (ax + dx).clamp(0, 9);
             ay = (ay + dy).clamp(0, 7);
             pa = Some(a);
@@ -977,13 +1494,26 @@ mod tests {
         let obs_before = ag_f.action_obs.clone();
         for t in 0..12usize {
             let f = mk(ax, ay, 8, 3);
-            let _ = ag_f.step(StepInput::new(Some(SensoryInput::new(10, 8, &f)), pa, 0.0, 0.0), false).unwrap();
+            let _ = ag_f
+                .step(
+                    StepInput::new(Some(SensoryInput::new(10, 8, &f)), pa, 0.0, 0.0),
+                    false,
+                )
+                .unwrap();
             let a = (t % 4) as u16;
-            let (dx, dy) = match a { 0 => (0, -1), 1 => (0, 1), 2 => (-1, 0), _ => (1, 0) };
+            let (dx, dy) = match a {
+                0 => (0, -1),
+                1 => (0, 1),
+                2 => (-1, 0),
+                _ => (1, 0),
+            };
             ax = (ax + dx).clamp(0, 9);
             ay = (ay + dy).clamp(0, 7);
             pa = Some(a);
         }
-        assert_eq!(ag_f.action_obs, obs_before, "learn=false mutated action_obs");
+        assert_eq!(
+            ag_f.action_obs, obs_before,
+            "learn=false mutated action_obs"
+        );
     }
 }

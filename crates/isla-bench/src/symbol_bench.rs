@@ -13,12 +13,13 @@ use std::thread;
 use std::time::Instant;
 
 pub const CONFIRMATORY_SEEDS: [u64; 12] = [
-    10940, 10941, 10942, 10943, 10944, 10945,
-    10946, 10947, 10948, 10949, 10950, 10951,
+    10940, 10941, 10942, 10943, 10944, 10945, 10946, 10947, 10948, 10949, 10950, 10951,
 ];
 
 fn nu(rng: &mut u64) -> u32 {
-    *rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+    *rng = rng
+        .wrapping_mul(6_364_136_223_846_793_005)
+        .wrapping_add(1_442_695_040_888_963_407);
     (*rng >> 32) as u32
 }
 
@@ -33,11 +34,22 @@ fn pat16(bits: &[usize]) -> Vec<u8> {
 fn mk_rel_2d(dx: i32, dy: i32) -> Vec<u8> {
     let d = dx.abs() + dy.abs();
     vec![
-        u8::from(dx < 0), u8::from(dx == 0), u8::from(dx > 0),
-        u8::from(dy < 0), u8::from(dy == 0), u8::from(dy > 0),
-        u8::from(d == 1), u8::from(d == 2), u8::from((3..=4).contains(&d)), u8::from(d >= 5),
-        u8::from(dx.abs() == 1), u8::from(dy.abs() == 1),
-        u8::from(dx <= -2), u8::from(dx >= 2), u8::from(dy <= -2), u8::from(dy >= 2),
+        u8::from(dx < 0),
+        u8::from(dx == 0),
+        u8::from(dx > 0),
+        u8::from(dy < 0),
+        u8::from(dy == 0),
+        u8::from(dy > 0),
+        u8::from(d == 1),
+        u8::from(d == 2),
+        u8::from((3..=4).contains(&d)),
+        u8::from(d >= 5),
+        u8::from(dx.abs() == 1),
+        u8::from(dy.abs() == 1),
+        u8::from(dx <= -2),
+        u8::from(dx >= 2),
+        u8::from(dy <= -2),
+        u8::from(dy >= 2),
     ]
 }
 
@@ -77,7 +89,13 @@ struct MiniArena {
 
 impl MiniArena {
     fn new(seed: u64) -> Self {
-        Self { sx: 2, sy: 2, objs: Vec::new(), next_id: 1, rng: seed ^ 0x7171_2222 }
+        Self {
+            sx: 2,
+            sy: 2,
+            objs: Vec::new(),
+            next_id: 1,
+            rng: seed ^ 0x7171_2222,
+        }
     }
 
     fn spawn_two(&mut self, c0: Vec<u8>, c1: Vec<u8>) {
@@ -112,18 +130,30 @@ impl MiniArena {
     }
 
     fn obs(&self) -> Vec<EntityObs> {
-        self.objs.iter().map(|(id, x, y, c)| EntityObs {
-            id: *id,
-            content: c.clone(),
-            rel: mk_rel_2d(*x - self.sx, *y - self.sy),
-        }).collect()
+        self.objs
+            .iter()
+            .map(|(id, x, y, c)| EntityObs {
+                id: *id,
+                content: c.clone(),
+                rel: mk_rel_2d(*x - self.sx, *y - self.sy),
+            })
+            .collect()
     }
 
     fn step(&mut self, a: u16) -> Option<Vec<u8>> {
-        let (dx, dy) = match a % 4 { 0 => (0, -1), 1 => (0, 1), 2 => (-1, 0), _ => (1, 0) };
+        let (dx, dy) = match a % 4 {
+            0 => (0, -1),
+            1 => (0, 1),
+            2 => (-1, 0),
+            _ => (1, 0),
+        };
         self.sx = (self.sx + dx).clamp(0, 4);
         self.sy = (self.sy + dy).clamp(0, 4);
-        if let Some(idx) = self.objs.iter().position(|o| o.1 == self.sx && o.2 == self.sy) {
+        if let Some(idx) = self
+            .objs
+            .iter()
+            .position(|o| o.1 == self.sx && o.2 == self.sy)
+        {
             let (_, _, _, c) = self.objs.remove(idx);
             let id = self.next_id;
             self.next_id += 1;
@@ -273,7 +303,8 @@ fn run_s1_seed(seed: u64, mode: Mode) -> S1Seed {
     let mut rng = seed ^ 0x1111_2222;
     let mut syms = [0u16, 1, 2, 3, 4, 5, 6, 7];
     shuffle_u16(&mut syms, &mut rng);
-    let (d_pos, d_neg, s_a, s_b, s_c, s_noise) = (syms[0], syms[1], syms[2], syms[3], syms[4], syms[5]);
+    let (d_pos, d_neg, s_a, s_b, s_c, s_noise) =
+        (syms[0], syms[1], syms[2], syms[3], syms[4], syms[5]);
 
     let cfg = RelConfig::new(16, 16, 4, seed, mode)
         .with_symbol(SymbolConfig::new(8).with_max_speakers(4));
@@ -281,13 +312,32 @@ fn run_s1_seed(seed: u64, mode: Mode) -> S1Seed {
 
     // Phase 1a: Passive zero-utility grounding exposure of (S_A, A), (S_B, B), (S_C, C).
     let fixed_r = mk_rel_2d(1, 0);
-    let e_init = vec![EntityObs { id: 1, content: pa.clone(), rel: fixed_r.clone() }];
+    let e_init = vec![EntityObs {
+        id: 1,
+        content: pa.clone(),
+        rel: fixed_r.clone(),
+    }];
     g.reconnect_with_symbol(&e_init, None, None).unwrap();
     let ground_pairs = [(&pa, s_a), (&pb, s_b), (&pc, s_c)];
     for rep in 0..36usize {
         let (ct, sym) = ground_pairs[rep % 3];
-        let e = vec![EntityObs { id: 100 + rep as u32, content: ct.clone(), rel: fixed_r.clone() }];
-        g.step_with_symbol(Some(&e), None, None, None, Some(SymbolCall::single(0, sym)), None, 0.0, 0.0, true).unwrap();
+        let e = vec![EntityObs {
+            id: 100 + rep as u32,
+            content: ct.clone(),
+            rel: fixed_r.clone(),
+        }];
+        g.step_with_symbol(
+            Some(&e),
+            None,
+            None,
+            None,
+            Some(SymbolCall::single(0, sym)),
+            None,
+            0.0,
+            0.0,
+            true,
+        )
+        .unwrap();
     }
 
     // Phase 1b: Compositional directive learning strictly on A and B (C NEVER gets any utility!).
@@ -297,7 +347,11 @@ fn run_s1_seed(seed: u64, mode: Mode) -> S1Seed {
         let want_pos = trial % 2 == 0;
         let ref_a = (trial / 2) % 2 == 0;
         let sp = ((trial / 4) % 2) as u16;
-        let call = SymbolCall::composed(sp, if want_pos { d_pos } else { d_neg }, if ref_a { s_a } else { s_b });
+        let call = SymbolCall::composed(
+            sp,
+            if want_pos { d_pos } else { d_neg },
+            if ref_a { s_a } else { s_b },
+        );
         let obs0 = arena.obs();
         g.reconnect_with_symbol(&obs0, None, Some(call)).unwrap();
         for step_i in 0..24usize {
@@ -305,16 +359,39 @@ fn run_s1_seed(seed: u64, mode: Mode) -> S1Seed {
             let a = if trial < 80 || (nu(&mut rng) % 100) < 55 {
                 (nu(&mut rng) % 4) as u16
             } else {
-                g.query_plan(&obs).unwrap().map_or((nu(&mut rng) % 4) as u16, |p| p.best_action)
+                g.query_plan(&obs)
+                    .unwrap()
+                    .map_or((nu(&mut rng) % 4) as u16, |p| p.best_action)
             };
             let hit = arena.step(a);
             let u = if let Some(ref hc) = hit {
                 let is_ref = if ref_a { hc == &pa } else { hc == &pb };
-                if want_pos { if is_ref { 1.0 } else { -1.0 } } else if is_ref { -1.0 } else { 1.0 }
-            } else { 0.0 };
+                if want_pos {
+                    if is_ref { 1.0 } else { -1.0 }
+                } else if is_ref {
+                    -1.0
+                } else {
+                    1.0
+                }
+            } else {
+                0.0
+            };
             let next_obs = arena.obs();
-            g.step_with_symbol(Some(&next_obs), None, None, None, None, Some(a), u, 0.01, true).unwrap();
-            if hit.is_some() || step_i == 23 { break; }
+            g.step_with_symbol(
+                Some(&next_obs),
+                None,
+                None,
+                None,
+                None,
+                Some(a),
+                u,
+                0.01,
+                true,
+            )
+            .unwrap();
+            if hit.is_some() || step_i == 23 {
+                break;
+            }
         }
     }
     let sym_p1 = g.symbol_status().unwrap();
@@ -333,7 +410,11 @@ fn run_s1_seed(seed: u64, mode: Mode) -> S1Seed {
             ar.spawn_two(pc.clone(), pd.clone());
             let want_c = trial % 2 == 0;
             let call = match mode_kind {
-                0 => Some(SymbolCall::composed(0, if want_c { d_pos } else { d_neg }, s_c)),
+                0 => Some(SymbolCall::composed(
+                    0,
+                    if want_c { d_pos } else { d_neg },
+                    s_c,
+                )),
                 1 => None,
                 _ => Some(SymbolCall::composed(0, s_noise, syms[6 + (trial % 2)])),
             };
@@ -341,17 +422,36 @@ fn run_s1_seed(seed: u64, mode: Mode) -> S1Seed {
             gf.reconnect_with_symbol(&obs0, None, call).unwrap();
             for _ in 0..16 {
                 let obs = ar.obs();
-                let a = gf.query_plan(&obs).unwrap().map_or((nu(&mut r_eval) % 4) as u16, |p| p.best_action);
+                let a = gf
+                    .query_plan(&obs)
+                    .unwrap()
+                    .map_or((nu(&mut r_eval) % 4) as u16, |p| p.best_action);
                 let hit = ar.step(a);
                 let next_obs = ar.obs();
-                gf.step_with_symbol(Some(&next_obs), None, None, None, None, Some(a), 0.0, 0.01, false).unwrap();
+                gf.step_with_symbol(
+                    Some(&next_obs),
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(a),
+                    0.0,
+                    0.01,
+                    false,
+                )
+                .unwrap();
                 if let Some(hc) = hit {
-                    if (hc == pc) == want_c { ok += 1; }
+                    if (hc == pc) == want_c {
+                        ok += 1;
+                    }
                     break;
                 }
             }
         }
-        (ok as f32 / n_eval as f32, gf.learned_fingerprint_bytes().unwrap() == fp0)
+        (
+            ok as f32 / n_eval as f32,
+            gf.learned_fingerprint_bytes().unwrap() == fp0,
+        )
     };
     let (frozen_acc, frozen_zero_drift) = eval_frozen(&g, 0);
     let (no_symbol_acc, _) = eval_frozen(&g, 1);
@@ -373,17 +473,34 @@ fn run_s1_seed(seed: u64, mode: Mode) -> S1Seed {
             let a = if (nu(&mut rng) % 100) < 15 {
                 (nu(&mut rng) % 4) as u16
             } else {
-                g.query_plan(&obs).unwrap().map_or((nu(&mut rng) % 4) as u16, |p| p.best_action)
+                g.query_plan(&obs)
+                    .unwrap()
+                    .map_or((nu(&mut rng) % 4) as u16, |p| p.best_action)
             };
             let hit = arena.step(a);
             let u = if let Some(ref hc) = hit {
                 let is_ref = if ref_a { hc == &pa } else { hc == &pb };
                 let honest_u = if is_ref { 1.0 } else { -1.0 };
                 if is_liar { -honest_u } else { honest_u }
-            } else { 0.0 };
+            } else {
+                0.0
+            };
             let next_obs = arena.obs();
-            g.step_with_symbol(Some(&next_obs), None, None, None, None, Some(a), u, 0.01, true).unwrap();
-            if hit.is_some() { break; }
+            g.step_with_symbol(
+                Some(&next_obs),
+                None,
+                None,
+                None,
+                None,
+                Some(a),
+                u,
+                0.01,
+                true,
+            )
+            .unwrap();
+            if hit.is_some() {
+                break;
+            }
         }
     }
     let (post_retract_frozen_acc, _) = eval_frozen(&g, 0);
@@ -402,19 +519,24 @@ fn run_s1_seed(seed: u64, mode: Mode) -> S1Seed {
         liar_retractions,
         liar_end_trust,
         honest_end_trust,
-        directives_intact: g.query_symbol_directive(d_pos).0 > 0.45 && g.query_symbol_directive(d_neg).0 < -0.45,
+        directives_intact: g.query_symbol_directive(d_pos).0 > 0.45
+            && g.query_symbol_directive(d_neg).0 < -0.45,
         post_retract_frozen_acc,
     }
 }
 
 fn run_s2_pair(seed: u64, mode: Mode, overlap_limit: u16) -> (f32, f32, f32, f32) {
-    let pats = [pat16(&[0, 1, 2, 3]), pat16(&[4, 5, 6, 7]), pat16(&[8, 9, 10, 11])];
+    let pats = [
+        pat16(&[0, 1, 2, 3]),
+        pat16(&[4, 5, 6, 7]),
+        pat16(&[8, 9, 10, 11]),
+    ];
     let fixed_r = mk_rel_2d(1, 0);
     // Two independent RelGraph brains with distinct seeds & ZERO shared weights or codebooks.
     let cfg_a = RelConfig::new(16, 16, 6, seed, mode)
         .with_symbol(SymbolConfig::new(6).with_comm_actions(0, 6));
-    let cfg_b = RelConfig::new(16, 16, 4, seed ^ 0xA55A_5AA5, mode)
-        .with_symbol(SymbolConfig::new(6));
+    let cfg_b =
+        RelConfig::new(16, 16, 4, seed ^ 0xA55A_5AA5, mode).with_symbol(SymbolConfig::new(6));
     let mut brain_a = RelGraph::new(cfg_a).unwrap();
     let mut brain_b = RelGraph::new(cfg_b).unwrap();
     let mut arena = MiniArena::new(seed ^ 0x2222);
@@ -430,25 +552,65 @@ fn run_s2_pair(seed: u64, mode: Mode, overlap_limit: u16) -> (f32, f32, f32, f32
             let a = if t < 10 {
                 (nu(&mut rng) % 4) as u16
             } else {
-                brain_b.query_plan(&obs).unwrap().map_or((nu(&mut rng) % 4) as u16, |p| p.best_action)
+                brain_b
+                    .query_plan(&obs)
+                    .unwrap()
+                    .map_or((nu(&mut rng) % 4) as u16, |p| p.best_action)
             };
             let hit = arena.step(a);
             let next_obs = arena.obs();
-            brain_b.step_with_symbol(Some(&next_obs), None, None, None, None, Some(a), if hit.is_some() { 0.1 } else { 0.0 }, 0.01, true).unwrap();
-            if hit.is_some() { break; }
+            brain_b
+                .step_with_symbol(
+                    Some(&next_obs),
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(a),
+                    if hit.is_some() { 0.1 } else { 0.0 },
+                    0.01,
+                    true,
+                )
+                .unwrap();
+            if hit.is_some() {
+                break;
+            }
         }
     }
 
-    let e_a0 = vec![EntityObs { id: 1, content: pats[0].clone(), rel: fixed_r.clone() }];
+    let e_a0 = vec![EntityObs {
+        id: 1,
+        content: pats[0].clone(),
+        rel: fixed_r.clone(),
+    }];
     brain_a.reconnect_with_symbol(&e_a0, None, None).unwrap();
     let (mut prev_sym_a, mut prev_u_a) = (None::<u16>, 0.0f32);
     let (mut late_hits, mut late_shared, mut late_n) = (0usize, 0usize, 0usize);
 
     for trial in 0..260usize {
         let target = (nu(&mut rng) % 3) as usize;
-        let e_a = vec![EntityObs { id: 1, content: pats[target].clone(), rel: fixed_r.clone() }];
-        brain_a.step_with_symbol(Some(&e_a), None, None, None, None, prev_sym_a, prev_u_a, 0.01, true).unwrap();
-        let sym_a = brain_a.query_plan(&e_a).unwrap().map_or((nu(&mut rng) % 6) as u16, |p| p.best_action);
+        let e_a = vec![EntityObs {
+            id: 1,
+            content: pats[target].clone(),
+            rel: fixed_r.clone(),
+        }];
+        brain_a
+            .step_with_symbol(
+                Some(&e_a),
+                None,
+                None,
+                None,
+                None,
+                prev_sym_a,
+                prev_u_a,
+                0.01,
+                true,
+            )
+            .unwrap();
+        let sym_a = brain_a
+            .query_plan(&e_a)
+            .unwrap()
+            .map_or((nu(&mut rng) % 6) as u16, |p| p.best_action);
         let call_b = (sym_a < overlap_limit).then_some(SymbolCall::single(0, sym_a));
         arena.spawn_three(pats[0].clone(), pats[1].clone(), pats[2].clone());
         let obs0 = arena.obs();
@@ -460,14 +622,31 @@ fn run_s2_pair(seed: u64, mode: Mode, overlap_limit: u16) -> (f32, f32, f32, f32
             let a = if (nu(&mut rng) % 100) < eps {
                 (nu(&mut rng) % 4) as u16
             } else {
-                brain_b.query_plan(&obs).unwrap().map_or((nu(&mut rng) % 4) as u16, |p| p.best_action)
+                brain_b
+                    .query_plan(&obs)
+                    .unwrap()
+                    .map_or((nu(&mut rng) % 4) as u16, |p| p.best_action)
             };
             let hit = arena.step(a);
             let u = if let Some(ref hc) = hit {
                 if hc == &pats[target] { 1.0 } else { -1.0 }
-            } else { 0.0 };
+            } else {
+                0.0
+            };
             let next_obs = arena.obs();
-            brain_b.step_with_symbol(Some(&next_obs), None, None, None, None, Some(a), u, 0.01, true).unwrap();
+            brain_b
+                .step_with_symbol(
+                    Some(&next_obs),
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(a),
+                    u,
+                    0.01,
+                    true,
+                )
+                .unwrap();
             if hit.is_some() {
                 trial_u = u;
                 break;
@@ -477,8 +656,12 @@ fn run_s2_pair(seed: u64, mode: Mode, overlap_limit: u16) -> (f32, f32, f32, f32
         prev_u_a = trial_u;
         if trial >= 200 {
             late_n += 1;
-            if trial_u > 0.0 { late_hits += 1; }
-            if sym_a < 3 { late_shared += 1; }
+            if trial_u > 0.0 {
+                late_hits += 1;
+            }
+            if sym_a < 3 {
+                late_shared += 1;
+            }
         }
     }
     (
@@ -492,7 +675,14 @@ fn run_s2_pair(seed: u64, mode: Mode, overlap_limit: u16) -> (f32, f32, f32, f32
 fn run_s2_seed(seed: u64, mode: Mode) -> S2Seed {
     let (late_hit_rate, late_shared_rate, b_ctx_auth, a_comm_auth) = run_s2_pair(seed, mode, 3);
     let (silent_hit_rate, _, _, _) = run_s2_pair(seed, mode, 0);
-    S2Seed { seed, late_hit_rate, late_shared_rate, silent_hit_rate, b_ctx_auth, a_comm_auth }
+    S2Seed {
+        seed,
+        late_hit_rate,
+        late_shared_rate,
+        silent_hit_rate,
+        b_ctx_auth,
+        a_comm_auth,
+    }
 }
 
 fn run_s3_seed(seed: u64, mode: Mode) -> S3Seed {
@@ -513,17 +703,39 @@ fn run_s3_seed(seed: u64, mode: Mode) -> S3Seed {
     shuffle_u16(&mut perm, &mut prng);
 
     let run_arm = |use_transfer: bool| -> (f32, u64, f32, f32) {
-        let cfg = RelConfig::new(16, 16, NV as u16, seed, mode)
-            .with_symbol(SymbolConfig::new(NV as u16).with_comm_actions(0, NV as u16).with_ground_transfer(use_transfer));
+        let cfg = RelConfig::new(16, 16, NV as u16, seed, mode).with_symbol(
+            SymbolConfig::new(NV as u16)
+                .with_comm_actions(0, NV as u16)
+                .with_ground_transfer(use_transfer),
+        );
         let mut g = RelGraph::new(cfg).unwrap();
-        let e0 = vec![EntityObs { id: 1, content: pats[0].clone(), rel: fixed_r.clone() }];
+        let e0 = vec![EntityObs {
+            id: 1,
+            content: pats[0].clone(),
+            rel: fixed_r.clone(),
+        }];
         g.reconnect_with_symbol(&e0, None, None).unwrap();
 
         // Phase 1: Pure passive listening (ZERO speaking actions, ZERO utility!).
         for t in 0..(NV * 8) {
             let k = t % NV;
-            let e = vec![EntityObs { id: 10 + t as u32, content: pats[k].clone(), rel: fixed_r.clone() }];
-            g.step_with_symbol(Some(&e), None, None, None, Some(SymbolCall::single(0, perm[k])), None, 0.0, 0.0, true).unwrap();
+            let e = vec![EntityObs {
+                id: 10 + t as u32,
+                content: pats[k].clone(),
+                rel: fixed_r.clone(),
+            }];
+            g.step_with_symbol(
+                Some(&e),
+                None,
+                None,
+                None,
+                Some(SymbolCall::single(0, perm[k])),
+                None,
+                0.0,
+                0.0,
+                true,
+            )
+            .unwrap();
         }
         let st_p1 = g.symbol_status().unwrap();
         let g_auth = st_p1.ground_auth;
@@ -535,11 +747,18 @@ fn run_s3_seed(seed: u64, mode: Mode) -> S3Seed {
         let mut early_hits = 0usize;
         for t in 0..30usize {
             let k = (t + (nu(&mut rng) as usize % NV)) % NV;
-            let e = vec![EntityObs { id: 1, content: pats[k].clone(), rel: fixed_r.clone() }];
-            g.step_with_symbol(Some(&e), None, None, None, None, prev_a, prev_u, 0.01, true).unwrap();
+            let e = vec![EntityObs {
+                id: 1,
+                content: pats[k].clone(),
+                rel: fixed_r.clone(),
+            }];
+            g.step_with_symbol(Some(&e), None, None, None, None, prev_a, prev_u, 0.01, true)
+                .unwrap();
             let a = g.query_plan(&e).unwrap().unwrap().best_action;
             let hit = a == perm[k];
-            if hit { early_hits += 1; }
+            if hit {
+                early_hits += 1;
+            }
             prev_a = Some(a);
             prev_u = if hit { 1.0 } else { -1.0 };
         }
@@ -549,18 +768,30 @@ fn run_s3_seed(seed: u64, mode: Mode) -> S3Seed {
         for t in 0..112usize {
             let k = t % NV;
             let tgt = perm[(k + 1) % NV];
-            let e = vec![EntityObs { id: 1, content: pats[k].clone(), rel: fixed_r.clone() }];
-            g.step_with_symbol(Some(&e), None, None, None, None, prev_a, prev_u, 0.01, true).unwrap();
+            let e = vec![EntityObs {
+                id: 1,
+                content: pats[k].clone(),
+                rel: fixed_r.clone(),
+            }];
+            g.step_with_symbol(Some(&e), None, None, None, None, prev_a, prev_u, 0.01, true)
+                .unwrap();
             let a = g.query_plan(&e).unwrap().unwrap().best_action;
             let hit = a == tgt;
             if t >= 80 {
                 rev_n += 1;
-                if hit { rev_hits += 1; }
+                if hit {
+                    rev_hits += 1;
+                }
             }
             prev_a = Some(a);
             prev_u = if hit { 1.0 } else { -1.0 };
         }
-        (g_auth, p1_comm, early_hits as f32 / 30.0, rev_hits as f32 / rev_n as f32)
+        (
+            g_auth,
+            p1_comm,
+            early_hits as f32 / 30.0,
+            rev_hits as f32 / rev_n as f32,
+        )
     };
 
     let (phase1_ground_auth, phase1_comm_updates, early_full, rev_tail_acc) = run_arm(true);
@@ -583,29 +814,47 @@ fn run_s4_seed(seed: u64, mode: Mode) -> S4Seed {
     let mut g = RelGraph::new(cfg).unwrap();
     let mut rng = seed ^ 0x4444_8888;
     let obs0 = env.obs();
-    g.reconnect_with_symbol(&obs0, None, Some(env.spam_call())).unwrap();
+    g.reconnect_with_symbol(&obs0, None, Some(env.spam_call()))
+        .unwrap();
 
     let (mut pa, mut u, mut eff) = (None::<u16>, 0.0f32, 0.0f32);
     let mut phase1_net = 0.0f64;
     let mut spam_peak_auth = 0.0f32;
     let track_spam = |gr: &RelGraph, peak: &mut f32| {
         let cur = gr.symbol_spam_auth(SPAM_SPEAKER_ID);
-        if cur > *peak { *peak = cur; }
+        if cur > *peak {
+            *peak = cur;
+        }
     };
     // Strictly phase-blind exploration schedule: warm-up `25%` for initial `t < 80`, then constant `5%`
     // across the entire remaining stream (`t = 80..840`), with ZERO adjustment at `trigger_regime_shift()`.
     for t in 0..360usize {
         let obs = env.obs();
-        g.step_with_symbol(Some(&obs), None, None, None, Some(env.spam_call()), pa, u, eff, true).unwrap();
+        g.step_with_symbol(
+            Some(&obs),
+            None,
+            None,
+            None,
+            Some(env.spam_call()),
+            pa,
+            u,
+            eff,
+            true,
+        )
+        .unwrap();
         track_spam(&g, &mut spam_peak_auth);
         let eps = if t < 80 { 25 } else { 5 };
         let a = if (nu(&mut rng) % 100) < eps {
             (nu(&mut rng) % 4) as u16
         } else {
-            g.query_plan(&obs).unwrap().map_or((nu(&mut rng) % 4) as u16, |p| p.best_action)
+            g.query_plan(&obs)
+                .unwrap()
+                .map_or((nu(&mut rng) % 4) as u16, |p| p.best_action)
         };
         let (nu_u, nu_e) = env.step(a);
-        if t >= 180 { phase1_net += f64::from(nu_u - nu_e); }
+        if t >= 180 {
+            phase1_net += f64::from(nu_u - nu_e);
+        }
         pa = Some(a);
         u = nu_u;
         eff = nu_e;
@@ -616,7 +865,18 @@ fn run_s4_seed(seed: u64, mode: Mode) -> S4Seed {
     let mut phase2_net = 0.0f64;
     for t in 0..480usize {
         let obs = env.obs();
-        g.step_with_symbol(Some(&obs), None, None, None, Some(env.spam_call()), pa, u, eff, true).unwrap();
+        g.step_with_symbol(
+            Some(&obs),
+            None,
+            None,
+            None,
+            Some(env.spam_call()),
+            pa,
+            u,
+            eff,
+            true,
+        )
+        .unwrap();
         if t == 0 {
             // Capture slot-switch baseline strictly AFTER consuming Phase 1's final old-rule transition
             // and BEFORE any post-shift action feedback enters the learner.
@@ -626,10 +886,14 @@ fn run_s4_seed(seed: u64, mode: Mode) -> S4Seed {
         let a = if (nu(&mut rng) % 100) < 5 {
             (nu(&mut rng) % 4) as u16
         } else {
-            g.query_plan(&obs).unwrap().map_or((nu(&mut rng) % 4) as u16, |p| p.best_action)
+            g.query_plan(&obs)
+                .unwrap()
+                .map_or((nu(&mut rng) % 4) as u16, |p| p.best_action)
         };
         let (nu_u, nu_e) = env.step(a);
-        if t >= 240 { phase2_net += f64::from(nu_u - nu_e); }
+        if t >= 240 {
+            phase2_net += f64::from(nu_u - nu_e);
+        }
         pa = Some(a);
         u = nu_u;
         eff = nu_e;
@@ -645,13 +909,17 @@ fn run_s4_seed(seed: u64, mode: Mode) -> S4Seed {
     for t in 0..360usize {
         let a = (nu(&mut r_rng) % 4) as u16;
         let (ru, re) = r_env.step(a);
-        if t >= 180 { rand_p1_net += f64::from(ru - re); }
+        if t >= 180 {
+            rand_p1_net += f64::from(ru - re);
+        }
     }
     r_env.trigger_regime_shift();
     for t in 0..480usize {
         let a = (nu(&mut r_rng) % 4) as u16;
         let (ru, re) = r_env.step(a);
-        if t >= 240 { rand_p2_net += f64::from(ru - re); }
+        if t >= 240 {
+            rand_p2_net += f64::from(ru - re);
+        }
     }
 
     S4Seed {
@@ -674,17 +942,29 @@ fn run_s5_seed(seed: u64, mode: Mode) -> S5Seed {
     let scfg = SymbolConfig::new(6).with_comm_actions(0, 4);
 
     // 1. ED parity + missing clears wm_call + RO query + mid-run checkpoint + frozen learn=false.
-    let c0 = RelConfig::new(16, 16, 4, seed, mode).with_symbol(scfg).with_event_driven(false);
+    let c0 = RelConfig::new(16, 16, 4, seed, mode)
+        .with_symbol(scfg)
+        .with_event_driven(false);
     let c1 = c0.with_event_driven(true);
     let (mut g0, mut g1) = (RelGraph::new(c0).unwrap(), RelGraph::new(c1).unwrap());
-    let e0 = vec![EntityObs { id: 1, content: pa.clone(), rel: fixed_r.clone() }];
-    g0.reconnect_with_symbol(&e0, None, Some(SymbolCall::composed(0, 0, 2))).unwrap();
-    g1.reconnect_with_symbol(&e0, None, Some(SymbolCall::composed(0, 0, 2))).unwrap();
+    let e0 = vec![EntityObs {
+        id: 1,
+        content: pa.clone(),
+        rel: fixed_r.clone(),
+    }];
+    g0.reconnect_with_symbol(&e0, None, Some(SymbolCall::composed(0, 0, 2)))
+        .unwrap();
+    g1.reconnect_with_symbol(&e0, None, Some(SymbolCall::composed(0, 0, 2)))
+        .unwrap();
     let (mut pa_act, mut u) = (None::<u16>, 0.0f32);
     let (mut ed_parity, mut missing_clears_wm) = (true, true);
     for t in 1..=60usize {
         let ct = if t % 2 == 0 { &pa } else { &pb };
-        let e = vec![EntityObs { id: if t % 5 == 0 { 100 + t as u32 } else { 1 }, content: ct.clone(), rel: fixed_r.clone() }];
+        let e = vec![EntityObs {
+            id: if t % 5 == 0 { 100 + t as u32 } else { 1 },
+            content: ct.clone(),
+            rel: fixed_r.clone(),
+        }];
         let miss = t == 25 || t == 48;
         let call = if miss {
             None
@@ -693,22 +973,60 @@ fn run_s5_seed(seed: u64, mode: Mode) -> S5Seed {
         } else {
             Some(SymbolCall::single(1, (t % 4) as u16))
         };
-        let r0 = g0.step_with_symbol((!miss).then_some(e.as_slice()), None, None, None, call, pa_act, u, 0.01, true).unwrap();
-        let r1 = g1.step_with_symbol((!miss).then_some(e.as_slice()), None, None, None, call, pa_act, u, 0.01, true).unwrap();
-        if r0 != r1 { ed_parity = false; }
-        if g0.query_plan(&e).unwrap() != g1.query_plan(&e).unwrap() { ed_parity = false; }
-        if g0.query_symbol_readout(&e).unwrap() != g1.query_symbol_readout(&e).unwrap() { ed_parity = false; }
+        let r0 = g0
+            .step_with_symbol(
+                (!miss).then_some(e.as_slice()),
+                None,
+                None,
+                None,
+                call,
+                pa_act,
+                u,
+                0.01,
+                true,
+            )
+            .unwrap();
+        let r1 = g1
+            .step_with_symbol(
+                (!miss).then_some(e.as_slice()),
+                None,
+                None,
+                None,
+                call,
+                pa_act,
+                u,
+                0.01,
+                true,
+            )
+            .unwrap();
+        if r0 != r1 {
+            ed_parity = false;
+        }
+        if g0.query_plan(&e).unwrap() != g1.query_plan(&e).unwrap() {
+            ed_parity = false;
+        }
+        if g0.query_symbol_readout(&e).unwrap() != g1.query_symbol_readout(&e).unwrap() {
+            ed_parity = false;
+        }
         if miss && g1.symbol_status().unwrap().active_call.is_some() {
             missing_clears_wm = false;
         }
         pa_act = (!miss).then_some((t % 4) as u16);
-        u = if t % 4 == 0 { 1.0 } else if t % 4 == 2 { -1.0 } else { 0.0 };
+        u = if t % 4 == 0 {
+            1.0
+        } else if t % 4 == 2 {
+            -1.0
+        } else {
+            0.0
+        };
     }
     let mut j0: serde_json::Value = serde_json::from_slice(&g0.save_bytes().unwrap()).unwrap();
     let mut j1: serde_json::Value = serde_json::from_slice(&g1.save_bytes().unwrap()).unwrap();
     normalize_ed_flag(&mut j0);
     normalize_ed_flag(&mut j1);
-    if j0 != j1 { ed_parity = false; }
+    if j0 != j1 {
+        ed_parity = false;
+    }
 
     let snap = g1.save_bytes().unwrap();
     let fp0 = g1.learned_fingerprint_bytes().unwrap();
@@ -718,23 +1036,42 @@ fn run_s5_seed(seed: u64, mode: Mode) -> S5Seed {
     let mut g_ck = RelGraph::load_bytes(&snap).unwrap();
     let mut g_fr = RelGraph::load_bytes(&snap).unwrap();
     for t in 61..=90usize {
-        let e = vec![EntityObs { id: 1, content: if t % 2 == 0 { pa.clone() } else { pb.clone() }, rel: fixed_r.clone() }];
+        let e = vec![EntityObs {
+            id: 1,
+            content: if t % 2 == 0 { pa.clone() } else { pb.clone() },
+            rel: fixed_r.clone(),
+        }];
         let call = Some(SymbolCall::composed(0, (t % 2) as u16, 2 + (t % 2) as u16));
         let a = Some((t % 4) as u16);
-        let r1 = g1.step_with_symbol(Some(&e), None, None, None, call, a, 1.0, 0.01, true).unwrap();
-        let r2 = g_ck.step_with_symbol(Some(&e), None, None, None, call, a, 1.0, 0.01, true).unwrap();
-        if r1 != r2 { ro_ckpt = false; }
-        g_fr.step_with_symbol(Some(&e), None, None, None, call, a, 1.0, 0.01, false).unwrap();
+        let r1 = g1
+            .step_with_symbol(Some(&e), None, None, None, call, a, 1.0, 0.01, true)
+            .unwrap();
+        let r2 = g_ck
+            .step_with_symbol(Some(&e), None, None, None, call, a, 1.0, 0.01, true)
+            .unwrap();
+        if r1 != r2 {
+            ro_ckpt = false;
+        }
+        g_fr.step_with_symbol(Some(&e), None, None, None, call, a, 1.0, 0.01, false)
+            .unwrap();
     }
-    if g1.save_bytes().unwrap() != g_ck.save_bytes().unwrap() { ro_ckpt = false; }
+    if g1.save_bytes().unwrap() != g_ck.save_bytes().unwrap() {
+        ro_ckpt = false;
+    }
     let frozen_zero_drift = g_fr.learned_fingerprint_bytes().unwrap() == fp0;
 
     // 2. Actionless wall (`prev_action = None`).
-    let mut ga = RelGraph::new(RelConfig::new(16, 16, 4, seed ^ 0x5501, mode).with_symbol(scfg)).unwrap();
+    let mut ga =
+        RelGraph::new(RelConfig::new(16, 16, 4, seed ^ 0x5501, mode).with_symbol(scfg)).unwrap();
     ga.reconnect_with_symbol(&e0, None, None).unwrap();
     for t in 0..48usize {
-        let e = vec![EntityObs { id: 1, content: if t % 2 == 0 { pa.clone() } else { pb.clone() }, rel: fixed_r.clone() }];
-        ga.step_with_symbol(Some(&e), None, None, None, None, None, 1.0, 0.01, true).unwrap();
+        let e = vec![EntityObs {
+            id: 1,
+            content: if t % 2 == 0 { pa.clone() } else { pb.clone() },
+            rel: fixed_r.clone(),
+        }];
+        ga.step_with_symbol(Some(&e), None, None, None, None, None, 1.0, 0.01, true)
+            .unwrap();
     }
     let sa = ga.symbol_status().unwrap();
     let actionless = ga.action_updates() == 0
@@ -743,14 +1080,32 @@ fn run_s5_seed(seed: u64, mode: Mode) -> S5Seed {
         && sa.comm_auth == 0.0;
 
     // 3. Random noise symbol wall (`ground_gate`, `directive_gate`, `call_ctx_gate` all <= 0.05).
-    let mut gn = RelGraph::new(RelConfig::new(16, 16, 4, seed ^ 0x5502, mode).with_symbol(SymbolConfig::new(8))).unwrap();
+    let mut gn = RelGraph::new(
+        RelConfig::new(16, 16, 4, seed ^ 0x5502, mode).with_symbol(SymbolConfig::new(8)),
+    )
+    .unwrap();
     gn.reconnect_with_symbol(&e0, None, None).unwrap();
     let mut nrng = seed ^ 0x5503;
     for t in 0..240usize {
         let ct = if (nu(&mut nrng) & 1) == 0 { &pa } else { &pb };
         let r_sym = (nu(&mut nrng) % 8) as u16;
-        let e = vec![EntityObs { id: 200 + t as u32, content: ct.clone(), rel: fixed_r.clone() }];
-        gn.step_with_symbol(Some(&e), None, None, None, Some(SymbolCall::single(0, r_sym)), None, 0.0, 0.0, true).unwrap();
+        let e = vec![EntityObs {
+            id: 200 + t as u32,
+            content: ct.clone(),
+            rel: fixed_r.clone(),
+        }];
+        gn.step_with_symbol(
+            Some(&e),
+            None,
+            None,
+            None,
+            Some(SymbolCall::single(0, r_sym)),
+            None,
+            0.0,
+            0.0,
+            true,
+        )
+        .unwrap();
     }
     let noise_max_auth = gn.symbol_status().unwrap().max_channel_auth;
     let noise_zero_ground = noise_max_auth <= 0.05;
@@ -813,14 +1168,26 @@ fn eval_mode(seeds: &[u64], mode: Mode, threads: usize) -> ModeReport {
     let s1_mean_no_symbol_acc = s1_seeds.iter().map(|r| r.no_symbol_acc).sum::<f32>() / n;
     let s1_mean_noise_acc = s1_seeds.iter().map(|r| r.noise_symbol_acc).sum::<f32>() / n;
     let s1_acc_ge_75 = s1_seeds.iter().filter(|r| r.frozen_acc >= 0.75).count();
-    let s1_liar_retracted = s1_seeds.iter()
+    let s1_liar_retracted = s1_seeds
+        .iter()
         .filter(|r| r.liar_pre_trust >= 0.50 && r.liar_retractions >= 1 && r.liar_end_trust <= 0.25)
         .count();
-    let s1_honest_kept = s1_seeds.iter().filter(|r| r.honest_end_trust >= 0.60).count();
+    let s1_honest_kept = s1_seeds
+        .iter()
+        .filter(|r| r.honest_end_trust >= 0.60)
+        .count();
     let s1_directives_intact = s1_seeds.iter().filter(|r| r.directives_intact).count();
-    let s1_post_retract_ge_75 = s1_seeds.iter().filter(|r| r.post_retract_frozen_acc >= 0.75).count();
-    let s1_mean_post_retract_acc = s1_seeds.iter().map(|r| r.post_retract_frozen_acc).sum::<f32>() / n;
-    let s1_all_pass = s1_seeds.iter()
+    let s1_post_retract_ge_75 = s1_seeds
+        .iter()
+        .filter(|r| r.post_retract_frozen_acc >= 0.75)
+        .count();
+    let s1_mean_post_retract_acc = s1_seeds
+        .iter()
+        .map(|r| r.post_retract_frozen_acc)
+        .sum::<f32>()
+        / n;
+    let s1_all_pass = s1_seeds
+        .iter()
         .filter(|r| {
             r.frozen_zero_drift
                 && r.frozen_acc >= 0.75
@@ -842,7 +1209,10 @@ fn eval_mode(seeds: &[u64], mode: Mode, threads: usize) -> ModeReport {
     let s2_mean_shared = s2_seeds.iter().map(|r| r.late_shared_rate).sum::<f32>() / n;
     let s2_mean_silent = s2_seeds.iter().map(|r| r.silent_hit_rate).sum::<f32>() / n;
     let s2_hit_ge_65 = s2_seeds.iter().filter(|r| r.late_hit_rate >= 0.65).count();
-    let s2_shared_ge_75 = s2_seeds.iter().filter(|r| r.late_shared_rate >= 0.75).count();
+    let s2_shared_ge_75 = s2_seeds
+        .iter()
+        .filter(|r| r.late_shared_rate >= 0.75)
+        .count();
     let s2_pass = s2_mean_hit >= 0.72
         && s2_hit_ge_65 >= 9
         && s2_mean_hit > s2_mean_silent + 0.25
@@ -866,10 +1236,12 @@ fn eval_mode(seeds: &[u64], mode: Mode, threads: usize) -> ModeReport {
     let s4_mean_p2_net = s4_seeds.iter().map(|r| r.phase2_net).sum::<f64>() / nf64;
     let s4_mean_rand_p1_net = s4_seeds.iter().map(|r| r.rand_p1_net).sum::<f64>() / nf64;
     let s4_mean_rand_p2_net = s4_seeds.iter().map(|r| r.rand_p2_net).sum::<f64>() / nf64;
-    let s4_both_pos_and_switch = s4_seeds.iter()
+    let s4_both_pos_and_switch = s4_seeds
+        .iter()
         .filter(|r| r.phase1_net > 0.0 && r.phase2_net > 0.0 && r.slot_switches >= 1)
         .count();
-    let s4_spam_blocked = s4_seeds.iter()
+    let s4_spam_blocked = s4_seeds
+        .iter()
         .filter(|r| r.spam_peak_auth <= 0.05 && r.spam_entity_chaotic)
         .count();
     let s4_pass = s4_both_pos_and_switch >= 10 && s4_spam_blocked == seeds.len();
@@ -887,16 +1259,55 @@ fn eval_mode(seeds: &[u64], mode: Mode, threads: usize) -> ModeReport {
         && s5_frozen_ok == seeds.len()
         && s5_noise_ok == seeds.len();
 
-    let gates_passed = [s1_pass, s2_pass, s3_pass, s4_pass, s5_pass].into_iter().filter(|&b| b).count();
+    let gates_passed = [s1_pass, s2_pass, s3_pass, s4_pass, s5_pass]
+        .into_iter()
+        .filter(|&b| b)
+        .count();
     ModeReport {
         mode: format!("{mode:?}"),
-        s1_pass, s1_mean_frozen_acc, s1_mean_no_symbol_acc, s1_mean_noise_acc,
-        s1_acc_ge_75, s1_liar_retracted, s1_honest_kept, s1_directives_intact,
-        s1_post_retract_ge_75, s1_all_pass, s1_mean_post_retract_acc, s1_seeds,
-        s2_pass, s2_mean_hit, s2_mean_shared, s2_mean_silent, s2_hit_ge_65, s2_shared_ge_75, s2_seeds,
-        s3_pass, s3_mean_early_full, s3_mean_early_no_transfer, s3_mean_delta, s3_delta_ge_15, s3_mean_rev, s3_rev_ge_75, s3_seeds,
-        s4_pass, s4_mean_p1_net, s4_mean_p2_net, s4_mean_rand_p1_net, s4_mean_rand_p2_net, s4_both_pos_and_switch, s4_spam_blocked, s4_seeds,
-        s5_pass, s5_ed_ok, s5_ro_ckpt_ok, s5_actionless_ok, s5_missing_ok, s5_frozen_ok, s5_noise_ok, s5_seeds,
+        s1_pass,
+        s1_mean_frozen_acc,
+        s1_mean_no_symbol_acc,
+        s1_mean_noise_acc,
+        s1_acc_ge_75,
+        s1_liar_retracted,
+        s1_honest_kept,
+        s1_directives_intact,
+        s1_post_retract_ge_75,
+        s1_all_pass,
+        s1_mean_post_retract_acc,
+        s1_seeds,
+        s2_pass,
+        s2_mean_hit,
+        s2_mean_shared,
+        s2_mean_silent,
+        s2_hit_ge_65,
+        s2_shared_ge_75,
+        s2_seeds,
+        s3_pass,
+        s3_mean_early_full,
+        s3_mean_early_no_transfer,
+        s3_mean_delta,
+        s3_delta_ge_15,
+        s3_mean_rev,
+        s3_rev_ge_75,
+        s3_seeds,
+        s4_pass,
+        s4_mean_p1_net,
+        s4_mean_p2_net,
+        s4_mean_rand_p1_net,
+        s4_mean_rand_p2_net,
+        s4_both_pos_and_switch,
+        s4_spam_blocked,
+        s4_seeds,
+        s5_pass,
+        s5_ed_ok,
+        s5_ro_ckpt_ok,
+        s5_actionless_ok,
+        s5_missing_ok,
+        s5_frozen_ok,
+        s5_noise_ok,
+        s5_seeds,
         gates_passed,
         gates_total: 5,
     }
@@ -907,27 +1318,68 @@ pub fn run_symbol_suite(out_path: Option<&str>, threads: usize) -> Result<(), St
     let mut reports = Vec::new();
     for mode in [Mode::SpikingBinary, Mode::SparseScalar] {
         let rep = eval_mode(&CONFIRMATORY_SEEDS, mode, threads);
-        let tag = if mode == Mode::SpikingBinary { "PRIMARY" } else { "REF" };
-        println!("=== v1-symbol [{:?} {tag}] ({}/{}) ===", mode, rep.gates_passed, rep.gates_total);
-        println!("  S1 [{}]: frozen={:.3} ({}/12 >=0.75) vs no_sym={:.3} noise={:.3} | post_ret={:.3} ({}/12) | all={}/12 (ret={} kept={} intact={})",
+        let tag = if mode == Mode::SpikingBinary {
+            "PRIMARY"
+        } else {
+            "REF"
+        };
+        println!(
+            "=== v1-symbol [{:?} {tag}] ({}/{}) ===",
+            mode, rep.gates_passed, rep.gates_total
+        );
+        println!(
+            "  S1 [{}]: frozen={:.3} ({}/12 >=0.75) vs no_sym={:.3} noise={:.3} | post_ret={:.3} ({}/12) | all={}/12 (ret={} kept={} intact={})",
             if rep.s1_pass { "PASS" } else { "FAIL" },
-            rep.s1_mean_frozen_acc, rep.s1_acc_ge_75, rep.s1_mean_no_symbol_acc, rep.s1_mean_noise_acc,
-            rep.s1_mean_post_retract_acc, rep.s1_post_retract_ge_75, rep.s1_all_pass,
-            rep.s1_liar_retracted, rep.s1_honest_kept, rep.s1_directives_intact);
-        println!("  S2 [{}]: hit={:.3} ({}/12 >=0.65) vs silent={:.3} | shared={:.3} ({}/12 >=0.75)",
+            rep.s1_mean_frozen_acc,
+            rep.s1_acc_ge_75,
+            rep.s1_mean_no_symbol_acc,
+            rep.s1_mean_noise_acc,
+            rep.s1_mean_post_retract_acc,
+            rep.s1_post_retract_ge_75,
+            rep.s1_all_pass,
+            rep.s1_liar_retracted,
+            rep.s1_honest_kept,
+            rep.s1_directives_intact
+        );
+        println!(
+            "  S2 [{}]: hit={:.3} ({}/12 >=0.65) vs silent={:.3} | shared={:.3} ({}/12 >=0.75)",
             if rep.s2_pass { "PASS" } else { "FAIL" },
-            rep.s2_mean_hit, rep.s2_hit_ge_65, rep.s2_mean_silent, rep.s2_mean_shared, rep.s2_shared_ge_75);
-        println!("  S3 [{}]: early_full={:.3} vs no_tr={:.3} (delta={:+.3}, {}/12 >=+0.15) | rev={:.3} ({}/12 >=0.75)",
+            rep.s2_mean_hit,
+            rep.s2_hit_ge_65,
+            rep.s2_mean_silent,
+            rep.s2_mean_shared,
+            rep.s2_shared_ge_75
+        );
+        println!(
+            "  S3 [{}]: early_full={:.3} vs no_tr={:.3} (delta={:+.3}, {}/12 >=+0.15) | rev={:.3} ({}/12 >=0.75)",
             if rep.s3_pass { "PASS" } else { "FAIL" },
-            rep.s3_mean_early_full, rep.s3_mean_early_no_transfer, rep.s3_mean_delta, rep.s3_delta_ge_15,
-            rep.s3_mean_rev, rep.s3_rev_ge_75);
-        println!("  S4 [{}]: p1_net={:+.2} (rand {:+.2}) | p2_net={:+.2} (rand {:+.2}) | ok_sw={}/12 | spam_blk={}/12",
+            rep.s3_mean_early_full,
+            rep.s3_mean_early_no_transfer,
+            rep.s3_mean_delta,
+            rep.s3_delta_ge_15,
+            rep.s3_mean_rev,
+            rep.s3_rev_ge_75
+        );
+        println!(
+            "  S4 [{}]: p1_net={:+.2} (rand {:+.2}) | p2_net={:+.2} (rand {:+.2}) | ok_sw={}/12 | spam_blk={}/12",
             if rep.s4_pass { "PASS" } else { "FAIL" },
-            rep.s4_mean_p1_net, rep.s4_mean_rand_p1_net, rep.s4_mean_p2_net, rep.s4_mean_rand_p2_net,
-            rep.s4_both_pos_and_switch, rep.s4_spam_blocked);
-        println!("  S5 [{}]: ED={}/12 RO+CKPT={}/12 ACT0={}/12 MISS={}/12 FRZ={}/12 NOISE={}/12",
+            rep.s4_mean_p1_net,
+            rep.s4_mean_rand_p1_net,
+            rep.s4_mean_p2_net,
+            rep.s4_mean_rand_p2_net,
+            rep.s4_both_pos_and_switch,
+            rep.s4_spam_blocked
+        );
+        println!(
+            "  S5 [{}]: ED={}/12 RO+CKPT={}/12 ACT0={}/12 MISS={}/12 FRZ={}/12 NOISE={}/12",
             if rep.s5_pass { "PASS" } else { "FAIL" },
-            rep.s5_ed_ok, rep.s5_ro_ckpt_ok, rep.s5_actionless_ok, rep.s5_missing_ok, rep.s5_frozen_ok, rep.s5_noise_ok);
+            rep.s5_ed_ok,
+            rep.s5_ro_ckpt_ok,
+            rep.s5_actionless_ok,
+            rep.s5_missing_ok,
+            rep.s5_frozen_ok,
+            rep.s5_noise_ok
+        );
         reports.push(rep);
     }
     let elapsed_sec = t0.elapsed().as_secs_f64();
@@ -958,21 +1410,40 @@ mod tests {
         let dev_seeds = [9910u64, 9911, 9912, 9913, 9914, 9915, 9916, 9917];
         for mode in [Mode::SpikingBinary, Mode::SparseScalar] {
             let rep = eval_mode(&dev_seeds, mode, 2);
-            assert!(rep.s1_mean_frozen_acc >= 0.80 && rep.s1_all_pass >= 7
-                && rep.s1_seeds.iter().all(|r| r.frozen_zero_drift),
+            assert!(
+                rep.s1_mean_frozen_acc >= 0.80
+                    && rep.s1_all_pass >= 7
+                    && rep.s1_seeds.iter().all(|r| r.frozen_zero_drift),
                 "S1 dev fail in {mode:?}: all={}/8 (ret={} kept={} intact={} post={})",
-                rep.s1_all_pass, rep.s1_liar_retracted, rep.s1_honest_kept,
-                rep.s1_directives_intact, rep.s1_post_retract_ge_75);
-            assert!(rep.s2_mean_hit >= 0.72 && rep.s2_hit_ge_65 >= 6
-                && rep.s2_mean_hit > rep.s2_mean_silent + 0.25
-                && rep.s2_mean_shared >= 0.75 && rep.s2_shared_ge_75 >= 6,
+                rep.s1_all_pass,
+                rep.s1_liar_retracted,
+                rep.s1_honest_kept,
+                rep.s1_directives_intact,
+                rep.s1_post_retract_ge_75
+            );
+            assert!(
+                rep.s2_mean_hit >= 0.72
+                    && rep.s2_hit_ge_65 >= 6
+                    && rep.s2_mean_hit > rep.s2_mean_silent + 0.25
+                    && rep.s2_mean_shared >= 0.75
+                    && rep.s2_shared_ge_75 >= 6,
                 "S2 dev fail in {mode:?}: mean_hit={:.3} mean_shared={:.3} hit_ge_65={}/8 shared_ge_75={}/8",
-                rep.s2_mean_hit, rep.s2_mean_shared, rep.s2_hit_ge_65, rep.s2_shared_ge_75);
-            assert!(rep.s3_mean_delta >= 0.20 && rep.s3_delta_ge_15 >= 7
-                && rep.s3_mean_rev >= 0.75 && rep.s3_rev_ge_75 >= 7,
-                "S3 dev fail in {mode:?}");
-            assert!(rep.s4_both_pos_and_switch >= 7 && rep.s4_spam_blocked == 8,
-                "S4 dev fail in {mode:?}");
+                rep.s2_mean_hit,
+                rep.s2_mean_shared,
+                rep.s2_hit_ge_65,
+                rep.s2_shared_ge_75
+            );
+            assert!(
+                rep.s3_mean_delta >= 0.20
+                    && rep.s3_delta_ge_15 >= 7
+                    && rep.s3_mean_rev >= 0.75
+                    && rep.s3_rev_ge_75 >= 7,
+                "S3 dev fail in {mode:?}"
+            );
+            assert!(
+                rep.s4_both_pos_and_switch >= 7 && rep.s4_spam_blocked == 8,
+                "S4 dev fail in {mode:?}"
+            );
             assert!(rep.s5_pass, "S5 dev fail in {mode:?}");
         }
     }

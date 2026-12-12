@@ -13,7 +13,9 @@ pub mod frontend;
 pub mod motion;
 
 pub use agent::{AgentTelemetry, EmbodiedAgent, PlayerConfig, StepStats};
-pub use isla_core::{AuthoritySource, CoreError, Mode, SymbolCall, SymbolConfig, SymbolReadout, SymbolStatus};
+pub use isla_core::{
+    AuthoritySource, CoreError, Mode, SymbolCall, SymbolConfig, SymbolReadout, SymbolStatus,
+};
 
 /// Borrowed binary 2D retina frame (`0` or `1` per cell, row-major `width * height`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,7 +28,11 @@ pub struct SensoryInput<'a> {
 impl<'a> SensoryInput<'a> {
     #[inline]
     pub const fn new(width: u16, height: u16, cells: &'a [u8]) -> Self {
-        Self { width, height, cells }
+        Self {
+            width,
+            height,
+            cells,
+        }
     }
 
     pub fn validate(&self, expected_width: u16, expected_height: u16) -> Result<(), CoreError> {
@@ -38,7 +44,10 @@ impl<'a> SensoryInput<'a> {
         }
         let expected = usize::from(expected_width) * usize::from(expected_height);
         if self.cells.len() != expected {
-            return Err(CoreError::LengthMismatch { expected, got: self.cells.len() });
+            return Err(CoreError::LengthMismatch {
+                expected,
+                got: self.cells.len(),
+            });
         }
         if let Some((index, &value)) = self.cells.iter().enumerate().find(|(_, v)| **v > 1) {
             return Err(CoreError::NonBinaryCell { index, value });
@@ -60,8 +69,20 @@ pub struct StepInput<'a> {
 
 impl<'a> StepInput<'a> {
     #[inline]
-    pub const fn new(frame: Option<SensoryInput<'a>>, prev_action: Option<u16>, utility: f32, effort: f32) -> Self {
-        Self { frame, context: None, symbol: None, prev_action, utility, effort }
+    pub const fn new(
+        frame: Option<SensoryInput<'a>>,
+        prev_action: Option<u16>,
+        utility: f32,
+        effort: f32,
+    ) -> Self {
+        Self {
+            frame,
+            context: None,
+            symbol: None,
+            prev_action,
+            utility,
+            effort,
+        }
     }
 
     #[inline]

@@ -309,11 +309,20 @@ impl ArcadeWorld {
         let mut push = |rx: i32, ry: i32| {
             if (0..RAW_W as i32).contains(&rx) && (0..RAW_H as i32).contains(&ry) {
                 let c = (rx / 2, ry / 2);
-                if !pcells.contains(&c) { pcells.push(c); }
+                if !pcells.contains(&c) {
+                    pcells.push(c);
+                }
             }
         };
-        if self.view == View::Bottom { for o in -3..=3 { push(px + o, py); } }
-        else { for o in -2..=2 { push(px, py + o); } }
+        if self.view == View::Bottom {
+            for o in -3..=3 {
+                push(px + o, py);
+            }
+        } else {
+            for o in -2..=2 {
+                push(px, py + o);
+            }
+        }
         let (bx, by) = site(self.view.screen(self.ball[0], self.ball[1]));
         (pcells, ((bx / 2).clamp(0, 15), (by / 2).clamp(0, 8)))
     }
@@ -323,24 +332,40 @@ impl ArcadeWorld {
     pub fn render_into_res(&self, w: usize, h: usize, out: &mut [u8]) {
         assert_eq!(out.len(), w * h);
         out.fill(0);
-        if w == 0 || h == 0 { return; }
+        if w == 0 || h == 0 {
+            return;
+        }
         let mut paint_rect = |p0: [f64; 2], p1: [f64; 2]| {
-            let x0 = ((p0[0].min(p1[0]) * (w as f64)).floor() as i32).clamp(0, w as i32 - 1) as usize;
-            let x1 = ((p0[0].max(p1[0]) * (w as f64)).ceil() as i32 - 1).clamp(x0 as i32, w as i32 - 1) as usize;
-            let y0 = ((p0[1].min(p1[1]) * (h as f64)).floor() as i32).clamp(0, h as i32 - 1) as usize;
-            let y1 = ((p0[1].max(p1[1]) * (h as f64)).ceil() as i32 - 1).clamp(y0 as i32, h as i32 - 1) as usize;
+            let x0 =
+                ((p0[0].min(p1[0]) * (w as f64)).floor() as i32).clamp(0, w as i32 - 1) as usize;
+            let x1 = ((p0[0].max(p1[0]) * (w as f64)).ceil() as i32 - 1)
+                .clamp(x0 as i32, w as i32 - 1) as usize;
+            let y0 =
+                ((p0[1].min(p1[1]) * (h as f64)).floor() as i32).clamp(0, h as i32 - 1) as usize;
+            let y1 = ((p0[1].max(p1[1]) * (h as f64)).ceil() as i32 - 1)
+                .clamp(y0 as i32, h as i32 - 1) as usize;
             for y in y0..=y1 {
-                for x in x0..=x1 { out[y * w + x] = 1; }
+                for x in x0..=x1 {
+                    out[y * w + x] = 1;
+                }
             }
         };
         for index in 0..12 {
-            if self.bricks & (1 << index) == 0 { continue; }
+            if self.bricks & (1 << index) == 0 {
+                continue;
+            }
             let (low, high) = brick_bounds(index);
-            paint_rect(self.view.screen(low[0], low[1]), self.view.screen(high[0], high[1]));
+            paint_rect(
+                self.view.screen(low[0], low[1]),
+                self.view.screen(high[0], high[1]),
+            );
         }
         // Paddle rendered with constant integer span around center (zero sub-pixel area flicker!).
         let pc = self.view.screen(PADDLE_DEPTH, self.paddle);
-        let (px, py) = ((pc[0] * (w as f64 - 1.0)).round() as i32, (pc[1] * (h as f64 - 1.0)).round() as i32);
+        let (px, py) = (
+            (pc[0] * (w as f64 - 1.0)).round() as i32,
+            (pc[1] * (h as f64 - 1.0)).round() as i32,
+        );
         let mut paint_box = |cx: i32, cy: i32, hx: i32, hy: i32| {
             for y in (cy - hy).max(0)..=(cy + hy).min(h as i32 - 1) {
                 for x in (cx - hx).max(0)..=(cx + hx).min(w as i32 - 1) {
@@ -349,17 +374,24 @@ impl ArcadeWorld {
             }
         };
         if self.view == View::Bottom {
-            let hx = ((f64::from(PADDLE_HALF) / f64::from(SPAN)) * w as f64).round().max(1.0) as i32;
+            let hx = ((f64::from(PADDLE_HALF) / f64::from(SPAN)) * w as f64)
+                .round()
+                .max(1.0) as i32;
             let hy = (h as i32 / 18).max(0);
             paint_box(px, py, hx, hy);
         } else {
             let hx = (w as i32 / 32).max(0);
-            let hy = ((f64::from(PADDLE_HALF) / f64::from(SPAN)) * h as f64).round().max(1.0) as i32;
+            let hy = ((f64::from(PADDLE_HALF) / f64::from(SPAN)) * h as f64)
+                .round()
+                .max(1.0) as i32;
             paint_box(px, py, hx, hy);
         }
         // Ball rendered with constant integer cross/box radius proportional to viewport scale.
         let bc = self.view.screen(self.ball[0], self.ball[1]);
-        let (bx, by) = ((bc[0] * (w as f64 - 1.0)).round() as i32, (bc[1] * (h as f64 - 1.0)).round() as i32);
+        let (bx, by) = (
+            (bc[0] * (w as f64 - 1.0)).round() as i32,
+            (bc[1] * (h as f64 - 1.0)).round() as i32,
+        );
         let br = ((w.max(h) as i32) / 32).max(1);
         paint_box(bx, by, br, br);
     }
@@ -428,7 +460,8 @@ impl Environment for ArcadeWorld {
                     meta.positive_event = true;
                     utility = 0.55;
                     let offset = ((self.ball[1] - self.paddle) / PADDLE_HALF).clamp(-1., 1.);
-                    let speed = (self.velocity[0].hypot(self.velocity[1]).max(320.) + 200.).min(5000.);
+                    let speed =
+                        (self.velocity[0].hypot(self.velocity[1]).max(320.) + 200.).min(5000.);
                     self.velocity = [speed * (1. - 0.30 * offset.abs()), speed * 0.62 * offset];
                 }
                 Contact::Brick(index, axis) => {

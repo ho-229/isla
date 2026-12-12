@@ -90,7 +90,13 @@ impl SandboxWorld {
         for (idx, kind) in [0u8, 0, 1, 1].into_iter().enumerate() {
             let (x, y) = w.sample_spawn(kind);
             let dir = (w.next_u32() % 4) as usize;
-            w.objs.push(MovingObj { kind, x, y, dir, phase: idx as u8 });
+            w.objs.push(MovingObj {
+                kind,
+                x,
+                y,
+                dir,
+                phase: idx as u8,
+            });
         }
         w
     }
@@ -107,7 +113,10 @@ impl SandboxWorld {
 
     #[inline]
     fn next_u32(&mut self) -> u32 {
-        self.rng = self.rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        self.rng = self
+            .rng
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
         (self.rng >> 32) as u32
     }
 
@@ -116,17 +125,24 @@ impl SandboxWorld {
     }
 
     fn obj_overlaps_body(&self, kind: u8, ox: i32, oy: i32) -> bool {
-        shape_offsets(kind).iter().any(|&(dx, dy)| self.body_overlaps(ox + dx, oy + dy))
+        shape_offsets(kind)
+            .iter()
+            .any(|&(dx, dy)| self.body_overlaps(ox + dx, oy + dy))
     }
 
     fn obj_fits(&self, kind: u8, ox: i32, oy: i32, skip_idx: Option<usize>) -> bool {
         for &(dx, dy) in shape_offsets(kind) {
             let (cx, cy) = (ox + dx, oy + dy);
-            if !(PLAY_X0..=PLAY_X1).contains(&cx) || !(PLAY_Y0..=PLAY_Y1).contains(&cy) || is_wall(cx, cy) {
+            if !(PLAY_X0..=PLAY_X1).contains(&cx)
+                || !(PLAY_Y0..=PLAY_Y1).contains(&cy)
+                || is_wall(cx, cy)
+            {
                 return false;
             }
             for (j, other) in self.objs.iter().enumerate() {
-                if Some(j) == skip_idx { continue; }
+                if Some(j) == skip_idx {
+                    continue;
+                }
                 for &(odx, ody) in shape_offsets(other.kind) {
                     if (cx - (other.x + odx)).abs() + (cy - (other.y + ody)).abs() <= 1 {
                         return false;
@@ -143,18 +159,36 @@ impl SandboxWorld {
             let oy = PLAY_Y0 + (self.next_u32() % (PLAY_Y1 - PLAY_Y0) as u32) as i32;
             let clear = shape_offsets(kind).iter().all(|&(dx, dy)| {
                 let (cx, cy) = (ox + dx, oy + dy);
-                if !(PLAY_X0..=PLAY_X1).contains(&cx) || !(PLAY_Y0..=PLAY_Y1).contains(&cy) { return false; }
+                if !(PLAY_X0..=PLAY_X1).contains(&cx) || !(PLAY_Y0..=PLAY_Y1).contains(&cy) {
+                    return false;
+                }
                 // Keep >= 2-cell clearance from 2x2 body and >= 1-cell clearance from static walls & other objects.
-                if cx >= self.body.0 - 2 && cx <= self.body.0 + 3 && cy >= self.body.1 - 2 && cy <= self.body.1 + 3 { return false; }
-                for wy in -1..=1 { for wx in -1..=1 { if is_wall(cx + wx, cy + wy) { return false; } } }
+                if cx >= self.body.0 - 2
+                    && cx <= self.body.0 + 3
+                    && cy >= self.body.1 - 2
+                    && cy <= self.body.1 + 3
+                {
+                    return false;
+                }
+                for wy in -1..=1 {
+                    for wx in -1..=1 {
+                        if is_wall(cx + wx, cy + wy) {
+                            return false;
+                        }
+                    }
+                }
                 for other in &self.objs {
                     for &(odx, ody) in shape_offsets(other.kind) {
-                        if (cx - (other.x + odx)).abs() <= 1 && (cy - (other.y + ody)).abs() <= 1 { return false; }
+                        if (cx - (other.x + odx)).abs() <= 1 && (cy - (other.y + ody)).abs() <= 1 {
+                            return false;
+                        }
                     }
                 }
                 true
             });
-            if clear { return (ox, oy); }
+            if clear {
+                return (ox, oy);
+            }
         }
         // Fallback scan guaranteeing non-overlap with body/walls.
         for oy in PLAY_Y0..PLAY_Y1 {
@@ -188,10 +222,18 @@ impl SandboxWorld {
 }
 
 impl Environment for SandboxWorld {
-    fn name(&self) -> &'static str { "continuous-sandbox-16x12" }
-    fn width(&self) -> u16 { SANDBOX_W }
-    fn height(&self) -> u16 { SANDBOX_H }
-    fn num_actions(&self) -> u16 { 4 }
+    fn name(&self) -> &'static str {
+        "continuous-sandbox-16x12"
+    }
+    fn width(&self) -> u16 {
+        SANDBOX_W
+    }
+    fn height(&self) -> u16 {
+        SANDBOX_H
+    }
+    fn num_actions(&self) -> u16 {
+        4
+    }
 
     fn render_into(&self, out: &mut [u8]) {
         assert_eq!(out.len(), SANDBOX_LEN);
@@ -206,7 +248,9 @@ impl Environment for SandboxWorld {
         // 1. Static landmark walls.
         for wy in PLAY_Y0..=PLAY_Y1 {
             for wx in PLAY_X0..=PLAY_X1 {
-                if is_wall(wx, wy) { set(wx, wy); }
+                if is_wall(wx, wy) {
+                    set(wx, wy);
+                }
             }
         }
         // 2. Moving food & hazard shapes.
@@ -223,7 +267,8 @@ impl Environment for SandboxWorld {
         }
         // 4. Phase-4 flashing outer-corner/border uncontrollable distractor storm.
         if self.storm_on {
-            const STORM_PTS: [(usize, usize); 6] = [(0, 0), (15, 0), (0, 11), (15, 11), (0, 5), (15, 6)];
+            const STORM_PTS: [(usize, usize); 6] =
+                [(0, 0), (15, 0), (0, 11), (15, 11), (0, 5), (15, 6)];
             for (bi, &(sx, sy)) in STORM_PTS.iter().enumerate() {
                 if ((self.storm_mask >> bi) & 1) != 0 {
                     out[sy * (W as usize) + sx] = 1;
@@ -233,7 +278,9 @@ impl Environment for SandboxWorld {
     }
 
     fn step(&mut self, key: u16) -> Result<EnvStep, String> {
-        if key >= 4 { return Err(format!("invalid sandbox action {key}")); }
+        if key >= 4 {
+            return Err(format!("invalid sandbox action {key}"));
+        }
         self.tick += 1;
         self.last_cam_delta = (0, 0);
         self.sync_phase();
@@ -245,10 +292,14 @@ impl Environment for SandboxWorld {
         let body_ok = (0..=1).all(|oy| {
             (0..=1).all(|ox| {
                 let (px, py) = (nx + ox, ny + oy);
-                (PLAY_X0..=PLAY_X1).contains(&px) && (PLAY_Y0..=PLAY_Y1).contains(&py) && !is_wall(px, py)
+                (PLAY_X0..=PLAY_X1).contains(&px)
+                    && (PLAY_Y0..=PLAY_Y1).contains(&py)
+                    && !is_wall(px, py)
             })
         });
-        if body_ok { self.body = (nx, ny); }
+        if body_ok {
+            self.body = (nx, ny);
+        }
 
         // 2. Check consumption after body step, then advance moving objects smoothly (1 step / 4 ticks).
         let mut utility = 0.0f32;
@@ -261,7 +312,9 @@ impl Environment for SandboxWorld {
             }
         }
         for i in 0..self.objs.len() {
-            if eaten.contains(&i) { continue; }
+            if eaten.contains(&i) {
+                continue;
+            }
             if (self.tick + usize::from(self.objs[i].phase)).is_multiple_of(4) {
                 if self.next_u32() % 5 == 0 {
                     self.objs[i].dir = (self.next_u32() % 4) as usize;
@@ -279,7 +332,9 @@ impl Environment for SandboxWorld {
                         break;
                     }
                 }
-                if !moved { self.objs[i].dir = (self.objs[i].dir + 1) % 4; }
+                if !moved {
+                    self.objs[i].dir = (self.objs[i].dir + 1) % 4;
+                }
                 if self.obj_overlaps_body(self.objs[i].kind, self.objs[i].x, self.objs[i].y) {
                     eaten.push(i);
                 }
@@ -289,7 +344,11 @@ impl Environment for SandboxWorld {
             let kind = self.objs[i].kind;
             let u = self.kind_utility(kind);
             utility += u;
-            if u > 0.0 { pos_ev = true; } else if u < 0.0 { neg_ev = true; }
+            if u > 0.0 {
+                pos_ev = true;
+            } else if u < 0.0 {
+                neg_ev = true;
+            }
             let (sx, sy) = self.sample_spawn(kind);
             self.objs[i].x = sx;
             self.objs[i].y = sy;

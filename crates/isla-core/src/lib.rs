@@ -32,27 +32,62 @@ pub enum Mode {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CoreError {
-    InvalidDimensions { width: u16, height: u16 },
-    InvalidActionCount { actions: u16 },
+    InvalidDimensions {
+        width: u16,
+        height: u16,
+    },
+    InvalidActionCount {
+        actions: u16,
+    },
     InvalidHoldLength,
-    DimensionMismatch { expected: (u16, u16), got: (u16, u16) },
-    LengthMismatch { expected: usize, got: usize },
-    NonBinaryCell { index: usize, value: u8 },
-    InvalidAction { action: u16, num_actions: u16 },
-    NonFiniteScalar { field: &'static str },
+    DimensionMismatch {
+        expected: (u16, u16),
+        got: (u16, u16),
+    },
+    LengthMismatch {
+        expected: usize,
+        got: usize,
+    },
+    NonBinaryCell {
+        index: usize,
+        value: u8,
+    },
+    InvalidAction {
+        action: u16,
+        num_actions: u16,
+    },
+    NonFiniteScalar {
+        field: &'static str,
+    },
     Serialization(String),
 }
 
 impl fmt::Display for CoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidDimensions { width, height } => write!(f, "invalid sensory dimensions {width}x{height}"),
-            Self::InvalidActionCount { actions } => write!(f, "invalid action count {actions} (must be >= 2)"),
+            Self::InvalidDimensions { width, height } => {
+                write!(f, "invalid sensory dimensions {width}x{height}")
+            }
+            Self::InvalidActionCount { actions } => {
+                write!(f, "invalid action count {actions} (must be >= 2)")
+            }
             Self::InvalidHoldLength => write!(f, "invalid hold or lag length"),
-            Self::DimensionMismatch { expected, got } => write!(f, "expected {}x{} frame, got {}x{}", expected.0, expected.1, got.0, got.1),
-            Self::LengthMismatch { expected, got } => write!(f, "expected {expected} cells, got {got}"),
-            Self::NonBinaryCell { index, value } => write!(f, "non-binary cell value {value} at index {index} (expected 0 or 1)"),
-            Self::InvalidAction { action, num_actions } => write!(f, "action {action} out of range 0..{num_actions}"),
+            Self::DimensionMismatch { expected, got } => write!(
+                f,
+                "expected {}x{} frame, got {}x{}",
+                expected.0, expected.1, got.0, got.1
+            ),
+            Self::LengthMismatch { expected, got } => {
+                write!(f, "expected {expected} cells, got {got}")
+            }
+            Self::NonBinaryCell { index, value } => write!(
+                f,
+                "non-binary cell value {value} at index {index} (expected 0 or 1)"
+            ),
+            Self::InvalidAction {
+                action,
+                num_actions,
+            } => write!(f, "action {action} out of range 0..{num_actions}"),
             Self::NonFiniteScalar { field } => write!(f, "non-finite scalar in `{field}`"),
             Self::Serialization(msg) => write!(f, "serialization error: {msg}"),
         }
