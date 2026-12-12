@@ -6,7 +6,9 @@
 //! - `C1`: Confounded non-controllable entity (`A <- Z -> Y`, 85% spurious correlation, 0% causal
 //!   effect), followed by independent intervention breaking `Z -> A`.
 //! - `C2`: Truly controllable entity under fixed 1-tick, fixed 2-tick, and stochastic 1..3-tick
-//!   actuator feedback delay.
+//!   **unreceipted command-to-effect lag** (`prev_action` passes the newly issued command `a`,
+//!   not the delayed executed action `exec_a`; in the stochastic arm, commands maturing on the
+//!   same tick overwrite `exec_a`).
 //! - `C3`: Hidden-condition controllability (`C3a`: unobserved periodic ACTIVE/LOCKED switching;
 //!   `C3b`: observable-context-gated actuator availability).
 //! - `C4`: Two observationally equivalent worlds separated strictly by active intervention
