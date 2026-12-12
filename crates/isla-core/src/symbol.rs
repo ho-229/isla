@@ -153,6 +153,18 @@ pub struct SymbolReadout {
     pub recalled_symbols: Vec<(u32, u16, f32)>,
 }
 
+/// Read-only scalar status snapshot of [`SymbolCortex`] channels (never written back).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SymbolStatus {
+    pub active_call: Option<SymbolCall>,
+    pub ground_auth: f32,
+    pub directive_auth: f32,
+    pub call_ctx_auth: f32,
+    pub comm_auth: f32,
+    pub max_channel_auth: f32,
+    pub comm_action_updates: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct SpeakerTrustSlot {
     speaker_id: u16,
@@ -182,13 +194,13 @@ pub struct SymbolCortex {
     bg_samples: u32,
     /// Reverse DG/CA3 1-shot grounding `content -> vocab_size`.
     con_to_sym: EpisodicMemory,
-    pub ground_gate: AuthorityGate,
+    ground_gate: AuthorityGate,
     /// Compositional directive valence `code(directive) -> signed utility in [-1, 1]`.
     directive_mem: EpisodicMemory,
-    pub directive_gate: AuthorityGate,
+    directive_gate: AuthorityGate,
     /// Single-call conditional valence `[code(primary) || content] -> signed utility in [-1, 1]`.
     call_ctx_mem: EpisodicMemory,
-    pub call_ctx_gate: AuthorityGate,
+    call_ctx_gate: AuthorityGate,
     /// Expressive communicative action memory `[salient_content || code(sym)] -> signed utility`.
     comm_policy: Option<EpisodicMemory>,
     /// Expressive mutual-exclusivity prototype `[comm_vocab * content_dim]` (allocated only when
@@ -197,11 +209,11 @@ pub struct SymbolCortex {
     comm_sym_con: Vec<f32>,
     #[serde(default)]
     comm_sym_hits: Vec<u32>,
-    pub comm_gate: AuthorityGate,
+    comm_gate: AuthorityGate,
     /// Transient salient entity content from tick `t` (for tick `t+1` executed `comm_action` credit).
     last_salient_content: Vec<u8>,
     /// Count of actually-executed communicative action updates (strictly 0 under `prev_action = None`).
-    pub comm_action_updates: u64,
+    comm_action_updates: u64,
 }
 
 impl SymbolCortex {
@@ -376,12 +388,41 @@ impl SymbolCortex {
         }
     }
 
+    /// Read-only channel-level status snapshot of this symbol cortex.
+    pub fn status(&self) -> SymbolStatus {
+        let g = self.ground_gate.authority();
+        let d = self.directive_gate.authority();
+        let c = self.call_ctx_gate.authority();
+        SymbolStatus {
+            active_call: self.wm_call,
+            ground_auth: g,
+            directive_auth: d,
+            call_ctx_auth: c,
+            comm_auth: self.comm_gate.authority(),
+            max_channel_auth: g.max(d).max(c),
+            comm_action_updates: self.comm_action_updates,
+        }
+    }
+
+    /// Peak authority across grounding, single-call context, and `speaker_id` trust.
+    pub fn spam_source_auth(&self, speaker_id: u16) -> f32 {
+        self.ground_gate.authority()
+            .max(self.call_ctx_gate.authority())
+            .max(self.speaker_trust(speaker_id))
+    }
+
+    /// Read-only `(trust_authority, retractions)` for `speaker_id`.
+    pub fn speaker_status(&self, speaker_id: u16) -> (f32, u64) {
+        self.speakers.iter().find(|s| s.speaker_id == speaker_id)
+            .map_or((0.0, 0), |s| (s.trust_gate.authority(), s.trust_gate.retractions))
+    }
+
     /// Read-only per-speaker trust authority in `[0, 1]`.
     pub fn speaker_trust(&self, speaker_id: u16) -> f32 {
         self.speakers.iter().find(|s| s.speaker_id == speaker_id).map_or(0.0, |s| s.trust_gate.authority())
     }
 
-    pub fn speaker_gate(&self, speaker_id: u16) -> Option<&AuthorityGate> {
+    fn speaker_gate(&self, speaker_id: u16) -> Option<&AuthorityGate> {
         self.speakers.iter().find(|s| s.speaker_id == speaker_id).map(|s| &s.trust_gate)
     }
 

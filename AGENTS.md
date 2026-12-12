@@ -24,7 +24,9 @@
   RUSTFLAGS="-D warnings" cargo test --workspace --offline -j 2 -- --test-threads=1
   RUSTFLAGS="-D warnings" cargo build --release --offline -j 2 -p isla-bench
   ./target/release/isla-bench verify
+  deslop-please --lang rust
   git diff --check
   ```
+- Treat `deslop-please` as an architectural boundary check (acyclic modules, narrow interfaces, encapsulation) rather than a mechanical file-splitting rule: keep cohesive deep modules intact when splitting would harm readability.
 - Keep standalone papers or private scratch notes strictly outside this git repository.
 - Report failing gates and per-seed outliers as-is without post-hoc threshold edits or seed selection.

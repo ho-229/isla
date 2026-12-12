@@ -13,7 +13,6 @@ use super::{
     ELIG_LAMBDA, ELIG_LEN, EV_ALPHA, EntityObs, H_ACT, LR_ADV, LR_LIN, LR_V, PairRelObs, RelGraph,
     SUCC_GAMMA,
 };
-use super::plan::GoalProposal;
 use super::slot::MotorSlot;
 use crate::authority::AuthorityGate;
 use crate::memory::{ContextMemoryZone, EpisodicMemory};
@@ -22,6 +21,17 @@ use crate::{CoreError, Mode};
 use serde::{Deserialize, Serialize};
 
 pub(super) const SUBGOAL_TTL: u16 = 96;
+
+/// Upper-layer ("WHAT") goal proposal executed by `plan.rs`'s single unified lower-layer ("HOW")
+/// obstacle-aware motor executor (shared by `M2`, `E3`, and future communicative/symbolic actions).
+pub(super) enum GoalProposal {
+    /// Execute a single verified immediate action (e.g. already at `push_pose[action]`).
+    ExecuteAction { action: usize, weight: f32, authority: f32 },
+    /// Take a clean non-contact buffer action (e.g. respecting `min_gap = 2` before re-probing).
+    BufferAction { entity_idx: usize, avoid_action: usize, weight: f32, authority: f32 },
+    /// Navigate `self` around solid walls to `push_pose[desired_action]` on `entity_idx`.
+    ReachPose { entity_idx: usize, desired_action: usize, weight: f32, authority: f32 },
+}
 
 /// M1 optional endogenous-subgoal state (flattened into `RelGraph` serialization for `RG5` parity).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

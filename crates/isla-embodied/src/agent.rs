@@ -15,6 +15,27 @@ use isla_core::{AuthoritySource, CoreError, Mode, SymbolCall, SymbolConfig, Symb
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AgentTelemetry {
+    pub mode: Mode,
+    pub body_auth: f32,
+    pub ego_auth: f32,
+    pub self_id: Option<u32>,
+    pub rel_auth: f32,
+    pub world_auth: f32,
+    pub active_slot: usize,
+    pub num_slots: usize,
+    pub slot_switches: u64,
+    pub epistemic_drive: f32,
+    pub tool_auth: f32,
+    pub tool_spontaneous_wins: u64,
+    pub tool_probe_wins: u64,
+    pub tool_probe_steps: u64,
+    pub tool_probe_handbacks: u64,
+    pub tool_probe_aborts: u64,
+    pub subgoal_retractions: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StepStats {
     pub tick: u64,
     pub transition_valid: bool,
@@ -210,14 +231,52 @@ impl EmbodiedAgent {
     #[inline] pub fn action_transitions(&self) -> u64 { self.action_transitions }
     #[inline] pub fn missing_ticks(&self) -> u64 { self.missing_ticks }
     #[inline] pub fn reconnect_count(&self) -> u64 { self.reconnect_count }
-    #[inline] pub fn agency(&self) -> &ReafferenceField { &self.agency }
     #[inline] pub fn agency_mode(&self) -> AgencyMode { self.agency.mode() }
-    #[inline] pub fn vision(&self) -> &VisualFrontend { &self.vision }
-    #[inline] pub fn rel_graph(&self) -> &RelGraph { &self.rel_graph }
     #[inline] pub fn cumulative_utility(&self) -> f64 { self.cumulative_utility }
     #[inline] pub fn cumulative_effort(&self) -> f64 { self.cumulative_effort }
     #[inline] pub fn net_utility(&self) -> f64 { self.cumulative_utility - self.cumulative_effort }
-    #[inline] pub fn self_found(&self) -> bool { self.agency.local_gate.authority() >= 0.30 && self.agency.belief_peak().is_some() }
+    #[inline] pub fn self_found(&self) -> bool { self.agency.local_auth() >= 0.30 && self.agency.belief_peak().is_some() }
+
+    /// Strictly read-only diagnostic snapshot of frontend and core graph state.
+    pub fn telemetry(&self) -> AgentTelemetry {
+        AgentTelemetry {
+            mode: self.config.graph_mode,
+            body_auth: self.agency.local_auth(),
+            ego_auth: self.agency.ego_auth(),
+            self_id: self.vision.self_id(),
+            rel_auth: self.rel_graph.rel_max_auth(),
+            world_auth: self.rel_graph.world_max_auth(),
+            active_slot: self.rel_graph.active_slot(),
+            num_slots: self.rel_graph.num_slots(),
+            slot_switches: self.rel_graph.slot_switches(),
+            epistemic_drive: self.rel_graph.epistemic_drive(),
+            tool_auth: self.rel_graph.tool_auth(),
+            tool_spontaneous_wins: self.rel_graph.tool_spontaneous_wins(),
+            tool_probe_wins: self.rel_graph.tool_probe_wins(),
+            tool_probe_steps: self.rel_graph.tool_probe_steps(),
+            tool_probe_handbacks: self.rel_graph.tool_probe_handbacks(),
+            tool_probe_aborts: self.rel_graph.tool_probe_aborts(),
+            subgoal_retractions: self.rel_graph.subgoal_retractions(),
+        }
+    }
+
+    /// Strictly read-only anonymous entity-relation extraction from current frontend state.
+    pub fn extract_rel_entities(&self) -> (Option<u32>, Vec<EntityObs>) {
+        self.vision.extract_rel_entities_with_hint(
+            self.agency.belief_peak().map(|(x, y, _)| (x, y)),
+            self.vision.self_id(),
+        )
+    }
+
+    /// Serialize only the domain-agnostic core [`RelGraph`] (e.g., for cross-resolution transfer).
+    pub fn core_save_bytes(&self) -> Result<Vec<u8>, CoreError> {
+        self.rel_graph.save_bytes()
+    }
+
+    /// Strictly read-only fingerprint of the core [`RelGraph`]'s learned parameters.
+    pub fn core_fingerprint_bytes(&self) -> Result<Vec<u8>, CoreError> {
+        self.rel_graph.learned_fingerprint_bytes()
+    }
 
     fn extract_pairs(&self, eff_hint: Option<(i32, i32)>, ents: &[EntityObs]) -> Option<Vec<PairRelObs>> {
         if ents.len() < 2 || self.rel_graph.has_signed_mode() {
@@ -284,10 +343,7 @@ impl EmbodiedAgent {
             isla_core::ops::val_bin_obs(ctx, k)?;
         }
         if let Some(call) = symbol {
-            let Some(sym) = self.rel_graph.symbol() else {
-                return Err(CoreError::InvalidAction { action: call.primary, num_actions: 0 });
-            };
-            sym.validate_call(call)?;
+            self.rel_graph.validate_symbol_call(call)?;
         }
         self.agency.reconnect(opening)?;
         self.vision.reconnect(opening)?;
@@ -326,10 +382,7 @@ impl EmbodiedAgent {
             isla_core::ops::val_bin_obs(ctx, k)?;
         }
         if let Some(call) = input.symbol {
-            let Some(sym) = self.rel_graph.symbol() else {
-                return Err(CoreError::InvalidAction { action: call.primary, num_actions: 0 });
-            };
-            sym.validate_call(call)?;
+            self.rel_graph.validate_symbol_call(call)?;
         }
 
         self.tick += 1;
@@ -373,9 +426,9 @@ impl EmbodiedAgent {
             let self_hint = if ast.local_auth >= 0.30 && !ast.occluded { ast.peak_pos } else { None };
             // Derive visual motion expectation strictly from executed efference copy (`clean_pa`),
             // never from the previous tick's proposed action.
-            self.vision.set_last_pred_dir(clean_pa.and_then(|a| self.agency.cardinal_dir(a)));
+            let pred_dir = clean_pa.and_then(|a| self.agency.cardinal_dir(a));
             let motor_uncertain = self.rel_graph.is_verifying_motor();
-            let vs = self.vision.observe(frame, shift, self_hint, input.utility == 0.0, learn, motor_uncertain)?;
+            let vs = self.vision.observe(frame, shift, self_hint, pred_dir, input.utility == 0.0, learn, motor_uncertain)?;
             sf = vs.self_found;
 
             let move_dir = vs.move_dir;
@@ -487,9 +540,9 @@ impl EmbodiedAgent {
             chosen_action,
             shift,
             high_conf_error: hce,
-            body_auth: self.agency.local_gate.authority(),
-            ego_auth: self.agency.ego_gate.authority(),
-            valence_auth: self.rel_graph.valence_gate().authority(),
+            body_auth: self.agency.local_auth(),
+            ego_auth: self.agency.ego_auth(),
+            valence_auth: self.rel_graph.valence_auth(),
             rel_auth: self.rel_graph.rel_max_auth(),
             world_auth: self.rel_graph.world_max_auth(),
             context_auth: self.rel_graph.context_auth(),
@@ -507,7 +560,7 @@ impl EmbodiedAgent {
             self.next_exploration_action()
         };
         let offscreen_pk = self.agency.belief_peak().filter(|&(px, py, _)| {
-            self.agency.local_gate.authority() >= 0.30 && self.agency.is_occluded()
+            self.agency.local_auth() >= 0.30 && self.agency.is_occluded()
                 && (px < 0 || py < 0 || px >= i32::from(self.config.width) || py >= i32::from(self.config.height))
         });
 
@@ -522,7 +575,7 @@ impl EmbodiedAgent {
                 let oy = if ny < 0 { -ny } else if ny >= hi { ny - (hi - 1) } else { 0 };
                 ox + oy
             }).unwrap_or(local_action);
-            (act, AuthoritySource::UpperProposal, self.agency.local_gate.authority())
+            (act, AuthoritySource::UpperProposal, self.agency.local_auth())
         } else {
             let has_rel_self = sf || self.rel_last_self_id.is_some();
             let act_out = if !has_rel_self {
@@ -723,11 +776,11 @@ mod tests {
         assert_eq!(vf.tracks().len(), 2);
         for &(px, pw, by) in &[(4, 4, 2), (5, 3, 3), (5, 4, 4), (6, 4, 5), (7, 3, 6), (8, 4, 7)] {
             let f = mk(px, pw, 2, by);
-            vf.observe(SensoryInput::new(16, 9, &f), (0, 0), Some((px as i32 + 1, 8)), true, true, false).unwrap();
+            vf.observe(SensoryInput::new(16, 9, &f), (0, 0), Some((px as i32 + 1, 8)), None, true, true, false).unwrap();
             assert_eq!(vf.tracks().len(), 2, "bar shattered at px={px}, pw={pw}: {:?}", vf.tracks().iter().map(|t| t.area).collect::<Vec<_>>());
         }
         let f_touch = mk(8, 4, 8, 7);
-        vf.observe(SensoryInput::new(16, 9, &f_touch), (0, 0), Some((9, 8)), true, true, false).unwrap();
+        vf.observe(SensoryInput::new(16, 9, &f_touch), (0, 0), Some((9, 8)), None, true, true, false).unwrap();
         assert!(vf.tracks().len() <= 2, "contact spawned splinter: {}", vf.tracks().len());
     }
 
@@ -747,14 +800,13 @@ mod tests {
         assert_eq!(vf.tracks().len(), 3);
         // Age tracks for 3 ticks before pushing so all bodies are established distinct objects.
         for _ in 0..3 {
-            vf.observe(SensoryInput::new(10, 8, &f0), (0, 0), Some((1, 3)), true, true, false).unwrap();
+            vf.observe(SensoryInput::new(10, 8, &f0), (0, 0), Some((1, 3)), None, true, true, false).unwrap();
         }
         // Step right into contact with 2x1 box, then push it 3 consecutive ticks until touching 1x2 goal.
         let seq = [(2, 3, 3, 3), (3, 3, 4, 3), (4, 3, 5, 3)];
         for (sx, sy, bx, by) in seq {
-            vf.set_last_pred_dir(Some((1, 0)));
             let f = mk(sx, sy, bx, by, 7, 3);
-            let vs = vf.observe(SensoryInput::new(10, 8, &f), (0, 0), Some((sx as i32, sy as i32)), true, true, false).unwrap();
+            let vs = vf.observe(SensoryInput::new(10, 8, &f), (0, 0), Some((sx as i32, sy as i32)), Some((1, 0)), true, true, false).unwrap();
             assert!(vs.self_moved);
             assert_eq!(vf.tracks().len(), 3, "push merged self/box/goal at sx={sx}, bx={bx}");
         }
@@ -834,7 +886,7 @@ mod tests {
                 assert_eq!(r0, r1, "embodied multimodal symbol ED mismatch at tick {t} in {mode:?}");
                 assert_eq!(a0.query_symbol_readout().unwrap(), a1.query_symbol_readout().unwrap());
                 if miss {
-                    assert_eq!(a1.rel_graph().symbol().unwrap().active_call(), None);
+                    assert_eq!(a1.rel_graph.symbol_status().unwrap().active_call, None);
                 }
                 let (dx, dy) = match r1.0 { 0 => (0, -1), 1 => (0, 1), 2 => (-1, 0), _ => (1, 0) };
                 ax = (ax + dx).clamp(0, 9);
@@ -871,19 +923,19 @@ mod tests {
         for t in 0..160usize {
             let f = mk(ax, ay, 7, 3);
             let _ = ag.step(StepInput::new(Some(SensoryInput::new(10, 8, &f)), pa, 0.0, 0.0), true).unwrap();
-            if ag.vision().self_id().is_some() && ag.rel_graph().tick() >= 2 { break; }
+            if ag.vision.self_id().is_some() && ag.rel_graph.tick() >= 2 { break; }
             let a = ((t / 2) % 4) as u16;
             let (dx, dy) = match a { 0 => (0, -1), 1 => (0, 1), 2 => (-1, 0), _ => (1, 0) };
             ax = (ax + dx).clamp(0, 9);
             ay = (ay + dy).clamp(0, 7);
             pa = Some(a);
         }
-        assert!(ag.vision().self_id().is_some(), "warm-up failed to bind self_id");
+        assert!(ag.vision.self_id().is_some(), "warm-up failed to bind self_id");
         let open_ctx = [1u8, 0, 1, 0];
         let open_call = SymbolCall::single(0, 2);
         let f_re = mk(ax, ay, 7, 3);
         ag.reconnect_multimodal(SensoryInput::new(10, 8, &f_re), Some(&open_ctx), Some(open_call)).unwrap();
-        let rg_tick_before = ag.rel_graph().tick();
+        let rg_tick_before = ag.rel_graph.tick();
         // Step with genuine motion (and `context: None, symbol: None`) until `RelGraph::step_with_symbol`
         // executes BOTH its `!has_prev` opening-frame step (`+1`) and a subsequent transition (`+2`) with
         // non-empty entities; BOTH opening cues (`open_call` and `open_ctx`) must survive.
@@ -891,7 +943,7 @@ mod tests {
         for t in 0..16usize {
             let f = mk(ax, ay, 7, 3);
             let _ = ag.step(StepInput::new(Some(SensoryInput::new(10, 8, &f)), pa_re, 0.0, 0.0), true).unwrap();
-            if ag.rel_graph().tick() >= rg_tick_before + 2 { break; }
+            if ag.rel_graph.tick() >= rg_tick_before + 2 { break; }
             let a = if (t / 2) % 2 == 0 {
                 if ax < 5 { 3u16 } else { 2u16 }
             } else if ay < 4 {
@@ -904,9 +956,9 @@ mod tests {
             ay = (ay + dy).clamp(0, 7);
             pa_re = Some(a);
         }
-        assert!(ag.rel_graph().tick() >= rg_tick_before + 2, "reconnect test never completed opening + transition RelGraph steps");
-        assert_eq!(ag.rel_graph().symbol().unwrap().active_call(), Some(open_call));
-        assert_eq!(ag.rel_graph().wm_ctx().unwrap().active_bits(), open_ctx);
+        assert!(ag.rel_graph.tick() >= rg_tick_before + 2, "reconnect test never completed opening + transition RelGraph steps");
+        assert_eq!(ag.rel_graph.symbol_status().unwrap().active_call, Some(open_call));
+        assert_eq!(ag.rel_graph.context_active_bits().unwrap(), open_ctx);
 
         // Verify `learn = false` never mutates `action_obs`.
         let mut ag_f = EmbodiedAgent::new(PlayerConfig::new(10, 8, 4, 9916)).unwrap();

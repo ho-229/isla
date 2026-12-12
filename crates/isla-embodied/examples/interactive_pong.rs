@@ -282,6 +282,30 @@ impl MiniPong {
         self.misses = 0;
         self.recent.clear();
     }
+
+    fn dims(&self) -> (usize, usize) {
+        (self.w, self.h)
+    }
+
+    fn flip_polarity(&mut self) -> i8 {
+        self.polarity = -self.polarity;
+        self.polarity
+    }
+
+    fn court_summary(&self) -> String {
+        let (rh, rn, rr) = self.recent_hit_rate();
+        format!(
+            "Court: wall-bottom | polarity={} | hits={} misses={} (r2={:.3}; last {}: {}/{} = {:.3})",
+            if self.polarity > 0 { "+1 (normal)" } else { "-1 (REVERSED)" },
+            self.hits,
+            self.misses,
+            self.hit_rate(),
+            rn,
+            rh,
+            rn,
+            rr
+        )
+    }
 }
 
 fn key_name(k: u16) -> &'static str {
@@ -303,14 +327,12 @@ fn render_screen(
     frozen_fp: Option<&[u8]>,
 ) {
     let human = env.render_human();
-    let rg = ag.rel_graph();
-    let body_auth = ag.agency().local_gate.authority();
-    let self_id = ag.vision().self_id();
+    let (w, h) = env.dims();
+    let tel = ag.telemetry();
     let plan = ag.query_rel_plan().ok().flatten();
-    let (rh, rn, rr) = env.recent_hit_rate();
     let drift_note = match frozen_fp {
         Some(fp0) => {
-            if rg.learned_fingerprint_bytes().is_ok_and(|fp| fp == fp0) {
+            if ag.core_fingerprint_bytes().is_ok_and(|fp| fp == fp0) {
                 "FROZEN (0 drift)"
             } else {
                 "FROZEN (DRIFT!)"
@@ -322,45 +344,35 @@ fn render_screen(
     println!();
     println!(
         "=== ISLA Interactive Pong ({}x{}) | tick={} | {} | mode={:?} ===",
-        env.w,
-        env.h,
+        w,
+        h,
         ag.tick(),
         drift_note,
-        rg.config().mode
+        tel.mode
     );
-    println!(
-        "Court: wall-bottom | polarity={} | hits={} misses={} (r2={:.3}; last {}: {}/{} = {:.3})",
-        if env.polarity > 0 { "+1 (normal)" } else { "-1 (REVERSED)" },
-        env.hits,
-        env.misses,
-        env.hit_rate(),
-        rn,
-        rh,
-        rn,
-        rr
-    );
-    let pad = " ".repeat(env.w.saturating_sub(14) + 6);
+    println!("{}", env.court_summary());
+    let pad = " ".repeat(w.saturating_sub(14) + 6);
     println!("  Human (=paddle o=ball){pad}Anonymous binary retina -> ISLA");
-    for y in 0..env.h {
+    for y in 0..h {
         print!("  |");
-        for x in 0..env.w {
-            print!("{}", human[y * env.w + x]);
+        for x in 0..w {
+            print!("{}", human[y * w + x]);
         }
         print!("|      |");
-        for x in 0..env.w {
-            print!("{}", if retina[y * env.w + x] != 0 { '#' } else { '.' });
+        for x in 0..w {
+            print!("{}", if retina[y * w + x] != 0 { '#' } else { '.' });
         }
         println!("|");
     }
     println!(
         "  Frontend: body_auth={:.2} self_id={:?} | Core: rel_auth={:.2} world_auth={:.2} slot={}/{} switches={}",
-        body_auth,
-        self_id,
-        rg.rel_max_auth(),
-        rg.world_max_auth(),
-        rg.active_slot(),
-        rg.num_slots(),
-        rg.slot_switches()
+        tel.body_auth,
+        tel.self_id,
+        tel.rel_auth,
+        tel.world_auth,
+        tel.active_slot,
+        tel.num_slots,
+        tel.slot_switches
     );
     println!(
         "  Action: last={} u={:+.2} | plan={} | epistemic={:.2} | learn={}",
@@ -370,7 +382,7 @@ fn render_screen(
             || "none (exploring)".to_string(),
             |p| format!("{} (auth={:.2})", key_name(p.best_action), p.authority)
         ),
-        rg.epistemic_drive(),
+        tel.epistemic_drive,
         learn
     );
 }
@@ -387,10 +399,11 @@ fn step_n(
     animate_ms: u64,
     frozen_fp: Option<&[u8]>,
 ) {
+    let (w, h) = env.dims();
     for i in 0..n {
         env.render_retina(retina);
         let inp = StepInput::new(
-            Some(SensoryInput::new(env.w as u16, env.h as u16, retina)),
+            Some(SensoryInput::new(w as u16, h as u16, retina)),
             *pa,
             *u,
             *eff,
@@ -400,7 +413,7 @@ fn step_n(
         *pa = Some(act);
         *u = nu;
         *eff = ne;
-        if animate_ms > 0 && i % 2 == 0 {
+        if animate_ms > 0 && (i % 2 == 0 || i + 1 == n) {
             print!("\x1B[2J\x1B[H");
             env.render_retina(retina);
             render_screen(env, ag, retina, *pa, *u, learn, frozen_fp);
@@ -463,17 +476,17 @@ fn main() {
         render_screen(&env, &ag, &retina, pa, u, true, None);
 
         println!("\n>> [Stage 3] Silent paddle polarity flip (+1 -> -1, 6,000 ticks)...");
-        env.polarity = -1;
+        env.flip_polarity();
         env.reset_stats();
         step_n(6_000, &mut env, &mut ag, &mut retina, &mut pa, &mut u, &mut eff, true, 0, None);
         render_screen(&env, &ag, &retina, pa, u, true, None);
 
         println!("\n>> [Stage 4] Frozen learn=false verification (240 ticks)...");
-        let fp0 = ag.rel_graph().learned_fingerprint_bytes().expect("fp0");
+        let fp0 = ag.core_fingerprint_bytes().expect("fp0");
         step_n(240, &mut env, &mut ag, &mut retina, &mut pa, &mut u, &mut eff, false, 0, Some(&fp0));
         render_screen(&env, &ag, &retina, pa, u, false, Some(&fp0));
         assert_eq!(
-            ag.rel_graph().learned_fingerprint_bytes().expect("fp1"),
+            ag.core_fingerprint_bytes().expect("fp1"),
             fp0,
             "frozen drift detected"
         );
@@ -509,8 +522,8 @@ fn main() {
                 step_n(n, &mut env, &mut ag, &mut retina, &mut pa, &mut u, &mut eff, learn, 25, frozen_fp.as_deref());
             }
             Some("p") => {
-                env.polarity = -env.polarity;
-                println!("Flipped paddle polarity -> {}", env.polarity);
+                let pol = env.flip_polarity();
+                println!("Flipped paddle polarity -> {pol}");
                 render_screen(&env, &ag, &retina, pa, u, learn, frozen_fp.as_deref());
             }
             Some("f") => {
@@ -518,7 +531,7 @@ fn main() {
                 frozen_fp = if learn {
                     None
                 } else {
-                    Some(ag.rel_graph().learned_fingerprint_bytes().expect("fp"))
+                    Some(ag.core_fingerprint_bytes().expect("fp"))
                 };
                 println!("Toggled learn -> {learn}");
                 render_screen(&env, &ag, &retina, pa, u, learn, frozen_fp.as_deref());

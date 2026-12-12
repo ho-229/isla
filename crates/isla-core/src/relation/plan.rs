@@ -1,6 +1,7 @@
 //! Strictly read-only prospective action planning, depth-2/3 multi-entity obstacle detour
 //! imagination, working-memory path commitment, and opportunistic curiosity for [`super::RelGraph`].
 
+use super::indirect::GoalProposal;
 use super::{EntityObs, PairRelObs, RelCuriosityKind, RelCuriosityPlan, RelGraph, RelPlan};
 use crate::CoreError;
 use crate::ops::{sm_unit, val_act_id, val_bin_obs};
@@ -14,37 +15,7 @@ pub(super) struct PlanBeliefs<'a> {
     pub(super) eff_vals: Vec<f32>,
 }
 
-/// Upper-layer ("WHAT") goal proposal executed by `plan.rs`'s single unified lower-layer ("HOW")
-/// obstacle-aware motor executor (shared by `M2`, `E3`, and future communicative/symbolic actions).
-pub(super) enum GoalProposal {
-    /// Execute a single verified immediate action (e.g. already at `push_pose[action]`).
-    ExecuteAction { action: usize, weight: f32, authority: f32 },
-    /// Take a clean non-contact buffer action (e.g. respecting `min_gap = 2` before re-probing).
-    BufferAction { entity_idx: usize, avoid_action: usize, weight: f32, authority: f32 },
-    /// Navigate `self` around solid walls to `push_pose[desired_action]` on `entity_idx`.
-    ReachPose { entity_idx: usize, desired_action: usize, weight: f32, authority: f32 },
-}
-
 impl RelGraph {
-    pub(super) fn plain_content_val(&self, content: &[u8]) -> (f32, f32) {
-        let (v, c, _) = self.plain_content_val_stale(content);
-        (v, c)
-    }
-
-    pub(super) fn plain_content_val_stale(&self, content: &[u8]) -> (f32, f32, f32) {
-        let (ev, ec) = self.epi_plain.query_signed(content);
-        let e_stale = self.epi_plain.query_staleness(content);
-        if let Some(cx) = self.cortex.as_ref() && content.len() == cx.in_dim() {
-            let (sv, sc, c_stale) = cx.predict(content);
-            // Trust pattern-separated DG/CA3 episodic memory first; never let coarse cortical
-            // overlap hallucinate strong valence onto never-experienced shapes (e.g. static walls).
-            if ec < 0.05 { return (0.10 * sv, 0.10 * sc, c_stale); }
-            let w = ec / (ec + 0.20 * sc + 1e-4);
-            return (w * ev + (1.0 - w) * sv, ec.max(sc), e_stale);
-        }
-        (ev, ec, e_stale)
-    }
-
     /// Strictly read-only content valence conditioned on active working-memory context (if trusted).
     pub fn query_content_val(&self, content: &[u8]) -> Result<(f32, f32), CoreError> {
         let (v, c, _) = self.query_content_val_stale(content)?;
@@ -73,11 +44,6 @@ impl RelGraph {
     pub fn query_content_solid(&self, content: &[u8]) -> Result<(f32, f32), CoreError> {
         val_bin_obs(content, usize::from(self.config.content_dim))?;
         Ok(self.solid_mem.as_ref().map_or((0.0, 0.0), |sm| sm.query_signed(content)))
-    }
-
-    pub(super) fn entity_solid_prob(&self, content: &[u8]) -> f32 {
-        let (sv, sc) = self.solid_mem.as_ref().map_or((0.0, 0.0), |sm| sm.query_signed(content));
-        if sc >= 0.15 && sv > 0.25 { (sv * sc).clamp(0.0, 1.0) } else { 0.0 }
     }
 
     /// Strictly read-only predicted next relation probabilities `r_{t+1}` under candidate `action`.

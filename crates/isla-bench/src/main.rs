@@ -92,8 +92,7 @@ fn run_verify() -> Result<(), String> {
     for layout in [GridLayout::PillarsA, GridLayout::BarB] {
         for map in [ActionMap::Identity, ActionMap::Rotate90, ActionMap::Reverse180] {
             let mut g = GridProbe::new(GridLayout::PillarsA, 2340);
-            g.set_layout(layout);
-            g.set_action_map(map);
+            g.reconfigure(layout, map);
             verify_loop(layout.label(), g, 2340, 256)?;
         }
     }

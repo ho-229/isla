@@ -275,9 +275,9 @@ impl ContextMemoryZone {
 /// competitive falsification gating ([`AuthorityGate`]) against an unconditional baseline.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ContextChannel {
-    pub wm: ContextMemoryZone,
-    pub mem: EpisodicMemory,
-    pub gate: AuthorityGate,
+    wm: ContextMemoryZone,
+    mem: EpisodicMemory,
+    gate: AuthorityGate,
     ctx_dim: usize,
     content_dim: usize,
 }
@@ -296,6 +296,14 @@ impl ContextChannel {
     #[inline] pub fn is_active(&self) -> bool { self.wm.is_active() }
     #[inline] pub fn clear(&mut self) { self.wm.clear(); }
     #[inline] pub fn step_context(&mut self, ctx_in: &[u8]) { self.wm.step(ctx_in); }
+    #[inline] pub fn authority(&self) -> f32 { self.gate.authority() }
+    #[inline] pub fn retractions(&self) -> u64 { self.gate.retractions }
+    #[inline] pub fn active_bits(&self) -> Vec<u8> { self.wm.active_bits() }
+
+    /// Learned-only fingerprint (excludes transient working memory `wm`) for frozen checks.
+    pub fn learned_fingerprint_bytes(&self) -> Result<Vec<u8>, CoreError> {
+        serde_json::to_vec(&(&self.mem, &self.gate)).map_err(|e| CoreError::Serialization(e.to_string()))
+    }
 
     /// Strictly read-only context-modulated `(valence, confidence, staleness)` blended with the
     /// unconditional baseline `(pv, pc, p_stale)` according to developmental `gate.authority()`.

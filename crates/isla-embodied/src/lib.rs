@@ -12,8 +12,8 @@ pub mod agent;
 pub mod frontend;
 pub mod motion;
 
-pub use agent::{EmbodiedAgent, PlayerConfig, StepStats};
-pub use isla_core::{AuthoritySource, CoreError, Mode, SymbolCall, SymbolConfig, SymbolReadout};
+pub use agent::{AgentTelemetry, EmbodiedAgent, PlayerConfig, StepStats};
+pub use isla_core::{AuthoritySource, CoreError, Mode, SymbolCall, SymbolConfig, SymbolReadout, SymbolStatus};
 
 /// Borrowed binary 2D retina frame (`0` or `1` per cell, row-major `width * height`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

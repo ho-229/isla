@@ -90,7 +90,7 @@ flowchart TD
 
 ## Part II: 2D Visual-Motor Frontend (`isla-embodied`)
 
-`isla-embodied` (~2,480 lines including tests and comments) translates 2D binary frames into the domain-agnostic interface of `isla-core`.
+`isla-embodied` (~2,550 lines including tests and comments) translates 2D binary frames into the domain-agnostic interface of `isla-core`.
 
 ### 2.1 Explicit Inductive Priors of `isla-embodied`
 
@@ -106,8 +106,8 @@ flowchart TD
 
 ## Part III: Five-Entry Code Reading Map
 
-1. **Core interfaces & configs**: `crates/isla-core/src/relation/mod.rs` (`RelConfig`, `EntityObs`, `PairRelObs`, `RelStepOut`, `RelPlan`) and `crates/isla-core/src/symbol.rs` (`SymbolConfig`, `SymbolCall`, `SymbolReadout`).
+1. **Core interfaces & configs**: `crates/isla-core/src/relation/mod.rs` (`RelConfig`, `EntityObs`, `PairRelObs`, `RelStepOut`, `RelPlan`, unit tests in `relation/tests.rs`) and `crates/isla-core/src/symbol.rs` (`SymbolConfig`, `SymbolCall`, `SymbolReadout`, `SymbolStatus`).
 2. **Core 1-tick learning loop**: `RelGraph::step_with_symbol` in `crates/isla-core/src/relation/mod.rs`.
-3. **Read-only planning & beam executor**: `RelGraph::query_plan_with_suffix_pairs` and `execute_goal_proposal` in `crates/isla-core/src/relation/plan.rs`.
+3. **Read-only planning & beam executor**: `RelGraph::query_plan_with_suffix_pairs` and `execute_goal_proposal` in `crates/isla-core/src/relation/plan.rs` (acyclic downstream of `indirect.rs`).
 4. **Proto-language pathways**: `SymbolCortex::observe_grounding_event`, `observe_call_outcome`, `observe_comm_action_outcome`, `modulate_entity_beliefs`, and `query_comm_action_scores` in `crates/isla-core/src/symbol.rs`.
-5. **2D embodied closed loop**: `EmbodiedAgent::step` and `arbitrate_action` in `crates/isla-embodied/src/agent.rs`.
+5. **2D embodied closed loop**: `EmbodiedAgent::step`, `arbitrate_action`, and narrow diagnostic facade `telemetry` in `crates/isla-embodied/src/agent.rs`.

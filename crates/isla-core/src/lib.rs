@@ -17,7 +17,7 @@ pub mod ops;
 pub mod relation;
 pub mod symbol;
 
-pub use symbol::{SymbolCall, SymbolConfig, SymbolCortex, SymbolReadout};
+pub use symbol::{SymbolCall, SymbolConfig, SymbolCortex, SymbolReadout, SymbolStatus};
 
 use serde::{Deserialize, Serialize};
 use std::fmt;

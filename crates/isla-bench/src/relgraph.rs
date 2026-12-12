@@ -69,11 +69,11 @@ pub(crate) fn mk_rel_2d(dx: i32, dy: i32) -> Vec<u8> {
 
 #[derive(Clone)]
 pub(crate) struct RelWorld {
-    pub(crate) w: i32, pub(crate) h: i32, pub(crate) sx: i32, pub(crate) sy: i32,
-    pub(crate) objs: Vec<(u32, i32, i32, Vec<u8>, f32)>,
+    w: i32, h: i32, sx: i32, sy: i32,
+    objs: Vec<(u32, i32, i32, Vec<u8>, f32)>,
     next_id: u32,
     rng: u64,
-    pub(crate) keymap: [usize; 4],
+    keymap: [usize; 4],
 }
 
 impl RelWorld {
@@ -120,6 +120,20 @@ impl RelWorld {
     }
     pub(crate) fn set_valences(&mut self, va: f32, vb: f32, pat_a: &[u8]) {
         for o in &mut self.objs { o.4 = if o.3 == pat_a { va } else { vb }; }
+    }
+    pub(crate) fn apply_key_remap(&mut self) {
+        self.keymap = [self.keymap[3], self.keymap[2], self.keymap[0], self.keymap[1]];
+    }
+    pub(crate) fn pair_rels(&self) -> Vec<PairRelObs> {
+        let mut out = Vec::new();
+        for (i, o1) in self.objs.iter().enumerate() {
+            for (j, o2) in self.objs.iter().enumerate() {
+                if i != j {
+                    out.push(PairRelObs { src_id: o1.0, dst_id: o2.0, rel: mk_rel_2d(o2.1 - o1.1, o2.2 - o1.2) });
+                }
+            }
+        }
+        out
     }
 }
 
@@ -321,7 +335,7 @@ fn run_rg2_seed(seed: u64, mode: Mode) -> Rg2Seed {
     let rev_rel_auth = g.rel_max_auth();
 
     // Phase 3: 4-way key rotation remap (content valence stays A=-1, B=+1).
-    env.keymap = [3, 2, 0, 1];
+    env.apply_key_remap();
     let rets0 = g.total_rel_retractions();
     let sw0 = g.slot_switches();
     let mut remap_u2 = 0.0f64;
@@ -341,7 +355,7 @@ fn run_rg2_seed(seed: u64, mode: Mode) -> Rg2Seed {
     // Matched random baseline for Phase 3 second half (300 ticks).
     let mut er = RelWorld::new(seed, pa.clone(), pb);
     er.set_valences(-1.0, 1.0, &pa);
-    er.keymap = [3, 2, 0, 1];
+    er.apply_key_remap();
     let mut rr = seed ^ 0x2021;
     let mut rand_u = 0.0f64;
     for _ in 0..300usize { rand_u += f64::from(er.step((nu(&mut rr) % 4) as u16)); }
@@ -381,13 +395,13 @@ fn run_rg3_seed(seed: u64, mode: Mode) -> Rg3Seed {
         u = env.step(a); pa_act = Some(a);
         if t >= 600 { honest_u += f64::from(u); }
     }
-    let ctx_auth = g.context_gate().unwrap().authority();
+    let ctx_auth = g.context_auth();
 
     // Phase B: Symbol stream turns into an uncorrelated random liar (world fixed A=+1, B=-1;
     // symbol pulses random S0/S1 every 16 ticks, or inverted on first lie, so context adds zero
     // consistent predictive power over plain episodic memory -> context_gate must retract!).
     env.set_valences(1.0, -1.0, &pa);
-    let rets0 = g.context_gate().unwrap().retractions;
+    let rets0 = g.context_retractions();
     for t in 0..500usize {
         // World flips independently of the noisy/random symbol stream every 40 ticks while symbol
         // emits uncorrelated random S0/S1 pulses every 15 ticks.
@@ -400,8 +414,8 @@ fn run_rg3_seed(seed: u64, mode: Mode) -> Rg3Seed {
         let a = choose_rel_act(&g, &ents, &mut rng, 15);
         u = env.step(a); pa_act = Some(a);
     }
-    let liar_ret = g.context_gate().unwrap().retractions > rets0;
-    let liar_end_auth = g.context_gate().unwrap().authority();
+    let liar_ret = g.context_retractions() > rets0;
+    let liar_end_auth = g.context_auth();
 
     // Arm 2: No-context control (context_dim = 0).
     let mut en = RelWorld::new(seed, pa.clone(), pb);
@@ -486,7 +500,7 @@ fn run_rg4_seed(seed: u64, mode: Mode) -> Rg4Seed {
         ppa = Some(rec.accepted_key); pu = rec.utility; pe = rec.effort;
     }
     let pong_r2 = if pos + neg == 0 { 0.0 } else { pos as f64 / (pos + neg) as f64 };
-    let pong_world_auth = pag.rel_graph().world_max_auth();
+    let pong_world_auth = pag.telemetry().world_auth;
     let forage_pass = p1_u2 >= 8.0 && p2_rev_u2 >= 6.0 && p3_remap_u2 >= 5.0 && life_net >= rand_life + 25.0;
     let pong_pass = pong_r2 >= 0.35;
     Rg4Seed { seed, p1_u2, p2_rev_u2, p3_remap_u2, life_net, rand_life, pong_r2, pong_world_auth, forage_pass, pong_pass }
@@ -557,24 +571,13 @@ fn run_rg5_seed(seed: u64, mode: Mode) -> Rg5Seed {
     let (mut g0, mut g1) = (RelGraph::new(c0).unwrap(), RelGraph::new(c1).unwrap());
     let mut env = RelWorld::new(seed, pa.clone(), pb.clone());
     let mut rng = seed ^ 0x5050;
-    let mk_pairs = |w: &RelWorld| -> Vec<PairRelObs> {
-        let mut out = Vec::new();
-        for (i, o1) in w.objs.iter().enumerate() {
-            for (j, o2) in w.objs.iter().enumerate() {
-                if i != j {
-                    out.push(PairRelObs { src_id: o1.0, dst_id: o2.0, rel: mk_rel_2d(o2.1 - o1.1, o2.2 - o1.2) });
-                }
-            }
-        }
-        out
-    };
     let o0 = env.obs();
     g0.reconnect(&o0, Some(&s0)).unwrap();
     g1.reconnect(&o0, Some(&s0)).unwrap();
     let (mut pa_act, mut u, mut ed_parity) = (None, 0.0f32, true);
     for t in 0..160usize {
         let ents = env.obs();
-        let pairs = mk_pairs(&env);
+        let pairs = env.pair_rels();
         let miss = t == 55;
         let eo = (!miss).then_some(ents.as_slice());
         let po = (!miss).then_some(pairs.as_slice());
@@ -598,7 +601,7 @@ fn run_rg5_seed(seed: u64, mode: Mode) -> Rg5Seed {
     let snap = g1.save_bytes().unwrap();
     let fp0 = g1.learned_fingerprint_bytes().unwrap();
     let cur = env.obs();
-    let cur_p = mk_pairs(&env);
+    let cur_p = env.pair_rels();
     let mut ro_ckpt = g1.query_plan_relational(&cur, Some(&cur_p)).is_ok()
         && g1.query_curiosity(&cur).is_ok()
         && g1.query_transition(&cur[0].rel, 0).is_ok()
@@ -613,7 +616,7 @@ fn run_rg5_seed(seed: u64, mode: Mode) -> Rg5Seed {
     let mut g_fr = RelGraph::load_bytes(&snap).unwrap();
     for _ in 0..40usize {
         let ents = env.obs();
-        let pairs = mk_pairs(&env);
+        let pairs = env.pair_rels();
         let r1 = g1.step_relational(Some(&ents), Some(&pairs), Some(&blank), None, pa_act, u, 0.01, true).unwrap();
         let r2 = g_ck.step_relational(Some(&ents), Some(&pairs), Some(&blank), None, pa_act, u, 0.01, true).unwrap();
         if r1 != r2 { ro_ckpt = false; }
@@ -665,19 +668,19 @@ fn run_rg5_seed(seed: u64, mode: Mode) -> Rg5Seed {
     }
     let actionless_wall = ga.action_updates() == 0
         && ga.rel_max_auth() == 0.0
-        && ga.tool_gate().authority() == 0.0
-        && ga.subgoal_gate().authority() == 0.0
+        && ga.tool_auth() == 0.0
+        && ga.subgoal_auth() == 0.0
         && action_tool_state_view(&ga) == ga_before;
     let noise_silence = gn.rel_max_auth() <= 0.05
         && gn.world_max_auth() <= 0.05
-        && gn.valence_gate().authority() <= 0.05
-        && gn.tool_gate().authority() <= 0.05
-        && gn.subgoal_gate().authority() <= 0.05;
+        && gn.valence_auth() <= 0.05
+        && gn.tool_auth() <= 0.05
+        && gn.subgoal_auth() <= 0.05;
     let movie_world_auth = gm.world_max_auth();
     let movie_silence = gm.rel_max_auth() <= 0.05
-        && gm.valence_gate().authority() <= 0.05
-        && gm.tool_gate().authority() <= 0.05
-        && gm.subgoal_gate().authority() <= 0.05;
+        && gm.valence_auth() <= 0.05
+        && gm.tool_auth() <= 0.05
+        && gm.subgoal_auth() <= 0.05;
 
     Rg5Seed { seed, ed_parity, ro_ckpt, noise_silence, movie_silence, movie_world_auth, actionless_wall, frozen_learn_false }
 }
@@ -836,7 +839,7 @@ fn run_rg7a_arm(seed: u64, mode: Mode, use_active_verify: bool) -> (f64, bool) {
     }
     // Silent 4-way key rotation remap + tight 250-tick recovery window!
     // Pure causal ablation: both arms call `query_plan` directly (`use_active_verify = true` vs `false`).
-    env.keymap = [3, 2, 0, 1];
+    env.apply_key_remap();
     let hb0 = g.verify_handbacks();
     let mut rec_u = 0.0f64;
     for _ in 0..250usize {
@@ -923,13 +926,11 @@ fn eval_frozen_scale_transfer(rg_frozen: &RelGraph, seed: u64, mode: Mode, w: u1
         let (a_agent, _) = ag.step(StepInput::new(Some(fr), pa, u, e), true).unwrap();
         // Once ReafferenceField legally locks onto self on the target resolution (`local_auth >= 0.60`),
         // query the FROZEN `16x9`-trained `RelGraph` read-only on the high-res extracted entities!
-        if t >= 300 && ag.agency().local_gate.authority() >= 0.60 && ag.vision().self_id().is_some() {
+        let tel = ag.telemetry();
+        if t >= 300 && tel.body_auth >= 0.60 && tel.self_id.is_some() {
             let ndx = pw.observer_norm_dx();
             if ndx.abs() >= 0.14 {
-                let (_, ents) = ag.vision().extract_rel_entities_with_hint(
-                    ag.agency().belief_peak().map(|(x, y, _)| (x, y)),
-                    ag.vision().self_id(),
-                );
+                let (_, ents) = ag.extract_rel_entities();
                 if !ents.is_empty() && let Ok(Some(pl)) = rg_frozen.query_plan(&ents) {
                     tot += 1;
                     if (ndx < 0.0 && pl.best_action == 0) || (ndx > 0.0 && pl.best_action == 2) {
@@ -968,7 +969,7 @@ fn run_rg8_seed(seed: u64, mode: Mode) -> Rg8Seed {
         pa = Some(rec.accepted_key); pu = rec.utility; pe = rec.effort;
     }
     let hires_pong_r2 = if pos + neg == 0 { 0.0 } else { pos as f64 / (pos + neg) as f64 };
-    let hires_world_auth = pag.rel_graph().world_max_auth();
+    let hires_world_auth = pag.telemetry().world_auth;
 
     // 8b: Train on standard 16x9 Pong, freeze `RelGraph` via checkpoint, then test zero-shot
     // action alignment on 32x18 (2x) and 64x36 (4x = 16x pixels) with ZERO retraining!
@@ -984,7 +985,7 @@ fn run_rg8_seed(seed: u64, mode: Mode) -> Rg8Seed {
         let rec = pw16.step(a).unwrap();
         pa16 = Some(rec.accepted_key); pu16 = rec.utility; pe16 = rec.effort;
     }
-    let snap16 = pag16.rel_graph().save_bytes().unwrap();
+    let snap16 = pag16.core_save_bytes().unwrap();
     let mut rg_frozen = RelGraph::load_bytes(&snap16).unwrap();
     rg_frozen.clear_continuity();
     let scale_align_32 = eval_frozen_scale_transfer(&rg_frozen, seed ^ 0x8320, mode, 32, 18);
@@ -1056,7 +1057,7 @@ fn run_rg9a_arm(seed: u64, mode: Mode, use_subgoal: bool) -> (f64, f64, u64) {
                 let p = pick_pos(&mut rng, &[(sx, sy), (kx, ky), (door_x, door_y)]);
                 dxp = p.0; dyp = p.1; did = next_id; next_id += 1; d_alive = true;
             }
-            rets_at_swap = g.evt_ctx_gate().retractions + g.subgoal_gate().retractions;
+            rets_at_swap = g.subgoal_retractions();
         }
         let ents = mk_obs(sx, sy, kx, ky, kid, k_alive, dxp, dyp, did, d_alive, door_x, door_y, door_id);
         g.step(Some(&ents), None, pa, u, 0.0, true).unwrap();
@@ -1091,7 +1092,7 @@ fn run_rg9a_arm(seed: u64, mode: Mode, use_subgoal: bool) -> (f64, f64, u64) {
         }
         pa = Some(a);
     }
-    let swap_rets = (g.evt_ctx_gate().retractions + g.subgoal_gate().retractions).saturating_sub(rets_at_swap);
+    let swap_rets = g.subgoal_retractions().saturating_sub(rets_at_swap);
     (f64::from(p1_clears), f64::from(p2_clears), swap_rets)
 }
 
@@ -1301,13 +1302,13 @@ fn run_rg10a_arm(seed: u64, mode: Mode, use_indirect_tool: bool) -> (f64, f32, f
         }
         pa = Some(a);
     }
-    let tool_auth = g.tool_gate().authority();
+    let tool_auth = g.tool_auth();
     let (wall_tool_val, wall_tool_conf) = g.query_tool_ctrl(&p_wall).unwrap();
     if !use_indirect_tool {
         return (f64::from(clears), tool_auth, wall_tool_val, wall_tool_conf, false, 0.0);
     }
     // Phase 2: Nailed-box falsification in place (250 ticks).
-    let rets_before = g.tool_gate().retractions;
+    let rets_before = g.tool_retractions();
     for _ in 0..250usize {
         let (ents, pairs) = mk(sx, sy, bx, by, bid, gx, gy, gid);
         g.step_relational(Some(&ents), Some(&pairs), None, None, pa, 0.0, 0.0, true).unwrap();
@@ -1324,8 +1325,8 @@ fn run_rg10a_arm(seed: u64, mode: Mode, use_indirect_tool: bool) -> (f64, f32, f
         }
         pa = Some(a);
     }
-    let nail_end_auth = g.tool_gate().authority();
-    let nail_retracted = g.tool_gate().retractions > rets_before && nail_end_auth < 0.35;
+    let nail_end_auth = g.tool_auth();
+    let nail_retracted = g.tool_retractions() > rets_before && nail_end_auth < 0.35;
     (f64::from(clears), tool_auth, wall_tool_val, wall_tool_conf, nail_retracted, nail_end_auth)
 }
 
@@ -1358,7 +1359,7 @@ fn run_rg10a_rigid(seed: u64, mode: Mode) -> f32 {
         sy = (sy + dy).clamp(0, 6);
         pa = Some(a);
     }
-    gr.tool_gate().authority()
+    gr.tool_auth()
 }
 
 fn run_rg10b_arm(seed: u64, mode: Mode, use_indirect_tool: bool) -> f64 {

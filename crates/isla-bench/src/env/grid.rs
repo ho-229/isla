@@ -86,12 +86,9 @@ impl GridProbe {
         g
     }
 
-    pub fn set_action_map(&mut self, map: ActionMap) {
-        self.action_map = map;
-    }
-
-    pub fn set_layout(&mut self, layout: GridLayout) {
+    pub fn reconfigure(&mut self, layout: GridLayout, map: ActionMap) {
         self.layout = layout;
+        self.action_map = map;
         if self.layout.is_wall(self.agent.0, self.agent.1) {
             self.agent = self.sample_free(self.target, self.hazard);
         }
@@ -200,9 +197,9 @@ mod tests {
         g_id.target = (14, 0);
         g_id.hazard = (14, 8);
         let mut g_rot = g_id.clone();
-        g_rot.set_action_map(ActionMap::Rotate90);
+        g_rot.reconfigure(GridLayout::PillarsA, ActionMap::Rotate90);
         let mut g_rev = g_id.clone();
-        g_rev.set_action_map(ActionMap::Reverse180);
+        g_rev.reconfigure(GridLayout::PillarsA, ActionMap::Reverse180);
 
         let r0 = g_id.step(0).unwrap(); // up -> (2, 3)
         let r1 = g_rot.step(0).unwrap(); // rotated -> right -> (3, 4)

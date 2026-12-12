@@ -312,15 +312,15 @@ fn run_a2_arm(seed: u64, mode: Mode, push_prior: bool, tool_rollout: bool, activ
         }
         pa = Some(a);
     }
-    let rg = ag.rel_graph();
+    let tel = ag.telemetry();
     A2ArmOut {
         clears: f64::from(clears),
-        tauth: rg.tool_gate().authority(),
-        spont_wins: rg.tool_spontaneous_wins(),
-        probe_wins: rg.tool_probe_wins(),
-        probe_steps: rg.tool_probe_steps(),
-        probe_handbacks: rg.tool_probe_handbacks(),
-        probe_aborts: rg.tool_probe_aborts(),
+        tauth: tel.tool_auth,
+        spont_wins: tel.tool_spontaneous_wins,
+        probe_wins: tel.tool_probe_wins,
+        probe_steps: tel.tool_probe_steps,
+        probe_handbacks: tel.tool_probe_handbacks,
+        probe_aborts: tel.tool_probe_aborts,
     }
 }
 
@@ -471,7 +471,7 @@ fn run_a3_arm(seed: u64, mode: Mode, use_indirect_tool: bool) -> A3ArmOut {
         }
         pa = Some(a);
     }
-    let tool_auth = g.tool_gate().authority();
+    let tool_auth = g.tool_auth();
     let (wall_tool_val, wall_tool_conf) = g.query_tool_ctrl(&p_wall).unwrap();
     let (spont_wins, probe_wins, probe_steps, probe_handbacks, probe_aborts) = (
         g.tool_spontaneous_wins(),
@@ -487,7 +487,7 @@ fn run_a3_arm(seed: u64, mode: Mode, use_indirect_tool: bool) -> A3ArmOut {
             spont_wins, probe_wins, probe_steps, probe_handbacks, probe_aborts,
         };
     }
-    let rets_before = g.tool_gate().retractions;
+    let rets_before = g.tool_retractions();
     for _ in 0..250usize {
         let (ents, pairs) = mk_shuffled(&mut rng, sx, sy, bx, by, bid, gx, gy, gid, &wall_ids);
         g.step_relational(Some(&ents), Some(&pairs), None, None, pa, 0.0, 0.0, true).unwrap();
@@ -504,8 +504,8 @@ fn run_a3_arm(seed: u64, mode: Mode, use_indirect_tool: bool) -> A3ArmOut {
         }
         pa = Some(a);
     }
-    let nail_end_auth = g.tool_gate().authority();
-    let nail_retracted = g.tool_gate().retractions > rets_before && nail_end_auth < 0.35;
+    let nail_end_auth = g.tool_auth();
+    let nail_retracted = g.tool_retractions() > rets_before && nail_end_auth < 0.35;
     A3ArmOut {
         clears: f64::from(clears), tool_auth, wall_tool_val, wall_tool_conf,
         nail_retracted, nail_end_auth,
@@ -606,7 +606,7 @@ fn run_a4_arm(seed: u64, mode: Mode, use_subgoal: bool) -> (bool, f64, f64, u64)
                 let p = spawn_rect(&mut rng, 1, 2, &av);
                 vx = p.0; vy = p.1; v_alive = true;
             }
-            rets_at_swap = ag.rel_graph().evt_ctx_gate().retractions + ag.rel_graph().subgoal_gate().retractions;
+            rets_at_swap = ag.telemetry().subgoal_retractions;
         }
         render(sx, sy, hx, hy, h_alive, vx, vy, v_alive, drx, dry, &mut buf);
         let (a, _) = ag.step(StepInput::new(Some(SensoryInput::new(w as u16, h as u16, &buf)), pa, u, 0.0), true).unwrap();
@@ -642,7 +642,7 @@ fn run_a4_arm(seed: u64, mode: Mode, use_subgoal: bool) -> (bool, f64, f64, u64)
         }
         pa = Some(a);
     }
-    let swap_rets = (ag.rel_graph().evt_ctx_gate().retractions + ag.rel_graph().subgoal_gate().retractions).saturating_sub(rets_at_swap);
+    let swap_rets = ag.telemetry().subgoal_retractions.saturating_sub(rets_at_swap);
     (horiz_is_key_p1, f64::from(p1), f64::from(p2), swap_rets)
 }
 
@@ -713,12 +713,10 @@ fn eval_a5_res(rg_frozen: &RelGraph, seed: u64, mode: Mode, w: u16, h: u16) -> A
         let (a_agent, _) = ag.step(StepInput::new(Some(fr), pa, u, e), true).unwrap();
         if t >= 300 {
             tot_f += 1;
-            if ag.agency().local_gate.authority() >= 0.60 && ag.vision().self_id().is_some() && pw.observer_norm_dx().abs() >= 0.14 {
+            let tel = ag.telemetry();
+            if tel.body_auth >= 0.60 && tel.self_id.is_some() && pw.observer_norm_dx().abs() >= 0.14 {
                 elig_f += 1;
-                let (_, ents) = ag.vision().extract_rel_entities_with_hint(
-                    ag.agency().belief_peak().map(|(x, y, _)| (x, y)),
-                    ag.vision().self_id(),
-                );
+                let (_, ents) = ag.extract_rel_entities();
                 if !ents.is_empty() && let Ok(Some(pl)) = rg_frozen.query_plan(&ents) {
                     eval_f += 1;
                     let ndx = pw.observer_norm_dx();
@@ -766,11 +764,9 @@ fn eval_a5_res(rg_frozen: &RelGraph, seed: u64, mode: Mode, w: u16, h: u16) -> A
         let (a_boot, _) = ag_cl.step(StepInput::new(Some(fr), pa_cl, u_cl, e_cl), true).unwrap();
         // 0 = planned_new, 1 = planned_hold, 2 = abstain_stay, 3 = fallback_empty, 4 = fallback_unlocked
         let bucket: u8;
-        let a_exec = if t >= 600 && ag_cl.agency().local_gate.authority() >= 0.60 && ag_cl.vision().self_id().is_some() {
-            let (_, ents) = ag_cl.vision().extract_rel_entities_with_hint(
-                ag_cl.agency().belief_peak().map(|(x, y, _)| (x, y)),
-                ag_cl.vision().self_id(),
-            );
+        let tel_cl = ag_cl.telemetry();
+        let a_exec = if t >= 600 && tel_cl.body_auth >= 0.60 && tel_cl.self_id.is_some() {
+            let (_, ents) = ag_cl.extract_rel_entities();
             if !ents.is_empty() {
                 if in_gap {
                     let _ = rg_cl.reconnect(&ents, None);
@@ -884,7 +880,7 @@ fn run_a5_seed(seed: u64, mode: Mode) -> A5Seed {
         let rec = pw16.step(a).unwrap();
         pa16 = Some(rec.accepted_key); pu16 = rec.utility; pe16 = rec.effort;
     }
-    let snap16 = pag16.rel_graph().save_bytes().unwrap();
+    let snap16 = pag16.core_save_bytes().unwrap();
     let mut rg_frozen = RelGraph::load_bytes(&snap16).unwrap();
     rg_frozen.clear_continuity();
     let s32 = eval_a5_res(&rg_frozen, seed ^ 0x8320, mode, 32, 18);

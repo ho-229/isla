@@ -200,6 +200,54 @@ impl MiniSandbox {
         let neg = self.recent.iter().filter(|&&v| v < 0).count();
         (pos, neg)
     }
+
+    fn toggle_reversal(&mut self) -> bool {
+        self.reversed = !self.reversed;
+        self.reversed
+    }
+
+    fn rotate_motor_remap(&mut self) -> usize {
+        self.remap_rot = (self.remap_rot + 1) % 4;
+        self.remap_rot
+    }
+
+    fn swap_shapes(&mut self) -> &'static str {
+        self.shape_pair = (self.shape_pair + 1) % 2;
+        let f_cells = Self::item_cells(self.fx, self.fy, self.food_shape());
+        let p_cells = Self::item_cells(self.px, self.py, self.poison_shape());
+        let f_touch_self = f_cells.iter().any(|&(cx, cy)| (cx - self.sx).abs() + (cy - self.sy).abs() <= 1);
+        let p_touch_self = p_cells.iter().any(|&(cx, cy)| (cx - self.sx).abs() + (cy - self.sy).abs() <= 1);
+        let fp_touch = f_cells.iter().any(|&(fx, fy)| {
+            p_cells.iter().any(|&(px, py)| (fx - px).abs() + (fy - py).abs() <= 1)
+        });
+        if f_touch_self {
+            self.respawn_item(true);
+        }
+        if p_touch_self || fp_touch {
+            self.respawn_item(false);
+        }
+        if self.shape_pair == 0 { "bars" } else { "block+L" }
+    }
+
+    fn toggle_camera_shake(&mut self) -> bool {
+        self.camera_shake = !self.camera_shake;
+        self.camera_shake
+    }
+
+    fn world_summary(&self, sym_cue: Option<SymbolCall>) -> String {
+        format!(
+            "World: shapes={} | valence={} | remap_rot={} | shake={} | sym={:?}",
+            if self.shape_pair == 0 { "bars" } else { "block+L" },
+            if self.reversed { "REVERSED" } else { "normal" },
+            self.remap_rot,
+            if self.camera_shake { "ON" } else { "off" },
+            sym_cue.map(|c| c.primary)
+        )
+    }
+
+    fn hits(&self) -> (u64, u64) {
+        (self.food_hits, self.poison_hits)
+    }
 }
 
 fn act_name(a: u16) -> &'static str {
@@ -223,14 +271,13 @@ fn render_screen(
     frozen_fp: Option<&[u8]>,
 ) {
     let human = env.render_human();
-    let rg = ag.rel_graph();
-    let body_auth = ag.agency().local_gate.authority();
-    let self_id = ag.vision().self_id();
+    let tel = ag.telemetry();
     let plan = ag.query_rel_plan().ok().flatten();
     let (r_pos, r_neg) = env.recent_balance();
+    let (food_hits, poison_hits) = env.hits();
     let drift_note = match frozen_fp {
         Some(fp0) => {
-            let same = rg.learned_fingerprint_bytes().is_ok_and(|fp| fp == fp0);
+            let same = ag.core_fingerprint_bytes().is_ok_and(|fp| fp == fp0);
             if same { "FROZEN (0 drift)" } else { "FROZEN (DRIFT!)" }
         }
         None => "LEARNING (online)",
@@ -241,16 +288,9 @@ fn render_screen(
         "=== ISLA Interactive Sandbox | tick={} | {} | mode={:?} ===",
         ag.tick(),
         drift_note,
-        rg.config().mode
+        tel.mode
     );
-    println!(
-        "World: shapes={} | valence={} | remap_rot={} | shake={} | sym={:?}",
-        if env.shape_pair == 0 { "bars" } else { "block+L" },
-        if env.reversed { "REVERSED" } else { "normal" },
-        env.remap_rot,
-        if env.camera_shake { "ON" } else { "off" },
-        sym_cue.map(|c| c.primary)
-    );
+    println!("{}", env.world_summary(sym_cue));
     println!("  Human view (@=self +=pos X=neg)       Anonymous binary retina -> ISLA");
     for y in 0..H {
         print!("  |");
@@ -265,13 +305,13 @@ fn render_screen(
     }
     println!(
         "  Frontend: body_auth={:.2} self_id={:?} | Core: rel_auth={:.2} slot={}/{} switches={} epistemic={:.2}",
-        body_auth,
-        self_id,
-        rg.rel_max_auth(),
-        rg.active_slot(),
-        rg.num_slots(),
-        rg.slot_switches(),
-        rg.epistemic_drive()
+        tel.body_auth,
+        tel.self_id,
+        tel.rel_auth,
+        tel.active_slot,
+        tel.num_slots,
+        tel.slot_switches,
+        tel.epistemic_drive
     );
     println!(
         "  Action: last={} u={:+.1} | plan={} | hits: +{} / -{} (last 20: +{} / -{}) | learn={}",
@@ -281,8 +321,8 @@ fn render_screen(
             || "none (exploring)".to_string(),
             |p| format!("{} (auth={:.2})", act_name(p.best_action), p.authority)
         ),
-        env.food_hits,
-        env.poison_hits,
+        food_hits,
+        poison_hits,
         r_pos,
         r_neg,
         learn
@@ -377,20 +417,20 @@ fn main() {
         render_screen(&env, &ag, &retina, pa, u, true, None, None);
 
         println!("\n>> [Stage 2] Silent valence reversal (food <-> poison, 300 ticks)...");
-        env.reversed = true;
+        env.toggle_reversal();
         step_n(300, &mut env, &mut ag, &mut retina, &mut pa, &mut u, &mut eff, true, None, 0, None);
         render_screen(&env, &ag, &retina, pa, u, true, None, None);
 
         println!("\n>> [Stage 3] Silent motor remap (rotate 4 keys, 400 ticks)...");
-        env.remap_rot = (env.remap_rot + 1) % 4;
+        env.rotate_motor_remap();
         step_n(400, &mut env, &mut ag, &mut retina, &mut pa, &mut u, &mut eff, true, None, 0, None);
         render_screen(&env, &ag, &retina, pa, u, true, None, None);
 
         println!("\n>> [Stage 4] Frozen learn=false verification (80 ticks)...");
-        let fp0 = ag.rel_graph().learned_fingerprint_bytes().expect("fp0");
+        let fp0 = ag.core_fingerprint_bytes().expect("fp0");
         step_n(80, &mut env, &mut ag, &mut retina, &mut pa, &mut u, &mut eff, false, None, 0, Some(&fp0));
         render_screen(&env, &ag, &retina, pa, u, false, None, Some(&fp0));
-        assert_eq!(ag.rel_graph().learned_fingerprint_bytes().expect("fp1"), fp0, "frozen drift detected");
+        assert_eq!(ag.core_fingerprint_bytes().expect("fp1"), fp0, "frozen drift detected");
         println!("\nDEMO_OK");
         return;
     }
@@ -423,24 +463,24 @@ fn main() {
                 step_n(n, &mut env, &mut ag, &mut retina, &mut pa, &mut u, &mut eff, learn, sym_cue, 45, frozen_fp.as_deref());
             }
             Some("r") => {
-                env.reversed = !env.reversed;
-                println!("Toggled valence reversal -> reversed={}", env.reversed);
+                let rev = env.toggle_reversal();
+                println!("Toggled valence reversal -> reversed={rev}");
                 render_screen(&env, &ag, &retina, pa, u, learn, sym_cue, frozen_fp.as_deref());
             }
             Some("m") => {
-                env.remap_rot = (env.remap_rot + 1) % 4;
-                println!("Applied silent motor remap -> remap_rot={}", env.remap_rot);
+                let rot = env.rotate_motor_remap();
+                println!("Applied silent motor remap -> remap_rot={rot}");
                 render_screen(&env, &ag, &retina, pa, u, learn, sym_cue, frozen_fp.as_deref());
             }
             Some("n") => {
-                env.shape_pair = (env.shape_pair + 1) % 2;
-                println!("Swapped object shapes -> {}", if env.shape_pair == 0 { "bars" } else { "block+L" });
+                let label = env.swap_shapes();
+                println!("Swapped object shapes -> {label}");
                 env.render_retina(&mut retina);
                 render_screen(&env, &ag, &retina, pa, u, learn, sym_cue, frozen_fp.as_deref());
             }
             Some("c") => {
-                env.camera_shake = !env.camera_shake;
-                println!("Toggled camera shake -> {}", env.camera_shake);
+                let shake = env.toggle_camera_shake();
+                println!("Toggled camera shake -> {shake}");
                 render_screen(&env, &ag, &retina, pa, u, learn, sym_cue, frozen_fp.as_deref());
             }
             Some("f") => {
@@ -448,7 +488,7 @@ fn main() {
                 frozen_fp = if learn {
                     None
                 } else {
-                    Some(ag.rel_graph().learned_fingerprint_bytes().expect("fp"))
+                    Some(ag.core_fingerprint_bytes().expect("fp"))
                 };
                 println!("Toggled learn -> {learn}");
                 render_screen(&env, &ag, &retina, pa, u, learn, sym_cue, frozen_fp.as_deref());

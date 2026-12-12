@@ -180,10 +180,7 @@ mod tests {
             let mut p1_net = 0.0f64;
             let mut spam_peak_auth = 0.0f32;
             let track_spam = |gr: &RelGraph, peak: &mut f32| {
-                let sym = gr.symbol().unwrap();
-                let cur = sym.ground_gate.authority()
-                    .max(sym.call_ctx_gate.authority())
-                    .max(sym.speaker_trust(SPAM_SPEAKER_ID));
+                let cur = gr.symbol_spam_auth(SPAM_SPEAKER_ID);
                 if cur > *peak { *peak = cur; }
             };
             for t in 0..360usize {

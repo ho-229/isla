@@ -103,7 +103,7 @@ impl SparseMap {
 pub struct ReafferenceField {
     cfg: AgencyConfig, tick: u64, mc: MotionCompLayer,
     ego_world: SparseMap, ego_self: SparseMap, world_local: SparseMap, self_local: SparseMap,
-    pub ego_gate: AuthorityGate, pub local_gate: AuthorityGate,
+    ego_gate: AuthorityGate, local_gate: AuthorityGate,
     has_prev1: bool, has_prev2: bool, prev1: Vec<u8>, prev2: Vec<u8>,
     vel_x: Vec<i8>, vel_y: Vec<i8>, vel_age: Vec<u8>, on_age: Vec<u8>, off_age: Vec<u8>,
     prev_shift_dir: usize, last_act: Option<u16>, key_streak: u16, stale_peak: u16,
@@ -140,6 +140,8 @@ impl ReafferenceField {
     }
 
     pub fn config(&self) -> AgencyConfig { self.cfg }
+    #[inline] pub fn ego_auth(&self) -> f32 { self.ego_gate.authority() }
+    #[inline] pub fn local_auth(&self) -> f32 { self.local_gate.authority() }
     pub fn is_occluded(&self) -> bool { self.occluded }
     pub fn vis_conf(&self) -> f32 { self.vis_conf }
     pub fn body_slots_len(&self) -> usize { self.body_slots.len() }

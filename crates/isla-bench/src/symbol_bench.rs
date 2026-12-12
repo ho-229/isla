@@ -317,8 +317,9 @@ fn run_s1_seed(seed: u64, mode: Mode) -> S1Seed {
             if hit.is_some() || step_i == 23 { break; }
         }
     }
-    let ground_auth = g.symbol().unwrap().ground_gate.authority();
-    let directive_auth = g.symbol().unwrap().directive_gate.authority();
+    let sym_p1 = g.symbol_status().unwrap();
+    let ground_auth = sym_p1.ground_auth;
+    let directive_auth = sym_p1.directive_auth;
 
     // Phase 2: STRICTLY FROZEN (`learn = false`) zero-shot compositional evaluation on [C, D]
     // vs matched `no_symbol` and `noise_symbol` controls on identical spawned layouts!
@@ -358,8 +359,7 @@ fn run_s1_seed(seed: u64, mode: Mode) -> S1Seed {
 
     // Phase 3: Autonomous Drongo deception — Speaker 1 issues false positive bait while Speaker 0
     // stays honest. Agent acts strictly via `query_plan` (zero evaluator coordinate scripts).
-    let liar_pre_trust = g.symbol().unwrap().speaker_trust(1);
-    let liar_pre_rets = g.symbol().unwrap().speaker_gate(1).map_or(0, |gt| gt.retractions);
+    let (liar_pre_trust, liar_pre_rets) = g.symbol_speaker_status(1);
     for trial in 0..32usize {
         arena.spawn_two(pa.clone(), pb.clone());
         let is_liar = trial % 2 == 0;
@@ -387,8 +387,9 @@ fn run_s1_seed(seed: u64, mode: Mode) -> S1Seed {
         }
     }
     let (post_retract_frozen_acc, _) = eval_frozen(&g, 0);
-    let sym_end = g.symbol().unwrap();
-    let liar_retractions = sym_end.speaker_gate(1).map_or(0, |gt| gt.retractions).saturating_sub(liar_pre_rets);
+    let (liar_end_trust, liar_end_rets) = g.symbol_speaker_status(1);
+    let (honest_end_trust, _) = g.symbol_speaker_status(0);
+    let liar_retractions = liar_end_rets.saturating_sub(liar_pre_rets);
     S1Seed {
         seed,
         ground_auth,
@@ -399,9 +400,9 @@ fn run_s1_seed(seed: u64, mode: Mode) -> S1Seed {
         frozen_zero_drift,
         liar_pre_trust,
         liar_retractions,
-        liar_end_trust: sym_end.speaker_trust(1),
-        honest_end_trust: sym_end.speaker_trust(0),
-        directives_intact: sym_end.query_directive(d_pos).0 > 0.45 && sym_end.query_directive(d_neg).0 < -0.45,
+        liar_end_trust,
+        honest_end_trust,
+        directives_intact: g.query_symbol_directive(d_pos).0 > 0.45 && g.query_symbol_directive(d_neg).0 < -0.45,
         post_retract_frozen_acc,
     }
 }
@@ -483,8 +484,8 @@ fn run_s2_pair(seed: u64, mode: Mode, overlap_limit: u16) -> (f32, f32, f32, f32
     (
         late_hits as f32 / late_n as f32,
         late_shared as f32 / late_n as f32,
-        brain_b.symbol().unwrap().call_ctx_gate.authority(),
-        brain_a.symbol().unwrap().comm_gate.authority(),
+        brain_b.symbol_status().unwrap().call_ctx_auth,
+        brain_a.symbol_status().unwrap().comm_auth,
     )
 }
 
@@ -524,8 +525,9 @@ fn run_s3_seed(seed: u64, mode: Mode) -> S3Seed {
             let e = vec![EntityObs { id: 10 + t as u32, content: pats[k].clone(), rel: fixed_r.clone() }];
             g.step_with_symbol(Some(&e), None, None, None, Some(SymbolCall::single(0, perm[k])), None, 0.0, 0.0, true).unwrap();
         }
-        let g_auth = g.symbol().unwrap().ground_gate.authority();
-        let p1_comm = g.symbol().unwrap().comm_action_updates;
+        let st_p1 = g.symbol_status().unwrap();
+        let g_auth = st_p1.ground_auth;
+        let p1_comm = st_p1.comm_action_updates;
 
         // Phase 2: Switch to expressive naming (first 30 trials).
         let mut rng = seed ^ 0x5555_6666;
@@ -587,10 +589,7 @@ fn run_s4_seed(seed: u64, mode: Mode) -> S4Seed {
     let mut phase1_net = 0.0f64;
     let mut spam_peak_auth = 0.0f32;
     let track_spam = |gr: &RelGraph, peak: &mut f32| {
-        let sym = gr.symbol().unwrap();
-        let cur = sym.ground_gate.authority()
-            .max(sym.call_ctx_gate.authority())
-            .max(sym.speaker_trust(SPAM_SPEAKER_ID));
+        let cur = gr.symbol_spam_auth(SPAM_SPEAKER_ID);
         if cur > *peak { *peak = cur; }
     };
     // Strictly phase-blind exploration schedule: warm-up `25%` for initial `t < 80`, then constant `5%`
@@ -636,10 +635,7 @@ fn run_s4_seed(seed: u64, mode: Mode) -> S4Seed {
         eff = nu_e;
     }
     let slot_switches = g.slot_switches().saturating_sub(sw_before);
-    let sym = g.symbol().unwrap();
-    let spam_end_auth = sym.ground_gate.authority()
-        .max(sym.call_ctx_gate.authority())
-        .max(sym.speaker_trust(SPAM_SPEAKER_ID));
+    let spam_end_auth = g.symbol_spam_auth(SPAM_SPEAKER_ID);
     let spam_entity_chaotic = g.is_entity_chaotic(SPAM_ENTITY_ID);
 
     // Matched random-action baseline on identical seed.
@@ -702,7 +698,7 @@ fn run_s5_seed(seed: u64, mode: Mode) -> S5Seed {
         if r0 != r1 { ed_parity = false; }
         if g0.query_plan(&e).unwrap() != g1.query_plan(&e).unwrap() { ed_parity = false; }
         if g0.query_symbol_readout(&e).unwrap() != g1.query_symbol_readout(&e).unwrap() { ed_parity = false; }
-        if miss && g1.symbol().unwrap().active_call().is_some() {
+        if miss && g1.symbol_status().unwrap().active_call.is_some() {
             missing_clears_wm = false;
         }
         pa_act = (!miss).then_some((t % 4) as u16);
@@ -740,10 +736,11 @@ fn run_s5_seed(seed: u64, mode: Mode) -> S5Seed {
         let e = vec![EntityObs { id: 1, content: if t % 2 == 0 { pa.clone() } else { pb.clone() }, rel: fixed_r.clone() }];
         ga.step_with_symbol(Some(&e), None, None, None, None, None, 1.0, 0.01, true).unwrap();
     }
+    let sa = ga.symbol_status().unwrap();
     let actionless = ga.action_updates() == 0
         && ga.rel_max_auth() == 0.0
-        && ga.symbol().unwrap().comm_action_updates == 0
-        && ga.symbol().unwrap().comm_gate.authority() == 0.0;
+        && sa.comm_action_updates == 0
+        && sa.comm_auth == 0.0;
 
     // 3. Random noise symbol wall (`ground_gate`, `directive_gate`, `call_ctx_gate` all <= 0.05).
     let mut gn = RelGraph::new(RelConfig::new(16, 16, 4, seed ^ 0x5502, mode).with_symbol(SymbolConfig::new(8))).unwrap();
@@ -755,10 +752,7 @@ fn run_s5_seed(seed: u64, mode: Mode) -> S5Seed {
         let e = vec![EntityObs { id: 200 + t as u32, content: ct.clone(), rel: fixed_r.clone() }];
         gn.step_with_symbol(Some(&e), None, None, None, Some(SymbolCall::single(0, r_sym)), None, 0.0, 0.0, true).unwrap();
     }
-    let sn = gn.symbol().unwrap();
-    let noise_max_auth = sn.ground_gate.authority()
-        .max(sn.directive_gate.authority())
-        .max(sn.call_ctx_gate.authority());
+    let noise_max_auth = gn.symbol_status().unwrap().max_channel_auth;
     let noise_zero_ground = noise_max_auth <= 0.05;
 
     S5Seed {

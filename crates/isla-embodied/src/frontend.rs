@@ -91,7 +91,6 @@ impl VisualFrontend {
     #[inline] pub fn self_id(&self) -> Option<u32> { self.self_id }
     #[inline] pub fn self_found(&self) -> bool { self.self_id.is_some() }
     #[inline] pub fn tracks(&self) -> &[Track] { &self.tracks }
-    #[inline] pub fn set_last_pred_dir(&mut self, dir: Option<(i32, i32)>) { self.last_pred_dir = dir; }
     #[inline] pub fn clear_blocked(&mut self) { self.blocked_cells.fill(0); }
 
     pub fn validate_state(&self, width: u16, height: u16) -> Result<(), CoreError> {
@@ -338,10 +337,12 @@ impl VisualFrontend {
         frame: SensoryInput<'_>,
         shift: (i8, i8),
         self_hint: Option<(i32, i32)>,
+        pred_dir: Option<(i32, i32)>,
         outcome_silent: bool,
         learn: bool,
         motor_uncertain: bool,
     ) -> Result<VisionStep, CoreError> {
+        self.last_pred_dir = pred_dir;
         self.warp(shift.0, shift.1);
         let (w, h) = (usize::from(self.width), usize::from(self.height));
         for i in 0..(w * h) {
