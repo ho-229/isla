@@ -17,7 +17,7 @@ flowchart LR
 
 ## Part I: Domain-Agnostic Core (`isla-core`)
 
-`isla-core` (~8,700 lines including tests and comments) depends only on `serde` and `serde_json`. Its production code contains no 2D coordinates, pixel grids, image processing, object class labels, backpropagation, `HashSet`, or `VecDeque` (unit tests under `#[cfg(test)]` use small synthetic fixtures).
+`isla-core` (~13,400 `rustfmt`-formatted lines including ~2,375 lines of unit tests and comments) depends only on `serde` and `serde_json`. Its production code contains no 2D coordinates, pixel grids, image processing, object class labels, backpropagation, `HashSet`, or `VecDeque` (unit tests under `#[cfg(test)]` use small synthetic fixtures).
 
 ### 1.1 Explicit Inductive Priors and Pre-Maturity Heuristics of `isla-core`
 
@@ -37,7 +37,7 @@ flowchart LR
 
 - **Sparse projection, `Mode` branches, and event-driven boundary (`ops.rs`, `world.rs`, `agency.rs`, `frontend.rs`, `agent.rs`)**:
   - For binary input `x` with `m = ||x||_0 > 0`, unit `j` computes `acc_j / sqrt(m)` (or `1 - |acc_j / sqrt(m)|` when `ei_balanced = true`), subtracts optional homeostasis threshold `theta_j`, and selects the top `k` units.
-  - `Mode::SpikingBinary` (primary) and `Mode::SparseScalar` (continuous-amplitude reference) diverge at 3 production code sites: `ops.rs:83` emits `1.0` vs. `sigmoid(raw)`; `memory.rs:270` (`ContextMemoryZone::spikes`) emits `1.0` vs. `sigmoid(4m - 1)`; and `relation/mod.rs:388` (`RelGraph::new`) initializes `w_out_world` for `SparseScalar` scaled by `1 / 0.72` (about `+38.9%`) relative to `SpikingBinary`. Identical `top-k` winner sets are guaranteed only for a single projection given identical inputs, weights, and thresholds; once online plasticity modifies weights, thresholds, and actions, closed-loop trajectories diverge.
+  - `Mode::SpikingBinary` (primary) and `Mode::SparseScalar` (continuous-amplitude reference) diverge at 3 production code sites: `ops.rs:171` emits `1.0` vs. `sigmoid(raw)`; `memory.rs:674` (`ContextMemoryZone::spikes`) emits `1.0` vs. `sigmoid(4m - 1)`; and `relation/mod.rs:448` (`RelGraph::new`) initializes `w_out_world` for `SparseScalar` scaled by `1 / 0.72` (about `+38.9%`) relative to `SpikingBinary`. Identical `top-k` winner sets are guaranteed only for a single projection given identical inputs, weights, and thresholds; once online plasticity modifies weights, thresholds, and actions, closed-loop trajectories diverge.
   - *What is event-gated today*: CSR 2-synapse exit coincidence (`H_exit` traverses only currently extinguished bits in `off_mask`), quiet-frame and unchanged-relation short-circuits in `VisualFrontend` and `EmbodiedAgent` (note: when `base_hold <= 1` and entities are non-empty, `RelGraph` still steps on unchanged relations), pixel onset/offset local reafference in `ReafferenceField` (pixels are still scanned to detect edges), unwritten episodic-table bypass (`writes == 0`; note: zero-utility symbol grounding can write episodic memory) and cortical bypass (`hits == 0 && replay_hits == 0`), and event-latched working memory (`ContextMemoryZone`).
   - *What remains synchronous / full-scan*: top-level execution advances in discrete physical ticks (`step()`), and `sparse_topk_inner` still scans all `h` candidate hidden units and allocates the output `Vec` rather than pushing spikes through a sparse forward adjacency list into an asynchronous continuous-time event queue.
 - **Second-order gate (`authority.rs`)**: Given model error `e_m` and baseline error `e_a`, advantage `adv = e_a - e_m` returns early without adding wins/losses (and without incrementing `uncomparable_obs`, which is incremented only by explicit `observe_uncomparable` calls) when `|adv| <= 0.05` or within the constructor-specified `min_gap` ticks (first evidence is exempt). Discounted wins/losses (`gamma`, prior `1.2`, tracked `var_m`) produce a normal-approximated Beta lower confidence bound (`z = 1.96`, span `0.22`), attenuated by Page-CUSUM volatility `r = clamp(cusum / h_vol, 0, 1)` where `h_vol` is clamped to `[1.5, 20.0]`. Crossing `cusum >= h_vol` clears accumulated win/loss mass and halves `err_m`, `var_m`, and `cnt_m`; `cusum` resets when `win_m <= loss_m`. Reported retraction/recovery counts use `0.50 / 0.30 / 0.65` hysteresis.
@@ -64,7 +64,7 @@ flowchart TD
     Sym -->|"Pure comm_policy (only when comm_vocab == num_actions)"| Exec
 ```
 
-- **Structure pathway (`slot.rs`, `world.rs`, `mod.rs`)**:
+- **Structure pathway (`slot.rs`, `world.rs`, `mod.rs`, `step.rs`)**:
   - Residual action-conditioned transition predictor `H_act` (`H_ACT = 128, K_ACT = 6`) competes per relation bit against passive trajectory baseline `H_world` (`H_WORLD = 128, K_WORLD = 8`) and persistence on `rel_gates`. Within a step, matched entities are processed sequentially in the `matched` loop rather than via simultaneous whole-tick batching.
   - Controllable-subspace weight `ctrl_weight(k)` combines causal dominance `dom = clamp((ratio - 0.32) / 0.12, 0, 1)` (where `ratio = af / (af + pf + 0.001)`) with `base = max(clamp(g_auth / 0.25, 0, 1), clamp(af / (0.18 * max_af), 0, 1))`, returning `dom * base`.
   - CSR-sorted sparse 2-synapse exit predictors `H_exit` (up to `1024` pairs; dual-pathway learning rate `0.44`, decay `0.998`, clamp `[-2, 2]`, falling back to `0.85` without context) and apical context `H_EXIT_CTX = 384` (note: in the 25-bit configuration, `w_in_exit_ctx` alone is `112.5 KiB`) support read-only multi-step passive rollout (`query_world_rollout`) gated by dwell-clock, match, and confidence checks.
@@ -72,12 +72,12 @@ flowchart TD
   - `V(rel)` TD-0 maintenance anchors contact states (`ev_cur >= 0.55`) and skips stationary/stalled self-loops (`!self_stalled && cur_rel != pe_rel`; changes in uncontrollable bits alone still satisfy `cur_rel != pe_rel`), whereas `V_signed(rel)` strictly gates updates on `sg_prev >= 0.20 || (!self_stalled && ctrl_moved)`. Action-value planning takes max positive contribution per action while accumulating negative avoidance terms (`1.8 * v_eff * V^3 * max(prog + 0.35, 0)`).
   - Entities with high residual unpredictability (`chaos_ema`) and content flip rate (`content_flip_ema`) are quarantined from transition learning and planning.
   - A continuous `epistemic_drive` neuromodulator mixes deterministic action information gain into `query_plan` when motor authority is low or volatile, and habituates if uncertainty persists.
-- **WHAT / HOW separation (`indirect.rs`, `plan.rs`)**:
+- **WHAT / HOW separation (`subgoal.rs`, `tool.rs`, `plan.rs`)**:
   - `SubgoalState` binds zero-utility precondition events in event-gated `wm_evt` (countdown `SUBGOAL_TTL = 96` activates once two positive events and `rel_auth >= 0.30` are established) and modulates `PlanBeliefs`. When `wm_evt` is active, positive outcomes can suppress unconditional `epi_plain` overwrites.
   - `ToolCausalityState` discovers detachable movable entities from `PairRelObs` co-motion, falsifies nailed/rigid/autonomous objects (tracking stalled directions in an unbounded `Vec<u16>` — same-version checkpoints are byte-exact, while pre-v1 snapshots lacking `tool_stall_actions` deserialize it as empty via `serde(default)`), learns `(tool, target)` indirect utility, scores candidate push directions, and emits `GoalProposal::{ExecuteAction, BufferAction, ReachPose}`.
   - `plan.rs` executes contact navigation (with depth-2/3 solid-obstacle detour imagination, `wm_plan`, and `wm_inhibit`) and `ReachPose` navigation via a wall-aware fixed-beam (`K = 2`, horizon `2..=6`) rollout deduplicated by relation state.
 
-### 1.4 Proto-Language / Communication Cortex (`symbol.rs`)
+### 1.4 Proto-Language / Communication Cortex (`symbol/mod.rs`)
 
 `SymbolCortex` is inactive when `vocab_size == 0` (its configuration struct still serializes as part of `RelConfig`). It functions as an upper proto-language and inter-agent communication cortex rather than an acoustic or visual RX/TX transducer:
 
@@ -90,7 +90,7 @@ flowchart TD
 
 ## Part II: 2D Visual-Motor Frontend (`isla-embodied`)
 
-`isla-embodied` (~2,550 lines including tests and comments) translates 2D binary frames into the domain-agnostic interface of `isla-core`.
+`isla-embodied` (~4,600 `rustfmt`-formatted lines including tests and comments) translates 2D binary frames into the domain-agnostic interface of `isla-core`.
 
 ### 2.1 Explicit Inductive Priors of `isla-embodied`
 
@@ -106,8 +106,8 @@ flowchart TD
 
 ## Part III: Five-Entry Code Reading Map
 
-1. **Core interfaces & configs**: `crates/isla-core/src/relation/mod.rs` (`RelConfig`, `EntityObs`, `PairRelObs`, `RelStepOut`, `RelPlan`, unit tests in `relation/tests.rs`) and `crates/isla-core/src/symbol.rs` (`SymbolConfig`, `SymbolCall`, `SymbolReadout`, `SymbolStatus`).
-2. **Core 1-tick learning loop**: `RelGraph::step_with_symbol` in `crates/isla-core/src/relation/mod.rs`.
-3. **Read-only planning & beam executor**: `RelGraph::query_plan_with_suffix_pairs` and `execute_goal_proposal` in `crates/isla-core/src/relation/plan.rs` (acyclic downstream of `indirect.rs`).
-4. **Proto-language pathways**: `SymbolCortex::observe_grounding_event`, `observe_call_outcome`, `observe_comm_action_outcome`, `modulate_entity_beliefs`, and `query_comm_action_scores` in `crates/isla-core/src/symbol.rs`.
+1. **Core interfaces & configs**: `crates/isla-core/src/relation/mod.rs` (`RelConfig`, `EntityObs`, `PairRelObs`, `RelStepOut`, `RelPlan`, lifecycle/checkpoints; unit tests in `relation/tests.rs`) and `crates/isla-core/src/symbol/mod.rs` (`SymbolConfig`, `SymbolCall`, `SymbolReadout`, `SymbolStatus`; unit tests in `symbol/tests.rs`).
+2. **Core 1-tick learning loop**: `RelGraph::step_with_symbol` in `crates/isla-core/src/relation/step.rs` (with M1/M2 upper causality cleanly separated in `subgoal.rs` and `tool.rs`).
+3. **Read-only planning & beam executor**: `RelGraph::query_plan_with_suffix_pairs` and `execute_goal_proposal` in `crates/isla-core/src/relation/plan.rs` (acyclic downstream of `subgoal.rs` and `tool.rs`).
+4. **Proto-language pathways**: `SymbolCortex::observe_grounding_event`, `observe_call_outcome`, `observe_comm_action_outcome`, `modulate_entity_beliefs`, and `query_comm_action_scores` in `crates/isla-core/src/symbol/mod.rs`.
 5. **2D embodied closed loop**: `EmbodiedAgent::step`, `arbitrate_action`, and narrow diagnostic facade `telemetry` in `crates/isla-embodied/src/agent.rs`.

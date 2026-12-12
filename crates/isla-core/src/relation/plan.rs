@@ -1,7 +1,7 @@
 //! Strictly read-only prospective action planning, depth-2/3 multi-entity obstacle detour
 //! imagination, working-memory path commitment, and opportunistic curiosity for [`super::RelGraph`].
 
-use super::indirect::GoalProposal;
+use super::tool::GoalProposal;
 use super::{EntityObs, PairRelObs, RelCuriosityKind, RelCuriosityPlan, RelGraph, RelPlan};
 use crate::CoreError;
 use crate::ops::{sm_unit, val_act_id, val_bin_obs};

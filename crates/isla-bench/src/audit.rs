@@ -7,12 +7,12 @@
 //!
 //! Quantitative causal audit benchmarks (`A1..A5`) on unseen seeds `10740..=10751`.
 
-use crate::env::arcade::{ArcadeWorld, CourtKind};
-use crate::env::{Environment, RETINA_LEN};
-use crate::relgraph::{
+use crate::common::{
     FlatConcatLearner, RelWorld, choose_rel_act, mean, mk_rel_2d, nu, pat16, pmap, rect_hit,
     rect_sep,
 };
+use crate::env::arcade::{ArcadeWorld, CourtKind};
+use crate::env::{Environment, RETINA_LEN};
 use isla_core::Mode;
 use isla_core::relation::{EntityObs, PairRelObs, RelConfig, RelGraph};
 use isla_embodied::{EmbodiedAgent, PlayerConfig, SensoryInput, StepInput};

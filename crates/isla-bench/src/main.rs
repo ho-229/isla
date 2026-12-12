@@ -6,6 +6,8 @@
 #[allow(dead_code)]
 mod audit;
 #[allow(dead_code)]
+mod common;
+#[allow(dead_code)]
 mod env;
 mod relgraph;
 mod symbol_bench;
