@@ -178,12 +178,18 @@ mod tests {
 
             let (mut pa, mut u, mut eff) = (None::<u16>, 0.0f32, 0.0f32);
             let mut p1_net = 0.0f64;
+            let mut spam_peak_auth = 0.0f32;
+            let track_spam = |gr: &RelGraph, peak: &mut f32| {
+                let sym = gr.symbol().unwrap();
+                let cur = sym.ground_gate.authority()
+                    .max(sym.call_ctx_gate.authority())
+                    .max(sym.speaker_trust(SPAM_SPEAKER_ID));
+                if cur > *peak { *peak = cur; }
+            };
             for t in 0..360usize {
                 let obs = env.obs();
                 g.step_with_symbol(Some(&obs), None, None, None, Some(env.spam_call()), pa, u, eff, true).unwrap();
-                if t >= 180 {
-                    p1_net += f64::from(u - eff);
-                }
+                track_spam(&g, &mut spam_peak_auth);
                 let eps = if t < 80 { 25 } else { 5 };
                 let a = if (nu(&mut rng) % 100) < eps {
                     (nu(&mut rng) % 4) as u16
@@ -191,40 +197,36 @@ mod tests {
                     g.query_plan(&obs).unwrap().map_or((nu(&mut rng) % 4) as u16, |p| p.best_action)
                 };
                 let (nu_u, nu_e) = env.step(a);
+                if t >= 180 { p1_net += f64::from(nu_u - nu_e); }
                 pa = Some(a);
                 u = nu_u;
                 eff = nu_e;
             }
-            let sw_before = g.slot_switches();
+            let mut sw_before = 0u64;
             env.trigger_regime_shift();
             let mut p2_net = 0.0f64;
             for t in 0..480usize {
                 let obs = env.obs();
                 g.step_with_symbol(Some(&obs), None, None, None, Some(env.spam_call()), pa, u, eff, true).unwrap();
-                if t >= 240 {
-                    p2_net += f64::from(u - eff);
-                }
-                let eps = if t < 120 { 15 } else { 5 };
-                let a = if (nu(&mut rng) % 100) < eps {
+                if t == 0 { sw_before = g.slot_switches(); }
+                track_spam(&g, &mut spam_peak_auth);
+                let a = if (nu(&mut rng) % 100) < 5 {
                     (nu(&mut rng) % 4) as u16
                 } else {
                     g.query_plan(&obs).unwrap().map_or((nu(&mut rng) % 4) as u16, |p| p.best_action)
                 };
                 let (nu_u, nu_e) = env.step(a);
+                if t >= 240 { p2_net += f64::from(nu_u - nu_e); }
                 pa = Some(a);
                 u = nu_u;
                 eff = nu_e;
             }
-            let sw = g.slot_switches() - sw_before;
-            let sym = g.symbol().unwrap();
-            let spam_auth = sym.ground_gate.authority()
-                .max(sym.call_ctx_gate.authority())
-                .max(sym.speaker_trust(SPAM_SPEAKER_ID));
+            let sw = g.slot_switches().saturating_sub(sw_before);
             assert!(p1_net > 10.0 && p2_net > 10.0 && sw >= 1,
                 "S4 dev smoke failed in {mode:?}: p1_net={p1_net:.2} p2_net={p2_net:.2} sw={sw} rel_auth={}",
                 g.rel_max_auth());
-            assert!(spam_auth <= 0.05 && g.is_entity_chaotic(SPAM_ENTITY_ID),
-                "S4 spam wall failed in {mode:?}: spam_auth={spam_auth:.3} chaotic={}",
+            assert!(spam_peak_auth <= 0.05 && g.is_entity_chaotic(SPAM_ENTITY_ID),
+                "S4 spam wall failed in {mode:?}: spam_peak_auth={spam_peak_auth:.3} chaotic={}",
                 g.is_entity_chaotic(SPAM_ENTITY_ID));
         }
     }

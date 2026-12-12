@@ -1,7 +1,8 @@
-//! Physical and diagnostic environments for evaluating `isla-core`.
+//! Physical and diagnostic environments for evaluating `isla-embodied` and `isla-core`.
 //!
-//! Only the anonymous binary retina frame (`width * height` in `{0, 1}`),
-//! `accepted_key` (efference copy), scalar `utility`, and `effort` may enter `isla-core`.
+//! For 2D retina tasks, only the anonymous binary retina frame (`width * height` in `{0, 1}`),
+//! `accepted_key` (efference copy), scalar `utility`, and `effort` may enter `isla-embodied`
+//! (which translates frames into domain-agnostic `EntityObs` for `isla-core`).
 //! `ObserverMeta` is strictly for external scoring / logging.
 
 pub mod arcade;

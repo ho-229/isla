@@ -1,6 +1,6 @@
 //! Bidirectional symbol grounding and communication benchmark suite (`S1..S5`).
 //!
-//! Unseen confirmatory seeds: **`10840..=10851`** (12 seeds, disjoint from development seeds
+//! Unseen confirmatory seeds: **`10940..=10951`** (12 seeds, disjoint from development seeds
 //! `9900..=9999` and earlier confirmatory batches).
 //! Primary mode: `Mode::SpikingBinary`; `Mode::SparseScalar` reported separately as reference.
 
@@ -13,8 +13,8 @@ use std::thread;
 use std::time::Instant;
 
 pub const CONFIRMATORY_SEEDS: [u64; 12] = [
-    10840, 10841, 10842, 10843, 10844, 10845,
-    10846, 10847, 10848, 10849, 10850, 10851,
+    10940, 10941, 10942, 10943, 10944, 10945,
+    10946, 10947, 10948, 10949, 10950, 10951,
 ];
 
 fn nu(rng: &mut u64) -> u32 {
@@ -612,12 +612,17 @@ fn run_s4_seed(seed: u64, mode: Mode) -> S4Seed {
         eff = nu_e;
     }
 
-    let sw_before = g.slot_switches();
+    let mut sw_before = 0u64;
     env.trigger_regime_shift();
     let mut phase2_net = 0.0f64;
     for t in 0..480usize {
         let obs = env.obs();
         g.step_with_symbol(Some(&obs), None, None, None, Some(env.spam_call()), pa, u, eff, true).unwrap();
+        if t == 0 {
+            // Capture slot-switch baseline strictly AFTER consuming Phase 1's final old-rule transition
+            // and BEFORE any post-shift action feedback enters the learner.
+            sw_before = g.slot_switches();
+        }
         track_spam(&g, &mut spam_peak_auth);
         let a = if (nu(&mut rng) % 100) < 5 {
             (nu(&mut rng) % 4) as u16
@@ -953,7 +958,7 @@ mod tests {
     use super::*;
 
     /// Multi-seed dev-set smoke covering all S1..S5 runners on dev seeds `9910..=9917` ONLY
-    /// (strictly disjoint from unseen confirmatory seeds `10840..=10851`).
+    /// (strictly disjoint from unseen confirmatory seeds `10940..=10951`).
     #[test]
     fn symbol_suite_s1_to_s5_dev_seeds_smoke_both_modes() {
         let dev_seeds = [9910u64, 9911, 9912, 9913, 9914, 9915, 9916, 9917];

@@ -1,4 +1,4 @@
-//! Core and embodied benchmark suite (`RG1..RG10`) on unseen seeds `10540..=10551`.
+//! Core and embodied benchmark suite (`RG1..RG10`) on registered existing v1 baseline seeds `10540..=10551`.
 //!
 //! Primary mode: `Mode::SpikingBinary` (1-bit sparse spikes);
 //! `Mode::SparseScalar` is reported strictly as a continuous reference.
@@ -1709,7 +1709,7 @@ pub fn run_relgraph(out: Option<&str>, threads: usize) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    /// Fast design-seed (`9910`, NEVER confirmatory `10240..=10251`) invariant smoke test for RG5/RG6/RG7/RG9/RG10.
+    /// Fast design-seed (`9910`, NEVER confirmatory `10540..=10551`) invariant smoke test for RG5/RG6/RG7/RG9/RG10.
     #[test]
     fn relgraph_v6_safety_walls_and_design_smoke() {
         for mode in [Mode::SpikingBinary, Mode::SparseScalar] {

@@ -885,13 +885,13 @@ mod tests {
         ag.reconnect_multimodal(SensoryInput::new(10, 8, &f_re), Some(&open_ctx), Some(open_call)).unwrap();
         let rg_tick_before = ag.rel_graph().tick();
         // Step with genuine motion (and `context: None, symbol: None`) until `RelGraph::step_with_symbol`
-        // executes both its `!has_prev` opening-frame path and a subsequent transition with non-empty entities;
-        // BOTH opening cues (`open_call` and `open_ctx`) must survive.
+        // executes BOTH its `!has_prev` opening-frame step (`+1`) and a subsequent transition (`+2`) with
+        // non-empty entities; BOTH opening cues (`open_call` and `open_ctx`) must survive.
         let mut pa_re = None::<u16>;
         for t in 0..16usize {
             let f = mk(ax, ay, 7, 3);
             let _ = ag.step(StepInput::new(Some(SensoryInput::new(10, 8, &f)), pa_re, 0.0, 0.0), true).unwrap();
-            if ag.rel_graph().tick() > rg_tick_before { break; }
+            if ag.rel_graph().tick() >= rg_tick_before + 2 { break; }
             let a = if (t / 2) % 2 == 0 {
                 if ax < 5 { 3u16 } else { 2u16 }
             } else if ay < 4 {
@@ -904,7 +904,7 @@ mod tests {
             ay = (ay + dy).clamp(0, 7);
             pa_re = Some(a);
         }
-        assert!(ag.rel_graph().tick() > rg_tick_before, "reconnect test never triggered RelGraph::step_with_symbol");
+        assert!(ag.rel_graph().tick() >= rg_tick_before + 2, "reconnect test never completed opening + transition RelGraph steps");
         assert_eq!(ag.rel_graph().symbol().unwrap().active_call(), Some(open_call));
         assert_eq!(ag.rel_graph().wm_ctx().unwrap().active_bits(), open_ctx);
 

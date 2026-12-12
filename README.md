@@ -34,10 +34,10 @@ RUSTFLAGS="-D warnings" cargo build --release --offline -j 2 -p isla-bench
 
 Raw JSON outputs are stored in `docs/evidence/`. Full protocol definitions, causal ablations (`A1..A5`), mode comparisons, per-seed outliers, and limitations are documented in [docs/benchmarks.md](docs/benchmarks.md).
 
-| Suite | Unseen Seeds | `SpikingBinary` (1-bit primary) | `SparseScalar` (continuous ref) | Passed (1-bit) | Below Threshold (1-bit) |
+| Suite | Seed Batch | `SpikingBinary` (1-bit primary) | `SparseScalar` (continuous ref) | Passed (1-bit) | Below Threshold (1-bit) |
 |---|---|---|---|---|---|
-| `relgraph` (`RG1..RG10`) | `10540..=10551` | 4 / 10 | 4 / 10 | `RG1, RG2, RG3, RG5` | `RG4, RG6, RG7, RG8, RG9, RG10` |
-| `symbol` (`S1..S5`) | `10840..=10851` | 5 / 5 | 4 / 5 | `S1, S2, S3, S4, S5` | None (`SparseScalar`: `S2` `shared 8/12` vs `9/12`) |
+| `relgraph` (`RG1..RG10`) | `10540..=10551` (existing v1 baseline) | 4 / 10 | 4 / 10 | `RG1, RG2, RG3, RG5` | `RG4, RG6, RG7, RG8, RG9, RG10` |
+| `symbol` (`S1..S5`) | `10940..=10951` (fresh unseen) | 3 / 5 | 5 / 5 | `S3, S4, S5` | `S1` (`9/12` vs `10/12`), `S2` (`hit 8/12`, `shared 7/12`) |
 
 Single-core throughput (`SpikingBinary`, release build on Intel Core i5-11320H @ 3.20GHz, `rustc 1.99.0-nightly`, timing includes benchmark step/environment loop on seed `9910`): `relgraph_core` (4,000 ticks) `6,917 ticks/s` (`144.6 us/tick`); `relgraph_embodied_2d` (2,000 ticks) `1,442 ticks/s` (`693.4 us/tick`).
 

@@ -212,7 +212,7 @@ fn run_a1_seed(seed: u64, mode: Mode) -> A1Seed {
     }
 }
 
-// ---------- A2: RG10b 6-arm factorial decomposition (push_prior x orbit_bfs x active_verify x indirect_tool) ----------
+// ---------- A2: RG10b 6-arm factorial decomposition (push_prior x tool_rollout x active_verify x indirect_tool) ----------
 #[derive(Clone, Serialize)]
 struct A2Seed {
     seed: u64,
@@ -245,14 +245,14 @@ struct A2ArmOut {
     probe_aborts: u64,
 }
 
-fn run_a2_arm(seed: u64, mode: Mode, push_prior: bool, orbit_bfs: bool, active_verify: bool, indirect_tool: bool) -> A2ArmOut {
+fn run_a2_arm(seed: u64, mode: Mode, push_prior: bool, tool_rollout: bool, active_verify: bool, indirect_tool: bool) -> A2ArmOut {
     let (w, h) = (10i32, 8i32);
     let cfg = PlayerConfig::new(w as u16, h as u16, 4, seed ^ 0xab00)
         .with_mode(mode)
         .with_subgoal(false)
         .with_indirect_tool(indirect_tool)
         .with_push_prior(push_prior)
-        .with_tool_rollout(orbit_bfs)
+        .with_tool_rollout(tool_rollout)
         .with_active_verify(active_verify);
     let mut ag = EmbodiedAgent::new(cfg).unwrap();
     let mut rng = seed ^ 0xab11;
