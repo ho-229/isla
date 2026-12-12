@@ -6,10 +6,10 @@ ISLA is a backpropagation-free, sparse 1-bit spiking, event-gated online causal 
 
 ## Workspace Structure and Inductive Priors
 
-- **`crates/isla-core`** (~13,400 `rustfmt`-formatted lines including 2,375 lines in `relation/tests.rs` and `symbol/tests.rs`, plus inline module tests and comments; production code has zero 2D/pixel/environment dependencies and zero `HashSet`/`VecDeque`)
+- **`crates/isla-core`**
   - *Structural priors*: forward temporal causality with executed efference copies (`prev_action`); entity-level factorization into anonymous binary `content` and `rel` vectors (plus optional directed `PairRelObs`, `context`, `proprio`, and `SymbolCall`); sparse `top-k` competition (1-bit `Mode::SpikingBinary` primary, paired with a continuous-amplitude `Mode::SparseScalar` reference mode) and DG/CA3 pattern separation; competitive second-order authority gating (`AuthorityGate`); local TD proximity propagation and event-gated working memory (`ContextMemoryZone`); WHAT/HOW two-layer goal-execution separation with bounded `K = 2` rollout; and optional discrete symbol/speaker slots with documented pre-maturity exploration biases (`SymbolCortex`).
   - *Learned online*: action-conditioned relation transitions and multi-slot motor remappings, passive asynchronous CSR exit trajectory models (`H_exit`), entity content valences and solidity, zero-utility precondition subgoals, pairwise tool causality, cross-modal symbol grounding, compositional `[Directive, Referent]` modulation, per-speaker trust retraction, and expressive communicative policies.
-- **`crates/isla-embodied`** (~4,600 `rustfmt`-formatted lines including tests and comments; explicit 2D visual/motor frontend)
+- **`crates/isla-embodied`**
   - *Physical/visual priors*: 2D grid topology and rigid integer camera-shift compensation (`MotionCompLayer`); local onset/offset reafference-cancellation body discovery (`ReafferenceField`); 4-connected contour tracking with quiet-frame short-circuiting, common-fate healing, Voronoi multi-owner contact propagation (`VecDeque`), and optional `use_push_prior` (`VisualFrontend`); 25-bit ego-centered foveal log-scale spatial encoding (`REL_OBS_DIM = 25`), scale-normalized `4x4` shape patches (`PATCH_DIM = 16`), and 4-bit proprioceptive motion direction (`PROPRIO_DIM = 4`).
 - **`crates/isla-bench`** (Verification and benchmark CLI)
   - Subcommands: `info`, `verify`, `relgraph`, `audit`, and `symbol` (evaluates primary 1-bit `Mode::SpikingBinary` alongside the continuous-amplitude `Mode::SparseScalar` reference mode).

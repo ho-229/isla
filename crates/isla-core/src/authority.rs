@@ -11,6 +11,7 @@ const GATE_PRIOR: f32 = 1.2;
 const GATE_Z_LCB: f32 = 1.96;
 const GATE_LCB_SPAN: f32 = 0.22;
 const GATE_P1: f32 = 0.68;
+const GATE_Q1_REC: f32 = 0.15;
 const GATE_H_VOL: f32 = 4.5;
 const GATE_BRIER_ALPHA: f32 = 0.05;
 
@@ -34,10 +35,14 @@ pub struct AuthorityGate {
     var_m: f32,
     cnt_m: f32,
     cusum: f32,
+    #[serde(default)]
+    rec_cusum: f32,
     authority: f32,
     armed: bool,
     was_mature: bool,
     first_order: bool,
+    #[serde(default)]
+    sym_recovery: bool,
     last_ev_tick: u64,
     min_gap: u64,
     pub distinguishable: u64,
@@ -77,6 +82,14 @@ impl AuthorityGate {
         g.h_vol = h_vol.clamp(1.5, 20.0);
         g
     }
+    /// Second-order gate with symmetric dual-sided Page-CUSUM (`good -> bad` collapse and
+    /// `bad -> good` recovery sharing the same `h_vol` threshold).
+    pub fn with_symmetric_window(min_gap: u64, gamma: f32, h_vol: f32) -> Self {
+        let mut g = Self::with_window(min_gap, gamma, h_vol);
+        g.sym_recovery = true;
+        g
+    }
+
     fn with_mode(min_gap: u64, first_order: bool) -> Self {
         Self {
             evidence: 0.0,
@@ -86,10 +99,12 @@ impl AuthorityGate {
             var_m: 0.0,
             cnt_m: 0.0,
             cusum: 0.0,
+            rec_cusum: 0.0,
             authority: 0.0,
             armed: false,
             was_mature: false,
             first_order,
+            sym_recovery: false,
             last_ev_tick: 0,
             min_gap,
             distinguishable: 0,
@@ -192,7 +207,12 @@ impl AuthorityGate {
             }
             return;
         }
-        for v in [&mut self.win_m, &mut self.loss_m, &mut self.cusum] {
+        for v in [
+            &mut self.win_m,
+            &mut self.loss_m,
+            &mut self.cusum,
+            &mut self.rec_cusum,
+        ] {
             *v *= factor;
         }
         self.authority = self.compute_auth();
@@ -208,6 +228,7 @@ impl AuthorityGate {
         self.win_m = 0.0;
         self.loss_m = 0.0;
         self.cusum = 0.0;
+        self.rec_cusum = 0.0;
         self.authority = 0.0;
         if self.first_order {
             if prev >= 0.50 {
@@ -312,6 +333,12 @@ impl AuthorityGate {
             (0.0f32, m * ((1.0 - GATE_P1) / (1.0 - p0)).ln())
         };
         let gam = self.gamma;
+        let q0 = mu_pre.clamp(0.45, 0.96);
+        let llr_up = if is_loss {
+            m * (GATE_Q1_REC / q0).ln()
+        } else {
+            m * ((1.0 - GATE_Q1_REC) / (1.0 - q0)).ln()
+        };
         self.cusum = (self.cusum + llr).max(0.0);
         self.err_m = self.err_m * gam + m * y;
         self.var_m = self.var_m * gam + m * (y - mu_pre).powi(2);
@@ -332,6 +359,19 @@ impl AuthorityGate {
             self.cusum = 0.0;
         } else if self.win_m <= self.loss_m {
             self.cusum = 0.0;
+        }
+        if self.sym_recovery && self.authority < 0.30 && self.loss_m > 1.5 {
+            self.rec_cusum = (self.rec_cusum + llr_up).max(0.0);
+            if self.rec_cusum >= self.h_vol {
+                self.win_m = 0.0;
+                self.loss_m = 0.0;
+                self.err_m *= 0.5;
+                self.var_m *= 0.5;
+                self.cnt_m *= 0.5;
+                self.rec_cusum = 0.0;
+            }
+        } else {
+            self.rec_cusum = 0.0;
         }
         self.authority = self.compute_auth();
         self.update_latch(prev);
@@ -401,5 +441,38 @@ mod tests {
         assert_eq!((gh.wins, gh.losses, gh.high_conf_errors), (0, 0, 1));
         gh.observe_uncomparable(0.10, false, Some(0.0));
         assert_eq!((gh.wins, gh.losses, gh.uncomparable_obs), (0, 0, 1));
+    }
+
+    #[test]
+    fn symmetric_cusum_accelerates_recovery_without_white_noise_leakage() {
+        let mut asym = AuthorityGate::with_window(1, 0.99, 6.0);
+        let mut sym = AuthorityGate::with_symmetric_window(1, 0.99, 6.0);
+        // Phase 1: 120 reliable wins -> Phase 2: 180 adversarial losses -> Phase 3: 60 reliable wins.
+        for t in 1..=360u64 {
+            let win = t <= 120 || t > 300;
+            let (me, ae) = if win { (0.0, 1.0) } else { (1.0, 0.0) };
+            asym.observe(t, me, ae, 0.85, !win, None);
+            sym.observe(t, me, ae, 0.85, !win, None);
+        }
+        assert!(
+            sym.authority() >= 0.80 && sym.authority() > asym.authority() + 0.50,
+            "symmetric recovery must beat asymmetric grudge inertia: sym={:.3} asym={:.3}",
+            sym.authority(),
+            asym.authority()
+        );
+        // Pure 50/50 white noise must stay silent (`max_auth < 0.25`) under symmetric recovery.
+        let mut noise = AuthorityGate::with_symmetric_window(1, 0.99, 6.0);
+        let mut rng = 0x51a7_c0de_u64;
+        let mut max_a = 0.0f32;
+        for t in 1..=600u64 {
+            rng = rng
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let win = (rng >> 32) & 1 == 0;
+            let (me, ae) = if win { (0.0, 1.0) } else { (1.0, 0.0) };
+            noise.observe(t, me, ae, 0.80, !win, None);
+            max_a = max_a.max(noise.authority());
+        }
+        assert!(max_a < 0.25, "white noise leaked authority: {max_a:.3}");
     }
 }

@@ -431,6 +431,15 @@ pub struct RelGraph {
 
 impl RelGraph {
     pub fn new(config: RelConfig) -> Result<Self, CoreError> {
+        Self::new_with_context_gate(config, None)
+    }
+
+    /// Construct [`RelGraph`] with an explicit [`AuthorityGate`] for its external context channel
+    /// (for controlled gate-mechanism ablations without changing serialized [`RelConfig`]).
+    pub fn new_with_context_gate(
+        config: RelConfig,
+        ctx_gate: Option<AuthorityGate>,
+    ) -> Result<Self, CoreError> {
         config.validate()?;
         let (c, r, k_ctx, p_dim, na) = (
             usize::from(config.content_dim),
@@ -501,14 +510,22 @@ impl RelGraph {
             .map(|_| 2.0 * sm_unit(&mut sv) - 1.0)
             .collect();
         let slot0 = MotorSlot::new(na, r, p_dim, config.seed ^ 0x51a7_0000, config.mode);
-        let ctx_channel = (k_ctx > 0).then(|| {
-            ContextChannel::new(
+        let ctx_channel = (k_ctx > 0).then(|| match ctx_gate {
+            Some(gate) => ContextChannel::new_with_gate(
                 k_ctx,
                 c,
                 config.seed ^ 0x4301_0002,
                 config.mode,
                 config.use_event_driven,
-            )
+                gate,
+            ),
+            None => ContextChannel::new(
+                k_ctx,
+                c,
+                config.seed ^ 0x4301_0002,
+                config.mode,
+                config.use_event_driven,
+            ),
         });
         let epi_plain = EpisodicMemory::new(c, 2, config.seed ^ 0x4301_0001, config.mode, true)
             .with_event_driven(config.use_event_driven)

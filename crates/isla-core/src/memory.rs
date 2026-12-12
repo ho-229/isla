@@ -702,11 +702,29 @@ impl ContextChannel {
         mode: Mode,
         use_event_driven: bool,
     ) -> Self {
+        Self::new_with_gate(
+            ctx_dim,
+            content_dim,
+            seed,
+            mode,
+            use_event_driven,
+            AuthorityGate::with_window(1, 0.95, 3.5),
+        )
+    }
+
+    pub fn new_with_gate(
+        ctx_dim: usize,
+        content_dim: usize,
+        seed: u64,
+        mode: Mode,
+        use_event_driven: bool,
+        gate: AuthorityGate,
+    ) -> Self {
         Self {
             wm: ContextMemoryZone::new(ctx_dim, 0.975, 0.25, mode).with_event_gate(true),
             mem: EpisodicMemory::new(ctx_dim + content_dim, 2, seed, mode, true)
                 .with_event_driven(use_event_driven),
-            gate: AuthorityGate::with_window(1, 0.95, 3.5),
+            gate,
             ctx_dim,
             content_dim,
         }

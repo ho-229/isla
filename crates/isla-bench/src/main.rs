@@ -5,10 +5,12 @@
 
 #[allow(dead_code)]
 mod audit;
+mod causal_probes;
 #[allow(dead_code)]
 mod common;
 #[allow(dead_code)]
 mod env;
+mod gate_study;
 mod relgraph;
 mod symbol_bench;
 
@@ -313,9 +315,11 @@ fn main() -> Result<(), String> {
                 "  isla-embodied: 2D MotionCompLayer + ReafferenceField + VisualFrontend + EmbodiedAgent"
             );
             println!(
-                "  isla-bench:    verify | relgraph (RG1..RG10) | audit (A1..A5) | symbol (S1..S5)"
+                "  isla-bench:    verify | relgraph (RG1..RG10) | audit (A1..A5) | symbol (S1..S5) | gate-study | causal-probes"
             );
-            println!("commands: info | verify | relgraph|audit|symbol [--out PATH] [--threads N]");
+            println!(
+                "commands: info | verify | relgraph|audit|symbol|gate-study|causal-probes [--out PATH] [--threads N]"
+            );
             Ok(())
         }
         Some("verify") => run_verify(),
@@ -331,8 +335,16 @@ fn main() -> Result<(), String> {
             let (out, threads) = parse_out_threads(&args)?;
             symbol_bench::run_symbol_suite(out.as_deref(), threads)
         }
+        Some("gate-study") => {
+            let (out, threads) = parse_out_threads(&args)?;
+            gate_study::run_gate_study(out.as_deref(), threads)
+        }
+        Some("causal-probes") => {
+            let (out, threads) = parse_out_threads(&args)?;
+            causal_probes::run_causal_probes(out.as_deref(), threads)
+        }
         Some(other) => Err(format!(
-            "unknown subcommand `{other}` (expected info | verify | relgraph | audit | symbol)"
+            "unknown subcommand `{other}` (expected info | verify | relgraph | audit | symbol | gate-study | causal-probes)"
         )),
     }
 }
