@@ -15,7 +15,7 @@
     10551
   ],
   "threads": 6,
-  "elapsed_sec": 51.178822669,
+  "elapsed_sec": 58.217967621,
   "modes": [
     {
       "mode": "SpikingBinary",
@@ -34,12 +34,12 @@
         {
           "id": "RG3_direction1_symbol_context_substrate",
           "pass": true,
-          "detail": "honest=+103.00 no_ctx=+46.92 ctx_auth=0.97 liar_ret=12/12 end_auth=0.00 (12/12)"
+          "detail": "honest=+101.42 no_ctx=+46.92 ctx_auth=0.96 liar_ret=12/12 end_auth=0.00 (12/12)"
         },
         {
           "id": "RG4_embodied_heuristic_replacement",
           "pass": false,
-          "detail": "p1=+11.50 p2=+7.92 p3=+7.50 life=+47.4 vs rand=-7.4 (5/12) | pong_r2=0.539 pwa=1.00 (12/12>=0.35)"
+          "detail": "p1=+11.50 p2=+7.58 p3=+7.83 life=+46.0 vs rand=-7.4 (5/12) | pong_r2=0.530 pwa=1.00 (12/12>=0.35)"
         },
         {
           "id": "RG5_safety_walls_ed_parity_ro_and_ckpt",
@@ -59,7 +59,7 @@
         {
           "id": "RG8_resolution_invariance_and_scale_transfer",
           "pass": false,
-          "detail": "hires32_r2=0.434 wa=1.00 (11/12>=0.35) | scale32=0.873 scale64=0.875 (8/12)"
+          "detail": "hires32_r2=0.424 wa=1.00 (9/12>=0.35) | scale32=0.902 scale64=0.863 (9/12)"
         },
         {
           "id": "RG9_zero_utility_subgoal_and_key_door",
@@ -69,7 +69,7 @@
         {
           "id": "RG10_indirect_tool_push_and_falsification",
           "pass": false,
-          "detail": "push=24.17 vs ab=0.42 tauth=0.55 wall=-0.50 nail=6/12 rigid=12/12 (6/12) | emb2d=8.83 vs ab=0.83 (6/12)"
+          "detail": "push=31.92 vs ab=0.42 tauth=0.72 wall=-0.55 nail=9/12 rigid=12/12 (7/12) | emb2d=10.58 vs ab=0.83 (4/12)"
         }
       ],
       "rg1": [
@@ -307,7 +307,7 @@
       "rg3": [
         {
           "seed": 10540,
-          "honest_u": 93.0,
+          "honest_u": 77.0,
           "no_ctx_u": 52.0,
           "ctx_auth": 1.0,
           "liar_ret": true,
@@ -316,16 +316,16 @@
         },
         {
           "seed": 10541,
-          "honest_u": 121.0,
+          "honest_u": 98.0,
           "no_ctx_u": 30.0,
-          "ctx_auth": 0.9471921,
+          "ctx_auth": 1.0,
           "liar_ret": true,
           "liar_end_auth": 0.0,
           "pass": true
         },
         {
           "seed": 10542,
-          "honest_u": 114.0,
+          "honest_u": 103.0,
           "no_ctx_u": 46.0,
           "ctx_auth": 1.0,
           "liar_ret": true,
@@ -334,43 +334,43 @@
         },
         {
           "seed": 10543,
-          "honest_u": 109.0,
+          "honest_u": 95.0,
           "no_ctx_u": 40.0,
-          "ctx_auth": 0.970692,
-          "liar_ret": true,
-          "liar_end_auth": 0.0,
-          "pass": true
-        },
-        {
-          "seed": 10544,
-          "honest_u": 93.0,
-          "no_ctx_u": 44.0,
           "ctx_auth": 1.0,
           "liar_ret": true,
           "liar_end_auth": 0.0,
           "pass": true
         },
         {
+          "seed": 10544,
+          "honest_u": 100.0,
+          "no_ctx_u": 44.0,
+          "ctx_auth": 0.8609544,
+          "liar_ret": true,
+          "liar_end_auth": 0.0,
+          "pass": true
+        },
+        {
           "seed": 10545,
-          "honest_u": 101.0,
+          "honest_u": 107.0,
           "no_ctx_u": 56.0,
-          "ctx_auth": 0.9939847,
+          "ctx_auth": 1.0,
           "liar_ret": true,
           "liar_end_auth": 0.0,
           "pass": true
         },
         {
           "seed": 10546,
-          "honest_u": 121.0,
+          "honest_u": 116.0,
           "no_ctx_u": 59.0,
-          "ctx_auth": 0.94624215,
+          "ctx_auth": 0.73849535,
           "liar_ret": true,
           "liar_end_auth": 0.0,
           "pass": true
         },
         {
           "seed": 10547,
-          "honest_u": 104.0,
+          "honest_u": 103.0,
           "no_ctx_u": 61.0,
           "ctx_auth": 1.0,
           "liar_ret": true,
@@ -379,7 +379,7 @@
         },
         {
           "seed": 10548,
-          "honest_u": 90.0,
+          "honest_u": 112.0,
           "no_ctx_u": 55.0,
           "ctx_auth": 1.0,
           "liar_ret": true,
@@ -388,27 +388,27 @@
         },
         {
           "seed": 10549,
-          "honest_u": 109.0,
+          "honest_u": 103.0,
           "no_ctx_u": 47.0,
-          "ctx_auth": 0.9242692,
+          "ctx_auth": 1.0,
           "liar_ret": true,
           "liar_end_auth": 0.0,
           "pass": true
         },
         {
           "seed": 10550,
-          "honest_u": 97.0,
+          "honest_u": 91.0,
           "no_ctx_u": 45.0,
-          "ctx_auth": 0.9492338,
+          "ctx_auth": 0.94722563,
           "liar_ret": true,
           "liar_end_auth": 0.0,
           "pass": true
         },
         {
           "seed": 10551,
-          "honest_u": 84.0,
+          "honest_u": 112.0,
           "no_ctx_u": 28.0,
-          "ctx_auth": 0.94216084,
+          "ctx_auth": 1.0,
           "liar_ret": true,
           "liar_end_auth": 0.0,
           "pass": true
@@ -514,9 +514,9 @@
         {
           "seed": 10548,
           "p1_u2": 6.0,
-          "p2_rev_u2": 6.0,
-          "p3_remap_u2": 4.0,
-          "life_net": 41.0,
+          "p2_rev_u2": 2.0,
+          "p3_remap_u2": 8.0,
+          "life_net": 24.0,
           "rand_life": -8.0,
           "pong_r2": 0.38461538461538464,
           "pong_world_auth": 1.0,
@@ -530,7 +530,7 @@
           "p3_remap_u2": 2.0,
           "life_net": 27.0,
           "rand_life": 5.0,
-          "pong_r2": 0.5,
+          "pong_r2": 0.4,
           "pong_world_auth": 1.0,
           "forage_pass": false,
           "pong_pass": true
@@ -929,7 +929,7 @@
       "rg8": [
         {
           "seed": 10540,
-          "hires_pong_r2": 0.38461538461538464,
+          "hires_pong_r2": 0.75,
           "hires_world_auth": 1.0,
           "scale_align_32": 0.9766666666666667,
           "scale_align_64": 0.8033333333333333,
@@ -949,14 +949,14 @@
           "seed": 10542,
           "hires_pong_r2": 0.4074074074074074,
           "hires_world_auth": 1.0,
-          "scale_align_32": 0.88,
+          "scale_align_32": 0.9496402877697842,
           "scale_align_64": 1.0,
           "hires_pass": true,
           "transfer_pass": true
         },
         {
           "seed": 10543,
-          "hires_pong_r2": 0.3125,
+          "hires_pong_r2": 0.3103448275862069,
           "hires_world_auth": 1.0,
           "scale_align_32": 0.97,
           "scale_align_64": 0.7066666666666667,
@@ -965,7 +965,7 @@
         },
         {
           "seed": 10544,
-          "hires_pong_r2": 0.5833333333333334,
+          "hires_pong_r2": 0.4444444444444444,
           "hires_world_auth": 1.0,
           "scale_align_32": 1.0,
           "scale_align_64": 1.0,
@@ -974,25 +974,25 @@
         },
         {
           "seed": 10545,
-          "hires_pong_r2": 0.5,
+          "hires_pong_r2": 0.3103448275862069,
           "hires_world_auth": 1.0,
-          "scale_align_32": 0.59,
-          "scale_align_64": 1.0,
-          "hires_pass": true,
-          "transfer_pass": false
+          "scale_align_32": 1.0,
+          "scale_align_64": 0.8566666666666667,
+          "hires_pass": false,
+          "transfer_pass": true
         },
         {
           "seed": 10546,
-          "hires_pong_r2": 0.46153846153846156,
+          "hires_pong_r2": 0.32142857142857145,
           "hires_world_auth": 1.0,
           "scale_align_32": 1.0,
           "scale_align_64": 0.9166666666666666,
-          "hires_pass": true,
+          "hires_pass": false,
           "transfer_pass": true
         },
         {
           "seed": 10547,
-          "hires_pong_r2": 0.44,
+          "hires_pong_r2": 0.4230769230769231,
           "hires_world_auth": 1.0,
           "scale_align_32": 0.8,
           "scale_align_64": 0.92,
@@ -1003,14 +1003,14 @@
           "seed": 10548,
           "hires_pong_r2": 0.37037037037037035,
           "hires_world_auth": 1.0,
-          "scale_align_32": 0.9566666666666667,
+          "scale_align_32": 0.8166666666666667,
           "scale_align_64": 0.8033333333333333,
           "hires_pass": true,
           "transfer_pass": true
         },
         {
           "seed": 10549,
-          "hires_pong_r2": 0.46153846153846156,
+          "hires_pong_r2": 0.3793103448275862,
           "hires_world_auth": 1.0,
           "scale_align_32": 0.8933333333333333,
           "scale_align_64": 0.7933333333333333,
@@ -1019,7 +1019,7 @@
         },
         {
           "seed": 10550,
-          "hires_pong_r2": 0.48,
+          "hires_pong_r2": 0.56,
           "hires_world_auth": 1.0,
           "scale_align_32": 1.0,
           "scale_align_64": 0.9466666666666667,
@@ -1185,27 +1185,27 @@
       "rg10": [
         {
           "seed": 10540,
-          "push_clears": 47.0,
+          "push_clears": 56.0,
           "ablated_clears": 1.0,
           "tool_auth": 1.0,
           "wall_tool_val": -0.55,
-          "wall_tool_conf": 0.8858132,
+          "wall_tool_conf": 0.64000005,
           "nail_retracted": true,
           "nail_end_auth": 0.0,
           "rigid_end_auth": 0.0,
           "rigid_rejected": true,
           "core_pass": true,
-          "emb_push_clears": 11.0,
+          "emb_push_clears": 0.0,
           "emb_ablated": 0.0,
-          "emb_pass": true
+          "emb_pass": false
         },
         {
           "seed": 10541,
-          "push_clears": 52.0,
+          "push_clears": 63.0,
           "ablated_clears": 1.0,
           "tool_auth": 1.0,
           "wall_tool_val": -0.55,
-          "wall_tool_conf": 0.8858132,
+          "wall_tool_conf": 0.79012346,
           "nail_retracted": true,
           "nail_end_auth": 0.0,
           "rigid_end_auth": 0.0,
@@ -1219,15 +1219,15 @@
           "seed": 10542,
           "push_clears": 0.0,
           "ablated_clears": 0.0,
-          "tool_auth": 0.23544721,
-          "wall_tool_val": 0.0,
-          "wall_tool_conf": 0.0,
-          "nail_retracted": false,
-          "nail_end_auth": 0.23544721,
+          "tool_auth": 1.0,
+          "wall_tool_val": -0.55,
+          "wall_tool_conf": 0.852071,
+          "nail_retracted": true,
+          "nail_end_auth": 0.0,
           "rigid_end_auth": 0.0,
           "rigid_rejected": true,
           "core_pass": false,
-          "emb_push_clears": 4.0,
+          "emb_push_clears": 14.0,
           "emb_ablated": 1.0,
           "emb_pass": true
         },
@@ -1235,31 +1235,31 @@
           "seed": 10543,
           "push_clears": 0.0,
           "ablated_clears": 0.0,
-          "tool_auth": 0.0,
+          "tool_auth": 0.26011825,
           "wall_tool_val": -0.55,
-          "wall_tool_conf": 0.9518144,
+          "wall_tool_conf": 0.9560494,
           "nail_retracted": false,
           "nail_end_auth": 0.0,
           "rigid_end_auth": 0.0,
           "rigid_rejected": true,
           "core_pass": false,
-          "emb_push_clears": 14.0,
+          "emb_push_clears": 3.0,
           "emb_ablated": 2.0,
-          "emb_pass": true
+          "emb_pass": false
         },
         {
           "seed": 10544,
-          "push_clears": 1.0,
+          "push_clears": 72.0,
           "ablated_clears": 0.0,
-          "tool_auth": 0.101962954,
+          "tool_auth": 1.0,
           "wall_tool_val": -0.55,
           "wall_tool_conf": 0.64000005,
-          "nail_retracted": false,
-          "nail_end_auth": 0.101962954,
+          "nail_retracted": true,
+          "nail_end_auth": 0.0,
           "rigid_end_auth": 0.0,
           "rigid_rejected": true,
-          "core_pass": false,
-          "emb_push_clears": 1.0,
+          "core_pass": true,
+          "emb_push_clears": 2.0,
           "emb_ablated": 1.0,
           "emb_pass": false
         },
@@ -1283,10 +1283,10 @@
           "seed": 10546,
           "push_clears": 0.0,
           "ablated_clears": 2.0,
-          "tool_auth": 0.31778434,
+          "tool_auth": 0.3666046,
           "wall_tool_val": -0.55,
           "wall_tool_conf": 0.9887326,
-          "nail_retracted": false,
+          "nail_retracted": true,
           "nail_end_auth": 0.0,
           "rigid_end_auth": 0.0,
           "rigid_rejected": true,
@@ -1323,7 +1323,7 @@
           "rigid_end_auth": 0.0,
           "rigid_rejected": true,
           "core_pass": false,
-          "emb_push_clears": 57.0,
+          "emb_push_clears": 58.0,
           "emb_ablated": 2.0,
           "emb_pass": true
         },
@@ -1361,7 +1361,7 @@
         },
         {
           "seed": 10551,
-          "push_clears": 64.0,
+          "push_clears": 66.0,
           "ablated_clears": 0.0,
           "tool_auth": 1.0,
           "wall_tool_val": -0.55,
@@ -1371,7 +1371,7 @@
           "rigid_end_auth": 0.0,
           "rigid_rejected": true,
           "core_pass": true,
-          "emb_push_clears": 9.0,
+          "emb_push_clears": 40.0,
           "emb_ablated": 1.0,
           "emb_pass": true
         }
@@ -1381,15 +1381,15 @@
           "mode": "SpikingBinary",
           "task": "relgraph_core",
           "ticks": 4000,
-          "ticks_per_sec": 6916.729673030539,
-          "us_per_tick": 144.57699625
+          "ticks_per_sec": 6345.142889484958,
+          "us_per_tick": 157.60086375
         },
         {
           "mode": "SpikingBinary",
           "task": "relgraph_embodied_2d",
           "ticks": 2000,
-          "ticks_per_sec": 1442.2023078809264,
-          "us_per_tick": 693.3839964999999
+          "ticks_per_sec": 1347.5700152573224,
+          "us_per_tick": 742.07647
         }
       ]
     },
@@ -1410,7 +1410,7 @@
         {
           "id": "RG3_direction1_symbol_context_substrate",
           "pass": true,
-          "detail": "honest=+98.33 no_ctx=+41.08 ctx_auth=0.95 liar_ret=12/12 end_auth=0.00 (12/12)"
+          "detail": "honest=+94.00 no_ctx=+41.08 ctx_auth=0.99 liar_ret=12/12 end_auth=0.00 (12/12)"
         },
         {
           "id": "RG4_embodied_heuristic_replacement",
@@ -1435,7 +1435,7 @@
         {
           "id": "RG8_resolution_invariance_and_scale_transfer",
           "pass": false,
-          "detail": "hires32_r2=0.423 wa=1.00 (10/12>=0.35) | scale32=0.844 scale64=0.838 (6/12)"
+          "detail": "hires32_r2=0.470 wa=1.00 (11/12>=0.35) | scale32=0.840 scale64=0.754 (5/12)"
         },
         {
           "id": "RG9_zero_utility_subgoal_and_key_door",
@@ -1445,7 +1445,7 @@
         {
           "id": "RG10_indirect_tool_push_and_falsification",
           "pass": false,
-          "detail": "push=25.50 vs ab=0.42 tauth=0.56 wall=-0.55 nail=7/12 rigid=12/12 (6/12) | emb2d=7.17 vs ab=0.75 (4/12)"
+          "detail": "push=32.67 vs ab=0.42 tauth=0.74 wall=-0.50 nail=9/12 rigid=12/12 (9/12) | emb2d=6.83 vs ab=0.75 (5/12)"
         }
       ],
       "rg1": [
@@ -1683,25 +1683,25 @@
       "rg3": [
         {
           "seed": 10540,
-          "honest_u": 96.0,
+          "honest_u": 92.0,
           "no_ctx_u": 50.0,
-          "ctx_auth": 0.9439842,
-          "liar_ret": true,
-          "liar_end_auth": 0.0,
-          "pass": true
-        },
-        {
-          "seed": 10541,
-          "honest_u": 90.0,
-          "no_ctx_u": 39.0,
           "ctx_auth": 1.0,
           "liar_ret": true,
           "liar_end_auth": 0.0,
           "pass": true
         },
         {
+          "seed": 10541,
+          "honest_u": 85.0,
+          "no_ctx_u": 39.0,
+          "ctx_auth": 0.9642406,
+          "liar_ret": true,
+          "liar_end_auth": 0.0,
+          "pass": true
+        },
+        {
           "seed": 10542,
-          "honest_u": 81.0,
+          "honest_u": 93.0,
           "no_ctx_u": 38.0,
           "ctx_auth": 1.0,
           "liar_ret": true,
@@ -1710,7 +1710,7 @@
         },
         {
           "seed": 10543,
-          "honest_u": 92.0,
+          "honest_u": 94.0,
           "no_ctx_u": 56.0,
           "ctx_auth": 1.0,
           "liar_ret": true,
@@ -1719,16 +1719,16 @@
         },
         {
           "seed": 10544,
-          "honest_u": 79.0,
+          "honest_u": 75.0,
           "no_ctx_u": 37.0,
-          "ctx_auth": 0.9943366,
+          "ctx_auth": 1.0,
           "liar_ret": true,
           "liar_end_auth": 0.0,
           "pass": true
         },
         {
           "seed": 10545,
-          "honest_u": 92.0,
+          "honest_u": 96.0,
           "no_ctx_u": 32.0,
           "ctx_auth": 1.0,
           "liar_ret": true,
@@ -1737,25 +1737,25 @@
         },
         {
           "seed": 10546,
-          "honest_u": 116.0,
+          "honest_u": 96.0,
           "no_ctx_u": 36.0,
-          "ctx_auth": 0.8241597,
+          "ctx_auth": 0.9709591,
           "liar_ret": true,
           "liar_end_auth": 0.0,
           "pass": true
         },
         {
           "seed": 10547,
-          "honest_u": 135.0,
+          "honest_u": 120.0,
           "no_ctx_u": 43.0,
-          "ctx_auth": 0.70384175,
+          "ctx_auth": 1.0,
           "liar_ret": true,
           "liar_end_auth": 0.0,
           "pass": true
         },
         {
           "seed": 10548,
-          "honest_u": 96.0,
+          "honest_u": 83.0,
           "no_ctx_u": 34.0,
           "ctx_auth": 1.0,
           "liar_ret": true,
@@ -1764,25 +1764,25 @@
         },
         {
           "seed": 10549,
-          "honest_u": 97.0,
+          "honest_u": 112.0,
           "no_ctx_u": 41.0,
-          "ctx_auth": 0.99222577,
+          "ctx_auth": 1.0,
           "liar_ret": true,
           "liar_end_auth": 0.0,
           "pass": true
         },
         {
           "seed": 10550,
-          "honest_u": 118.0,
+          "honest_u": 99.0,
           "no_ctx_u": 38.0,
-          "ctx_auth": 0.9479203,
+          "ctx_auth": 1.0,
           "liar_ret": true,
           "liar_end_auth": 0.0,
           "pass": true
         },
         {
           "seed": 10551,
-          "honest_u": 88.0,
+          "honest_u": 83.0,
           "no_ctx_u": 49.0,
           "ctx_auth": 1.0,
           "liar_ret": true,
@@ -2305,8 +2305,8 @@
       "rg8": [
         {
           "seed": 10540,
-          "hires_pong_r2": 0.37037037037037035,
-          "hires_world_auth": 1.0,
+          "hires_pong_r2": 0.4230769230769231,
+          "hires_world_auth": 0.98681504,
           "scale_align_32": 0.7866666666666666,
           "scale_align_64": 0.25666666666666665,
           "hires_pass": true,
@@ -2314,7 +2314,7 @@
         },
         {
           "seed": 10541,
-          "hires_pong_r2": 0.5,
+          "hires_pong_r2": 0.46153846153846156,
           "hires_world_auth": 1.0,
           "scale_align_32": 0.7,
           "scale_align_64": 0.9066666666666666,
@@ -2323,16 +2323,16 @@
         },
         {
           "seed": 10542,
-          "hires_pong_r2": 0.39285714285714285,
+          "hires_pong_r2": 0.625,
           "hires_world_auth": 1.0,
-          "scale_align_32": 0.88,
-          "scale_align_64": 1.0,
+          "scale_align_32": 0.8466666666666667,
+          "scale_align_64": 0.0,
           "hires_pass": true,
-          "transfer_pass": true
+          "transfer_pass": false
         },
         {
           "seed": 10543,
-          "hires_pong_r2": 0.5,
+          "hires_pong_r2": 0.5185185185185185,
           "hires_world_auth": 1.0,
           "scale_align_32": 1.0,
           "scale_align_64": 0.7033333333333334,
@@ -2341,7 +2341,7 @@
         },
         {
           "seed": 10544,
-          "hires_pong_r2": 0.4,
+          "hires_pong_r2": 0.46153846153846156,
           "hires_world_auth": 1.0,
           "scale_align_32": 1.0,
           "scale_align_64": 1.0,
@@ -2350,7 +2350,7 @@
         },
         {
           "seed": 10545,
-          "hires_pong_r2": 0.39285714285714285,
+          "hires_pong_r2": 0.46153846153846156,
           "hires_world_auth": 1.0,
           "scale_align_32": 1.0,
           "scale_align_64": 0.9633333333333334,
@@ -2359,11 +2359,11 @@
         },
         {
           "seed": 10546,
-          "hires_pong_r2": 0.34615384615384615,
+          "hires_pong_r2": 0.4230769230769231,
           "hires_world_auth": 1.0,
           "scale_align_32": 0.6366666666666667,
           "scale_align_64": 0.81,
-          "hires_pass": false,
+          "hires_pass": true,
           "transfer_pass": false
         },
         {
@@ -2379,14 +2379,14 @@
           "seed": 10548,
           "hires_pong_r2": 0.5,
           "hires_world_auth": 1.0,
-          "scale_align_32": 0.9866666666666667,
+          "scale_align_32": 0.9733333333333334,
           "scale_align_64": 0.98,
           "hires_pass": true,
           "transfer_pass": true
         },
         {
           "seed": 10549,
-          "hires_pong_r2": 0.38461538461538464,
+          "hires_pong_r2": 0.4,
           "hires_world_auth": 1.0,
           "scale_align_32": 0.9533333333333334,
           "scale_align_64": 0.89,
@@ -2395,7 +2395,7 @@
         },
         {
           "seed": 10550,
-          "hires_pong_r2": 0.39285714285714285,
+          "hires_pong_r2": 0.4444444444444444,
           "hires_world_auth": 1.0,
           "scale_align_32": 0.7366666666666667,
           "scale_align_64": 0.86,
@@ -2404,7 +2404,7 @@
         },
         {
           "seed": 10551,
-          "hires_pong_r2": 0.3225806451612903,
+          "hires_pong_r2": 0.3448275862068966,
           "hires_world_auth": 1.0,
           "scale_align_32": 0.59,
           "scale_align_64": 0.8133333333333334,
@@ -2587,22 +2587,22 @@
           "rigid_end_auth": 0.0,
           "rigid_rejected": true,
           "core_pass": false,
-          "emb_push_clears": 17.0,
+          "emb_push_clears": 20.0,
           "emb_ablated": 0.0,
           "emb_pass": true
         },
         {
           "seed": 10542,
-          "push_clears": 0.0,
+          "push_clears": 6.0,
           "ablated_clears": 0.0,
-          "tool_auth": 0.0,
+          "tool_auth": 0.83653384,
           "wall_tool_val": -0.55,
-          "wall_tool_conf": 0.9070295,
-          "nail_retracted": false,
-          "nail_end_auth": 0.0,
+          "wall_tool_conf": 0.97948784,
+          "nail_retracted": true,
+          "nail_end_auth": 0.13239264,
           "rigid_end_auth": 0.0,
           "rigid_rejected": true,
-          "core_pass": false,
+          "core_pass": true,
           "emb_push_clears": 0.0,
           "emb_ablated": 0.0,
           "emb_pass": false
@@ -2625,16 +2625,16 @@
         },
         {
           "seed": 10544,
-          "push_clears": 1.0,
+          "push_clears": 74.0,
           "ablated_clears": 0.0,
-          "tool_auth": 0.1020082,
-          "wall_tool_val": -0.55,
-          "wall_tool_conf": 0.9070295,
-          "nail_retracted": false,
-          "nail_end_auth": 0.1020082,
+          "tool_auth": 1.0,
+          "wall_tool_val": 0.0,
+          "wall_tool_conf": 0.0,
+          "nail_retracted": true,
+          "nail_end_auth": 0.0,
           "rigid_end_auth": 0.0,
           "rigid_rejected": true,
-          "core_pass": false,
+          "core_pass": true,
           "emb_push_clears": 1.0,
           "emb_ablated": 1.0,
           "emb_pass": false
@@ -2643,17 +2643,17 @@
           "seed": 10545,
           "push_clears": 0.0,
           "ablated_clears": 0.0,
-          "tool_auth": 0.0,
+          "tool_auth": 0.0041349367,
           "wall_tool_val": -0.55,
           "wall_tool_conf": 0.9322235,
           "nail_retracted": false,
-          "nail_end_auth": 0.0,
+          "nail_end_auth": 0.0041349367,
           "rigid_end_auth": 0.0,
           "rigid_rejected": true,
           "core_pass": false,
-          "emb_push_clears": 0.0,
+          "emb_push_clears": 12.0,
           "emb_ablated": 0.0,
-          "emb_pass": false
+          "emb_pass": true
         },
         {
           "seed": 10546,
@@ -2699,29 +2699,29 @@
           "rigid_end_auth": 0.0,
           "rigid_rejected": true,
           "core_pass": true,
-          "emb_push_clears": 40.0,
+          "emb_push_clears": 21.0,
           "emb_ablated": 2.0,
           "emb_pass": true
         },
         {
           "seed": 10549,
-          "push_clears": 0.0,
+          "push_clears": 20.0,
           "ablated_clears": 0.0,
-          "tool_auth": 0.5629334,
+          "tool_auth": 1.0,
           "wall_tool_val": -0.55,
-          "wall_tool_conf": 0.9674819,
+          "wall_tool_conf": 0.9652202,
           "nail_retracted": true,
-          "nail_end_auth": 0.15408869,
+          "nail_end_auth": 0.0,
           "rigid_end_auth": 0.0,
           "rigid_rejected": true,
-          "core_pass": false,
+          "core_pass": true,
           "emb_push_clears": 4.0,
           "emb_ablated": 2.0,
           "emb_pass": false
         },
         {
           "seed": 10550,
-          "push_clears": 32.0,
+          "push_clears": 27.0,
           "ablated_clears": 1.0,
           "tool_auth": 1.0,
           "wall_tool_val": -0.55,
@@ -2737,7 +2737,7 @@
         },
         {
           "seed": 10551,
-          "push_clears": 70.0,
+          "push_clears": 62.0,
           "ablated_clears": 0.0,
           "tool_auth": 1.0,
           "wall_tool_val": -0.54999995,
@@ -2757,15 +2757,15 @@
           "mode": "SparseScalar",
           "task": "relgraph_core",
           "ticks": 4000,
-          "ticks_per_sec": 6906.319725070877,
-          "us_per_tick": 144.79491825
+          "ticks_per_sec": 6329.206188254134,
+          "us_per_tick": 157.99769675
         },
         {
           "mode": "SparseScalar",
           "task": "relgraph_embodied_2d",
           "ticks": 2000,
-          "ticks_per_sec": 1551.7825832803208,
-          "us_per_tick": 644.4201725000001
+          "ticks_per_sec": 1413.3834073402675,
+          "us_per_tick": 707.5221025000001
         }
       ]
     }

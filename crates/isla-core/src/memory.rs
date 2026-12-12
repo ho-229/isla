@@ -708,7 +708,7 @@ impl ContextChannel {
             seed,
             mode,
             use_event_driven,
-            AuthorityGate::with_window(1, 0.95, 3.5),
+            AuthorityGate::with_window(1, 0.985, 5.5),
         )
     }
 

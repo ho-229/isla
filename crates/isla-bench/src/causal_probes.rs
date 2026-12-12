@@ -1,4 +1,4 @@
-//! Strict causal-intervention diagnostic probes (`Track C`, `C1..C4`).
+//! Strict causal-intervention diagnostic probes (`C1..C4`).
 //!
 //! Designed specifically to separate **observational correlation**, **controllability**, and
 //! **interventional causality** on fresh unseen seeds `11200..=11211`, without adding any

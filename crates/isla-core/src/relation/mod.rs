@@ -502,9 +502,7 @@ impl RelGraph {
             .map(|_| 2.0 * sm_unit(&mut sctx) - 1.0)
             .collect();
         let w_out_exit_ctx = vec![0.0f32; r * H_EXIT_CTX];
-        let world_gates = (0..r)
-            .map(|_| AuthorityGate::with_window(2, 0.97, 4.0))
-            .collect();
+        let world_gates = (0..r).map(|_| AuthorityGate::new(2)).collect();
         let mut sv = config.seed ^ 0x1319_8a2e_0370_7344;
         let w_in_v = (0..H_VAL * r)
             .map(|_| 2.0 * sm_unit(&mut sv) - 1.0)

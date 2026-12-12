@@ -1,4 +1,4 @@
-//! Single-lifetime continuous embodied developmental chain (`Track B`).
+//! Single-lifetime continuous embodied developmental chain.
 //!
 //! Runs ONE persistent [`EmbodiedAgent`] (single `reconnect` at tick 0, NEVER resetting weights or
 //! bypassing raw `16x12` binary pixels) through five unbroken developmental stages on fresh unseen

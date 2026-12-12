@@ -74,20 +74,23 @@ impl AuthorityGate {
     pub fn new_first_order(min_gap: u64) -> Self {
         Self::with_mode(min_gap, true)
     }
-    /// Second-order gate with explicit effective sample decay `gamma` and Page-CUSUM threshold `h_vol`
-    /// (for high-variance individual sensory wires; default `new()` keeps `0.97` / `4.5`).
+    /// Second-order gate with symmetric dual-sided Page-CUSUM (`good -> bad` collapse and
+    /// `bad -> good` recovery sharing the same `h_vol` threshold) and explicit `gamma` / `h_vol`.
     pub fn with_window(min_gap: u64, gamma: f32, h_vol: f32) -> Self {
         let mut g = Self::with_mode(min_gap, false);
         g.gamma = gamma.clamp(0.80, 0.998);
         g.h_vol = h_vol.clamp(1.5, 20.0);
         g
     }
-    /// Second-order gate with symmetric dual-sided Page-CUSUM (`good -> bad` collapse and
-    /// `bad -> good` recovery sharing the same `h_vol` threshold).
-    pub fn with_symmetric_window(min_gap: u64, gamma: f32, h_vol: f32) -> Self {
+    /// Legacy one-sided (asymmetric) Page-CUSUM second-order gate kept strictly for ablations.
+    pub fn with_asymmetric_window(min_gap: u64, gamma: f32, h_vol: f32) -> Self {
         let mut g = Self::with_window(min_gap, gamma, h_vol);
-        g.sym_recovery = true;
+        g.sym_recovery = false;
         g
+    }
+    /// Alias for symmetric dual-sided Page-CUSUM (`with_window` is now symmetric by default).
+    pub fn with_symmetric_window(min_gap: u64, gamma: f32, h_vol: f32) -> Self {
+        Self::with_window(min_gap, gamma, h_vol)
     }
 
     fn with_mode(min_gap: u64, first_order: bool) -> Self {
@@ -104,7 +107,7 @@ impl AuthorityGate {
             armed: false,
             was_mature: false,
             first_order,
-            sym_recovery: false,
+            sym_recovery: !first_order,
             last_ev_tick: 0,
             min_gap,
             distinguishable: 0,
@@ -445,8 +448,8 @@ mod tests {
 
     #[test]
     fn symmetric_cusum_accelerates_recovery_without_white_noise_leakage() {
-        let mut asym = AuthorityGate::with_window(1, 0.99, 6.0);
-        let mut sym = AuthorityGate::with_symmetric_window(1, 0.99, 6.0);
+        let mut asym = AuthorityGate::with_asymmetric_window(1, 0.99, 6.0);
+        let mut sym = AuthorityGate::with_window(1, 0.99, 6.0);
         // Phase 1: 120 reliable wins -> Phase 2: 180 adversarial losses -> Phase 3: 60 reliable wins.
         for t in 1..=360u64 {
             let win = t <= 120 || t > 300;

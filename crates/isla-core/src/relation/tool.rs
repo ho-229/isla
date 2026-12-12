@@ -92,7 +92,7 @@ impl ToolCausalityState {
             prev_pair_v_elig: Vec::new(),
             tool_mem: EpisodicMemory::new(content_dim, 2, seed ^ 0x4301_0008, mode, true)
                 .with_event_driven(use_event_driven),
-            tool_gate: AuthorityGate::with_window(2, 0.96, 4.0),
+            tool_gate: AuthorityGate::new(2),
             indirect_val_mem: EpisodicMemory::new(
                 2 * content_dim,
                 2,
@@ -101,7 +101,7 @@ impl ToolCausalityState {
                 true,
             )
             .with_event_driven(use_event_driven),
-            tool_goal_gate: AuthorityGate::with_window(1, 0.96, 3.5),
+            tool_goal_gate: AuthorityGate::new(1),
             tool_stall_streak: 0,
             tool_stall_actions: Vec::new(),
             rigid_suspect: Vec::new(),

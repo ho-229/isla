@@ -12,12 +12,12 @@ ISLA is a backpropagation-free, sparse 1-bit spiking, event-gated online causal 
 - **`crates/isla-embodied`**
   - *Physical/visual priors*: 2D grid topology and rigid integer camera-shift compensation (`MotionCompLayer`); local onset/offset reafference-cancellation body discovery (`ReafferenceField`); 4-connected contour tracking with quiet-frame short-circuiting, common-fate healing, Voronoi multi-owner contact propagation (`VecDeque`), and optional `use_push_prior` (`VisualFrontend`); 25-bit ego-centered foveal log-scale spatial encoding (`REL_OBS_DIM = 25`), scale-normalized `4x4` shape patches (`PATCH_DIM = 16`), and 4-bit proprioceptive motion direction (`PROPRIO_DIM = 4`).
 - **`crates/isla-bench`** (Verification and benchmark CLI)
-  - Subcommands: `info`, `verify`, `relgraph`, `audit`, and `symbol` (evaluates primary 1-bit `Mode::SpikingBinary` alongside the continuous-amplitude `Mode::SparseScalar` reference mode).
+  - Subcommands: `info`, `verify`, `relgraph`, `audit`, `symbol`, `gate-study`, `causal-probes`, and `embodied-chain` (evaluates primary 1-bit `Mode::SpikingBinary` alongside the continuous-amplitude `Mode::SparseScalar` reference mode).
 
 ## Quick Start
 
 ```bash
-# Run all 39 unit tests across the workspace
+# Run all 41 unit tests across the workspace
 RUSTFLAGS="-D warnings" cargo test --workspace --offline -j 2 -- --test-threads=1
 
 # Build release binary and verify invariants across 16 2D environment configurations + RelGraph + SymbolCortex
@@ -29,22 +29,25 @@ cargo run --release -p isla-embodied --example interactive_sandbox
 cargo run --release -p isla-embodied --example interactive_pong
 cargo run --release -p isla-embodied --example interactive_pong -- --demo
 
-# Run benchmark suites (pass --out /tmp/... to save JSON without overwriting docs/evidence/)
+# Run benchmark suites and diagnostic probes (pass --out /tmp/... to save JSON without overwriting docs/evidence/)
 ./target/release/isla-bench relgraph --threads 6
 ./target/release/isla-bench audit --threads 6
 ./target/release/isla-bench symbol --threads 6
+./target/release/isla-bench gate-study --threads 6
+./target/release/isla-bench causal-probes --threads 6
+./target/release/isla-bench embodied-chain --threads 6
 ```
 
 ## Summary of Benchmark Results (`SpikingBinary` Primary and `SparseScalar` Reference)
 
-Raw JSON outputs are stored in `docs/evidence/`. Full protocol definitions, causal ablations (`A1..A5`), mode comparisons, per-seed outliers, and limitations are documented in [docs/benchmarks.md](docs/benchmarks.md).
+Raw JSON outputs are stored in `docs/evidence/`. Full protocol definitions, causal ablations (`A1..A5`), diagnostic probe results (`gate-study`, `causal-probes`, `embodied-chain`), mode comparisons, per-seed outliers, and limitations are documented in [docs/benchmarks.md](docs/benchmarks.md).
 
 | Suite | Seed Batch | `SpikingBinary` (1-bit primary) | `SparseScalar` (continuous ref) | Passed (1-bit) | Below Threshold (1-bit) |
 |---|---|---|---|---|---|
-| `relgraph` (`RG1..RG10`) | `10540..=10551` (existing v1 baseline) | 4 / 10 | 4 / 10 | `RG1, RG2, RG3, RG5` | `RG4, RG6, RG7, RG8, RG9, RG10` |
-| `symbol` (`S1..S5`) | `10940..=10951` (fresh unseen) | 3 / 5 | 5 / 5 | `S3, S4, S5` | `S1` (`9/12` vs `10/12`), `S2` (`hit 8/12`, `shared 7/12`) |
+| `relgraph` (`RG1..RG10`) | `10540..=10551` (v1 baseline) | 4 / 10 | 4 / 10 | `RG1, RG2, RG3, RG5` | `RG4, RG6, RG7, RG8, RG9, RG10` |
+| `symbol` (`S1..S5`) | `10940..=10951` (unseen batch) | 5 / 5 | 5 / 5 | `S1, S2, S3, S4, S5` | None (`S1`: `11/12`, `S2`: `hit 10/12`, `shared 9/12`) |
 
-Single-core throughput (`SpikingBinary`, release build on Intel Core i5-11320H @ 3.20GHz, `rustc 1.99.0-nightly`, timing includes benchmark step/environment loop on seed `9910`): `relgraph_core` (4,000 ticks) `6,917 ticks/s` (`144.6 us/tick`); `relgraph_embodied_2d` (2,000 ticks) `1,442 ticks/s` (`693.4 us/tick`).
+Single-core throughput (`SpikingBinary`, release build on Intel Core i5-11320H @ 3.20GHz, `rustc 1.99.0-nightly`, timing includes benchmark step/environment loop on seed `9910`): `relgraph_core` (4,000 ticks) `6,345 ticks/s` (`157.6 us/tick`); `relgraph_embodied_2d` (2,000 ticks) `1,348 ticks/s` (`742.1 us/tick`).
 
 ## Documentation
 

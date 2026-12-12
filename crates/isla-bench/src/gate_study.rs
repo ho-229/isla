@@ -1,4 +1,4 @@
-//! Controlled comparative study of `AuthorityGate` designs (`Track A`).
+//! Controlled comparative study of `AuthorityGate` designs.
 //!
 //! Directly tests whether a second-order gate (Beta LCB + Page-CUSUM) is necessary over simpler
 //! first-order alternatives across four competing objectives simultaneously:
@@ -309,7 +309,9 @@ enum AnyGate {
 impl AnyGate {
     fn new(kind: GateKind, gamma: f32, h_vol: f32) -> Self {
         match kind {
-            GateKind::Current2nd => Self::Prod(AuthorityGate::with_window(1, gamma, h_vol)),
+            GateKind::Current2nd => {
+                Self::Prod(AuthorityGate::with_asymmetric_window(1, gamma, h_vol))
+            }
             GateKind::Legacy1st => Self::Prod(AuthorityGate::new_first_order(1)),
             GateKind::Simple1stFast => Self::Ewma(SimpleEwmaGate::new(0.08, 6, false)),
             GateKind::Simple1stSmooth => Self::Ewma(SimpleEwmaGate::new(0.03, 10, false)),
@@ -627,7 +629,7 @@ impl ClGateArm {
 
     fn make_gate(self) -> AuthorityGate {
         match self {
-            Self::Current2ndAsym => AuthorityGate::with_window(1, 0.95, 3.5),
+            Self::Current2ndAsym => AuthorityGate::with_asymmetric_window(1, 0.95, 3.5),
             Self::Legacy1stHarsh => AuthorityGate::new_first_order(1),
             Self::Sym2ndCurWin => AuthorityGate::with_symmetric_window(1, 0.95, 3.5),
             Self::Sym2ndBalanced => AuthorityGate::with_symmetric_window(1, 0.985, 5.5),

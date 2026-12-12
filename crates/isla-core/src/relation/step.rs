@@ -280,36 +280,37 @@ impl RelGraph {
         }
         if utility == 0.0 && learn && self.symbol.is_some() {
             if let Some(call) = symbol_call
+                && call.secondary.is_none()
                 && ents.len() == 1
                 && !self.is_entity_chaotic(ents[0].id)
                 && let Some(sym) = self.symbol.as_mut()
             {
-                // Fresh incoming call on tick `t` co-occurs with current unambiguous entity `ents[0]`.
-                let sym_ref = call.secondary.unwrap_or(call.primary);
+                // Fresh incoming single-token call on tick `t` co-occurs with unambiguous entity `ents[0]`.
                 sym.observe_grounding_event(
                     self.tick,
                     call.speaker_id,
-                    sym_ref,
+                    call.primary,
                     &ents[0].content,
                     true,
                 );
-            } else if !vanished.is_empty() {
-                // Vanishing contact during `t-1 -> t` pairs strictly with prior `wm_call` (never a new tick-`t` scene call).
-                if let Some(pi) = vanished.iter().copied().max_by(|&a, &b| {
-                    self.event_score(&self.prev_entities[a].rel)
-                        .total_cmp(&self.event_score(&self.prev_entities[b].rel))
-                        .then_with(|| self.prev_entities[a].age.cmp(&self.prev_entities[b].age))
-                }) && !self.prev_entities[pi].is_chaotic()
-                {
-                    let pe_ct = self.prev_entities[pi].content.clone();
+            } else if symbol_call.is_none() && prev_action.is_some() && vanished.len() == 1 {
+                // Single-entity near-contact vanish during `t-1 -> t` pairs strictly with a prior
+                // single-token referential `wm_call` (never composed directives or distant scene resets).
+                let pi = vanished[0];
+                let pe = &self.prev_entities[pi];
+                let near_contact = self.vanish_events == 0
+                    || self.event_score(&pe.rel) >= 0.20
+                    || self.predict_v(&pe.rel) >= 0.45;
+                if !pe.is_chaotic() && near_contact {
+                    let pe_ct = pe.content.clone();
                     if let Some(sym) = self.symbol.as_mut()
                         && let Some(call) = sym.active_call()
+                        && call.secondary.is_none()
                     {
-                        let sym_ref = call.secondary.unwrap_or(call.primary);
                         sym.observe_grounding_event(
                             self.tick,
                             call.speaker_id,
-                            sym_ref,
+                            call.primary,
                             &pe_ct,
                             true,
                         );

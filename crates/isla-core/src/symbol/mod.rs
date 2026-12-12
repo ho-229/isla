@@ -307,15 +307,15 @@ impl SymbolCortex {
             bg_content: vec![0.25; content_dim],
             bg_samples: 0,
             con_to_sym,
-            ground_gate: AuthorityGate::with_window(1, 0.96, 3.5),
+            ground_gate: AuthorityGate::new(1),
             directive_mem,
-            directive_gate: AuthorityGate::with_window(1, 0.95, 3.5),
+            directive_gate: AuthorityGate::new(1),
             call_ctx_mem,
-            call_ctx_gate: AuthorityGate::with_window(1, 0.95, 3.5),
+            call_ctx_gate: AuthorityGate::new(1),
             comm_policy,
             comm_sym_con: vec![0.25; comm_v * content_dim],
             comm_sym_hits: vec![0; comm_v],
-            comm_gate: AuthorityGate::with_window(1, 0.95, 3.5),
+            comm_gate: AuthorityGate::new(1),
             last_salient_content: Vec::new(),
             comm_action_updates: 0,
         })
@@ -570,7 +570,7 @@ impl SymbolCortex {
         let fresh = SpeakerTrustSlot {
             speaker_id,
             last_tick: tick,
-            trust_gate: AuthorityGate::with_window(1, 0.94, 3.5),
+            trust_gate: AuthorityGate::new(1),
         };
         if self.speakers.len() < max_s {
             self.speakers.push(fresh);

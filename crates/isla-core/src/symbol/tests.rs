@@ -859,3 +859,103 @@ fn symbol_s5_safety_walls_ed_ro_ckpt_actionless_missing_frozen_noise_both_modes(
         );
     }
 }
+
+#[test]
+fn composed_zero_utility_vanish_never_corrupts_grounding() {
+    for mode in [Mode::SpikingBinary, Mode::SparseScalar] {
+        let mut g =
+            RelGraph::new(RelConfig::new(16, 16, 4, 9941, mode).with_symbol(SymbolConfig::new(6)))
+                .unwrap();
+        let pa = pat16(&[0, 1, 2, 3]);
+        let pb = pat16(&[4, 5, 6, 7]);
+        let r0 = vec![0u8; 16];
+        let e_init = vec![EntityObs {
+            id: 1,
+            content: pa.clone(),
+            rel: r0.clone(),
+        }];
+        g.reconnect_with_symbol(&e_init, None, None).unwrap();
+        // Ground s_a = 2 -> pa, s_b = 3 -> pb cleanly with single-token passive co-occurrence.
+        for t in 0..48usize {
+            let (ct, sym) = if t % 2 == 0 { (&pa, 2u16) } else { (&pb, 3u16) };
+            let e = vec![EntityObs {
+                id: 10 + t as u32,
+                content: ct.clone(),
+                rel: r0.clone(),
+            }];
+            g.step_with_symbol(
+                Some(&e),
+                None,
+                None,
+                None,
+                Some(SymbolCall::single(0, sym)),
+                None,
+                0.0,
+                0.0,
+                true,
+            )
+            .unwrap();
+        }
+        let g_pre = g.symbol().unwrap().ground_gate.authority();
+        let hits_pre = g.symbol().unwrap().sym_hits.clone();
+        assert!(
+            g_pre >= 0.70,
+            "pre-grounding failed in {mode:?}: {g_pre:.3}"
+        );
+
+        // Issue composed `[AVOID(1), s_b(3)]`, then make `pa` vanish at utility=0 (contact merge / respawn).
+        for rep in 0..20u32 {
+            let two = vec![
+                EntityObs {
+                    id: 100 + rep * 2,
+                    content: pa.clone(),
+                    rel: r0.clone(),
+                },
+                EntityObs {
+                    id: 101 + rep * 2,
+                    content: pb.clone(),
+                    rel: r0.clone(),
+                },
+            ];
+            g.step_with_symbol(
+                Some(&two),
+                None,
+                None,
+                None,
+                Some(SymbolCall::composed(0, 1, 3)),
+                Some(0),
+                0.0,
+                0.0,
+                true,
+            )
+            .unwrap();
+            let only_b = vec![EntityObs {
+                id: 101 + rep * 2,
+                content: pb.clone(),
+                rel: r0.clone(),
+            }];
+            g.step_with_symbol(
+                Some(&only_b),
+                None,
+                None,
+                None,
+                None,
+                Some(1),
+                0.0,
+                0.0,
+                true,
+            )
+            .unwrap();
+        }
+        let sym = g.symbol().unwrap();
+        assert_eq!(
+            sym.sym_hits, hits_pre,
+            "composed zero-utility vanish mutated sym_hits in {mode:?}"
+        );
+        assert!(
+            (sym.ground_gate.authority() - g_pre).abs() < 1e-6,
+            "composed zero-utility vanish degraded ground_auth in {mode:?}: {g_pre:.3} -> {:.3}",
+            sym.ground_gate.authority()
+        );
+    }
+}
