@@ -2,24 +2,25 @@
 //! and cold-start boundary probe (`D4` on unseen seeds `20400..=20411`).
 
 use isla_core::expr::next_u32;
-use isla_core::{Abstractor, BinOp, BoolExpr, CmpOp, NumExpr, OpLibrary};
+use isla_core::{Abstractor, BinOp, BoolExpr, CmpOp, NumExpr, OpLibrary, save_bytes};
 
 const S2_SEEDS: std::ops::RangeInclusive<u64> = 20300..=20311;
 const D4_SEEDS: std::ops::RangeInclusive<u64> = 20400..=20411;
 
 pub fn run_stage2() -> bool {
     println!("\n=== ISLA v2 Stage 2 Confirmatory Suite (12 unseen seeds 20300..=20311) ===");
-    let (t5a, libs, t4b_ref_evals) = run_t5a_and_collect_libs();
+    let (t5a, libs, _) = run_t5a_and_collect_libs();
     let (t4b, t5b, t4b_mean_evals) = run_t4b_and_t5b(&libs);
     let t5c = run_t5c_noise_control(&libs);
-    let _ = t4b_ref_evals;
-    let all = t5a && t4b && t5b && t5c;
+    let t5d = run_t5d_polluted_library_control();
+    let all = t5a && t4b && t5b && t5c && t5d;
     println!(
-        "\nSTAGE 2 SUMMARY: T5a={} T4b={} T5b={} T5c={} => {}",
+        "\nSTAGE 2 SUMMARY: T5a={} T4b={} T5b={} T5c={} T5d={} => {}",
         pf(t5a),
         pf(t4b),
         pf(t5b),
         pf(t5c),
+        pf(t5d),
         if all { "ALL PASS" } else { "PARTIAL / FAIL" }
     );
     run_d4_cold_start_probe(t4b_mean_evals);
@@ -193,6 +194,9 @@ fn run_t4b_and_t5b(libs: &[(u64, OpLibrary)]) -> (bool, bool, f64) {
             .count();
         let h_a_expr = abs.active_clone();
         let added = abs.compress_idle(&lib);
+        let no_bypass = abs
+            .best_hypothesis()
+            .is_none_or(|h| !h.is_compressed && h.prosp_obs >= 12);
 
         // Query 1: {Noisy-TV, 47, 49, 53, 55, 59, 61}
         let mut pool1: Vec<(u32, Option<Vec<u32>>)> = vec![
@@ -265,6 +269,7 @@ fn run_t4b_and_t5b(libs: &[(u64, OpLibrary)]) -> (bool, bool, f64) {
 
             let ok_4b = concrete_errs_48 == 0
                 && added >= 2
+                && no_bypass
                 && q1_n == 49
                 && q1_var > 0.10
                 && ha_falsified
@@ -274,12 +279,17 @@ fn run_t4b_and_t5b(libs: &[(u64, OpLibrary)]) -> (bool, bool, f64) {
                 pass_t4b += 1;
             }
 
-            // T5b: Freeze learning; measure accuracy & runtime VM compute over 50..=500!
-            let mut lin_steps_sum = 0u64;
-            let mut best_steps_sum = 0u64;
-            for n in 50..=500u32 {
+            // Prospective validation & unlabeled compute profiling STRICTLY on training domain 2..=48
+            // (zero test inputs or labels from 50..=500 ever touch the learner!).
+            for _ in 0..60 {
+                let n = 2 + (next_u32(&mut rng) % 47);
                 abs.observe_query(&[n], is_prime(n), &lib);
             }
+            let unlabeled_48: Vec<Vec<u32>> = (2..=48u32).map(|n| vec![n]).collect();
+            abs.profile_compute(&unlabeled_48, &lib);
+
+            // T5b: Strictly frozen read-only evaluation on 50..=500 (excluding queried q2_n!).
+            let frozen_bytes = save_bytes(&abs).unwrap();
             let (Some(best), Some(lin_hyp)) = (abs.best_hypothesis(), abs.slowest_survivor())
             else {
                 println!(
@@ -290,26 +300,38 @@ fn run_t4b_and_t5b(libs: &[(u64, OpLibrary)]) -> (bool, bool, f64) {
             };
             let key_ok = [121u32, 143, 169, 221, 247]
                 .iter()
-                .all(|&n| best.expr.eval(&[n], &lib).0 == is_prime(n));
-            let (mut all_ok, mut pr_ok, mut pr_n, mut sp_ok, mut sp_n) = (0, 0, 0, 0, 0);
+                .filter(|&&n| n != q2_n)
+                .all(|&n| best.expr.eval(&[n], &lib).0 == Some(is_prime(n)));
+            let (mut all_ok, mut all_n, mut pr_ok, mut pr_n, mut sp_ok, mut sp_n) =
+                (0, 0, 0, 0, 0, 0);
+            let (mut best_steps_sum, mut lin_steps_sum) = (0u64, 0u64);
             for n in 50..=500u32 {
+                if n == q2_n {
+                    continue;
+                }
                 let (b, bs) = best.expr.eval(&[n], &lib);
                 let (_, ls) = lin_hyp.expr.eval(&[n], &lib);
                 best_steps_sum += bs;
                 lin_steps_sum += ls;
                 let y = is_prime(n);
-                if b == y {
+                all_n += 1;
+                if b == Some(y) {
                     all_ok += 1;
                 }
                 if y {
                     pr_n += 1;
-                    pr_ok += usize::from(b);
+                    pr_ok += usize::from(b == Some(true));
                 } else if is_nonsquare_semiprime(n) {
                     sp_n += 1;
-                    sp_ok += usize::from(!b);
+                    sp_ok += usize::from(b == Some(false));
                 }
             }
-            let acc_all = all_ok as f32 / 451.0;
+            assert_eq!(
+                frozen_bytes,
+                save_bytes(&abs).unwrap(),
+                "T5b evaluation mutated frozen Abstractor!"
+            );
+            let acc_all = all_ok as f32 / all_n as f32;
             let acc_pr = pr_ok as f32 / pr_n as f32;
             let acc_sp = sp_ok as f32 / sp_n as f32;
             let vm_speedup = lin_steps_sum as f64 / best_steps_sum.max(1) as f64;
@@ -321,10 +343,10 @@ fn run_t4b_and_t5b(libs: &[(u64, OpLibrary)]) -> (bool, bool, f64) {
             }
             println!(
                 "  seed {seed}: errs48={concrete_errs_48} comp=+{added} q1={q1_n} q2={q2_n} decoy={qd_n}({}) \
-                 | 50..500(all={acc_all:.3}, pr={acc_pr:.3}, semi={acc_sp:.3}) vm_steps(best={}, lin={}, {vm_speedup:.2}x) => T4b={} T5b={}",
+                 | unseen50..500(all={acc_all:.3}, pr={acc_pr:.3}, semi={acc_sp:.3}) vm_steps(best={}, lin={}, {vm_speedup:.2}x) => T4b={} T5b={}",
                 pf(decoy_ok),
-                best_steps_sum / 451,
-                lin_steps_sum / 451,
+                best_steps_sum / all_n as u64,
+                lin_steps_sum / all_n as u64,
                 pf(ok_4b),
                 pf(ok_5b)
             );
@@ -376,12 +398,80 @@ fn run_t5c_noise_control(libs: &[(u64, OpLibrary)]) -> bool {
     ok
 }
 
+/// T5d: Polluted-library negative-transfer control (3 irrelevant binary ops in OpLibrary must NOT
+/// blind elementary arithmetic fallback, idle compression, or strictly frozen 50..=500 transfer).
+fn run_t5d_polluted_library_control() -> bool {
+    println!("\n-- T5d: Polluted-Library Negative-Transfer Control (3 Irrelevant Ops) --");
+    let mut passed = 0usize;
+    let mut sum_evals = 0.0f64;
+    let unlabeled_48: Vec<Vec<u32>> = (2..=48u32).map(|n| vec![n]).collect();
+    for seed in S2_SEEDS {
+        let mut lib = OpLibrary::new();
+        let (a, b) = (NumExpr::Arg(0), NumExpr::Arg(1));
+        lib.promote(2, BoolExpr::Cmp(CmpOp::Eq, a.clone(), b.clone()));
+        lib.promote(2, BoolExpr::Cmp(CmpOp::Lt, a.clone(), b.clone()));
+        lib.promote(
+            2,
+            BoolExpr::Cmp(CmpOp::Eq, NumExpr::bin(BinOp::Add, a, b), NumExpr::Const(0)),
+        );
+        let mut rng = seed ^ 0x5d5d_0001;
+        let mut abs = Abstractor::new(1);
+        for _ in 0..260 {
+            let n = 2 + (next_u32(&mut rng) % 47);
+            let _ = abs.observe(&[n], is_prime(n), &mut lib, true);
+        }
+        sum_evals += abs.search_evals as f64;
+        let added = abs.compress_idle(&lib);
+        abs.observe_query(&[49], false, &lib);
+        abs.observe_query(&[121], false, &lib);
+        for _ in 0..60 {
+            let n = 2 + (next_u32(&mut rng) % 47);
+            abs.observe_query(&[n], is_prime(n), &lib);
+        }
+        abs.profile_compute(&unlabeled_48, &lib);
+        let (acc, vm_sp) = match (abs.best_hypothesis(), abs.slowest_survivor()) {
+            (Some(best), Some(lin)) => {
+                let (mut ok_n, mut bs_sum, mut ls_sum) = (0usize, 0u64, 0u64);
+                for n in 50..=500u32 {
+                    if n == 121 {
+                        continue;
+                    }
+                    let (p, bs) = best.expr.eval(&[n], &lib);
+                    let (_, ls) = lin.expr.eval(&[n], &lib);
+                    bs_sum += bs;
+                    ls_sum += ls;
+                    ok_n += usize::from(p == Some(is_prime(n)));
+                }
+                (ok_n as f32 / 450.0, ls_sum as f64 / bs_sum.max(1) as f64)
+            }
+            _ => (0.0, 0.0),
+        };
+        let ok = added >= 2 && acc >= 0.99 && vm_sp >= 5.0;
+        if ok {
+            passed += 1;
+        }
+        println!(
+            "  seed {seed}: comp=+{added} extrap_50_500={acc:.3} vm_speedup={vm_sp:.2}x search_evals={} => {}",
+            abs.search_evals,
+            pf(ok)
+        );
+    }
+    let ok = passed == 12;
+    println!(
+        "T5d RESULT: {passed}/12 (need 12/12), mean_search_evals={:.0} => {}",
+        sum_evals / 12.0,
+        pf(ok)
+    );
+    ok
+}
+
 /// D4 (Non-Gating Boundary Probe): Strict cold-start primality WITHOUT prior OpLibrary transfer.
 fn run_d4_cold_start_probe(t4b_mean_evals: f64) {
     println!(
         "\n-- D4 (Probe): Strict Cold-Start Primality WITHOUT OpLibrary Transfer (20400..=20411) --"
     );
     let (mut solved, mut sum_acc, mut sum_evals) = (0usize, 0.0f32, 0.0f64);
+    let unlabeled_48: Vec<Vec<u32>> = (2..=48u32).map(|n| vec![n]).collect();
     for seed in D4_SEEDS {
         let mut lib = OpLibrary::new(); // EMPTY library!
         let mut rng = seed ^ 0xd400_0001;
@@ -393,10 +483,16 @@ fn run_d4_cold_start_probe(t4b_mean_evals: f64) {
         let added = abs.compress_idle(&lib);
         abs.observe_query(&[49], false, &lib);
         abs.observe_query(&[121], false, &lib);
+        for _ in 0..60 {
+            let n = 2 + (next_u32(&mut rng) % 47);
+            abs.observe_query(&[n], is_prime(n), &lib);
+        }
+        abs.profile_compute(&unlabeled_48, &lib);
         let acc = (50..=200u32)
+            .filter(|&n| n != 121)
             .filter(|&n| (abs.predict(&[n], &lib).0 >= 0.5) == is_prime(n))
             .count() as f32
-            / 151.0;
+            / 150.0;
         if acc >= 0.99 {
             solved += 1;
         }

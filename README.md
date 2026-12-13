@@ -8,14 +8,14 @@ ISLA v2 is a backpropagation-free online learning prototype investigating how an
 
 ## Workspace Layout
 
-- **`crates/isla-core`** (`1,198` Stage 1 lines `< 1,200`, plus `644` Stage 2 lines `< 650`):
+- **`crates/isla-core`** (`1,198` Stage 1 lines `< 1,200`, plus `642` Stage 2 lines `< 650`):
   - `gate.rs`: second-order `EvidenceGate` (discounted Beta-LCB + symmetric dual-sided Page-CUSUM + paired Brier calibration).
   - `expr.rs`: unified anonymous `FeaturePool` (observations + action lag memory) and Tier-1 think-only `ConceptPool`.
   - `learner.rs`: dual-drive (`surprise + unexplained variance`) signed-residual proposer, bounded depth-2 subtree prospective competition (`Propose != Validate`), parent-baseline pruning/merge, and dual-use **Functional Self** (`P(error_M | phi)`).
   - `control.rs`: plausibility-weighted frontier disagreement querying (`FrontierTracker`) and Tier-3 interventional subgoal verification (`CausalAgent`).
   - `abstractor.rs` (Stage 2): step-counted elementary arithmetic/quantifier AST, Tier-1 reusable `OpLibrary`, zero-error idle anti-unification, and diversity-preserving MDL + compute frontier (`Abstractor`).
 - **`crates/isla-lab`**:
-  - CLI subcommands: `verify`, `stage1` (`T1..T4a` on seeds `20100..=20111`), `probes` (`D1..D3` on seeds `20200..=20211`), `stage2` (`T5a`, `T4b`, `T5b`, `T5c` on seeds `20300..=20311` + `D4` on seeds `20400..=20411`), and `all`.
+  - CLI subcommands: `verify`, `stage1` (`T1..T4a` on seeds `20100..=20111`), `probes` (`D1..D3` on seeds `20200..=20211`), `stage2` (`T5a`, `T4b`, `T5b`, `T5c`, `T5d` on seeds `20300..=20311` + `D4` on seeds `20400..=20411`), and `all`.
 
 ## Quick Run
 
@@ -38,11 +38,12 @@ cargo run --release -j 2 -p isla-lab -- all
 
 ## Stage 2 Status (`docs/SPEC-STAGE2.md`)
 
-- `T5a` (Primitive Invention `RepeatSub == 0` -> `OpLibrary` -> Common-Factor Transfer): **PASS** (`12/12`, `1.000` extrapolation, `13.00x` search-evaluation speedup with library vs cold start).
-- `T4b` (Autonomous Zero-Error Idle Compression & Active Falsification `49`, `121`/`143`, Square Decoy): **PASS** (`12/12`, `0` wasted on Noisy-TV).
-- `T5b` (Wide Extrapolation `50..=500` & Runtime Compute Selection): **PASS** (`12/12`, `1.000` on primes, non-square semiprimes, and `121/143/169/221/247`; selects `v*v <= x` over `v < x` with `6.55x` measured VM step speedup).
+- `T5a` (Primitive Invention `RepeatSub == 0` -> `OpLibrary` -> Common-Factor Transfer): **PASS** (`12/12`, `1.000` extrapolation, `13.00x` search-evaluation reduction under reuse-first library prioritization vs cold start; see `docs/SPEC-STAGE2.md` for enumeration-order scope note).
+- `T4b` (Autonomous Zero-Error Idle Compression & Active Falsification `49`, `121`/`143`, Square Decoy): **PASS** (`12/12`, `0` wasted on Noisy-TV, zero validation bypass on freshly compressed hypotheses).
+- `T5b` (Strictly Frozen Wide Extrapolation `50..=500 \ {q2_n}` & Unlabeled `2..=48` Compute Selection): **PASS** (`12/12`, byte-exact frozen state verified; `1.000` on all `450` unseen points including primes, non-square semiprimes, and unseen keys in `121/143/169/221/247`; selects `v*v <= x` over `v < x` with `6.58x` measured VM step speedup using unlabeled `2..=48` compute profiling only).
 - `T5c` (Incompressible Random Sequence Negative Control `2..=140`): **PASS** (`12/12`, `0` promoted ops, `0` validated rules).
-- Boundary Probe `D4` (`20400..=20411`, strict cold-start without prior `OpLibrary`): `12/12` solved (`mean_extrap = 1.000`) at `2.63x` higher search evaluation cost (`27,421` vs `10,446` with library transfer).
+- `T5d` (Polluted-Library Negative-Transfer Control with 3 irrelevant ops `Eq`, `Lt`, `Add == 0`): **PASS** (`12/12`, `1.000` unseen `50..=500 \ {121}` extrapolation, `6.13x` measured VM speedup, `mean_search_evals = 37,522`).
+- Boundary Probe `D4` (`20400..=20411`, strict cold-start without prior `OpLibrary`): `12/12` solved (`mean_extrap = 1.000` on unseen `50..=200 \ {121}`) at `1.84x` higher search evaluation cost (`16,900` vs `9,194` with library transfer).
 
 ## Specifications
 

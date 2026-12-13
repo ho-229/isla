@@ -1,7 +1,8 @@
 use crate::expr::next_u32;
 use crate::{
-    Abstractor, CausalAgent, EvidenceGate, FeatureConfig, FeaturePool, FrontierTracker,
-    HypothesisLearner, LearnerConfig, MetacognitiveLearner, OpLibrary, load_bytes, save_bytes,
+    Abstractor, BinOp, BoolExpr, CausalAgent, CmpOp, EvidenceGate, FeatureConfig, FeaturePool,
+    FrontierTracker, HypothesisLearner, LearnerConfig, MetacognitiveLearner, NumExpr, OpLibrary,
+    load_bytes, save_bytes,
 };
 
 #[test]
@@ -299,6 +300,12 @@ fn stage2_invents_op_compresses_queries_49_and_rejects_white_noise() {
     }
     let added = abs1.compress_idle(&lib);
     assert!(added >= 2, "idle compressor added only {added} hypotheses");
+    // Freshly compressed candidates (prosp_obs == 0) must NOT bypass prospective validation!
+    let pre_best = abs1.best_hypothesis().expect("missing validated H_A");
+    assert!(
+        !pre_best.is_compressed && pre_best.prosp_obs >= 12,
+        "unvalidated compressed candidate bypassed best_hypothesis()"
+    );
 
     // Read-only query & checkpoint byte parity on Abstractor!
     let snap = save_bytes(&abs1).unwrap();
@@ -322,19 +329,24 @@ fn stage2_invents_op_compresses_queries_49_and_rejects_white_noise() {
     abs1_copy.observe_query(&[49], false, &lib);
     assert_eq!(save_bytes(&abs1).unwrap(), save_bytes(&abs1_copy).unwrap());
 
-    // Query 2: falsify fixed <= 7 bound with 121/143, then measure runtime compute on 50..=250.
+    // Query 2: falsify fixed <= 7 bound with 121, then prospectively validate & profile compute
+    // STRICTLY on training domain 2..=48 (zero test labels from >= 50!).
     let pool2 = vec![None, Some(vec![67]), Some(vec![77]), Some(vec![121])];
     let (q2, _) = abs1.select_query(&pool2, &lib).unwrap();
     assert_eq!(q2, 3, "did not pick 121 on query 2");
     abs1.observe_query(&[121], false, &lib);
-    for n in 50..=250u32 {
+    for _ in 0..48 {
+        let n = 2 + (next_u32(&mut rng) % 47);
         abs1.observe_query(&[n], dev_is_prime(n), &lib);
     }
+    let unlabeled_48: Vec<Vec<u32>> = (2..=48u32).map(|n| vec![n]).collect();
+    abs1.profile_compute(&unlabeled_48, &lib);
     let best = abs1.best_hypothesis().expect("missing best hypothesis");
-    for n in [121u32, 143, 169, 221, 247, 251, 257] {
+    assert!(best.is_compressed && best.prosp_obs >= 12 && best.gate.authority() >= 0.35);
+    for n in [143u32, 169, 221, 247, 251, 257] {
         assert_eq!(
             best.expr.eval(&[n], &lib).0,
-            dev_is_prime(n),
+            Some(dev_is_prime(n)),
             "extrapolation failed on n={n}"
         );
     }
@@ -349,4 +361,61 @@ fn stage2_invents_op_compresses_queries_49_and_rejects_white_noise() {
         abs_n.active_clone().is_none() && abs_n.promoted_count() == 0,
         "white noise produced active/promoted program"
     );
+}
+
+#[test]
+fn stage2_timeout_returns_unknown_and_polluted_library_does_not_blind() {
+    // 1. False universal quantifier that exceeds MAX_VM_STEPS before counterexample -> None!
+    let empty = OpLibrary::new();
+    let (x, v) = (NumExpr::Arg(0), NumExpr::Arg(1));
+    let slow_false = BoolExpr::quant(
+        true,
+        2,
+        BoolExpr::Cmp(CmpOp::Lt, v.clone(), x),
+        BoolExpr::not(BoolExpr::Cmp(CmpOp::Eq, v, NumExpr::Const(10_000))),
+    );
+    assert_eq!(slow_false.eval(&[20], &empty).0, Some(true));
+    assert_eq!(
+        slow_false.eval(&[20_000], &empty).0,
+        None,
+        "VM step-budget timeout returned deterministic bool instead of None"
+    );
+
+    // 2. Irrelevant Ops (including memorizing Eq(a, b)) must NOT blind arithmetic fallback!
+    let mut polluted = OpLibrary::new();
+    let (a, b) = (NumExpr::Arg(0), NumExpr::Arg(1));
+    polluted.promote(2, BoolExpr::Cmp(CmpOp::Eq, a.clone(), b.clone()));
+    polluted.promote(2, BoolExpr::Cmp(CmpOp::Lt, a.clone(), b.clone()));
+    polluted.promote(
+        2,
+        BoolExpr::Cmp(CmpOp::Eq, NumExpr::bin(BinOp::Add, a, b), NumExpr::Const(0)),
+    );
+    let mut abs = Abstractor::new(1);
+    let mut rng = 9940u64;
+    for _ in 0..260 {
+        let n = 2 + (next_u32(&mut rng) % 47);
+        let _ = abs.observe(&[n], dev_is_prime(n), &mut polluted, true);
+    }
+    assert!(
+        abs.compress_idle(&polluted) >= 2,
+        "polluted OpLibrary blocked idle compression"
+    );
+    abs.observe_query(&[49], false, &polluted);
+    abs.observe_query(&[121], false, &polluted);
+    for _ in 0..48 {
+        let n = 2 + (next_u32(&mut rng) % 47);
+        abs.observe_query(&[n], dev_is_prime(n), &polluted);
+    }
+    let unlabeled_48: Vec<Vec<u32>> = (2..=48u32).map(|n| vec![n]).collect();
+    abs.profile_compute(&unlabeled_48, &polluted);
+    let best = abs
+        .best_hypothesis()
+        .expect("missing best hyp under polluted library");
+    for n in 50..=150u32 {
+        assert_eq!(
+            best.expr.eval(&[n], &polluted).0,
+            Some(dev_is_prime(n)),
+            "polluted library failed extrapolation at n={n}"
+        );
+    }
 }

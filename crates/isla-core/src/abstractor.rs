@@ -42,17 +42,20 @@ impl NumExpr {
             Self::Bin(_, a, b) => 1 + a.size() + b.size(),
         }
     }
-    pub fn eval(&self, args: &[u32], steps: &mut u64) -> u32 {
-        *steps = steps.saturating_add(1);
+    pub fn eval(&self, args: &[u32], steps: &mut u64) -> Option<u32> {
+        if *steps >= MAX_VM_STEPS {
+            return None;
+        }
+        *steps += 1;
         match self {
-            Self::Arg(i) => args.get(*i).copied().unwrap_or(0),
-            Self::Const(c) => *c,
+            Self::Arg(i) => Some(args.get(*i).copied().unwrap_or(0)),
+            Self::Const(c) => Some(*c),
             Self::Bin(op, a, b) => {
-                let (mut av, bv) = (a.eval(args, steps), b.eval(args, steps));
+                let (mut av, bv) = (a.eval(args, steps)?, b.eval(args, steps)?);
                 match op {
-                    BinOp::Add => av.saturating_add(bv),
-                    BinOp::Sub => av.saturating_sub(bv),
-                    BinOp::Mul => av.saturating_mul(bv),
+                    BinOp::Add => Some(av.saturating_add(bv)),
+                    BinOp::Sub => Some(av.saturating_sub(bv)),
+                    BinOp::Mul => Some(av.saturating_mul(bv)),
                     BinOp::RepeatSub => {
                         while bv > 0 && av >= bv && *steps < MAX_VM_STEPS {
                             let mut s = bv;
@@ -63,7 +66,7 @@ impl NumExpr {
                             av -= s;
                             *steps += 1;
                         }
-                        av
+                        (bv == 0 || av < bv).then_some(av)
                     }
                 }
             }
@@ -76,15 +79,11 @@ impl NumExpr {
             Self::Bin(_, a, b) => a.first_const().or_else(|| b.first_const()),
         }
     }
-    fn subst_const(&self, target: u32, var_idx: usize) -> Self {
+    fn subst_const(&self, t: u32, v: usize) -> Self {
         match self {
-            Self::Const(c) if *c == target => Self::Arg(var_idx),
+            Self::Const(c) if *c == t => Self::Arg(v),
             Self::Arg(_) | Self::Const(_) => self.clone(),
-            Self::Bin(op, a, b) => Self::bin(
-                *op,
-                a.subst_const(target, var_idx),
-                b.subst_const(target, var_idx),
-            ),
+            Self::Bin(op, a, b) => Self::bin(*op, a.subst_const(t, v), b.subst_const(t, v)),
         }
     }
 }
@@ -97,12 +96,7 @@ pub enum BoolExpr {
     And(Vec<BoolExpr>),
     Or(Vec<BoolExpr>),
     Call(usize, Vec<NumExpr>),
-    Quant {
-        all: bool,
-        start: u32,
-        bound: Box<BoolExpr>,
-        body: Box<BoolExpr>,
-    },
+    Quant(bool, u32, Box<BoolExpr>, Box<BoolExpr>),
 }
 
 impl BoolExpr {
@@ -110,12 +104,7 @@ impl BoolExpr {
         Self::Not(Box::new(x))
     }
     pub fn quant(all: bool, start: u32, bound: Self, body: Self) -> Self {
-        Self::Quant {
-            all,
-            start,
-            bound: Box::new(bound),
-            body: Box::new(body),
-        }
+        Self::Quant(all, start, Box::new(bound), Box::new(body))
     }
     pub fn size(&self) -> usize {
         match self {
@@ -124,50 +113,55 @@ impl BoolExpr {
             Self::Not(x) => 1 + x.size(),
             Self::And(xs) | Self::Or(xs) => 1 + xs.iter().map(Self::size).sum::<usize>(),
             Self::Call(_, xs) => 1 + xs.iter().map(NumExpr::size).sum::<usize>(),
-            Self::Quant { bound, body, .. } => 2 + bound.size() + body.size(),
+            Self::Quant(_, _, bound, body) => 2 + bound.size() + body.size(),
         }
     }
-    pub fn eval(&self, args: &[u32], lib: &OpLibrary) -> (bool, u64) {
+    /// Step-bounded evaluation returning `(Some(bool), vm_steps)` or `(None, vm_steps)` on timeout.
+    pub fn eval(&self, args: &[u32], lib: &OpLibrary) -> (Option<bool>, u64) {
         let mut steps = 0u64;
         (self.eval_inner(args, lib, &mut steps), steps)
     }
-    fn eval_inner(&self, args: &[u32], lib: &OpLibrary, steps: &mut u64) -> bool {
-        *steps = steps.saturating_add(1);
+    fn eval_inner(&self, args: &[u32], lib: &OpLibrary, steps: &mut u64) -> Option<bool> {
+        if *steps >= MAX_VM_STEPS {
+            return None;
+        }
+        *steps += 1;
         match self {
-            Self::Const(b) => *b,
-            Self::Cmp(CmpOp::Eq, a, b) => a.eval(args, steps) == b.eval(args, steps),
-            Self::Cmp(CmpOp::Lt, a, b) => a.eval(args, steps) < b.eval(args, steps),
-            Self::Cmp(CmpOp::Le, a, b) => a.eval(args, steps) <= b.eval(args, steps),
-            Self::Not(x) => !x.eval_inner(args, lib, steps),
-            Self::And(xs) => xs.iter().all(|x| x.eval_inner(args, lib, steps)),
-            Self::Or(xs) => xs.iter().any(|x| x.eval_inner(args, lib, steps)),
-            Self::Call(id, call_args) => {
-                let vals: Vec<u32> = call_args.iter().map(|e| e.eval(args, steps)).collect();
-                lib.get(*id)
-                    .is_some_and(|(_, body)| body.eval_inner(&vals, lib, steps))
+            Self::Const(b) => Some(*b),
+            Self::Cmp(CmpOp::Eq, a, b) => Some(a.eval(args, steps)? == b.eval(args, steps)?),
+            Self::Cmp(CmpOp::Lt, a, b) => Some(a.eval(args, steps)? < b.eval(args, steps)?),
+            Self::Cmp(CmpOp::Le, a, b) => Some(a.eval(args, steps)? <= b.eval(args, steps)?),
+            Self::Not(x) => Some(!x.eval_inner(args, lib, steps)?),
+            Self::And(xs) | Self::Or(xs) => {
+                let is_and = matches!(self, Self::And(_));
+                for x in xs {
+                    if x.eval_inner(args, lib, steps)? != is_and {
+                        return Some(!is_and);
+                    }
+                }
+                Some(is_and)
             }
-            Self::Quant {
-                all,
-                start,
-                bound,
-                body,
-            } => {
+            Self::Call(id, call_args) => {
+                let vals: Option<Vec<u32>> =
+                    call_args.iter().map(|e| e.eval(args, steps)).collect();
+                lib.get(*id)?.1.eval_inner(&vals?, lib, steps)
+            }
+            Self::Quant(all, start, bound, body) => {
                 let mut env = args.to_vec();
                 env.push(*start);
-                let idx = env.len() - 1;
-                let mut v = *start;
+                let (idx, mut v) = (env.len() - 1, *start);
                 while *steps < MAX_VM_STEPS {
                     env[idx] = v;
-                    if !bound.eval_inner(&env, lib, steps) {
-                        return *all;
+                    if !bound.eval_inner(&env, lib, steps)? {
+                        return Some(*all);
                     }
-                    let r = body.eval_inner(&env, lib, steps);
+                    let r = body.eval_inner(&env, lib, steps)?;
                     if r != *all {
-                        return r;
+                        return Some(r);
                     }
-                    v = v.saturating_add(1);
+                    v = v.checked_add(1)?;
                 }
-                *all
+                None
             }
         }
     }
@@ -177,7 +171,7 @@ impl BoolExpr {
     }
     fn first_const(&self) -> Option<u32> {
         match self {
-            Self::Const(_) | Self::Quant { .. } => None,
+            Self::Const(_) | Self::Quant(..) => None,
             Self::Cmp(_, a, b) => a.first_const().or_else(|| b.first_const()),
             Self::Not(x) => x.first_const(),
             Self::And(xs) | Self::Or(xs) => xs.iter().find_map(Self::first_const),
@@ -186,7 +180,7 @@ impl BoolExpr {
     }
     fn subst_const(&self, t: u32, v: usize) -> Self {
         match self {
-            Self::Const(_) | Self::Quant { .. } => self.clone(),
+            Self::Const(_) | Self::Quant(..) => self.clone(),
             Self::Cmp(op, a, b) => Self::Cmp(*op, a.subst_const(t, v), b.subst_const(t, v)),
             Self::Not(x) => Self::not(x.subst_const(t, v)),
             Self::And(xs) => Self::And(xs.iter().map(|x| x.subst_const(t, v)).collect()),
@@ -220,11 +214,8 @@ impl OpLibrary {
         self.ops.len() - 1
     }
     pub fn ids_with_arity(&self, arity: usize) -> Vec<usize> {
-        self.ops
-            .iter()
-            .enumerate()
-            .filter_map(|(i, (a, _))| (*a == arity).then_some(i))
-            .collect()
+        let f = |(i, (a, _)): (usize, &(usize, BoolExpr))| (*a == arity).then_some(i);
+        self.ops.iter().enumerate().filter_map(f).collect()
     }
 }
 
@@ -292,20 +283,27 @@ impl Abstractor {
         self.promoted_ops.len()
     }
     pub fn is_falsified(&self, expr: &BoolExpr) -> bool {
-        self.frontier
-            .iter()
+        let f = &self.frontier;
+        f.iter()
             .find(|h| &h.expr == expr)
             .is_none_or(|h| h.prosp_err >= 1.0)
     }
     pub fn slowest_survivor(&self) -> Option<&ProgramHyp> {
         self.frontier
             .iter()
-            .filter(|h| h.prosp_err < 0.5)
+            .filter(|h| h.validated(12, 0.35) && h.prosp_err < 0.5)
             .max_by(|a, b| a.compute_ema.total_cmp(&b.compute_ema))
     }
     pub fn inject_competitor(&mut self, expr: BoolExpr) {
         if !self.frontier.iter().any(|h| h.expr == expr) {
             self.frontier.push(ProgramHyp::new(expr, true));
+        }
+    }
+    /// Unlabeled runtime compute profiling: updates `compute_ema` only, touching zero labels/gates.
+    pub fn profile_compute(&mut self, inputs: &[Vec<u32>], lib: &OpLibrary) {
+        for h in self.frontier.iter_mut().filter(|_| !inputs.is_empty()) {
+            let sum: u64 = inputs.iter().map(|a| h.expr.eval(a, lib).1).sum();
+            h.compute_ema = sum as f32 / inputs.len() as f32;
         }
     }
     pub fn predict(&self, args: &[u32], lib: &OpLibrary) -> (f32, u64) {
@@ -315,22 +313,19 @@ impl Abstractor {
             .or(self.active.as_ref());
         expr.map_or((self.base_prior.predict().0, 1), |e| {
             let (b, s) = e.eval(args, lib);
-            (f32::from(b), s)
+            (b.map_or(0.5, f32::from), s)
         })
     }
+    /// Strictly prospectively validated best hypothesis under `J(H)` (no bypass for unvalidated ops).
     pub fn best_hypothesis(&self) -> Option<&ProgramHyp> {
         self.frontier
             .iter()
-            .filter(|h| h.validated(12, 0.35) || (h.is_compressed && h.prosp_err < 0.5))
+            .filter(|h| h.validated(12, 0.35))
             .min_by(|a, b| a.mdl_cost().total_cmp(&b.mdl_cost()))
     }
     /// Strictly read-only active query selection over unlabeled candidates (`None` = Noisy-TV slot).
-    pub fn select_query(
-        &self,
-        candidates: &[Option<Vec<u32>>],
-        lib: &OpLibrary,
-    ) -> Option<(usize, f32)> {
-        if self.frontier.is_empty() || candidates.is_empty() {
+    pub fn select_query(&self, xs: &[Option<Vec<u32>>], lib: &OpLibrary) -> Option<(usize, f32)> {
+        if self.frontier.is_empty() || xs.is_empty() {
             return None;
         }
         let mut ws: Vec<f32> = self
@@ -338,32 +333,26 @@ impl Abstractor {
             .iter()
             .map(|h| (-4.0 * h.prosp_err).exp())
             .collect();
-        let z: f32 = ws.iter().sum();
-        if z > 1e-12 {
-            ws.iter_mut().for_each(|w| *w /= z);
-        }
-        let mut best: Option<(usize, f32)> = None;
-        for (i, cand) in candidates.iter().enumerate() {
-            let var = match cand {
-                None => 0.0,
-                Some(args) => {
+        let z = ws.iter().sum::<f32>().max(1e-12);
+        ws.iter_mut().for_each(|w| *w /= z);
+        xs.iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let var = c.as_ref().map_or(0.0, |a| {
                     let ps: Vec<f32> = self
                         .frontier
                         .iter()
-                        .map(|h| f32::from(h.expr.eval(args, lib).0))
+                        .map(|h| h.expr.eval(a, lib).0.map_or(0.5, f32::from))
                         .collect();
                     let mu: f32 = ps.iter().zip(&ws).map(|(&p, &w)| p * w).sum();
                     ps.iter()
                         .zip(&ws)
                         .map(|(&p, &w)| w * (p - mu).powi(2))
                         .sum()
-                }
-            };
-            if best.is_none_or(|(_, bv)| var > bv) {
-                best = Some((i, var));
-            }
-        }
-        best
+                });
+                (i, var)
+            })
+            .min_by(|a, b| b.1.total_cmp(&a.1))
     }
 
     pub fn observe_query(&mut self, args: &[u32], y: bool, lib: &OpLibrary) {
@@ -371,27 +360,25 @@ impl Abstractor {
         let e_base = brier_loss(self.base_prior.predict().0, yf);
         for h in &mut self.frontier {
             let (hb, hs) = h.expr.eval(args, lib);
-            let eh = brier_loss(f32::from(hb), yf);
-            h.gate.observe(eh, e_base, 0.90, hb != y);
+            let (hp, conf, wrong) = match hb {
+                Some(b) => (f32::from(b), 0.90, b != y),
+                None => (0.5, 0.0, true),
+            };
+            let eh = brier_loss(hp, yf);
+            h.gate.observe(eh, e_base, conf, wrong);
             h.prosp_obs += 1;
             h.prosp_err += eh;
             h.compute_ema += (1.0 / h.prosp_obs as f32).max(0.05) * (hs as f32 - h.compute_ema);
         }
     }
 
-    pub fn observe(
-        &mut self,
-        args: &[u32],
-        y: bool,
-        lib: &mut OpLibrary,
-        learn: bool,
-    ) -> (f32, u64) {
-        let (pred_p, steps) = self.predict(args, lib);
+    pub fn observe(&mut self, xs: &[u32], y: bool, lib: &mut OpLibrary, learn: bool) -> (f32, u64) {
+        let (pred_p, steps) = self.predict(xs, lib);
         if !learn {
             return (pred_p, steps);
         }
         self.tick = self.tick.saturating_add(1);
-        self.observe_query(args, y, lib);
+        self.observe_query(xs, y, lib);
         for h in &self.frontier {
             if self.arity == 2
                 && !h.is_compressed
@@ -417,7 +404,7 @@ impl Abstractor {
         if self.recent.len() >= RECENT_CAP {
             self.recent.remove(0);
         }
-        self.recent.push((args.to_vec(), y));
+        self.recent.push((xs.to_vec(), y));
         if self.recent.len() >= 12 && self.tick.is_multiple_of(8) {
             self.propose_from_recent(lib);
             self.prune_frontier();
@@ -481,41 +468,54 @@ impl Abstractor {
         self.search_evals += self.recent.len() as u64;
         self.recent
             .iter()
-            .filter(|(a, y)| expr.eval(a, lib).0 != *y)
+            .filter(|(a, y)| expr.eval(a, lib).0 != Some(*y))
             .count()
     }
 
     fn propose_from_recent(&mut self, lib: &OpLibrary) {
-        if self
-            .frontier
-            .iter()
-            .any(|h| h.prosp_obs >= 8 && h.prosp_err == 0.0)
-        {
+        let perfect = |h: &ProgramHyp| h.prosp_obs >= 8 && h.prosp_err == 0.0;
+        if self.frontier.iter().any(perfect) {
             return;
         }
-        let mut best_ex = self.recent.len();
+        let (mut best_ex, mut seed_expr, mut warming) =
+            (self.recent.len(), self.active.clone(), false);
         for i in 0..self.frontier.len() {
-            let e = self.frontier[i].expr.clone();
-            best_ex = best_ex.min(self.eval_recent_errors(&e, lib));
+            let expr = self.frontier[i].expr.clone();
+            let (obs, ok_seed) = (
+                self.frontier[i].prosp_obs,
+                self.frontier[i].validated(12, 0.0) && !matches!(expr, BoolExpr::Quant(..)),
+            );
+            let e = self.eval_recent_errors(&expr, lib);
+            if e < best_ex {
+                (best_ex, warming) = (e, obs < 12);
+                if ok_seed {
+                    seed_expr = Some(expr);
+                }
+            }
         }
-        if best_ex == 0 {
+        if best_ex == 0 || warming {
             return;
         }
-        let cands = if self.arity == 2 {
-            self.gen_arity2_candidates(lib)
+        let tiers = if self.arity == 2 {
+            [self.gen_arity2(lib), Vec::new()]
         } else {
-            self.gen_arity1_refinements(lib)
+            self.gen_arity1(seed_expr.as_ref(), lib)
         };
         let mut best: Option<(BoolExpr, usize, usize)> = None;
-        for c in cands {
-            if self.frontier.iter().any(|h| h.expr == c) {
-                continue;
+        for (ti, cands) in tiers.into_iter().enumerate() {
+            if ti == 1 && best.as_ref().is_some_and(|(_, e, _)| *e * 2 <= best_ex) {
+                break;
             }
-            let (e, sz) = (self.eval_recent_errors(&c, lib), c.size());
-            if e < best_ex && best.as_ref().is_none_or(|(_, be, bs)| (e, sz) < (*be, *bs)) {
-                best = Some((c, e, sz));
-                if e == 0 {
-                    break;
+            for c in cands {
+                if self.frontier.iter().any(|h| h.expr == c) {
+                    continue;
+                }
+                let (e, sz) = (self.eval_recent_errors(&c, lib), c.size());
+                if e < best_ex && best.as_ref().is_none_or(|(_, be, bs)| (e, sz) < (*be, *bs)) {
+                    best = Some((c, e, sz));
+                    if e == 0 {
+                        break;
+                    }
                 }
             }
         }
@@ -524,7 +524,7 @@ impl Abstractor {
         }
     }
 
-    fn gen_arity2_candidates(&self, lib: &OpLibrary) -> Vec<BoolExpr> {
+    fn gen_arity2(&self, lib: &OpLibrary) -> Vec<BoolExpr> {
         let (a, b, v) = (NumExpr::Arg(0), NumExpr::Arg(1), NumExpr::Arg(2));
         let mut out = Vec::new();
         let push_q = |out: &mut Vec<BoolExpr>, pa: BoolExpr, pb: BoolExpr| {
@@ -537,11 +537,8 @@ impl Abstractor {
             let call = BoolExpr::Call(id, vec![a.clone(), b.clone()]);
             out.push(call.clone());
             out.push(BoolExpr::not(call));
-            let (ca, cb) = (
-                BoolExpr::Call(id, vec![a.clone(), v.clone()]),
-                BoolExpr::Call(id, vec![b.clone(), v.clone()]),
-            );
-            push_q(&mut out, ca, cb);
+            let cv = |u: &NumExpr| BoolExpr::Call(id, vec![u.clone(), v.clone()]);
+            push_q(&mut out, cv(&a), cv(&b));
         }
         for op in [BinOp::Add, BinOp::Sub, BinOp::Mul, BinOp::RepeatSub] {
             let ex = NumExpr::bin(op, a.clone(), b.clone());
@@ -557,15 +554,14 @@ impl Abstractor {
         out
     }
 
-    fn gen_arity1_refinements(&self, lib: &OpLibrary) -> Vec<BoolExpr> {
+    fn gen_arity1(&self, seed: Option<&BoolExpr>, lib: &OpLibrary) -> [Vec<BoolExpr>; 2] {
         let x = NumExpr::Arg(0);
-        let mut base = match &self.active {
+        let mut base = match seed {
             Some(BoolExpr::And(cs)) => cs.clone(),
             Some(e) => vec![e.clone()],
             None => Vec::new(),
         };
-        let mut out = Vec::new();
-        // Generalize any existing unguarded clause rejecting a positive example at its parameter k.
+        let (mut tier1, mut tier2) = (Vec::new(), Vec::new());
         for i in 0..base.len() {
             if !matches!(base[i], BoolExpr::Or(_))
                 && let Some(k) = base[i].first_const().filter(|&c| c >= 2)
@@ -573,72 +569,74 @@ impl Abstractor {
                 let mut next = base.clone();
                 let eq = BoolExpr::Cmp(CmpOp::Eq, x.clone(), NumExpr::Const(k));
                 next[i] = BoolExpr::Or(vec![eq, base[i].clone()]);
-                out.push(BoolExpr::And(next));
+                tier1.push(BoolExpr::And(next));
             }
         }
-        let mut push_pair = |k: u32, raw: BoolExpr| {
+        let mut push_pair = |dst: &mut Vec<BoolExpr>, k: u32, raw: BoolExpr| {
             let eq = BoolExpr::Cmp(CmpOp::Eq, x.clone(), NumExpr::Const(k));
             for cl in [raw.clone(), BoolExpr::Or(vec![eq, raw])] {
-                if !base.contains(&cl) {
+                if base.len() < 6 && !base.contains(&cl) {
                     base.push(cl);
-                    out.push(BoolExpr::And(base.clone()));
+                    dst.push(BoolExpr::And(base.clone()));
                     base.pop();
                 }
             }
         };
-        let lib2 = lib.ids_with_arity(2);
-        for id in &lib2 {
+        for id in lib.ids_with_arity(2) {
             for k in 2..=12u32 {
-                let c = BoolExpr::Call(*id, vec![x.clone(), NumExpr::Const(k)]);
-                push_pair(k, BoolExpr::not(c));
+                let c = BoolExpr::Call(id, vec![x.clone(), NumExpr::Const(k)]);
+                push_pair(&mut tier1, k, BoolExpr::not(c));
             }
         }
-        if lib2.is_empty() {
-            for k in 2..=7u32 {
-                for op in [BinOp::Add, BinOp::Sub, BinOp::Mul, BinOp::RepeatSub] {
-                    let ex = NumExpr::bin(op, x.clone(), NumExpr::Const(k));
-                    let eq = BoolExpr::Cmp(CmpOp::Eq, ex, NumExpr::Const(0));
-                    push_pair(k, BoolExpr::not(eq));
-                }
+        // Retain elementary arithmetic fallback whenever library reuse fails to cut error >= 50%.
+        for k in 2..=7u32 {
+            for op in [BinOp::Add, BinOp::Sub, BinOp::Mul, BinOp::RepeatSub] {
+                let ex = NumExpr::bin(op, x.clone(), NumExpr::Const(k));
+                let eq = BoolExpr::Cmp(CmpOp::Eq, ex, NumExpr::Const(0));
+                push_pair(&mut tier2, k, BoolExpr::not(eq));
             }
         }
-        out
+        [tier1, tier2]
     }
 
     fn prune_frontier(&mut self) {
         if self.frontier.len() <= MAX_FRONTIER {
             return;
         }
-        let mut keep = vec![false; self.frontier.len()];
-        for k in 0..4usize {
-            let score = |h: &ProgramHyp| match k {
-                0 => h.prosp_err,
-                1 => h.mdl_cost(),
-                2 if h.prosp_err < 1.0 => h.ast_len,
-                3 if h.prosp_err < 1.0 => h.compute_ema,
-                _ => 1e9,
-            };
+        let mut keep: Vec<bool> = self
+            .frontier
+            .iter()
+            .map(|h| self.active.as_ref() == Some(&h.expr))
+            .collect();
+        let scores: [fn(&ProgramHyp) -> f32; 4] = [
+            |h| h.prosp_err,
+            ProgramHyp::mdl_cost,
+            |h| (h.prosp_err < 1.0).then_some(h.ast_len).unwrap_or(1e9),
+            |h| (h.prosp_err < 1.0).then_some(h.compute_ema).unwrap_or(1e9),
+        ];
+        for f in scores {
             if let Some((i, _)) = self
                 .frontier
                 .iter()
                 .enumerate()
-                .min_by(|a, b| score(a.1).total_cmp(&score(b.1)))
+                .min_by(|a, b| f(a.1).total_cmp(&f(b.1)))
             {
                 keep[i] = true;
             }
         }
         let mut kept = keep.iter().filter(|&&b| b).count();
-        for (i, h) in self.frontier.iter().enumerate() {
+        for (i, h) in self.frontier.iter().enumerate().rev() {
             let keep_extra = !keep[i] && h.prosp_err < 0.5 && (h.is_compressed || h.prosp_obs < 16);
             if kept < MAX_FRONTIER && keep_extra {
                 keep[i] = true;
                 kept += 1;
             }
         }
-        let mut i = 0;
-        self.frontier.retain(|_| {
-            i += 1;
-            keep[i - 1]
-        });
+        self.frontier = self
+            .frontier
+            .drain(..)
+            .zip(keep)
+            .filter_map(|(h, k)| k.then_some(h))
+            .collect();
     }
 }
