@@ -2,8 +2,8 @@
 
 use isla_core::expr::next_u32;
 use isla_core::{
-    CausalAgent, FeatureConfig, FeaturePool, FrontierTracker, HypothesisLearner, LearnerConfig,
-    MetacognitiveLearner, load_bytes, save_bytes,
+    Abstractor, CausalAgent, FeatureConfig, FeaturePool, FrontierTracker, HypothesisLearner,
+    LearnerConfig, MetacognitiveLearner, OpLibrary, load_bytes, save_bytes,
 };
 
 pub fn run_verify() -> bool {
@@ -81,7 +81,40 @@ fn check_readonly_and_checkpoint() -> bool {
         println!("  [FAIL] CausalAgent post-checkpoint state bytes diverged");
         return false;
     }
-    println!("  [PASS] Read-only queries and mid-run checkpoints are byte-exact");
+
+    let mut lib = OpLibrary::new();
+    let mut abs = Abstractor::new(2);
+    for t in 0..70u32 {
+        let b = 2 + (t % 7);
+        let a = if t % 2 == 0 { b * 3 } else { b * 3 + 1 };
+        let _ = abs.observe(&[a, b], a.is_multiple_of(b), &mut lib, true);
+    }
+    let abs_snap = save_bytes(&abs).unwrap();
+    let _ = abs.predict(&[15, 5], &lib);
+    let _ = abs.select_query(&[None, Some(vec![15, 5])], &lib);
+    if abs_snap != save_bytes(&abs).unwrap() {
+        println!("  [FAIL] Abstractor read-only query mutated state");
+        return false;
+    }
+    let mut abs_copy: Abstractor = load_bytes(&abs_snap).unwrap();
+    let mut lib_copy: OpLibrary = load_bytes(&save_bytes(&lib).unwrap()).unwrap();
+    for t in 70..100u32 {
+        let b = 2 + (t % 7);
+        let a = if t % 2 == 0 { b * 4 } else { b * 4 + 1 };
+        if abs.observe(&[a, b], a.is_multiple_of(b), &mut lib, true)
+            != abs_copy.observe(&[a, b], a.is_multiple_of(b), &mut lib_copy, true)
+        {
+            println!("  [FAIL] Abstractor checkpoint continuation diverged");
+            return false;
+        }
+    }
+    if save_bytes(&abs).unwrap() != save_bytes(&abs_copy).unwrap() {
+        println!("  [FAIL] Abstractor post-checkpoint state bytes diverged");
+        return false;
+    }
+    println!(
+        "  [PASS] Read-only queries and mid-run checkpoints are byte-exact (Stage 1 + Stage 2)"
+    );
     true
 }
 

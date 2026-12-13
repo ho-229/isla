@@ -1,7 +1,7 @@
 use crate::expr::next_u32;
 use crate::{
-    CausalAgent, EvidenceGate, FeatureConfig, FeaturePool, FrontierTracker, HypothesisLearner,
-    LearnerConfig, MetacognitiveLearner, load_bytes, save_bytes,
+    Abstractor, CausalAgent, EvidenceGate, FeatureConfig, FeaturePool, FrontierTracker,
+    HypothesisLearner, LearnerConfig, MetacognitiveLearner, OpLibrary, load_bytes, save_bytes,
 };
 
 #[test]
@@ -257,5 +257,96 @@ fn split_merges_back_on_regime_recovery_and_causal_agent_rejects_fake_switch() {
     assert!(
         late_clears >= 24 && late_switches <= 4,
         "CausalAgent failed fake switch test: clears={late_clears}/30 switches={late_switches}"
+    );
+}
+
+fn dev_is_prime(n: u32) -> bool {
+    if n < 2 {
+        return false;
+    }
+    let mut d = 2;
+    while d * d <= n {
+        if n.is_multiple_of(d) {
+            return false;
+        }
+        d += 1;
+    }
+    true
+}
+
+#[test]
+fn stage2_invents_op_compresses_queries_49_and_rejects_white_noise() {
+    // 1. Invent binary remainder-zero op from elementary arithmetic and promote to OpLibrary.
+    let mut lib = OpLibrary::new();
+    let mut abs0 = Abstractor::new(2);
+    let mut rng = 9930u64;
+    for t in 0..90u32 {
+        let b = 2 + (next_u32(&mut rng) % 10);
+        let a = if t % 2 == 0 {
+            b * (1 + (next_u32(&mut rng) % 8))
+        } else {
+            b * (1 + (next_u32(&mut rng) % 8)) + 1 + (next_u32(&mut rng) % (b - 1))
+        };
+        let _ = abs0.observe(&[a, b], a.is_multiple_of(b), &mut lib, true);
+    }
+    assert_eq!(lib.len(), 1, "failed to promote binary op to OpLibrary");
+
+    // 2. Online 2..=48 stream using promoted OpLibrary -> idle compress -> query 49 -> extrapolate.
+    let mut abs1 = Abstractor::new(1);
+    for _ in 0..240 {
+        let n = 2 + (next_u32(&mut rng) % 47); // strictly 2..=48
+        let _ = abs1.observe(&[n], dev_is_prime(n), &mut lib, true);
+    }
+    let added = abs1.compress_idle(&lib);
+    assert!(added >= 2, "idle compressor added only {added} hypotheses");
+
+    // Read-only query & checkpoint byte parity on Abstractor!
+    let snap = save_bytes(&abs1).unwrap();
+    let pool = vec![
+        None,
+        Some(vec![47]),
+        Some(vec![49]),
+        Some(vec![53]),
+        Some(vec![55]),
+    ];
+    let (qi, var) = abs1.select_query(&pool, &lib).unwrap();
+    assert_eq!(qi, 2, "did not pick 49 on query 1: qi={qi} var={var}");
+    assert!(var > 0.10);
+    assert_eq!(
+        snap,
+        save_bytes(&abs1).unwrap(),
+        "select_query mutated Abstractor!"
+    );
+    let mut abs1_copy: Abstractor = load_bytes(&snap).unwrap();
+    abs1.observe_query(&[49], false, &lib);
+    abs1_copy.observe_query(&[49], false, &lib);
+    assert_eq!(save_bytes(&abs1).unwrap(), save_bytes(&abs1_copy).unwrap());
+
+    // Query 2: falsify fixed <= 7 bound with 121/143, then measure runtime compute on 50..=250.
+    let pool2 = vec![None, Some(vec![67]), Some(vec![77]), Some(vec![121])];
+    let (q2, _) = abs1.select_query(&pool2, &lib).unwrap();
+    assert_eq!(q2, 3, "did not pick 121 on query 2");
+    abs1.observe_query(&[121], false, &lib);
+    for n in 50..=250u32 {
+        abs1.observe_query(&[n], dev_is_prime(n), &lib);
+    }
+    let best = abs1.best_hypothesis().expect("missing best hypothesis");
+    for n in [121u32, 143, 169, 221, 247, 251, 257] {
+        assert_eq!(
+            best.expr.eval(&[n], &lib).0,
+            dev_is_prime(n),
+            "extrapolation failed on n={n}"
+        );
+    }
+
+    // 3. Incompressible white-noise negative control -> 0 promoted ops & no active rule.
+    let mut abs_n = Abstractor::new(1);
+    for n in 2..=140u32 {
+        let y = (next_u32(&mut rng) & 1) == 0;
+        let _ = abs_n.observe(&[n], y, &mut lib, true);
+    }
+    assert!(
+        abs_n.active_clone().is_none() && abs_n.promoted_count() == 0,
+        "white noise produced active/promoted program"
     );
 }

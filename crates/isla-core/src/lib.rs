@@ -1,11 +1,13 @@
 //! ISLA v2 core: domain-agnostic online hypothesis discovery, functional self-monitoring,
 //! three-tier permissions (`Think / Predict / Act`), interventional subgoals, and frontier queries.
 
+pub mod abstractor;
 pub mod control;
 pub mod expr;
 pub mod gate;
 pub mod learner;
 
+pub use abstractor::{Abstractor, BinOp, BoolExpr, CmpOp, NumExpr, OpLibrary, ProgramHyp};
 pub use control::{CausalAgent, FrontierTracker};
 pub use expr::{ConceptExpr, ConceptPool, FeatureConfig, FeaturePool};
 pub use gate::{EvidenceGate, brier_loss};
