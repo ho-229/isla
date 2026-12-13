@@ -1,0 +1,139 @@
+//! Section 2 hard architectural invariant checks (`isla-lab verify`).
+
+use isla_core::expr::next_u32;
+use isla_core::{
+    CausalAgent, FeatureConfig, FeaturePool, FrontierTracker, HypothesisLearner, LearnerConfig,
+    MetacognitiveLearner, load_bytes, save_bytes,
+};
+
+pub fn run_verify() -> bool {
+    println!("=== ISLA v2 Stage 1 Invariant Verification ===");
+    let c1 = check_readonly_and_checkpoint();
+    let c2 = check_actionless_credit_boundary();
+    let c3 = check_white_noise_and_noisy_tv();
+    let all = c1 && c2 && c3;
+    println!(
+        "VERIFY SUMMARY: readonly+checkpoint={} actionless={} noise_immunity={} => {}",
+        ok_str(c1),
+        ok_str(c2),
+        ok_str(c3),
+        if all { "PASS" } else { "FAIL" }
+    );
+    all
+}
+
+fn ok_str(b: bool) -> &'static str {
+    if b { "PASS" } else { "FAIL" }
+}
+
+fn check_readonly_and_checkpoint() -> bool {
+    let mut ml = MetacognitiveLearner::new(LearnerConfig::new(9950));
+    let mut rng = 9951u64;
+    for _ in 0..150 {
+        let x: Vec<u8> = (0..6).map(|_| (next_u32(&mut rng) & 1) as u8).collect();
+        let _ = ml.observe(&x, f32::from(x[0] ^ x[1]), true);
+    }
+    let before = save_bytes(&ml).unwrap();
+    let _ = ml.predict(&[1, 0, 1, 0, 1, 0]);
+    let _ = ml.world.frontier_predictions(&[1, 0, 1, 0, 1, 0], 6);
+    if before != save_bytes(&ml).unwrap() {
+        println!("  [FAIL] MetacognitiveLearner read-only query mutated state");
+        return false;
+    }
+    let mut ml_copy: MetacognitiveLearner = load_bytes(&before).unwrap();
+    for _ in 0..100 {
+        let x: Vec<u8> = (0..6).map(|_| (next_u32(&mut rng) & 1) as u8).collect();
+        let y = f32::from(x[0] ^ x[1]);
+        if ml.observe(&x, y, true) != ml_copy.observe(&x, y, true) {
+            println!("  [FAIL] MetacognitiveLearner checkpoint continuation diverged");
+            return false;
+        }
+    }
+    if save_bytes(&ml).unwrap() != save_bytes(&ml_copy).unwrap() {
+        println!("  [FAIL] MetacognitiveLearner post-checkpoint state bytes diverged");
+        return false;
+    }
+
+    let mut ag = CausalAgent::new(3, 4, 9952);
+    for t in 0..60u64 {
+        let s = [(t & 1) as u8, ((t >> 1) & 1) as u8, ((t >> 2) & 1) as u8];
+        let a = ag.step(&s, Some((t % 4) as u16), f32::from(s[0]), 25, true);
+        let _ = a;
+    }
+    let ag_bytes = save_bytes(&ag).unwrap();
+    let _ = ag.query_action(&[0, 1, 0]);
+    let _ = ag.query_epistemic_action(&[1, 1, 0]);
+    if ag_bytes != save_bytes(&ag).unwrap() {
+        println!("  [FAIL] CausalAgent read-only query mutated state");
+        return false;
+    }
+    let mut ag_copy: CausalAgent = load_bytes(&ag_bytes).unwrap();
+    for t in 60..110u64 {
+        let s = [(t & 1) as u8, ((t >> 1) & 1) as u8, ((t >> 2) & 1) as u8];
+        let a1 = ag.step(&s, Some((t % 4) as u16), f32::from(s[0]), 15, true);
+        let a2 = ag_copy.step(&s, Some((t % 4) as u16), f32::from(s[0]), 15, true);
+        if a1 != a2 {
+            println!("  [FAIL] CausalAgent checkpoint continuation diverged");
+            return false;
+        }
+    }
+    if save_bytes(&ag).unwrap() != save_bytes(&ag_copy).unwrap() {
+        println!("  [FAIL] CausalAgent post-checkpoint state bytes diverged");
+        return false;
+    }
+    println!("  [PASS] Read-only queries and mid-run checkpoints are byte-exact");
+    true
+}
+
+fn check_actionless_credit_boundary() -> bool {
+    let mut pool = FeaturePool::new(FeatureConfig {
+        raw_dim: 4,
+        num_actions: 4,
+        lag_steps: 3,
+        max_concepts: 0,
+        seed: 9953,
+    });
+    pool.advance(None);
+    let enc = pool.encode(&[1, 0, 1, 0], None);
+    if !enc[4..].iter().all(|&b| b == 0) {
+        println!("  [FAIL] FeaturePool wrote nonzero action bits for None");
+        return false;
+    }
+    let mut ag = CausalAgent::new(3, 4, 9954);
+    for t in 0..80 {
+        let s = [(t & 1) as u8, 1, 0];
+        let _ = ag.step(&s, None, 1.0, 0, true);
+    }
+    if ag.reward_learner.world.active_splits() != 0 || ag.reward_learner.world.stats().0 != 0 {
+        println!("  [FAIL] CausalAgent learned from prev_action = None");
+        return false;
+    }
+    println!("  [PASS] Zero action credit without executed action");
+    true
+}
+
+fn check_white_noise_and_noisy_tv() -> bool {
+    for seed in 9960..9966u64 {
+        let mut hl = HypothesisLearner::new(LearnerConfig::new(seed));
+        let mut rng = seed ^ 0xbeef_1234;
+        for _ in 0..400 {
+            let x: Vec<u8> = (0..16).map(|_| (next_u32(&mut rng) & 1) as u8).collect();
+            let y = f32::from((next_u32(&mut rng) & 1) as u8);
+            let _ = hl.observe(&x, y, true);
+        }
+        if hl.active_splits() != 0 {
+            println!(
+                "  [FAIL] White noise created {} splits on seed {seed}",
+                hl.active_splits()
+            );
+            return false;
+        }
+    }
+    let ft = FrontierTracker::new(3);
+    if ft.disagreement(&[0.5, 0.5, 0.5]) != 0.0 {
+        println!("  [FAIL] Noisy-TV had nonzero frontier disagreement");
+        return false;
+    }
+    println!("  [PASS] White-noise splits == 0 across 6 seeds & Noisy-TV disagreement == 0.0");
+    true
+}

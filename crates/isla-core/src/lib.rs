@@ -1,1 +1,26 @@
-//! ISLA v2 core: domain-agnostic online hypothesis discovery and functional self-monitoring.
+//! ISLA v2 core: domain-agnostic online hypothesis discovery, functional self-monitoring,
+//! three-tier permissions (`Think / Predict / Act`), interventional subgoals, and frontier queries.
+
+pub mod control;
+pub mod expr;
+pub mod gate;
+pub mod learner;
+
+pub use control::{CausalAgent, FrontierTracker};
+pub use expr::{ConceptExpr, ConceptPool, FeatureConfig, FeaturePool};
+pub use gate::{EvidenceGate, brier_loss};
+pub use learner::{
+    HypothesisLearner, LeafStats, LearnerConfig, MetaPrediction, MetacognitiveLearner,
+};
+
+use serde::{Deserialize, Serialize};
+
+pub fn save_bytes<T: Serialize>(v: &T) -> Result<Vec<u8>, String> {
+    serde_json::to_vec(v).map_err(|e| e.to_string())
+}
+pub fn load_bytes<T: for<'de> Deserialize<'de>>(b: &[u8]) -> Result<T, String> {
+    serde_json::from_slice(b).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests;
