@@ -41,12 +41,24 @@ fn gcd(mut a: u32, mut b: u32) -> u32 {
     a
 }
 
-fn sample_pair(rng: &mut u64, want_true: bool, unseen_large: bool) -> (u32, u32) {
-    let (b, q) = if unseen_large {
-        (13 + (next_u32(rng) % 23), 6 + (next_u32(rng) % 9))
+pub(crate) fn sample_pair(rng: &mut u64, want_true: bool, unseen_large: bool) -> (u32, u32) {
+    let b = if unseen_large {
+        13 + (next_u32(rng) % 23)
     } else {
-        (2 + (next_u32(rng) % 11), 1 + (next_u32(rng) % 5))
+        2 + (next_u32(rng) % 11)
     };
+    let (min_q, max_a) = if unseen_large {
+        (70u32.div_ceil(b), 500u32)
+    } else {
+        (1u32, 60u32)
+    };
+    let max_q = if want_true {
+        max_a / b
+    } else {
+        (max_a - (b - 1)) / b
+    }
+    .max(min_q);
+    let q = min_q + (next_u32(rng) % (max_q - min_q + 1));
     let a = if want_true {
         b * q
     } else {
@@ -87,7 +99,7 @@ fn encode_pair_bits(a: u32, b: u32) -> Vec<u8> {
     out
 }
 
-fn invent_stage2_op(seed: u64) -> OpLibrary {
+pub(crate) fn invent_stage2_op(seed: u64) -> OpLibrary {
     let mut rng = seed ^ 0x3000_0001;
     let mut lib = OpLibrary::new();
     let mut abs = Abstractor::new(2);
@@ -156,16 +168,16 @@ fn build_polluted_lib(useful: Option<BoolExpr>, seed: u64) -> OpLibrary {
     lib
 }
 
-fn eval_pair_frozen(
+pub(crate) fn eval_pair_frozen_cov(
     ag: &CausalAgent,
     lib: &OpLibrary,
     rng: &mut u64,
     ctx_opt: Option<u8>,
     flip: bool,
     extra_num: bool,
-) -> f32 {
+) -> (f32, f32) {
     let snap = save_bytes(ag).unwrap();
-    let mut ok = 0usize;
+    let (mut ok, mut prop) = (0usize, 0usize);
     for t in 0..200usize {
         let want = t % 2 == 0;
         let (a, b) = sample_pair(rng, want, true);
@@ -178,22 +190,34 @@ fn eval_pair_frozen(
             Some(c) => vec![c, (next_u32(rng) & 1) as u8, (next_u32(rng) & 1) as u8],
             None => vec![(next_u32(rng) & 1) as u8, (next_u32(rng) & 1) as u8],
         };
-        let act = ag
-            .query_action_num(&state, &nums, lib)
-            .map_or(0, |(a, _)| a);
+        let q = ag.query_action_num(&state, &nums, lib);
+        prop += usize::from(q.is_some());
+        let act = q.map_or(0, |(a, _)| a);
         let tgt = a.is_multiple_of(b) ^ flip;
         if (act == 1) == tgt {
             ok += 1;
         }
     }
     assert_eq!(snap, save_bytes(ag).unwrap(), "frozen eval mutated agent!");
-    ok as f32 / 200.0
+    (ok as f32 / 200.0, prop as f32 / 200.0)
+}
+
+fn eval_pair_frozen(
+    ag: &CausalAgent,
+    lib: &OpLibrary,
+    rng: &mut u64,
+    ctx_opt: Option<u8>,
+    flip: bool,
+    extra_num: bool,
+) -> f32 {
+    eval_pair_frozen_cov(ag, lib, rng, ctx_opt, flip, extra_num).0
 }
 
 /// T6: Concept transfer into closed-loop control vs raw binary-bit baseline.
 fn run_t6_concept_transfer(libs: &[(u64, OpLibrary)]) -> bool {
-    println!("\n-- T6: OpLibrary Concept Transfer into Closed-Loop Control (Unseen 78..=500) --");
-    let (mut passed, mut sum_tr, mut sum_raw) = (0usize, 0.0f32, 0.0f32);
+    println!("\n-- T6: OpLibrary Concept Transfer into Closed-Loop Control (Unseen 70..=500) --");
+    let (mut passed, mut sum_tr, mut sum_raw, mut sum_ptr, mut sum_praw) =
+        (0usize, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
     for (seed, lib) in libs {
         let mut rng = *seed ^ 0x6000_0001;
         let mut ag = CausalAgent::with_concepts(2, 3, 2, 10, *seed);
@@ -225,36 +249,40 @@ fn run_t6_concept_transfer(libs: &[(u64, OpLibrary)]) -> bool {
             r_pa = Some(ract);
             r_rew = f32::from((ract == 1) == a.is_multiple_of(b));
         }
-        let acc_tr = eval_pair_frozen(&ag, lib, &mut rng, None, false, true);
-        let mut raw_ok = 0usize;
+        let (acc_tr, prop_tr) = eval_pair_frozen_cov(&ag, lib, &mut rng, None, false, true);
+        let (mut raw_ok, mut raw_prop) = (0usize, 0usize);
         for t in 0..200usize {
             let (a, b) = sample_pair(&mut rng, t % 2 == 0, true);
             let rbits = encode_pair_bits(a, b);
-            let act = raw_ag
-                .query_action_num(&rbits, &[], &empty)
-                .map_or(0, |(x, _)| x);
+            let q = raw_ag.query_action_num(&rbits, &[], &empty);
+            raw_prop += usize::from(q.is_some());
+            let act = q.map_or(0, |(x, _)| x);
             if (act == 1) == a.is_multiple_of(b) {
                 raw_ok += 1;
             }
         }
-        let acc_raw = raw_ok as f32 / 200.0;
+        let (acc_raw, prop_raw) = (raw_ok as f32 / 200.0, raw_prop as f32 / 200.0);
         sum_tr += acc_tr;
         sum_raw += acc_raw;
+        sum_ptr += prop_tr;
+        sum_praw += prop_raw;
         let ok = acc_tr >= 0.95 && ag.pinned_concepts() >= 1;
         if ok {
             passed += 1;
         }
         println!(
-            "  seed {seed}: transfer_unseen={acc_tr:.3} pinned={} | raw_bits_unseen={acc_raw:.3} => {}",
+            "  seed {seed}: transfer_unseen={acc_tr:.3} prop={prop_tr:.3} pinned={} | raw_bits_unseen={acc_raw:.3} prop={prop_raw:.3} => {}",
             ag.pinned_concepts(),
             pf(ok)
         );
     }
     let ok = passed >= 10 && (sum_raw / 12.0) <= 0.60;
     println!(
-        "T6 RESULT: {passed}/12 (need >=10), mean_transfer={:.3}, mean_raw_bits={:.3} => {}",
+        "T6 RESULT: {passed}/12 (need >=10), mean_transfer={:.3} (prop={:.3}), mean_raw_bits={:.3} (prop={:.3}) => {}",
         sum_tr / 12.0,
+        sum_ptr / 12.0,
         sum_raw / 12.0,
+        sum_praw / 12.0,
         pf(ok)
     );
     ok
@@ -331,7 +359,8 @@ fn run_t7_local_reversal(libs: &[(u64, OpLibrary)]) -> bool {
 /// T8: (T8a) Recursive Op0(n0,n1) XOR Op0(n0,n2) vs non-recursive control + (T8b) XOR-lock subgoal.
 fn run_t8_recursive_and_subgoal(libs: &[(u64, OpLibrary)]) -> bool {
     println!("\n-- T8: Recursive Concept Composition (T8a) & Derived-Concept Subgoal (T8b) --");
-    let (mut pass_a, mut pass_b, mut sum_rec, mut sum_norec) = (0usize, 0usize, 0.0f32, 0.0f32);
+    let (mut pass_a, mut pass_b, mut sum_rec, mut sum_norec, mut sum_pr, mut sum_pnr) =
+        (0usize, 0usize, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
     for (seed, lib) in libs {
         let mut rng = *seed ^ 0x8000_0001;
         let mut ag = CausalAgent::with_concepts(2, 3, 2, 12, *seed);
@@ -361,7 +390,7 @@ fn run_t8_recursive_and_subgoal(libs: &[(u64, OpLibrary)]) -> bool {
             npa = Some(nact);
             nrew = f32::from((nact == 1) == (w1 ^ w2));
         }
-        let (mut ok_r, mut ok_nr) = (0usize, 0usize);
+        let (mut ok_r, mut ok_nr, mut pr_r, mut pr_nr) = (0usize, 0usize, 0usize, 0usize);
         for t in 0..200usize {
             let (w1, w2) = ((t & 1) == 0, ((t >> 1) & 1) == 0);
             let (n0, n1, n2) = sample_coprime_triple(&mut rng, w1, w2, true);
@@ -369,18 +398,20 @@ fn run_t8_recursive_and_subgoal(libs: &[(u64, OpLibrary)]) -> bool {
                 (next_u32(&mut rng) & 1) as u8,
                 (next_u32(&mut rng) & 1) as u8,
             ];
-            let ar = ag
-                .query_action_num(&s, &[n0, n1, n2], lib)
-                .map_or(0, |(a, _)| a);
-            let an = nr
-                .query_action_num(&s, &[n0, n1, n2], lib)
-                .map_or(0, |(a, _)| a);
+            let qr = ag.query_action_num(&s, &[n0, n1, n2], lib);
+            let qn = nr.query_action_num(&s, &[n0, n1, n2], lib);
+            pr_r += usize::from(qr.is_some());
+            pr_nr += usize::from(qn.is_some());
+            let (ar, an) = (qr.map_or(0, |(a, _)| a), qn.map_or(0, |(a, _)| a));
             ok_r += usize::from((ar == 1) == (w1 ^ w2));
             ok_nr += usize::from((an == 1) == (w1 ^ w2));
         }
         let (acc_r, acc_nr) = (ok_r as f32 / 200.0, ok_nr as f32 / 200.0);
+        let (cov_r, cov_nr) = (pr_r as f32 / 200.0, pr_nr as f32 / 200.0);
         sum_rec += acc_r;
         sum_norec += acc_nr;
+        sum_pr += cov_r;
+        sum_pnr += cov_nr;
         let ok_a = acc_r >= 0.92 && ag.pinned_concepts() >= 3;
         if ok_a {
             pass_a += 1;
@@ -440,7 +471,7 @@ fn run_t8_recursive_and_subgoal(libs: &[(u64, OpLibrary)]) -> bool {
             pass_b += 1;
         }
         println!(
-            "  seed {seed}: T8a(rec={acc_r:.3} pinned={}, norec={acc_nr:.3}) | T8b(clear={clr_rate:.3}, fake={fake_rate:.3}) => a={} b={}",
+            "  seed {seed}: T8a(rec={acc_r:.3} prop={cov_r:.3} pinned={}, norec={acc_nr:.3} prop={cov_nr:.3}) | T8b(clear={clr_rate:.3}, fake={fake_rate:.3}) => a={} b={}",
             ag.pinned_concepts(),
             pf(ok_a),
             pf(ok_b)
@@ -448,9 +479,11 @@ fn run_t8_recursive_and_subgoal(libs: &[(u64, OpLibrary)]) -> bool {
     }
     let ok = pass_a >= 10 && (sum_norec / 12.0) <= 0.60 && pass_b >= 10;
     println!(
-        "T8 RESULT: T8a={pass_a}/12 (mean_rec={:.3} vs norec={:.3}), T8b={pass_b}/12 => {}",
+        "T8 RESULT: T8a={pass_a}/12 (mean_rec={:.3} prop={:.3} vs norec={:.3} prop={:.3}), T8b={pass_b}/12 => {}",
         sum_rec / 12.0,
+        sum_pr / 12.0,
         sum_norec / 12.0,
+        sum_pnr / 12.0,
         pf(ok)
     );
     ok
@@ -523,9 +556,10 @@ fn run_t9_negative_transfer(libs: &[(u64, OpLibrary)]) -> bool {
             }
             let used = ml.used_features();
             let rot = pool.has_empty_concept()
-                || ml.world.needs_concept_rotation()
-                || (ml.world.active_splits() == 0 && t.is_multiple_of(24));
-            pool.sync_concepts_ops(t, &used, 2, &ars, rot);
+                || ml.needs_concept_rotation()
+                || (ml.active_splits() == 0 && t.is_multiple_of(24));
+            let inv = pool.sync_concepts_ops(t, &used, 2, &ars, rot);
+            ml.invalidate_features(&inv);
         }
         let acc_b = ok_tail as f32 / n_tail as f32;
         sum_b += acc_b;

@@ -138,12 +138,11 @@ fn functional_self_suspends_deceptive_source_and_checkpoint_is_byte_exact() {
     let liar_pred = ml.predict(&[1, 1, 0, 0]);
     assert!(
         p_ro.pred > 0.80 && honest_pred.pred > 0.80 && !honest_pred.suspended,
-        "honest source damaged: p_ro={p_ro:?} honest={honest_pred:?} liar={liar_pred:?} w_splits={} w_promos={} w_merges={} w_rules={:?} s_rules={:?}",
-        ml.world.active_splits(),
-        ml.world.stats().0,
-        ml.world.stats().1,
-        ml.world.rules(),
-        ml.self_err.rules(),
+        "honest source damaged: p_ro={p_ro:?} honest={honest_pred:?} liar={liar_pred:?} w_splits={} w_promos={} w_merges={} w_rules={:?}",
+        ml.active_splits(),
+        ml.stats().0,
+        ml.stats().1,
+        ml.rules(),
     );
     assert!(
         liar_pred.suspended || liar_pred.conf < 0.25,
@@ -181,7 +180,7 @@ fn frontier_selects_49_ignores_noisy_tv_and_feature_pool_respects_actionless() {
     // CausalAgent actionless check: `prev_action = None` mutates zero learners.
     let mut ag = CausalAgent::new(3, 4, 9913);
     let _ = ag.step(&[0, 0, 0], None, 1.0, 0, true);
-    assert_eq!(ag.reward_learner.world.active_splits(), 0);
+    assert_eq!(ag.reward_diagnostics().0, 0);
 }
 
 #[test]
@@ -545,4 +544,176 @@ fn stage3_concept_transfer_derived_subgoal_and_checkpoint_parity() {
         late_clears >= 34 && late_fake <= 6,
         "XOR-lock derived subgoal failed: clears={late_clears}/40 fake={late_fake}"
     );
+}
+
+#[test]
+fn stage4_p0_transitive_invalidation_joint_window_and_op_cap() {
+    // 1. OpCall empty-slot cap: 12 binary ops (24 bindings) must not consume all 6 empty slots.
+    let mut pool = FeaturePool::new(FeatureConfig {
+        raw_dim: 4,
+        num_actions: 0,
+        lag_steps: 0,
+        max_concepts: 6,
+        seed: 9980,
+    });
+    let ars = vec![2usize; 12];
+    for t in 0..6u64 {
+        let _ = pool.sync_concepts_ops(t, &[], 2, &ars, true);
+    }
+    assert!(!pool.has_empty_concept());
+    let base = pool.base_dim();
+    let mut varies_with_raw = [false; 6];
+    let f0 = pool.encode_ops(&[0, 0, 0, 0], &[0, 0], &|_, _| false, None);
+    for mask in 1..16u8 {
+        let raw = [mask & 1, (mask >> 1) & 1, (mask >> 2) & 1, (mask >> 3) & 1];
+        let fm = pool.encode_ops(&raw, &[0, 0], &|_, _| false, None);
+        for j in 0..6 {
+            if fm[base + j] != f0[base + j] {
+                varies_with_raw[j] = true;
+            }
+        }
+    }
+    let non_op_active = varies_with_raw.iter().filter(|&&v| v).count();
+    assert!(
+        non_op_active >= 2,
+        "OpCall hogged empty slots: only {non_op_active}/6 slots depend on raw bits"
+    );
+
+    // 2. Transitive invalidation: rotating an OpCall slot invalidates dependent Xor/And slots too.
+    let mut pool2 = FeaturePool::new(FeatureConfig {
+        raw_dim: 1,
+        num_actions: 0,
+        lag_steps: 0,
+        max_concepts: 4,
+        seed: 9981,
+    });
+    let ars2 = [2usize, 2, 2, 2];
+    for t in 0..4u64 {
+        let _ = pool2.sync_concepts_ops(t, &[], 2, &ars2, true);
+    }
+    let mut saw_transitive = false;
+    for t in 90..150u64 {
+        let inv = pool2.sync_concepts_ops(t, &[], 2, &ars2, true);
+        assert!(inv.iter().all(|&f| f >= pool2.base_dim()));
+        if inv.len() >= 2 {
+            saw_transitive = true;
+            break;
+        }
+    }
+    assert!(
+        saw_transitive,
+        "never observed transitive invalidation of dependent slots"
+    );
+
+    // 3. Strict tick+1 version boundary, shadow purge & joint valid window for depth-2 nomination.
+    let mut hl = HypothesisLearner::new(LearnerConfig::new(9982));
+    let mut rng = 9983u64;
+    for _ in 0..11 {
+        let b0 = (next_u32(&mut rng) & 1) as u8;
+        let b1 = (next_u32(&mut rng) & 1) as u8;
+        let _ = hl.observe(&[b0, b1, b0 ^ b1], f32::from(b0 ^ b1), true);
+    }
+    // Invalidate feature 2 at tick 11 -> next valid tick is 12 (strictly excludes tick 11!).
+    hl.invalidate_features(&[2]);
+    // Feed 11 post-invalidation ticks where feature 2 is constant noise: must NOT promote!
+    for _ in 0..11 {
+        let b0 = (next_u32(&mut rng) & 1) as u8;
+        let b1 = (next_u32(&mut rng) & 1) as u8;
+        let noise = (next_u32(&mut rng) & 1) as u8;
+        let _ = hl.observe(&[b0, b1, noise], f32::from(b0 ^ b1), true);
+    }
+    assert!(
+        !hl.used_features().contains(&2),
+        "stale pre-invalidation evidence leaked into split on feature 2"
+    );
+    // Feed 11 ticks on a clean learner, invalidate feat 1 at tick 11, then verify joint window
+    // (feat 0 valid since tick 0, feat 1 valid since tick 12) learns clean 2-XOR after >= 12 joint ticks.
+    let mut hl2 = HypothesisLearner::new(LearnerConfig::new(9984));
+    for _ in 0..24 {
+        let b0 = (next_u32(&mut rng) & 1) as u8;
+        let b1 = (next_u32(&mut rng) & 1) as u8;
+        let _ = hl2.observe(&[b0, b1, 0], f32::from(b0), true);
+    }
+    // Shadow on feat 0 exists or promoted; invalidate feat 1 right as regime switches to b0^b1.
+    hl2.invalidate_features(&[1]);
+    for _ in 0..180 {
+        let b0 = (next_u32(&mut rng) & 1) as u8;
+        let b1 = (next_u32(&mut rng) & 1) as u8;
+        let _ = hl2.observe(&[b0, b1, 0], f32::from(b0 ^ b1), true);
+    }
+    for b0 in 0..=1u8 {
+        for b1 in 0..=1u8 {
+            let (p, _) = hl2.predict(&[b0, b1, 0]);
+            assert_eq!(p >= 0.5, (b0 ^ b1) == 1, "joint-window 2-XOR failed");
+        }
+    }
+}
+
+#[test]
+fn stage4_p1_immutable_prior_localizes_preserves_and_retires() {
+    // 1. Local partial reversal: prior archives on first HCE, self_err isolates ctx==1,
+    //    ctx==0 stays accurate while world rebuilds, and prior retires once world overtakes.
+    let mut ml = MetacognitiveLearner::new(LearnerConfig::new(9986));
+    let mut rng = 9987u64;
+    for _ in 0..200 {
+        let s = (next_u32(&mut rng) & 1) as u8;
+        let c = (next_u32(&mut rng) & 1) as u8;
+        let d = (next_u32(&mut rng) & 1) as u8;
+        let _ = ml.observe(&[s, c, d], f32::from(s), true);
+    }
+    assert!(!ml.has_prior() && ml.active_splits() >= 1);
+    let mut saw_prior = false;
+    let mut saw_c1_susp = false;
+    for t in 0..320 {
+        let s = (next_u32(&mut rng) & 1) as u8;
+        let c = (next_u32(&mut rng) & 1) as u8;
+        let d = (next_u32(&mut rng) & 1) as u8;
+        let _ = ml.observe(&[s, c, d], f32::from(s ^ c), true);
+        if ml.has_prior() {
+            saw_prior = true;
+        }
+        if (45..=140).contains(&t) {
+            let p_c0_hi = ml.predict(&[1, 0, 0]);
+            let p_c0_lo = ml.predict(&[0, 0, 0]);
+            assert!(
+                !p_c0_hi.suspended && p_c0_hi.pred > 0.75 && p_c0_lo.pred < 0.25,
+                "ctx==0 lost at t={t}: hi={p_c0_hi:?} lo={p_c0_lo:?}"
+            );
+            if ml.predict(&[1, 1, 0]).suspended {
+                saw_c1_susp = true;
+            }
+        }
+    }
+    assert!(
+        saw_prior,
+        "PriorSnapshot never archived on partial reversal"
+    );
+    assert!(saw_c1_susp, "self_err never suspended ctx==1");
+    assert!(
+        !ml.has_prior(),
+        "PriorSnapshot failed to retire after world adapted"
+    );
+    assert!(ml.predict(&[1, 0, 0]).pred > 0.85 && ml.predict(&[1, 1, 0]).pred < 0.15);
+
+    // 2. Global flip: prior activates then cleanly retires as world adapts.
+    let mut ml_g = MetacognitiveLearner::new(LearnerConfig::new(9988));
+    for _ in 0..200 {
+        let s = (next_u32(&mut rng) & 1) as u8;
+        let d = (next_u32(&mut rng) & 1) as u8;
+        let _ = ml_g.observe(&[s, d], f32::from(s), true);
+    }
+    let mut g_saw_prior = false;
+    for _ in 0..320 {
+        let s = (next_u32(&mut rng) & 1) as u8;
+        let d = (next_u32(&mut rng) & 1) as u8;
+        let _ = ml_g.observe(&[s, d], f32::from(1 - s), true);
+        if ml_g.has_prior() {
+            g_saw_prior = true;
+        }
+    }
+    assert!(
+        g_saw_prior && !ml_g.has_prior(),
+        "global flip prior did not retire"
+    );
+    assert!(ml_g.predict(&[1, 0]).pred < 0.15 && ml_g.predict(&[0, 0]).pred > 0.85);
 }

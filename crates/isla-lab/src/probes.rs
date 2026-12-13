@@ -38,7 +38,8 @@ fn run_d1_three_bit_parity() {
             let y = f32::from(obs[0] ^ obs[1] ^ obs[2]);
             let (mp, _) = ml.observe(&feats, y, true);
             let used = ml.used_features();
-            pool.sync_concepts(t, &used, ml.world.needs_concept_rotation());
+            let inv = pool.sync_concepts(t, &used, ml.needs_concept_rotation());
+            ml.invalidate_features(&inv);
             if t >= 1480 && ((mp.pred >= 0.5) == (y >= 0.5)) {
                 tail_ok += 1;
             }
@@ -54,7 +55,7 @@ fn run_d1_three_bit_parity() {
         }
         println!(
             "  seed {seed}: tail_acc={acc:.3} splits={} pinned_concepts={pins}",
-            ml.world.active_splits()
+            ml.active_splits()
         );
     }
     println!(
@@ -91,7 +92,7 @@ fn run_d2_alternating_deceiver() {
             let y = f32::from(if x[2] == 1 { 1 - x[0] } else { x[0] });
             let _ = ml.observe(&x, y, true);
         }
-        let p2_used_w = ml.world.used_features();
+        let p2_used_w = ml.world_used_features();
         if p2_used_w.contains(&1) {
             p2_spurious += 1;
         }
@@ -116,7 +117,7 @@ fn run_d2_alternating_deceiver() {
         }
         let ah = h_ok as f32 / h_n.max(1) as f32;
         let ad = d_ok as f32 / d_n.max(1) as f32;
-        let p3_used_w = ml.world.used_features();
+        let p3_used_w = ml.world_used_features();
         let corr = ah >= 0.85 && ad >= 0.85 && p3_used_w.contains(&2) && !p3_used_w.contains(&1);
         if corr {
             p3_corrected += 1;

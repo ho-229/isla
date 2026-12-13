@@ -7,16 +7,18 @@ use isla_core::{
 };
 
 pub fn run_verify() -> bool {
-    println!("=== ISLA v2 Stage 1 Invariant Verification ===");
+    println!("=== ISLA v2 Hard Architectural Invariant Verification ===");
     let c1 = check_readonly_and_checkpoint();
     let c2 = check_actionless_credit_boundary();
     let c3 = check_white_noise_and_noisy_tv();
-    let all = c1 && c2 && c3;
+    let c4 = check_stage4_p0_p1_invariants();
+    let all = c1 && c2 && c3 && c4;
     println!(
-        "VERIFY SUMMARY: readonly+checkpoint={} actionless={} noise_immunity={} => {}",
+        "VERIFY SUMMARY: readonly+checkpoint={} actionless={} noise_immunity={} stage4_p0_p1={} => {}",
         ok_str(c1),
         ok_str(c2),
         ok_str(c3),
+        ok_str(c4),
         if all { "PASS" } else { "FAIL" }
     );
     all
@@ -35,7 +37,7 @@ fn check_readonly_and_checkpoint() -> bool {
     }
     let before = save_bytes(&ml).unwrap();
     let _ = ml.predict(&[1, 0, 1, 0, 1, 0]);
-    let _ = ml.world.frontier_predictions(&[1, 0, 1, 0, 1, 0], 6);
+    let _ = ml.frontier_predictions(&[1, 0, 1, 0, 1, 0], 6);
     if before != save_bytes(&ml).unwrap() {
         println!("  [FAIL] MetacognitiveLearner read-only query mutated state");
         return false;
@@ -164,7 +166,8 @@ fn check_actionless_credit_boundary() -> bool {
         let s = [(t & 1) as u8, 1, 0];
         let _ = ag.step(&s, None, 1.0, 0, true);
     }
-    if ag.reward_learner.world.active_splits() != 0 || ag.reward_learner.world.stats().0 != 0 {
+    let (splits, _, _, proms) = ag.reward_diagnostics();
+    if splits != 0 || proms != 0 {
         println!("  [FAIL] CausalAgent learned from prev_action = None");
         return false;
     }
@@ -195,5 +198,75 @@ fn check_white_noise_and_noisy_tv() -> bool {
         return false;
     }
     println!("  [PASS] White-noise splits == 0 across 6 seeds & Noisy-TV disagreement == 0.0");
+    true
+}
+
+fn check_stage4_p0_p1_invariants() -> bool {
+    // 1. P0 transitive invalidation & shadow purge.
+    let mut pool = FeaturePool::new(FeatureConfig {
+        raw_dim: 1,
+        num_actions: 0,
+        lag_steps: 0,
+        max_concepts: 4,
+        seed: 9970,
+    });
+    let ars = [2usize, 2, 2, 2];
+    for t in 0..4u64 {
+        let _ = pool.sync_concepts_ops(t, &[], 2, &ars, true);
+    }
+    let mut transitive_ok = false;
+    for t in 90..150u64 {
+        if pool.sync_concepts_ops(t, &[], 2, &ars, true).len() >= 2 {
+            transitive_ok = true;
+            break;
+        }
+    }
+    if !transitive_ok {
+        println!("  [FAIL] P0 transitive invalidation did not report dependent slots");
+        return false;
+    }
+
+    // 2. P1 active-prior read-only predict & mid-run checkpoint byte parity.
+    let mut ml = MetacognitiveLearner::new(LearnerConfig::new(9971));
+    let mut rng = 9972u64;
+    for _ in 0..200 {
+        let s = (next_u32(&mut rng) & 1) as u8;
+        let c = (next_u32(&mut rng) & 1) as u8;
+        let _ = ml.observe(&[s, c, 0], f32::from(s), true);
+    }
+    for _ in 0..45 {
+        let s = (next_u32(&mut rng) & 1) as u8;
+        let c = (next_u32(&mut rng) & 1) as u8;
+        let _ = ml.observe(&[s, c, 0], f32::from(s ^ c), true);
+    }
+    if !ml.has_prior() {
+        println!("  [FAIL] P1 PriorSnapshot did not activate under partial reversal");
+        return false;
+    }
+    let snap = save_bytes(&ml).unwrap();
+    let _ = ml.predict(&[1, 0, 0]);
+    let _ = ml.predict(&[1, 1, 0]);
+    let _ = ml.frontier_predictions(&[1, 0, 0], 3);
+    if snap != save_bytes(&ml).unwrap() {
+        println!("  [FAIL] P1 active-prior read-only predict mutated state");
+        return false;
+    }
+    let mut ml_copy: MetacognitiveLearner = load_bytes(&snap).unwrap();
+    for _ in 0..80 {
+        let s = (next_u32(&mut rng) & 1) as u8;
+        let c = (next_u32(&mut rng) & 1) as u8;
+        let y = f32::from(s ^ c);
+        if ml.observe(&[s, c, 0], y, true) != ml_copy.observe(&[s, c, 0], y, true) {
+            println!("  [FAIL] P1 active-prior checkpoint continuation diverged");
+            return false;
+        }
+    }
+    if save_bytes(&ml).unwrap() != save_bytes(&ml_copy).unwrap() {
+        println!("  [FAIL] P1 active-prior post-checkpoint state bytes diverged");
+        return false;
+    }
+    println!(
+        "  [PASS] Stage 4 P0 transitive invalidation & P1 active-prior read-only/checkpoint parity"
+    );
     true
 }

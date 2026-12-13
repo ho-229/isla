@@ -28,12 +28,11 @@ impl ConceptExpr {
             Self::Xor(a, b) => u8::from(bit(xs, a) != bit(xs, b)),
             Self::And(a, b) => u8::from(bit(xs, a) != 0 && bit(xs, b) != 0),
             Self::OpCall(id, ar, a0, a1) => {
-                let n = |i| ns.get(i).copied().unwrap_or(0);
-                u8::from(if ar == 1 {
-                    op(id, &[n(a0)])
-                } else {
-                    op(id, &[n(a0), n(a1)])
-                })
+                let args = [
+                    ns.get(a0).copied().unwrap_or(0),
+                    ns.get(a1).copied().unwrap_or(0),
+                ];
+                u8::from(op(id, &args[..usize::from(ar).min(2)]))
             }
         }
     }
@@ -112,39 +111,41 @@ impl ConceptPool {
         };
         slot == tgt || (d > 0 && self.slots.get(slot).and_then(|s| *s).is_some_and(hit))
     }
-    fn pick_slot(&self, t: u64, want_op: bool) -> Option<usize> {
-        let old = self
-            .slots
-            .iter()
-            .enumerate()
-            .filter_map(|(i, s)| {
-                let (e, pin, ts) = (*s)?;
-                let ok = !pin
-                    && t.saturating_sub(ts) >= 80
-                    && matches!(e, ConceptExpr::OpCall(..)) == want_op;
-                ok.then_some((i, ts))
-            })
-            .min_by_key(|&(_, ts)| ts)
-            .map(|(i, _)| i);
-        self.slots.iter().position(Option::is_none).or(old)
+    fn pick_slot(&self, t: u64, want_op: bool, allow_empty: bool) -> Option<usize> {
+        let old = self.slots.iter().enumerate().filter_map(|(i, s)| {
+            let (e, pin, ts) = (*s)?;
+            let ok = !pin
+                && t.saturating_sub(ts) >= 80
+                && matches!(e, ConceptExpr::OpCall(..)) == want_op;
+            ok.then_some((i, ts))
+        });
+        let aged = old.min_by_key(|&(_, ts)| ts).map(|(i, _)| i);
+        if allow_empty {
+            self.slots.iter().position(Option::is_none).or(aged)
+        } else {
+            aged
+        }
     }
-    fn place(&mut self, target: usize, expr: ConceptExpr, tick: u64) -> Option<usize> {
+    fn place(&mut self, b: usize, tgt: usize, expr: ConceptExpr, t: u64) -> Option<Vec<usize>> {
         if self.slots.iter().flatten().any(|&(e, _, _)| e == expr) {
             return None;
         }
-        self.slots[target] = Some((expr, false, tick));
-        Some(target)
+        let inv: Vec<usize> = (0..self.slots.len())
+            .filter_map(|j| self.reaches(b, j, tgt, 3).then_some(b + j))
+            .collect();
+        self.slots[tgt] = Some((expr, false, t));
+        Some(inv)
     }
     fn rnd(&mut self, n: usize) -> usize {
         next_u32(&mut self.rng) as usize % n
     }
 
     /// Balances round-robin `OpCall` bindings against acyclic `Xor`/`And` compositions over raw
-    /// bits and populated concept slots so neither large polluted libraries nor raw bits starve.
-    pub fn rotate(&mut self, t: u64, b: usize, d: (usize, usize), ars: &[usize]) -> Option<usize> {
+    /// bits and populated concept slots; returns all transitively invalidated feature indices.
+    pub fn rotate(&mut self, t: u64, b: usize, d: (usize, usize), ars: &[usize]) -> Vec<usize> {
         let (raw_dim, num_dim) = d;
         if self.slots.is_empty() {
-            return None;
+            return Vec::new();
         }
         let mut ops = Vec::new();
         for (id, &ar) in ars.iter().enumerate() {
@@ -159,32 +160,32 @@ impl ConceptPool {
         }
         let is_op = |c: &&(ConceptExpr, bool, u64)| matches!(c.0, ConceptExpr::OpCall(..));
         let n_op = self.slots.iter().flatten().filter(is_op).count();
-        let cap = self
-            .slots
-            .len()
-            .div_ceil(if raw_dim >= 2 || self.allow_recursive {
-                2
-            } else {
-                1
-            });
+        let div = if raw_dim >= 2 || self.allow_recursive {
+            2
+        } else {
+            1
+        };
+        let cap = self.slots.len().div_ceil(div);
         let want_op = !ops.is_empty()
             && (n_op < ops.len().min(cap) || (ops.len() > n_op && self.rnd(2) == 0));
-        if want_op && let Some(target) = self.pick_slot(t, true) {
+        if want_op && let Some(target) = self.pick_slot(t, true, n_op < cap) {
             for _ in 0..ops.len() {
                 let expr = ops[self.op_cursor % ops.len()];
                 self.op_cursor = self.op_cursor.wrapping_add(1);
-                if let Some(s) = self.place(target, expr, t) {
-                    return Some(s);
+                if let Some(inv) = self.place(b, target, expr, t) {
+                    return inv;
                 }
             }
         }
-        let target = self.pick_slot(t, false)?;
+        let Some(target) = self.pick_slot(t, false, true) else {
+            return Vec::new();
+        };
         let xor_only = ars.is_empty() && num_dim == 0;
         let mut op_f = Vec::new();
         for (i, s) in self.slots.iter().enumerate() {
-            let ok = s.is_some_and(|(e, pin, _)| {
-                self.allow_recursive && !xor_only && (matches!(e, ConceptExpr::OpCall(..)) || pin)
-            });
+            let ok = self.allow_recursive
+                && !xor_only
+                && s.is_some_and(|(e, p, _)| matches!(e, ConceptExpr::OpCall(..)) || p);
             if ok && !self.reaches(b, i, target, 3) {
                 op_f.push(b + i);
             }
@@ -197,7 +198,7 @@ impl ConceptPool {
         } else if raw_dim >= 2 {
             (&raw[..], &raw[..])
         } else {
-            return None;
+            return Vec::new();
         };
         for _ in 0..32 {
             let (x, y) = (pa[self.rnd(pa.len())], pb[self.rnd(pb.len())]);
@@ -208,12 +209,12 @@ impl ConceptPool {
                 ConceptExpr::Xor(lo, hi)
             };
             if x != y
-                && let Some(s) = self.place(target, e, t)
+                && let Some(inv) = self.place(b, target, e, t)
             {
-                return Some(s);
+                return inv;
             }
         }
-        None
+        Vec::new()
     }
 }
 
@@ -257,14 +258,23 @@ impl FeaturePool {
     pub fn pinned_concepts(&self) -> usize {
         self.concepts.pinned_count()
     }
-    pub fn sync_concepts(&mut self, tick: u64, used: &[usize], rot: bool) {
-        self.sync_concepts_ops(tick, used, 0, &[], rot);
+    pub fn sync_concepts(&mut self, tick: u64, used: &[usize], rot: bool) -> Vec<usize> {
+        self.sync_concepts_ops(tick, used, 0, &[], rot)
     }
-    pub fn sync_concepts_ops(&mut self, t: u64, u: &[usize], nd: usize, ars: &[usize], rot: bool) {
+    pub fn sync_concepts_ops(
+        &mut self,
+        t: u64,
+        u: &[usize],
+        nd: usize,
+        ars: &[usize],
+        rot: bool,
+    ) -> Vec<usize> {
         let base = self.base_dim();
         self.concepts.sync_pins(base, u);
         if rot {
-            self.concepts.rotate(t, base, (self.cfg.raw_dim, nd), ars);
+            self.concepts.rotate(t, base, (self.cfg.raw_dim, nd), ars)
+        } else {
+            Vec::new()
         }
     }
     pub fn clear_continuity(&mut self) {

@@ -76,7 +76,7 @@ pub struct CausalAgent {
     num_actions: usize,
     pool: FeaturePool,
     effect_learners: Vec<HypothesisLearner>,
-    pub reward_learner: MetacognitiveLearner,
+    reward_learner: MetacognitiveLearner,
     plan_gates: Vec<PlanGate>,
     active_plan: Option<(u16, u16, bool)>,
     prev_state: Option<Vec<u8>>,
@@ -127,6 +127,15 @@ impl CausalAgent {
     }
     pub fn pinned_concepts(&self) -> usize {
         self.pool.pinned_concepts()
+    }
+    pub fn reward_diagnostics(&self) -> (usize, usize, bool, u64) {
+        let r = &self.reward_learner;
+        (
+            r.active_splits(),
+            r.self_splits(),
+            r.has_prior(),
+            r.stats().0,
+        )
     }
     pub fn reset_episode(&mut self) {
         self.pool.clear_continuity();
@@ -182,12 +191,10 @@ impl CausalAgent {
         {
             return Some((a, None));
         }
-        let (cur_f, act_end) = (
-            self.encode(s, ns, lib, None),
-            self.state_dim + self.num_actions,
-        );
+        let cur_f = self.encode(s, ns, lib, None);
+        let act_end = self.state_dim + self.num_actions;
         let mut best: Option<(u16, u16, f32)> = None;
-        for (conds, pred, conf) in self.reward_learner.world.rules() {
+        for (conds, pred, conf) in self.reward_learner.rules() {
             if pred < 0.65 || conf < 0.25 {
                 continue;
             }
@@ -242,10 +249,7 @@ impl CausalAgent {
             let nbin: Vec<u8> = np.into_iter().map(|p| u8::from(p >= 0.5)).collect();
             for pa in 0..self.num_actions as u16 {
                 let x = self.pool.encode(&nbin, Some(pa));
-                let ps = self
-                    .reward_learner
-                    .world
-                    .frontier_predictions(&x, self.state_dim);
+                let ps = self.reward_learner.frontier_predictions(&x, self.state_dim);
                 if ps.len() < 2 {
                     continue;
                 }
@@ -329,12 +333,19 @@ impl CausalAgent {
         let ars: Vec<_> = (0..lib.len())
             .filter_map(|i| lib.get(i).map(|x| x.0))
             .collect();
-        let w = &self.reward_learner.world;
+        let rl = &self.reward_learner;
         let rot = self.pool.has_empty_concept()
-            || w.needs_concept_rotation()
-            || (w.active_splits() == 0 && self.tick.is_multiple_of(20));
-        self.pool
+            || rl.needs_concept_rotation()
+            || (rl.active_splits() == 0 && self.tick.is_multiple_of(20));
+        let inv = self
+            .pool
             .sync_concepts_ops(self.tick, &used, self.num_dim, &ars, rot);
+        if !inv.is_empty() {
+            self.reward_learner.invalidate_features(&inv);
+            for l in &mut self.effect_learners {
+                l.invalidate_features(&inv);
+            }
+        }
     }
 
     fn update_plan_gate(&mut self, prep: u16, goal: u16, reward: f32) {

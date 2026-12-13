@@ -24,9 +24,8 @@ pub struct LeafStats {
 impl LeafStats {
     pub fn new() -> Self {
         Self {
-            y_sum: 0.0,
-            n_eff: 0.0,
             brier_ema: 0.25,
+            ..Default::default()
         }
     }
     pub fn sample_conf(&self) -> f32 {
@@ -80,13 +79,19 @@ impl ShadowCandidate {
 struct LeafState {
     stats: LeafStats,
     hce_streak: u32,
-    recent: Vec<(Vec<u8>, f32)>,
+    recent: Vec<(u64, Vec<u8>, f32)>,
     shadows: Vec<ShadowCandidate>,
     since_propose: u32,
     stalled_rounds: u32,
 }
 
 impl LeafState {
+    fn from_stats(stats: LeafStats) -> TreeNode {
+        TreeNode::Leaf(Self {
+            stats,
+            ..Default::default()
+        })
+    }
     fn frontier_preds(&self, xs: &[u8], path: &[usize], check_dims: usize) -> Vec<f32> {
         let (p0, c0) = self.stats.predict();
         let mut ps = vec![p0];
@@ -96,11 +101,11 @@ impl LeafState {
             }
         }
         if p0 >= 0.65 && c0 >= 0.45 && self.recent.len() >= 8 {
-            let d = self.recent[0].0.len().min(check_dims);
+            let d = self.recent[0].1.len().min(check_dims);
             let violated = (0..d).any(|f| {
                 !path.contains(&f) && {
-                    let v0 = bit(&self.recent[0].0, f);
-                    bit(xs, f) != v0 && self.recent.iter().all(|(r, _)| bit(r, f) == v0)
+                    let v0 = bit(&self.recent[0].1, f);
+                    bit(xs, f) != v0 && self.recent.iter().all(|(_, r, _)| bit(r, f) == v0)
                 }
             });
             if violated {
@@ -179,22 +184,29 @@ impl TreeNode {
             s.right.collect_features(out);
         }
     }
-    fn collect_rules(
-        &self,
-        pfx: &mut Vec<(usize, u8)>,
-        out: &mut Vec<(Vec<(usize, u8)>, f32, f32)>,
-    ) {
+    fn collect_rules(&self, p: &mut Vec<(usize, u8)>, out: &mut Vec<(Vec<(usize, u8)>, f32, f32)>) {
         match self {
             Self::Leaf(l) => {
-                let (p, c) = l.stats.predict();
-                out.push((pfx.clone(), p, c));
+                let (pr, c) = l.stats.predict();
+                out.push((p.clone(), pr, c));
             }
             Self::Split(s) => {
                 for (v, ch) in [(0u8, &s.left), (1u8, &s.right)] {
-                    pfx.push((s.feature, v));
-                    ch.collect_rules(pfx, out);
-                    pfx.pop();
+                    p.push((s.feature, v));
+                    ch.collect_rules(p, out);
+                    p.pop();
                 }
+            }
+        }
+    }
+    fn purge_shadows(&mut self, feats: &[usize]) {
+        match self {
+            Self::Leaf(l) => l.shadows.retain(|sh| {
+                !feats.contains(&sh.f1) && sh.f2.is_none_or(|f2| !feats.contains(&f2))
+            }),
+            Self::Split(s) => {
+                s.left.purge_shadows(feats);
+                s.right.purge_shadows(feats);
             }
         }
     }
@@ -219,6 +231,8 @@ struct LearnerMeta {
     promotions: u64,
     merges: u64,
     need_con: bool,
+    tick: u64,
+    feat_epoch: Vec<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -230,18 +244,30 @@ pub struct HypothesisLearner {
 impl HypothesisLearner {
     pub fn new(cfg: LearnerConfig) -> Self {
         Self {
-            root: TreeNode::Leaf(LeafState {
-                stats: LeafStats::new(),
-                ..Default::default()
-            }),
+            root: LeafState::from_stats(LeafStats::new()),
             meta: LearnerMeta {
                 max_depth: cfg.max_depth,
                 rng: cfg.seed ^ 0x51a7_2002,
                 promotions: 0,
                 merges: 0,
                 need_con: false,
+                tick: 0,
+                feat_epoch: Vec::new(),
             },
         }
+    }
+    pub fn invalidate_features(&mut self, feats: &[usize]) {
+        if feats.is_empty() {
+            return;
+        }
+        let next_valid = self.meta.tick.saturating_add(1);
+        for &f in feats {
+            if f >= self.meta.feat_epoch.len() {
+                self.meta.feat_epoch.resize(f + 1, 0);
+            }
+            self.meta.feat_epoch[f] = next_valid;
+        }
+        self.root.purge_shadows(feats);
     }
     pub fn stats(&self) -> (u64, u64) {
         (self.meta.promotions, self.meta.merges)
@@ -258,6 +284,12 @@ impl HypothesisLearner {
     }
     pub fn active_splits(&self) -> usize {
         self.root.count_splits()
+    }
+    pub fn is_mature(&self) -> bool {
+        matches!(
+            &self.root,
+            TreeNode::Split(s) if s.gate.authority() >= 0.50 && s.gate.brier_ema() <= 0.15
+        )
     }
     pub fn frontier_predictions(&self, xs: &[u8], check_dims: usize) -> Vec<f32> {
         self.root.frontier_preds(xs, &mut Vec::new(), check_dims)
@@ -286,14 +318,11 @@ impl HypothesisLearner {
         let yc = y.clamp(0.0, 1.0);
         let (pred, conf) = self.predict(xs);
         let hce = conf >= 0.45 && (pred - yc).abs() >= 0.45;
+        let (root, meta) = (&mut self.root, &mut self.meta);
         if learn {
-            self.meta.need_con = false;
-            Self::step_node(
-                &mut self.root,
-                &mut self.meta,
-                (xs, yc, shield),
-                &mut Vec::new(),
-            );
+            meta.tick = meta.tick.saturating_add(1);
+            meta.need_con = false;
+            Self::step_node(root, meta, (xs, yc, shield), &mut Vec::new());
         }
         (pred, conf, hce)
     }
@@ -324,11 +353,7 @@ impl HypothesisLearner {
             if (s.gate.retractions >= 1 && s.gate.authority() < 0.20 && worse)
                 || (redundant && tied)
             {
-                let pm = s.parent_mirror.clone();
-                *node = TreeNode::Leaf(LeafState {
-                    stats: pm,
-                    ..Default::default()
-                });
+                *node = LeafState::from_stats(s.parent_mirror.clone());
                 meta.merges += 1;
                 return;
             }
@@ -387,7 +412,7 @@ impl HypothesisLearner {
         if leaf.recent.len() >= RECENT_CAP {
             leaf.recent.remove(0);
         }
-        leaf.recent.push((xs.to_vec(), y - pred_p));
+        leaf.recent.push((meta.tick, xs.to_vec(), y - pred_p));
         leaf.since_propose += 1;
         if let Some((si, _)) = best {
             return Some((leaf.shadows.swap_remove(si), leaf.stats.clone()));
@@ -405,9 +430,7 @@ impl HypothesisLearner {
             && due
         {
             leaf.since_propose = 0;
-            if let Some((f1, f2)) =
-                Self::nominate(&leaf.recent, path, meta.max_depth, &mut meta.rng)
-            {
+            if let Some((f1, f2)) = Self::nominate(&leaf.recent, path, meta) {
                 leaf.stalled_rounds = 0;
                 if !leaf.shadows.iter().any(|s| s.matches(f1, f2)) {
                     leaf.shadows.push(ShadowCandidate::new(f1, f2));
@@ -425,24 +448,24 @@ impl HypothesisLearner {
 
     fn materialize(sh: ShadowCandidate, pm: LeafStats) -> TreeNode {
         let mut cs = sh.cells.into_iter();
-        let lf = |stats| {
-            TreeNode::Leaf(LeafState {
-                stats,
-                ..Default::default()
-            })
-        };
-        let sp = |feature, left, right, parent_mirror, gate| {
+        let sp = |f, l, r, p, g| {
             TreeNode::Split(Box::new(SplitNode {
-                feature,
-                left,
-                right,
-                parent_mirror,
-                gate,
+                feature: f,
+                left: l,
+                right: r,
+                parent_mirror: p,
+                gate: g,
             }))
         };
         let (a0, a1) = (cs.next().unwrap(), cs.next().unwrap());
         let Some(f2) = sh.f2 else {
-            return sp(sh.f1, lf(a0), lf(a1), pm, sh.gate);
+            return sp(
+                sh.f1,
+                LeafState::from_stats(a0),
+                LeafState::from_stats(a1),
+                pm,
+                sh.gate,
+            );
         };
         let (b0, b1) = (cs.next().unwrap(), cs.next().unwrap());
         let mk = |x: LeafStats, y: LeafStats| {
@@ -451,74 +474,84 @@ impl HypothesisLearner {
                 n_eff: x.n_eff + y.n_eff,
                 brier_ema: 0.25,
             };
-            sp(f2, lf(x), lf(y), m, EvidenceGate::new())
+            sp(
+                f2,
+                LeafState::from_stats(x),
+                LeafState::from_stats(y),
+                m,
+                EvidenceGate::new(),
+            )
         };
         sp(sh.f1, mk(a0, a1), mk(b0, b1), pm, sh.gate)
     }
 
     fn nominate(
-        recent: &[(Vec<u8>, f32)],
+        recent: &[(u64, Vec<u8>, f32)],
         path: &[usize],
-        max_depth: usize,
-        rng: &mut u64,
+        meta: &mut LearnerMeta,
     ) -> Option<(usize, Option<usize>)> {
-        let (d, n) = (recent.first()?.0.len(), recent.len() as f32);
+        let (d, n) = (recent.first()?.1.len(), recent.len() as f32);
         if d == 0 || recent.len() < 12 {
             return None;
         }
-        let mean_r = recent.iter().map(|(_, r)| *r).sum::<f32>() / n;
-        let mut tot_var = 0.0f32;
-        for &(_, r) in recent {
-            tot_var += (r - mean_r).powi(2);
-        }
-        tot_var /= n;
+        let mean_r = recent.iter().map(|(_, _, r)| *r).sum::<f32>() / n;
+        let tot_var = recent
+            .iter()
+            .map(|(_, _, r)| (*r - mean_r).powi(2))
+            .sum::<f32>()
+            / n;
         if tot_var < 0.015 {
             return None;
         }
+        let ep = |f: usize| meta.feat_epoch.get(f).copied().unwrap_or(0);
         let (mut active, mut best_1) = (Vec::new(), None::<(usize, f32)>);
         for f in (0..d).filter(|f| !path.contains(f)) {
+            let ef = ep(f);
             let (mut cnt, mut sum) = ([0.0f32; 2], [0.0f32; 2]);
-            for (x, r) in recent {
-                let b = bit(x, f) as usize;
-                cnt[b] += 1.0;
-                sum[b] += *r;
+            for (rt, x, r) in recent {
+                if *rt >= ef {
+                    let b = bit(x, f) as usize;
+                    cnt[b] += 1.0;
+                    sum[b] += *r;
+                }
             }
-            if cnt[0] < 3.0 || cnt[1] < 3.0 {
+            let nf = cnt[0] + cnt[1];
+            if nf < 12.0 || cnt[0] < 3.0 || cnt[1] < 3.0 {
                 continue;
             }
             active.push(f);
-            let g1 = (cnt[0] * cnt[1] / (n * n)) * (sum[1] / cnt[1] - sum[0] / cnt[0]).powi(2);
+            let g1 = (cnt[0] * cnt[1] / (nf * nf)) * (sum[1] / cnt[1] - sum[0] / cnt[0]).powi(2);
             if best_1.is_none_or(|(_, bg)| g1 > bg) {
                 best_1 = Some((f, g1));
             }
         }
         let g1_max = best_1.map_or(0.0, |(_, g)| g);
         let mut best_2: Option<(usize, usize, f32)> = None;
-        if path.len() + 2 <= max_depth && active.len() >= 2 && g1_max < tot_var * 0.75 {
+        if path.len() + 2 <= meta.max_depth && active.len() >= 2 && g1_max < tot_var * 0.75 {
             while active.len() > 36 {
-                active.swap_remove(next_u32(rng) as usize % active.len());
+                active.swap_remove(next_u32(&mut meta.rng) as usize % active.len());
             }
             for (i, &f1) in active.iter().enumerate() {
                 for &f2 in &active[(i + 1)..] {
+                    let ep12 = ep(f1).max(ep(f2));
                     let (mut cnt, mut sum) = ([0.0f32; 4], [0.0f32; 4]);
-                    for (x, r) in recent {
-                        let c = ((bit(x, f1) as usize) << 1) | bit(x, f2) as usize;
-                        cnt[c] += 1.0;
-                        sum[c] += *r;
+                    for (rt, x, r) in recent {
+                        if *rt >= ep12 {
+                            let c = ((bit(x, f1) as usize) << 1) | bit(x, f2) as usize;
+                            cnt[c] += 1.0;
+                            sum[c] += *r;
+                        }
                     }
-                    if cnt.iter().filter(|&&c| c >= 2.0).count() < 3 {
+                    let n12: f32 = cnt.iter().sum();
+                    if n12 < 12.0 || cnt.iter().filter(|&&c| c >= 2.0).count() < 3 {
                         continue;
                     }
+                    let mean12: f32 = sum.iter().sum::<f32>() / n12;
                     let exp_ss: f32 = (0..4)
-                        .map(|c| {
-                            if cnt[c] > 0.0 {
-                                sum[c] * sum[c] / cnt[c]
-                            } else {
-                                0.0
-                            }
-                        })
+                        .filter(|&c| cnt[c] > 0.0)
+                        .map(|c| sum[c] * sum[c] / cnt[c])
                         .sum();
-                    let g2 = (exp_ss / n - mean_r * mean_r).max(0.0);
+                    let g2 = (exp_ss / n12 - mean12 * mean12).max(0.0);
                     if best_2.is_none_or(|(_, _, bg)| g2 > bg) {
                         best_2 = Some((f1, f2, g2));
                     }
@@ -546,46 +579,142 @@ pub struct MetaPrediction {
     pub suspended: bool,
 }
 
-/// Dual-use metacognitive learner: runs ONE `HypothesisLearner` on world outcomes `Y_t` and a
-/// SECOND instance on its own high-confidence errors `E_t` ("functional self").
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct PriorSnapshot {
+    model: HypothesisLearner,
+    age: u64,
+    world_err_ema: f32,
+    prior_err_ema: f32,
+}
+
+/// Dual-use metacognitive learner: runs ONE `HypothesisLearner` on world outcomes `Y_t`, a
+/// SECOND instance on high-confidence errors `E_t` ("functional self"), and at most ONE bounded
+/// immutable `PriorSnapshot` so `self_err` can localize partial failures against a stable reference.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MetacognitiveLearner {
-    pub world: HypothesisLearner,
-    pub self_err: HypothesisLearner,
+    world: HypothesisLearner,
+    self_err: HypothesisLearner,
+    self_cfg: LearnerConfig,
+    prior: Option<PriorSnapshot>,
 }
 
 impl MetacognitiveLearner {
     pub fn new(cfg: LearnerConfig) -> Self {
-        let sc = LearnerConfig {
+        let self_cfg = LearnerConfig {
             seed: cfg.seed ^ 0x5e1f_0001,
             ..cfg
         };
         Self {
             world: HypothesisLearner::new(cfg),
-            self_err: HypothesisLearner::new(sc),
+            self_err: HypothesisLearner::new(self_cfg),
+            self_cfg,
+            prior: None,
         }
     }
+    pub fn has_prior(&self) -> bool {
+        self.prior.is_some()
+    }
+    pub fn active_splits(&self) -> usize {
+        self.world.active_splits()
+    }
+    pub fn self_splits(&self) -> usize {
+        self.self_err.active_splits()
+    }
+    pub fn stats(&self) -> (u64, u64) {
+        self.world.stats()
+    }
+    pub fn needs_concept_rotation(&self) -> bool {
+        self.world.needs_concept_rotation()
+    }
+    pub fn rules(&self) -> Vec<(Vec<(usize, u8)>, f32, f32)> {
+        self.world.rules()
+    }
+    pub fn frontier_predictions(&self, xs: &[u8], check_dims: usize) -> Vec<f32> {
+        self.world.frontier_predictions(xs, check_dims)
+    }
+    pub fn world_used_features(&self) -> Vec<usize> {
+        self.world.used_features()
+    }
     pub fn predict(&self, xs: &[u8]) -> MetaPrediction {
-        let (pred, conf) = self.world.predict(xs);
-        let (p_err, _, support) = self.self_err.predict_support(xs);
-        MetaPrediction {
+        let (pw, cw) = self.world.predict(xs);
+        let (p_err, _, supp) = self.self_err.predict_support(xs);
+        let has_split = self.self_err.active_splits() >= 1;
+        let mk = |pred, conf, suspended| MetaPrediction {
             pred,
             conf,
             p_self_error: p_err,
-            self_error_conf: support,
-            suspended: self.self_err.active_splits() >= 1 && p_err >= 0.35 && support >= 0.55,
+            self_error_conf: supp,
+            suspended,
+        };
+        if let Some(pr) = &self.prior {
+            let (pp, cp) = pr.model.predict(xs);
+            if has_split && supp >= 0.50 && p_err < 0.25 && (cw < 0.60 || cp > cw + 0.10) {
+                return mk(pp, cp, false);
+            }
+            let broken = has_split && supp >= 0.50 && p_err >= 0.35;
+            let fixed = self.world.active_splits() >= 1 && cw >= 0.55 && (pw - pp).abs() >= 0.35;
+            return mk(pw, cw, broken && !fixed);
         }
+        mk(pw, cw, has_split && p_err >= 0.35 && supp >= 0.55)
     }
     pub fn observe(&mut self, xs: &[u8], y: f32, learn: bool) -> (MetaPrediction, bool) {
+        let yc = y.clamp(0.0, 1.0);
         let pre = self.predict(xs);
-        let (_, _, hce) = self.world.observe_guarded(xs, y, learn, pre.suspended);
-        let err_tgt = f32::from(pre.conf >= 0.45 && (pre.pred - y.clamp(0.0, 1.0)).abs() >= 0.45);
-        let _ = self.self_err.observe(xs, err_tgt, learn);
+        let (pw, cw) = self.world.predict(xs);
+        if learn
+            && self.prior.is_none()
+            && cw >= 0.65
+            && (pw - yc).abs() >= 0.45
+            && self.world.is_mature()
+        {
+            let model = self.world.clone();
+            self.prior = Some(PriorSnapshot {
+                model,
+                age: 0,
+                world_err_ema: 0.25,
+                prior_err_ema: 0.25,
+            });
+            self.self_err = HypothesisLearner::new(self.self_cfg);
+        }
+        let shield = self.prior.is_none() && pre.suspended;
+        let (_, _, hce) = self.world.observe_guarded(xs, yc, learn, shield);
+        let (ep, ec) = self
+            .prior
+            .as_ref()
+            .map_or((pre.pred, pre.conf), |p| p.model.predict(xs));
+        let err = f32::from(ec >= 0.45 && (ep - yc).abs() >= 0.45);
+        let _ = self.self_err.observe(xs, err, learn);
+        if learn && let Some(pr) = &mut self.prior {
+            pr.age = pr.age.saturating_add(1);
+            let a = (1.0 / pr.age as f32).max(0.05);
+            pr.world_err_ema += a * (brier_loss(pw, yc) - pr.world_err_ema);
+            pr.prior_err_ema += a * (brier_loss(ep, yc) - pr.prior_err_ema);
+            let (we, pe) = (pr.world_err_ema, pr.prior_err_ema);
+            let better = we <= pe - 0.04 || (we < 0.14 && we <= pe + 0.02);
+            let overtaken = pr.age >= 48 && self.world.is_mature() && better;
+            let dead = pr.age >= 80 && self.self_err.active_splits() == 0 && pe >= 0.30;
+            if overtaken || dead {
+                self.prior = None;
+                self.self_err = HypothesisLearner::new(self.self_cfg);
+            }
+        }
         (pre, hce)
+    }
+    pub fn invalidate_features(&mut self, feats: &[usize]) {
+        self.world.invalidate_features(feats);
+        self.self_err.invalidate_features(feats);
+        let hit = |p: &PriorSnapshot| p.model.used_features().iter().any(|f| feats.contains(f));
+        if self.prior.as_ref().is_some_and(hit) {
+            self.prior = None;
+            self.self_err = HypothesisLearner::new(self.self_cfg);
+        }
     }
     pub fn used_features(&self) -> Vec<usize> {
         let mut used = self.world.used_features();
         used.extend(self.self_err.used_features());
+        if let Some(pr) = &self.prior {
+            used.extend(pr.model.used_features());
+        }
         used
     }
 }

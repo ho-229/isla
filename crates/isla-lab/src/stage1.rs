@@ -182,7 +182,7 @@ fn run_deception_invert_and_recover(seed: u64, global_flip: bool) -> (f32, f32, 
         h_ok as f32 / h_n.max(1) as f32
     };
     let a2 = d_ok as f32 / d_n.max(1) as f32;
-    (a1, a2, ml.world.active_splits())
+    (a1, a2, ml.active_splits())
 }
 
 fn run_t2() -> bool {

@@ -8,14 +8,14 @@ ISLA v2 is a backpropagation-free online learning prototype investigating how an
 
 ## Workspace Layout
 
-- **`crates/isla-core`** (`2,049` total production lines `< 2,050`, with `gate.rs`, `learner.rs`, `abstractor.rs` untouched since Stages 1–2):
+- **`crates/isla-core`** (`2,199` total production lines `< 2,200`; `lib.rs`, `gate.rs`, and `abstractor.rs` untouched in Stage 4 Round 1):
   - `gate.rs` (`124` L): second-order `EvidenceGate` (discounted Beta-LCB + symmetric dual-sided Page-CUSUM + paired Brier calibration).
-  - `expr.rs` (`302` L): unified anonymous `FeaturePool` (observations + action lags) and Tier-1 think-only acyclic `ConceptPool` supporting `Xor`/`And`, Stage 2 `OpCall` bindings, transitive dependency pinning, and 80-tick non-thrashing slot residency.
-  - `learner.rs` (`591` L): dual-drive (`surprise + unexplained variance`) signed-residual proposer, bounded depth-2 subtree prospective competition (`Propose != Validate`), parent-baseline pruning/merge, and dual-use **Functional Self** (`P(error_M | phi)`).
-  - `control.rs` (`362` L): plausibility-weighted frontier disagreement querying (`FrontierTracker`) and concept-aware closed-loop `CausalAgent` with Tier-3 interventional subgoal planning over both raw bits and derived concepts.
+  - `expr.rs` (`312` L): unified anonymous `FeaturePool` (observations + action lags) and Tier-1 think-only acyclic `ConceptPool` supporting `Xor`/`And`, Stage 2 `OpCall` bindings with empty-slot quota (`cap`), transitive dependency pinning, transitive slot-rotation invalidation, and 80-tick residency.
+  - `learner.rs` (`720` L): dual-drive (`surprise + unexplained variance`) signed-residual proposer with per-feature `feat_epoch` version boundaries (`tick + 1`), shadow purge & joint valid windows for depth-2 nomination, bounded depth-2 subtree prospective competition (`Propose != Validate`), parent-baseline pruning/merge, and dual-use **Functional Self** (`P(error_M | phi)`) backed by at most one bounded immutable `PriorSnapshot` for stable partial-reversal localization and clean retirement.
+  - `control.rs` (`373` L): plausibility-weighted frontier disagreement querying (`FrontierTracker`) and concept-aware closed-loop `CausalAgent` broadcasting transitive concept invalidations across reward and effect learners, with Tier-3 interventional subgoal planning over both raw bits and derived concepts.
   - `abstractor.rs` (`642` L): step-counted elementary arithmetic/quantifier AST, Tier-1 reusable `OpLibrary`, zero-error idle anti-unification, and diversity-preserving MDL + compute frontier (`Abstractor`).
 - **`crates/isla-lab`**:
-  - CLI subcommands: `verify`, `stage1` (`T1..T4a` on `20100..=20111`), `probes` (`D1..D3` on `20200..=20211`), `stage2` (`T5a`, `T4b`, `T5b`, `T5c`, `T5d` on `20300..=20311` + `D4` on `20400..=20411`), `stage3` (`T6..T9` on `20500..=20511` + `D5` on `20600..=20611`), and `all`.
+  - CLI subcommands: `verify`, `stage1` (`T1..T4a` on `20100..=20111`), `probes` (`D1..D3` on `20200..=20211`), `stage2` (`T5a`, `T4b`, `T5b`, `T5c`, `T5d` on `20300..=20311` + `D4` on `20400..=20411`), `stage3` (`T6..T9` on `20500..=20511` + `D5` on `20600..=20611`), `stage4` (`S4a..S4c` on `20900..=20911` + `D6` on `21000..=21011`), and `all`.
 
 ## Quick Run
 
@@ -26,14 +26,14 @@ cargo run --release -j 2 -p isla-lab -- all
 
 ## Stage 1 Status (`docs/SPEC.md`)
 
-- `verify`: **PASS** (read-only query & mid-run checkpoint byte parity, zero credit on `prev_action = None`, zero false splits on white noise, zero disagreement on Noisy-TV).
-- `T1` (Condition Split, 2-XOR, White Noise, 4-Variant Deception & Merge): **PASS** (`12/12` core, `11/12` recovery merge).
+- `verify`: **PASS** (read-only query & mid-run checkpoint byte parity across Stages 1–4 including active `PriorSnapshot`, transitive invalidation, zero credit on `prev_action = None`, zero false splits on white noise, zero disagreement on Noisy-TV).
+- `T1` (Condition Split, 2-XOR, White Noise, 4-Variant Deception & Merge): **PASS** (`12/12` core, `12/12` recovery merge).
 - `T2` (Unreceipted i.i.d. Lag `d=2 -> d=3` & Context-Gated Action): **PASS** (`12/12`).
 - `T3` (Causal Subgoal vs Indicator Trap `Key + Light + Fake Switch + DropKey + Swap`): **PASS** (`12/12`, `0.000` late fake-switch rate, `1.000` pre/post-swap clear).
 - `T4a` (Frontier Disagreement Active Query `49` & Noisy-TV Immunity): **PASS** (`12/12`, `0/12` wasted on Noisy-TV).
 - Diagnostic Boundary Probes (`20200..=20211`, non-gating):
   - `D1` (3-bit Parity + 5 distractors via Tier-1 `ConceptPool`): `12/12` solved (`mean_acc = 1.000`, `12/12` pinned XOR concept).
-  - `D2` (Alternating Deceiver `even_turn@1 == speaker@2` -> Shuffled): `12/12` initially locked onto spurious `even_turn`, `11/12` retracted `even_turn` and switched cleanly to `speaker` (`mean_acc = 1.000`).
+  - `D2` (Alternating Deceiver `even_turn@1 == speaker@2` -> Shuffled): `12/12` initially locked onto spurious `even_turn`, `12/12` retracted `even_turn` and switched cleanly to `speaker` (`mean_acc = 1.000`).
   - `D3` (Key + Independently Toggleable Light, autonomous epistemic intervention): `4/12` autonomously chose `(TurnOffLight, OpenDoor)` and `4/4` resolved after 1 test; the remaining `8/12` expose an out-of-distribution action-effect generalization boundary on unobserved `(Key=1, TurnOffLight)` transitions.
 
 ## Stage 2 Status (`docs/SPEC-STAGE2.md`)
@@ -47,12 +47,19 @@ cargo run --release -j 2 -p isla-lab -- all
 
 ## Stage 3 Status (`docs/SPEC-STAGE3.md`)
 
-- `T6` (Stage 2 `OpLibrary` Transfer into `CausalAgent` Control, Unseen `78..=500`): **PASS** (`12/12`, `mean_transfer = 1.000` vs empty-library raw binary bits `mean = 0.500`).
-- `T7` (Local Context Reversal `ctx == 1`, Unaffected `ctx == 0` Preservation & Recovery — Zero Manual XOR): **PASS** (`12/12`, unseen `78..=500` means `p1 = 1.000`, `ctx0 = 1.000`, `ctx1_rev = 1.000`, `p3_rec = 1.000`).
-- `T8` (Recursive Concept Composition `T8a` & Derived-Concept XOR-Lock Subgoal `T8b`): **PASS** (`T8a`: `12/12`, unseen `100..=850` `mean_rec = 1.000` with transitive pinning `>= 3` vs non-recursive control `0.500`; `T8b`: `12/12`, `clear = 1.000`, `fake = 0.000`).
-- `T9` (Multi-Op Negative-Transfer Immunity with `12` Irrelevant Ops > `12` Concept Slots): **PASS** (`T9a`: `12/12`, `mean = 1.000` on unseen `78..=500` with useful op at shuffled slot among `13` ops; `T9b`: `11/12`, `mean = 0.961` on 3-bit raw parity despite `12` irrelevant library ops; seed `20503` scored `0.527`).
-- Boundary Probe `D5` (`20600..=20611`, `T7` local reversal under `10%` stochastic training reward noise): `12/12` full pass on noiseless unseen `78..=500` (`p1 = 1.000`, `ctx0 = 1.000`, `ctx1_rev = 1.000`, `p3_rec = 1.000`).
+- `T6` (Stage 2 `OpLibrary` Transfer into `CausalAgent` Control, strictly aligned train `a <= 60`, unseen `70..=500`): **PASS** (`12/12`, `mean_transfer = 1.000`, `prop = 0.958` vs empty-library raw binary bits `mean = 0.500`, `prop = 0.000`).
+- `T7` (Local Context Reversal `ctx == 1`, Unaffected `ctx == 0` Preservation & Recovery — Zero Manual XOR): **PASS** (`12/12`, unseen `70..=500` means `p1 = 1.000`, `ctx0 = 1.000`, `ctx1_rev = 1.000`, `p3_rec = 1.000`).
+- `T8` (Recursive Concept Composition `T8a` & Derived-Concept XOR-Lock Subgoal `T8b`): **PASS** (`T8a`: `12/12`, unseen `100..=850` `mean_rec = 1.000`, `prop = 1.000` with transitive pinning `>= 3` vs non-recursive control `0.500`, `prop = 0.000`; `T8b`: `12/12`, `clear = 1.000`, `fake = 0.000`).
+- `T9` (Multi-Op Negative-Transfer Immunity with `12` Irrelevant Ops > `12` Concept Slots): **PASS** (`T9a`: `12/12`, `mean = 1.000` on unseen `70..=500` with useful op at shuffled slot among `13` ops; `T9b`: `10/12`, `mean = 0.925` on 3-bit raw parity despite `12` irrelevant ops — seed `20503` recovered `0.527 -> 1.000` under P0 `OpCall` cap while `20507`/`20511` missed in 2,400 steps under fixed 50/50 rotation).
+- Boundary Probe `D5` (`20600..=20611`, `T7` local reversal under `10%` stochastic training reward noise): `10/12` full pass on noiseless unseen `70..=500` (`p1 = 0.917`, `ctx0 = 1.000`, `ctx1_rev = 1.000`, `p3_rec = 1.000`; seeds `20604`/`20610` missed `OpCall` in noisy Phase 1 and recovered to `1.000` in Phases 2 & 3).
+
+## Stage 4 Round 1 Status (`docs/SPEC-STAGE4.md`)
+
+- `S4a` (P0 Identity Consistency & 24 Non-Constant Pairwise-Distinct Distractors on `20900..=20911`): **PASS** (`S4a-transfer`: `12/12`, `mean = 1.000`, `prop = 1.000` on unseen `70..=500`; `S4a-parity`: `12/12`, `mean = 1.000` on 3-bit raw parity).
+- `S4b` (P1 Every-20-Step Mid-Reversal `ctx == 0` Preservation Trajectory on `20900..=20911`): **PASS** (`11/12`, `c1_susp = 12/12` all triggered by step `40`; means: `t20 = 0.750`, `t40 = 1.000` with `prop = 1.00` on `12/12`, `t60..=1400 mean = 0.997`, `min = 0.958`, `min_prop = 0.958`; seed `20904` had a transient mid-phase dip `min = 0.500, min_prop = 0.50` while still reaching `mean = 0.967` and `1.00` endpoints).
+- `S4c` (P1 Clean `PriorSnapshot` Retirement on Global Flip & Local Recovery Merge on `20900..=20911`): **PASS** (`12/12`, `prior_active = false`, `acc = 1.000`, post-recovery `active_splits = 1`).
+- Boundary Probe `D6` (`21000..=21011`, `S4b` trajectory under `10%` stochastic training reward noise): `end_ok = 12/12`, `t60..=1400 mean = 0.912`, yet `c1_susp = 0/12`, `full_ok = 0/12` — exposing a crisp stochastic-noise boundary where single-HCE snapshot capture (`cw >= 0.65`, `brier_ema <= 0.15`) collides with Phase-1 random flips.
 
 ## Specifications
 
-See [docs/SPEC.md](docs/SPEC.md) (Stage 1), [docs/SPEC-STAGE2.md](docs/SPEC-STAGE2.md) (Stage 2), and [docs/SPEC-STAGE3.md](docs/SPEC-STAGE3.md) (Stage 3).
+See [docs/SPEC.md](docs/SPEC.md) (Stage 1), [docs/SPEC-STAGE2.md](docs/SPEC-STAGE2.md) (Stage 2), [docs/SPEC-STAGE3.md](docs/SPEC-STAGE3.md) (Stage 3), and [docs/SPEC-STAGE4.md](docs/SPEC-STAGE4.md) (Stage 4 Round 1).
