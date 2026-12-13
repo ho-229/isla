@@ -8,14 +8,14 @@ ISLA v2 is a backpropagation-free online learning prototype investigating how an
 
 ## Workspace Layout
 
-- **`crates/isla-core`** (`1,198` Stage 1 lines `< 1,200`, plus `642` Stage 2 lines `< 650`):
-  - `gate.rs`: second-order `EvidenceGate` (discounted Beta-LCB + symmetric dual-sided Page-CUSUM + paired Brier calibration).
-  - `expr.rs`: unified anonymous `FeaturePool` (observations + action lag memory) and Tier-1 think-only `ConceptPool`.
-  - `learner.rs`: dual-drive (`surprise + unexplained variance`) signed-residual proposer, bounded depth-2 subtree prospective competition (`Propose != Validate`), parent-baseline pruning/merge, and dual-use **Functional Self** (`P(error_M | phi)`).
-  - `control.rs`: plausibility-weighted frontier disagreement querying (`FrontierTracker`) and Tier-3 interventional subgoal verification (`CausalAgent`).
-  - `abstractor.rs` (Stage 2): step-counted elementary arithmetic/quantifier AST, Tier-1 reusable `OpLibrary`, zero-error idle anti-unification, and diversity-preserving MDL + compute frontier (`Abstractor`).
+- **`crates/isla-core`** (`2,049` total production lines `< 2,050`, with `gate.rs`, `learner.rs`, `abstractor.rs` untouched since Stages 1–2):
+  - `gate.rs` (`124` L): second-order `EvidenceGate` (discounted Beta-LCB + symmetric dual-sided Page-CUSUM + paired Brier calibration).
+  - `expr.rs` (`302` L): unified anonymous `FeaturePool` (observations + action lags) and Tier-1 think-only acyclic `ConceptPool` supporting `Xor`/`And`, Stage 2 `OpCall` bindings, transitive dependency pinning, and 80-tick non-thrashing slot residency.
+  - `learner.rs` (`591` L): dual-drive (`surprise + unexplained variance`) signed-residual proposer, bounded depth-2 subtree prospective competition (`Propose != Validate`), parent-baseline pruning/merge, and dual-use **Functional Self** (`P(error_M | phi)`).
+  - `control.rs` (`362` L): plausibility-weighted frontier disagreement querying (`FrontierTracker`) and concept-aware closed-loop `CausalAgent` with Tier-3 interventional subgoal planning over both raw bits and derived concepts.
+  - `abstractor.rs` (`642` L): step-counted elementary arithmetic/quantifier AST, Tier-1 reusable `OpLibrary`, zero-error idle anti-unification, and diversity-preserving MDL + compute frontier (`Abstractor`).
 - **`crates/isla-lab`**:
-  - CLI subcommands: `verify`, `stage1` (`T1..T4a` on seeds `20100..=20111`), `probes` (`D1..D3` on seeds `20200..=20211`), `stage2` (`T5a`, `T4b`, `T5b`, `T5c`, `T5d` on seeds `20300..=20311` + `D4` on seeds `20400..=20411`), and `all`.
+  - CLI subcommands: `verify`, `stage1` (`T1..T4a` on `20100..=20111`), `probes` (`D1..D3` on `20200..=20211`), `stage2` (`T5a`, `T4b`, `T5b`, `T5c`, `T5d` on `20300..=20311` + `D4` on `20400..=20411`), `stage3` (`T6..T9` on `20500..=20511` + `D5` on `20600..=20611`), and `all`.
 
 ## Quick Run
 
@@ -45,6 +45,14 @@ cargo run --release -j 2 -p isla-lab -- all
 - `T5d` (Polluted-Library Negative-Transfer Control with 3 irrelevant ops `Eq`, `Lt`, `Add == 0`): **PASS** (`12/12`, `1.000` unseen `50..=500 \ {121}` extrapolation, `6.13x` measured VM speedup, `mean_search_evals = 37,522`).
 - Boundary Probe `D4` (`20400..=20411`, strict cold-start without prior `OpLibrary`): `12/12` solved (`mean_extrap = 1.000` on unseen `50..=200 \ {121}`) at `1.84x` higher search evaluation cost (`16,900` vs `9,194` with library transfer).
 
+## Stage 3 Status (`docs/SPEC-STAGE3.md`)
+
+- `T6` (Stage 2 `OpLibrary` Transfer into `CausalAgent` Control, Unseen `78..=500`): **PASS** (`12/12`, `mean_transfer = 1.000` vs empty-library raw binary bits `mean = 0.500`).
+- `T7` (Local Context Reversal `ctx == 1`, Unaffected `ctx == 0` Preservation & Recovery — Zero Manual XOR): **PASS** (`12/12`, unseen `78..=500` means `p1 = 1.000`, `ctx0 = 1.000`, `ctx1_rev = 1.000`, `p3_rec = 1.000`).
+- `T8` (Recursive Concept Composition `T8a` & Derived-Concept XOR-Lock Subgoal `T8b`): **PASS** (`T8a`: `12/12`, unseen `100..=850` `mean_rec = 1.000` with transitive pinning `>= 3` vs non-recursive control `0.500`; `T8b`: `12/12`, `clear = 1.000`, `fake = 0.000`).
+- `T9` (Multi-Op Negative-Transfer Immunity with `12` Irrelevant Ops > `12` Concept Slots): **PASS** (`T9a`: `12/12`, `mean = 1.000` on unseen `78..=500` with useful op at shuffled slot among `13` ops; `T9b`: `11/12`, `mean = 0.961` on 3-bit raw parity despite `12` irrelevant library ops; seed `20503` scored `0.527`).
+- Boundary Probe `D5` (`20600..=20611`, `T7` local reversal under `10%` stochastic training reward noise): `12/12` full pass on noiseless unseen `78..=500` (`p1 = 1.000`, `ctx0 = 1.000`, `ctx1_rev = 1.000`, `p3_rec = 1.000`).
+
 ## Specifications
 
-See [docs/SPEC.md](docs/SPEC.md) (Stage 1) and [docs/SPEC-STAGE2.md](docs/SPEC-STAGE2.md) (Stage 2).
+See [docs/SPEC.md](docs/SPEC.md) (Stage 1), [docs/SPEC-STAGE2.md](docs/SPEC-STAGE2.md) (Stage 2), and [docs/SPEC-STAGE3.md](docs/SPEC-STAGE3.md) (Stage 3).

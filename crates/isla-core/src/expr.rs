@@ -1,4 +1,5 @@
-//! Unified anonymous `FeaturePool` (observations + action lags) and Tier-1 think-only `ConceptPool`.
+//! Unified anonymous `FeaturePool` (observations + action lags) and Tier-1 think-only `ConceptPool`
+//! supporting acyclic boolean compositions (`Xor`/`And`) and external predicate bindings (`OpCall`).
 
 use serde::{Deserialize, Serialize};
 
@@ -16,12 +17,31 @@ pub fn bit(xs: &[u8], i: usize) -> u8 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ConceptExpr {
     Xor(usize, usize),
+    And(usize, usize),
+    /// `(op_id, arity, arg0_idx, arg1_idx)` evaluated on anonymous numeric channels.
+    OpCall(usize, u8, usize, usize),
 }
 
 impl ConceptExpr {
-    pub fn eval(self, base: &[u8]) -> u8 {
-        let Self::Xor(a, b) = self;
-        u8::from(bit(base, a) != bit(base, b))
+    pub fn eval_ops(self, xs: &[u8], ns: &[u32], op: &impl Fn(usize, &[u32]) -> bool) -> u8 {
+        match self {
+            Self::Xor(a, b) => u8::from(bit(xs, a) != bit(xs, b)),
+            Self::And(a, b) => u8::from(bit(xs, a) != 0 && bit(xs, b) != 0),
+            Self::OpCall(id, ar, a0, a1) => {
+                let n = |i| ns.get(i).copied().unwrap_or(0);
+                u8::from(if ar == 1 {
+                    op(id, &[n(a0)])
+                } else {
+                    op(id, &[n(a0), n(a1)])
+                })
+            }
+        }
+    }
+    fn deps(self) -> [Option<usize>; 2] {
+        match self {
+            Self::Xor(a, b) | Self::And(a, b) => [Some(a), Some(b)],
+            Self::OpCall(..) => [None, None],
+        }
     }
 }
 
@@ -30,6 +50,8 @@ impl ConceptExpr {
 pub struct ConceptPool {
     slots: Vec<Option<(ConceptExpr, bool, u64)>>,
     rng: u64,
+    op_cursor: usize,
+    allow_recursive: bool,
 }
 
 impl ConceptPool {
@@ -37,46 +59,158 @@ impl ConceptPool {
         Self {
             slots: vec![None; max_slots],
             rng: seed ^ 0xc0ce_9001,
+            op_cursor: 0,
+            allow_recursive: true,
         }
+    }
+    pub fn disable_recursion(&mut self) {
+        self.allow_recursive = false;
+    }
+    pub fn has_empty(&self) -> bool {
+        self.slots.iter().any(Option::is_none)
     }
     pub fn pinned_count(&self) -> usize {
         self.slots.iter().flatten().filter(|c| c.1).count()
     }
-    pub fn eval_into(&self, base: &[u8], out: &mut Vec<u8>) {
-        for s in &self.slots {
-            out.push(s.map_or(0, |(e, _, _)| e.eval(base)));
+    pub fn eval_into(&self, ns: &[u32], op: &impl Fn(usize, &[u32]) -> bool, out: &mut Vec<u8>) {
+        let start = out.len();
+        out.resize(start + self.slots.len(), 0);
+        for _ in 0..3 * usize::from(!self.slots.is_empty()) {
+            for (i, s) in self.slots.iter().enumerate() {
+                if let Some((e, _, _)) = s {
+                    out[start + i] = e.eval_ops(out, ns, op);
+                }
+            }
         }
     }
-    pub fn sync_pins(&mut self, base_dim: usize, used: &[usize]) {
+    pub fn sync_pins(&mut self, base: usize, used: &[usize]) {
         for (i, s) in self.slots.iter_mut().enumerate() {
             if let Some(c) = s {
-                c.1 = used.contains(&(base_dim + i));
+                c.1 = used.contains(&(base + i));
+            }
+        }
+        for _ in 0..2 {
+            for i in 0..self.slots.len() {
+                if let Some((e, true, _)) = self.slots[i] {
+                    for f in e.deps().into_iter().flatten() {
+                        if let Some(Some(c)) =
+                            f.checked_sub(base).and_then(|j| self.slots.get_mut(j))
+                        {
+                            c.1 = true;
+                        }
+                    }
+                }
             }
         }
     }
-
-    pub fn rotate_candidate(&mut self, tick: u64, cands: &[usize]) -> Option<usize> {
-        if self.slots.is_empty() || cands.len() < 2 {
+    fn reaches(&self, b: usize, slot: usize, tgt: usize, d: u8) -> bool {
+        let hit = |(e, _, _): (ConceptExpr, bool, u64)| {
+            e.deps()
+                .into_iter()
+                .flatten()
+                .any(|f| f >= b && self.reaches(b, f - b, tgt, d - 1))
+        };
+        slot == tgt || (d > 0 && self.slots.get(slot).and_then(|s| *s).is_some_and(hit))
+    }
+    fn pick_slot(&self, t: u64, want_op: bool) -> Option<usize> {
+        let old = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| {
+                let (e, pin, ts) = (*s)?;
+                let ok = !pin
+                    && t.saturating_sub(ts) >= 80
+                    && matches!(e, ConceptExpr::OpCall(..)) == want_op;
+                ok.then_some((i, ts))
+            })
+            .min_by_key(|&(_, ts)| ts)
+            .map(|(i, _)| i);
+        self.slots.iter().position(Option::is_none).or(old)
+    }
+    fn place(&mut self, target: usize, expr: ConceptExpr, tick: u64) -> Option<usize> {
+        if self.slots.iter().flatten().any(|&(e, _, _)| e == expr) {
             return None;
         }
-        let target = self.slots.iter().position(Option::is_none).or_else(|| {
-            self.slots
-                .iter()
-                .enumerate()
-                .filter_map(|(i, s)| s.filter(|c| !c.1).map(|c| (i, c.2)))
-                .min_by_key(|&(_, t)| t)
-                .map(|(i, _)| i)
-        })?;
-        for _ in 0..24 {
-            let a0 = cands[next_u32(&mut self.rng) as usize % cands.len()];
-            let b0 = cands[next_u32(&mut self.rng) as usize % cands.len()];
-            if a0 == b0 {
-                continue;
+        self.slots[target] = Some((expr, false, tick));
+        Some(target)
+    }
+    fn rnd(&mut self, n: usize) -> usize {
+        next_u32(&mut self.rng) as usize % n
+    }
+
+    /// Balances round-robin `OpCall` bindings against acyclic `Xor`/`And` compositions over raw
+    /// bits and populated concept slots so neither large polluted libraries nor raw bits starve.
+    pub fn rotate(&mut self, t: u64, b: usize, d: (usize, usize), ars: &[usize]) -> Option<usize> {
+        let (raw_dim, num_dim) = d;
+        if self.slots.is_empty() {
+            return None;
+        }
+        let mut ops = Vec::new();
+        for (id, &ar) in ars.iter().enumerate() {
+            for a0 in 0..num_dim {
+                if ar == 1 {
+                    ops.push(ConceptExpr::OpCall(id, 1, a0, 0));
+                }
+                for a1 in (0..num_dim).filter(|&x| ar == 2 && x != a0) {
+                    ops.push(ConceptExpr::OpCall(id, 2, a0, a1));
+                }
             }
-            let expr = ConceptExpr::Xor(a0.min(b0), a0.max(b0));
-            if !self.slots.iter().flatten().any(|&(e, _, _)| e == expr) {
-                self.slots[target] = Some((expr, false, tick));
-                return Some(target);
+        }
+        let is_op = |c: &&(ConceptExpr, bool, u64)| matches!(c.0, ConceptExpr::OpCall(..));
+        let n_op = self.slots.iter().flatten().filter(is_op).count();
+        let cap = self
+            .slots
+            .len()
+            .div_ceil(if raw_dim >= 2 || self.allow_recursive {
+                2
+            } else {
+                1
+            });
+        let want_op = !ops.is_empty()
+            && (n_op < ops.len().min(cap) || (ops.len() > n_op && self.rnd(2) == 0));
+        if want_op && let Some(target) = self.pick_slot(t, true) {
+            for _ in 0..ops.len() {
+                let expr = ops[self.op_cursor % ops.len()];
+                self.op_cursor = self.op_cursor.wrapping_add(1);
+                if let Some(s) = self.place(target, expr, t) {
+                    return Some(s);
+                }
+            }
+        }
+        let target = self.pick_slot(t, false)?;
+        let xor_only = ars.is_empty() && num_dim == 0;
+        let mut op_f = Vec::new();
+        for (i, s) in self.slots.iter().enumerate() {
+            let ok = s.is_some_and(|(e, pin, _)| {
+                self.allow_recursive && !xor_only && (matches!(e, ConceptExpr::OpCall(..)) || pin)
+            });
+            if ok && !self.reaches(b, i, target, 3) {
+                op_f.push(b + i);
+            }
+        }
+        let raw: Vec<usize> = (0..raw_dim).collect();
+        let all_f: Vec<usize> = (0..raw_dim).chain(op_f.iter().copied()).collect();
+        let use_rec = !op_f.is_empty() && all_f.len() >= 2 && (raw_dim < 2 || self.rnd(2) == 0);
+        let (pa, pb) = if use_rec {
+            (&op_f[..], &all_f[..])
+        } else if raw_dim >= 2 {
+            (&raw[..], &raw[..])
+        } else {
+            return None;
+        };
+        for _ in 0..32 {
+            let (x, y) = (pa[self.rnd(pa.len())], pb[self.rnd(pb.len())]);
+            let (lo, hi) = (x.min(y), x.max(y));
+            let e = if !xor_only && self.rnd(5) == 0 {
+                ConceptExpr::And(lo, hi)
+            } else {
+                ConceptExpr::Xor(lo, hi)
+            };
+            if x != y
+                && let Some(s) = self.place(target, e, t)
+            {
+                return Some(s);
             }
         }
         None
@@ -111,38 +245,58 @@ impl FeaturePool {
     pub fn base_dim(&self) -> usize {
         self.cfg.raw_dim + self.cfg.lag_steps * self.cfg.num_actions
     }
+    pub fn max_concepts(&self) -> usize {
+        self.cfg.max_concepts
+    }
+    pub fn has_empty_concept(&self) -> bool {
+        self.concepts.has_empty()
+    }
+    pub fn disable_recursion(&mut self) {
+        self.concepts.disable_recursion();
+    }
     pub fn pinned_concepts(&self) -> usize {
         self.concepts.pinned_count()
     }
-    pub fn sync_concepts(&mut self, tick: u64, used: &[usize], rotate: bool) {
-        self.concepts.sync_pins(self.base_dim(), used);
-        if rotate {
-            let cands: Vec<usize> = (0..self.cfg.raw_dim).collect();
-            self.concepts.rotate_candidate(tick, &cands);
+    pub fn sync_concepts(&mut self, tick: u64, used: &[usize], rot: bool) {
+        self.sync_concepts_ops(tick, used, 0, &[], rot);
+    }
+    pub fn sync_concepts_ops(&mut self, t: u64, u: &[usize], nd: usize, ars: &[usize], rot: bool) {
+        let base = self.base_dim();
+        self.concepts.sync_pins(base, u);
+        if rot {
+            self.concepts.rotate(t, base, (self.cfg.raw_dim, nd), ars);
         }
     }
     pub fn clear_continuity(&mut self) {
         self.action_history.fill(None);
     }
-    pub fn advance(&mut self, executed_action: Option<u16>) {
+    pub fn advance(&mut self, act: Option<u16>) {
         if self.cfg.lag_steps > 0 {
             self.action_history.rotate_right(1);
-            self.action_history[0] = executed_action;
+            self.action_history[0] = act;
         }
     }
-    pub fn encode(&self, obs: &[u8], current_action: Option<u16>) -> Vec<u8> {
+    pub fn encode(&self, obs: &[u8], act: Option<u16>) -> Vec<u8> {
+        self.encode_ops(obs, &[], &|_, _| false, act)
+    }
+    pub fn encode_ops(
+        &self,
+        x: &[u8],
+        ns: &[u32],
+        op: &impl Fn(usize, &[u32]) -> bool,
+        a: Option<u16>,
+    ) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.base_dim() + self.cfg.max_concepts);
-        out.extend((0..self.cfg.raw_dim).map(|i| bit(obs, i)));
+        out.extend((0..self.cfg.raw_dim).map(|i| bit(x, i)));
         for lag in 0..self.cfg.lag_steps {
-            let act = match (current_action, lag) {
-                (Some(_), 0) => current_action,
-                (Some(_), k) => self.action_history[k - 1],
-                (None, k) => self.action_history[k],
+            let act = if lag == 0 && a.is_some() {
+                a
+            } else {
+                self.action_history[lag - usize::from(a.is_some())]
             };
-            out.extend((0..self.cfg.num_actions).map(|a| u8::from(act == Some(a as u16))));
+            out.extend((0..self.cfg.num_actions).map(|i| u8::from(act == Some(i as u16))));
         }
-        let base = out.clone();
-        self.concepts.eval_into(&base, &mut out);
+        self.concepts.eval_into(ns, op, &mut out);
         out
     }
 }

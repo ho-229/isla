@@ -419,3 +419,130 @@ fn stage2_timeout_returns_unknown_and_polluted_library_does_not_blind() {
         );
     }
 }
+
+#[test]
+fn stage3_concept_transfer_derived_subgoal_and_checkpoint_parity() {
+    // 1. Invent binary divisibility op online in Stage 2 and transfer into CausalAgent.
+    let mut lib = OpLibrary::new();
+    let mut abs0 = Abstractor::new(2);
+    let mut rng = 9970u64;
+    for t in 0..90u32 {
+        let b = 2 + (next_u32(&mut rng) % 10);
+        let q = 1 + (next_u32(&mut rng) % 8);
+        let a = if t % 2 == 0 {
+            b * q
+        } else {
+            b * q + 1 + (next_u32(&mut rng) % (b - 1))
+        };
+        let _ = abs0.observe(&[a, b], a.is_multiple_of(b), &mut lib, true);
+    }
+    assert_eq!(lib.len(), 1);
+
+    let mut ag = CausalAgent::with_concepts(2, 3, 2, 10, 9971);
+    let mut prev_a: Option<u16> = None;
+    let mut rew = 0.0f32;
+    for t in 0..500usize {
+        let b = 2 + (next_u32(&mut rng) % 9);
+        let q = 1 + (next_u32(&mut rng) % 6);
+        let want = (next_u32(&mut rng) & 1) == 0;
+        let a = if want {
+            b * q
+        } else {
+            b * q + 1 + (next_u32(&mut rng) % (b - 1))
+        };
+        let dist_n = 2 + (next_u32(&mut rng) % 40);
+        let s = [
+            (next_u32(&mut rng) & 1) as u8,
+            (next_u32(&mut rng) & 1) as u8,
+        ];
+        let exp = if t < 160 { 45 } else { 10 };
+        let act = ag.step_num(&s, &[a, b, dist_n], &lib, prev_a, rew, exp, true);
+        prev_a = Some(act);
+        rew = f32::from((act == 1) == a.is_multiple_of(b));
+    }
+    // Check read-only query & byte-exact checkpoint parity on Stage 3 CausalAgent!
+    let snap = save_bytes(&ag).unwrap();
+    let _ = ag.query_action_num(&[0, 1], &[143, 13, 7], &lib);
+    assert_eq!(
+        snap,
+        save_bytes(&ag).unwrap(),
+        "query_action_num mutated state!"
+    );
+    let mut ag_copy: CausalAgent = load_bytes(&snap).unwrap();
+    let a1 = ag.step_num(&[1, 0], &[143, 13, 9], &lib, Some(0), 1.0, 0, true);
+    let a2 = ag_copy.step_num(&[1, 0], &[143, 13, 9], &lib, Some(0), 1.0, 0, true);
+    assert_eq!(
+        (a1, save_bytes(&ag).unwrap()),
+        (a2, save_bytes(&ag_copy).unwrap())
+    );
+
+    // Strictly frozen unseen larger-integer extrapolation (b in 13..=30, a >= 70).
+    let mut ok = 0usize;
+    for t in 0..100usize {
+        let b = 13 + (next_u32(&mut rng) % 18);
+        let q = 5 + (next_u32(&mut rng) % 10);
+        let a = if t % 2 == 0 {
+            b * q
+        } else {
+            b * q + 1 + (next_u32(&mut rng) % (b - 1))
+        };
+        let (act, _) = ag
+            .query_action_num(&[0, 0], &[a, b, 19], &lib)
+            .unwrap_or((0, None));
+        if (act == 1) == a.is_multiple_of(b) {
+            ok += 1;
+        }
+    }
+    assert!(
+        ok >= 95 && ag.pinned_concepts() >= 1,
+        "Stage 3 transfer failed: ok={ok}/100 pinned={}",
+        ag.pinned_concepts()
+    );
+
+    // 2. Derived-concept subgoal planning on XOR-lock (s0 XOR s1 == 1 opens door) + fake switch.
+    let mut lock_ag = CausalAgent::with_concepts(3, 0, 4, 6, 9972);
+    let empty = OpLibrary::new();
+    let (mut late_clears, mut late_fake) = (0usize, 0usize);
+    for ep in 0..220usize {
+        lock_ag.reset_episode();
+        let init = (ep % 2) as u8;
+        let (mut s0, mut s1, mut fake) = (init, init, 0u8);
+        let (mut pa, mut r) = (None, 0.0f32);
+        for _ in 0..8usize {
+            let exp = if ep < 120 {
+                45
+            } else if ep < 180 {
+                12
+            } else {
+                0
+            };
+            let act = lock_ag.step_num(&[s0, s1, fake], &[], &empty, pa, r, exp, ep < 180);
+            pa = Some(act);
+            r = 0.0;
+            match act {
+                0 => s0 ^= 1,
+                1 => s1 ^= 1,
+                2 => {
+                    fake ^= 1;
+                    if ep >= 180 {
+                        late_fake += 1;
+                    }
+                }
+                _ => {
+                    if (s0 ^ s1) == 1 {
+                        r = 1.0;
+                        let _ = lock_ag.step_num(&[s0, s1, fake], &[], &empty, pa, r, 0, ep < 180);
+                        if ep >= 180 {
+                            late_clears += 1;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        late_clears >= 34 && late_fake <= 6,
+        "XOR-lock derived subgoal failed: clears={late_clears}/40 fake={late_fake}"
+    );
+}

@@ -112,8 +112,35 @@ fn check_readonly_and_checkpoint() -> bool {
         println!("  [FAIL] Abstractor post-checkpoint state bytes diverged");
         return false;
     }
+
+    // Stage 3 CausalAgent with concepts & OpLibrary read-only + checkpoint byte parity.
+    let mut s3 = CausalAgent::with_concepts(2, 2, 2, 6, 9955);
+    for t in 0..50u32 {
+        let s = [(t & 1) as u8, ((t >> 1) & 1) as u8];
+        let _ = s3.step_num(&s, &[12 + t, 3], &lib, Some((t % 2) as u16), 1.0, 20, true);
+    }
+    let s3_snap = save_bytes(&s3).unwrap();
+    let _ = s3.query_action_num(&[1, 0], &[18, 3], &lib);
+    if s3_snap != save_bytes(&s3).unwrap() {
+        println!("  [FAIL] Stage 3 CausalAgent read-only query mutated state");
+        return false;
+    }
+    let mut s3_copy: CausalAgent = load_bytes(&s3_snap).unwrap();
+    for t in 50..80u32 {
+        let s = [(t & 1) as u8, ((t >> 1) & 1) as u8];
+        let a1 = s3.step_num(&s, &[12 + t, 3], &lib, Some((t % 2) as u16), 1.0, 10, true);
+        let a2 = s3_copy.step_num(&s, &[12 + t, 3], &lib, Some((t % 2) as u16), 1.0, 10, true);
+        if a1 != a2 {
+            println!("  [FAIL] Stage 3 CausalAgent checkpoint continuation diverged");
+            return false;
+        }
+    }
+    if save_bytes(&s3).unwrap() != save_bytes(&s3_copy).unwrap() {
+        println!("  [FAIL] Stage 3 CausalAgent post-checkpoint state bytes diverged");
+        return false;
+    }
     println!(
-        "  [PASS] Read-only queries and mid-run checkpoints are byte-exact (Stage 1 + Stage 2)"
+        "  [PASS] Read-only queries and mid-run checkpoints are byte-exact (Stage 1 + Stage 2 + Stage 3)"
     );
     true
 }
