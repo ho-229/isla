@@ -1,13 +1,12 @@
 [workspace]
 members = [
     "crates/isla-core",
-    "crates/isla-embodied",
-    "crates/isla-bench",
+    "crates/isla-lab",
 ]
 resolver = "3"
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0-dev"
 edition = "2024"
 license = "AGPL-3.0"
 authors = ["ho229v3666@gmail.com"]

@@ -3,26 +3,16 @@
 version = 4
 
 [[package]]
-name = "isla-bench"
-version = "0.2.0"
-dependencies = [
- "isla-core",
- "isla-embodied",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "isla-core"
-version = "0.2.0"
+version = "0.3.0-dev"
 dependencies = [
  "serde",
  "serde_json",
 ]
 
 [[package]]
-name = "isla-embodied"
-version = "0.2.0"
+name = "isla-lab"
+version = "0.3.0-dev"
 dependencies = [
  "isla-core",
  "serde",
