@@ -2,7 +2,7 @@ use crate::expr::next_u32;
 use crate::{
     Abstractor, BinOp, BoolExpr, CausalAgent, CmpOp, EvidenceGate, FeatureConfig, FeaturePool,
     FrontierTracker, HypothesisLearner, LearnerConfig, MetacognitiveLearner, NumExpr, OpLibrary,
-    load_bytes, save_bytes,
+    StateConfig, StateMachineLearner, load_bytes, save_bytes,
 };
 
 #[test]
@@ -848,4 +848,181 @@ fn p0_full_dependency_closure_and_direct_shadow_purge_regression() {
         saw_reported_change,
         "unpinned deep-chain feature never rotated during unpinned stress test"
     );
+}
+
+#[test]
+fn stage5_recursive_state_contracts_cycles_parity_aliased_control_and_merge() {
+    // 1. Period-3 cycle (100100...): autonomous rollout + triple contract + bisimulation merge.
+    let mut sm = StateMachineLearner::new(StateConfig::new(1, 0, 9801));
+    for t in 0..600usize {
+        let o = u8::from(t % 3 == 0);
+        let y = f32::from((t + 1) % 3 == 0);
+        let _ = sm.observe(&[o], None, y);
+    }
+    assert_eq!(sm.n_states(), 3, "period-3 should learn 3 states");
+    let full_snap = save_bytes(&sm).unwrap();
+    let model_snap = sm.model_bytes().unwrap();
+    let _ = sm.query(&[1], None);
+    assert_eq!(full_snap, save_bytes(&sm).unwrap(), "query mutated state!");
+
+    // Frozen autonomous self-rollout: feeds own predicted bit with zero external feedback.
+    let mut cur_bit = u8::from(600 % 3 == 0);
+    let mut ok_auto = 0usize;
+    for k in 0..120usize {
+        let p = sm.step_frozen(&[cur_bit], None);
+        let next_bit = u8::from(p.pred >= 0.5);
+        ok_auto += usize::from(next_bit == u8::from((600 + k + 1) % 3 == 0));
+        cur_bit = next_bit;
+    }
+    assert_eq!(
+        ok_auto, 120,
+        "period-3 autonomous rollout failed: {ok_auto}/120"
+    );
+    assert_eq!(
+        model_snap,
+        sm.model_bytes().unwrap(),
+        "step_frozen mutated model parameters!"
+    );
+
+    // Bisimulation merge when target collapses to constant 0 while input stream keeps visiting states.
+    for t in 600..1200usize {
+        let o = u8::from(t % 3 == 0);
+        let _ = sm.observe(&[o], None, 0.0);
+    }
+    assert!(
+        sm.stats().1 >= 1 && sm.n_states() <= 2,
+        "bisimulation merge failed: stats={:?} n_states={}",
+        sm.stats(),
+        sm.n_states()
+    );
+
+    // 2. 3rd-order de Bruijn cycle (00010111): zero 1-step & 2-step gain, unlocked by H=3.
+    let db = [0u8, 0, 0, 1, 0, 1, 1, 1];
+    let mut sm_db = StateMachineLearner::new(StateConfig::new(1, 0, 9802));
+    for t in 0..2400usize {
+        let _ = sm_db.observe(&[db[t % 8]], None, f32::from(db[(t + 1) % 8]));
+    }
+    let db_ms = sm_db.model_bytes().unwrap();
+    let mut ok_db = 0usize;
+    let mut cur = db[2400 % 8];
+    for k in 0..160usize {
+        let p = sm_db.step_frozen(&[cur], None);
+        let nxt = u8::from(p.pred >= 0.5);
+        ok_db += usize::from(nxt == db[(2400 + k + 1) % 8]);
+        cur = nxt;
+    }
+    assert_eq!(
+        ok_db,
+        160,
+        "de Bruijn rollout failed: {ok_db}/160 (states={})",
+        sm_db.n_states()
+    );
+    assert_eq!(db_ms, sm_db.model_bytes().unwrap());
+
+    // 3. Hidden 2-state parity automaton: 300-step feedback-free rollout.
+    let mut sm_p = StateMachineLearner::new(StateConfig::new(4, 0, 9803));
+    let mut rng = 9804u64;
+    let mut h = 0u8;
+    for _ in 0..800 {
+        let s = (next_u32(&mut rng) & 1) as u8;
+        h ^= s;
+        let x = [
+            s,
+            (next_u32(&mut rng) & 1) as u8,
+            (next_u32(&mut rng) & 1) as u8,
+            (next_u32(&mut rng) & 1) as u8,
+        ];
+        let _ = sm_p.observe(&x, None, f32::from(h));
+    }
+    assert_eq!(sm_p.n_states(), 2, "hidden parity should learn 2 states");
+    let p_ms = sm_p.model_bytes().unwrap();
+    let mut ok_p = 0usize;
+    for _ in 0..300 {
+        let s = (next_u32(&mut rng) & 1) as u8;
+        h ^= s;
+        let x = [
+            s,
+            (next_u32(&mut rng) & 1) as u8,
+            (next_u32(&mut rng) & 1) as u8,
+            (next_u32(&mut rng) & 1) as u8,
+        ];
+        let pred = sm_p.step_frozen(&x, None);
+        ok_p += usize::from((pred.pred >= 0.5) == (h == 1));
+    }
+    assert_eq!(ok_p, 300, "feedback-free parity rollout failed: {ok_p}/300");
+    assert_eq!(p_ms, sm_p.model_bytes().unwrap());
+
+    // 4. Aliased delayed-cue control (2-step corridor, identical junction obs, opposite actions).
+    let mut sm_c = StateMachineLearner::new(StateConfig::new(4, 2, 9805));
+    for ep in 0..900usize {
+        sm_c.reset_episode();
+        let cue = (next_u32(&mut rng) & 1) as u8;
+        let exp = if ep < 350 {
+            40
+        } else if ep < 650 {
+            15
+        } else {
+            5
+        };
+        let mut pa = None;
+        let mut rew = 0.0f32;
+        for step in 0..4usize {
+            let d0 = (next_u32(&mut rng) & 1) as u8;
+            let d1 = (next_u32(&mut rng) & 1) as u8;
+            let obs = match step {
+                0 => [cue, 0, d0, d1],
+                3 => [0, 1, d0, d1],
+                _ => [0, 0, d0, d1],
+            };
+            let act = sm_c.step_control(&obs, pa, rew, exp, true);
+            pa = Some(act);
+            rew = if step == 3 {
+                f32::from(act == u16::from(cue))
+            } else {
+                0.0
+            };
+            if step == 3 {
+                let _ = sm_c.step_control(&obs, pa, rew, 0, true);
+            }
+        }
+    }
+    let c_ms = sm_c.model_bytes().unwrap();
+    let mut clears = 0usize;
+    for _ in 0..80 {
+        sm_c.reset_runtime();
+        let cue = (next_u32(&mut rng) & 1) as u8;
+        for step in 0..4usize {
+            let d0 = (next_u32(&mut rng) & 1) as u8;
+            let d1 = (next_u32(&mut rng) & 1) as u8;
+            let obs = match step {
+                0 => [cue, 0, d0, d1],
+                3 => [0, 1, d0, d1],
+                _ => [0, 0, d0, d1],
+            };
+            let act = sm_c.select_action_frozen(&obs).unwrap_or(0);
+            if step == 3 && act == u16::from(cue) {
+                clears += 1;
+            }
+        }
+    }
+    assert!(
+        clears >= 76 && sm_c.n_states() <= 4,
+        "aliased delayed-cue control failed: {clears}/80 (states={})",
+        sm_c.n_states()
+    );
+    assert_eq!(c_ms, sm_c.model_bytes().unwrap());
+
+    // 5. White-noise immunity (must stay 1 state).
+    let mut sm_n = StateMachineLearner::new(StateConfig::new(4, 0, 9806));
+    for _ in 0..1000 {
+        let x = [
+            (next_u32(&mut rng) & 1) as u8,
+            (next_u32(&mut rng) & 1) as u8,
+            (next_u32(&mut rng) & 1) as u8,
+            (next_u32(&mut rng) & 1) as u8,
+        ];
+        let y = f32::from((next_u32(&mut rng) & 1) as u8);
+        let _ = sm_n.observe(&x, None, y);
+    }
+    assert_eq!(sm_n.n_states(), 1, "white noise created spurious states");
 }

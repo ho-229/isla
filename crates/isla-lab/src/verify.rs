@@ -3,7 +3,8 @@
 use isla_core::expr::next_u32;
 use isla_core::{
     Abstractor, CausalAgent, FeatureConfig, FeaturePool, FrontierTracker, HypothesisLearner,
-    LearnerConfig, MetacognitiveLearner, OpLibrary, load_bytes, save_bytes,
+    LearnerConfig, MetacognitiveLearner, OpLibrary, StateConfig, StateMachineLearner, load_bytes,
+    save_bytes,
 };
 
 pub fn run_verify() -> bool {
@@ -12,13 +13,15 @@ pub fn run_verify() -> bool {
     let c2 = check_actionless_credit_boundary();
     let c3 = check_white_noise_and_noisy_tv();
     let c4 = check_stage4_p0_p1_invariants();
-    let all = c1 && c2 && c3 && c4;
+    let c5 = check_stage5_recursive_state_contracts();
+    let all = c1 && c2 && c3 && c4 && c5;
     println!(
-        "VERIFY SUMMARY: readonly+checkpoint={} actionless={} noise_immunity={} stage4_p0_p1={} => {}",
+        "VERIFY SUMMARY: readonly+checkpoint={} actionless={} noise_immunity={} stage4_p0_p1={} stage5_state={} => {}",
         ok_str(c1),
         ok_str(c2),
         ok_str(c3),
         ok_str(c4),
+        ok_str(c5),
         if all { "PASS" } else { "FAIL" }
     );
     all
@@ -267,6 +270,67 @@ fn check_stage4_p0_p1_invariants() -> bool {
     }
     println!(
         "  [PASS] Stage 4 P0 transitive invalidation & P1 active-prior read-only/checkpoint parity"
+    );
+    true
+}
+
+fn check_stage5_recursive_state_contracts() -> bool {
+    let mut sm = StateMachineLearner::new(StateConfig::new(1, 0, 9975));
+    for t in 0..400usize {
+        let _ = sm.observe(&[u8::from(t % 3 == 0)], None, f32::from((t + 1) % 3 == 0));
+    }
+    if sm.n_states() < 2 {
+        println!("  [FAIL] StateMachineLearner did not learn states in verify");
+        return false;
+    }
+    // 1. Read-only query must mutate neither model nor runtime state.
+    let full = save_bytes(&sm).unwrap();
+    let _ = sm.query(&[1], None);
+    let _ = sm.query(&[0], None);
+    if full != save_bytes(&sm).unwrap() {
+        println!("  [FAIL] StateMachineLearner::query mutated state");
+        return false;
+    }
+    // 2. step_frozen must advance running state while keeping model_bytes() byte-exact.
+    let m_snap = sm.model_bytes().unwrap();
+    let mut saw_change = false;
+    let init_q = sm.current_state();
+    for t in 0..12usize {
+        let _ = sm.step_frozen(&[u8::from(t % 3 == 0)], None);
+        if sm.current_state() != init_q {
+            saw_change = true;
+        }
+    }
+    if !saw_change || m_snap != sm.model_bytes().unwrap() {
+        println!("  [FAIL] StateMachineLearner::step_frozen violated parameter invariance");
+        return false;
+    }
+    // 3. Mid-run checkpoint byte-exact continuation.
+    let mut sm_a: StateMachineLearner = load_bytes(&full).unwrap();
+    let mut sm_b: StateMachineLearner = load_bytes(&full).unwrap();
+    for t in 400..480usize {
+        let o = [u8::from(t % 3 == 0)];
+        let y = f32::from((t + 1) % 3 == 0);
+        if sm_a.observe(&o, None, y) != sm_b.observe(&o, None, y) {
+            println!("  [FAIL] StateMachineLearner checkpoint continuation diverged");
+            return false;
+        }
+    }
+    if save_bytes(&sm_a).unwrap() != save_bytes(&sm_b).unwrap() {
+        println!("  [FAIL] StateMachineLearner post-checkpoint bytes diverged");
+        return false;
+    }
+    // 4. Zero action credit when prev_act = None in step_control.
+    let mut ctrl = StateMachineLearner::new(StateConfig::new(2, 2, 9976));
+    for t in 0..80usize {
+        let _ = ctrl.step_control(&[(t & 1) as u8, 1], None, 1.0, 0, true);
+    }
+    if ctrl.n_states() != 1 || ctrl.stats() != (0, 0) {
+        println!("  [FAIL] StateMachineLearner::step_control learned with prev_act = None");
+        return false;
+    }
+    println!(
+        "  [PASS] Stage 5 StateMachineLearner triple contract (query / step_frozen / checkpoint / actionless)"
     );
     true
 }

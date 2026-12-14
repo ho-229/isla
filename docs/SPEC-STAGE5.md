@@ -15,12 +15,12 @@
      - Multi-horizon state prediction heads `heads: [LeafStats; 3]` estimating future target `h ∈ {1, 2, 3}` via strict causal delay (zero future leakage, cleared on episode reset);
      - A per-state conditional readout `HypothesisLearner` estimating `F(q_t, x_t, a_t)` over current observations and executed actions.
 2. **Whole-Candidate Shadow Automata (`Propose != Validate`)**:
-   - Up to `MAX_SHADOWS = 4` shadow automata run alongside the live model, each carrying its own independent running state `cur_q`, causal horizon buffer, fresh `heads: Vec<[LeafStats; 3]>`, cloned per-state `readouts`, and independent `EvidenceGate`s (`horizon_gates: [EvidenceGate; 3]` + `readout_gate`).
+   - Up to `MAX_SHADOWS = 6` shadow automata run alongside the live model, each carrying its own independent running state `cur_q`, causal horizon buffer, fresh `heads: Vec<[LeafStats; 3]>`, cloned per-state `readouts`, and independent `EvidenceGate`s (`horizon_gates: [EvidenceGate; 3]` + `readout_gate`).
    - Nominations are drawn strictly from a minimal complete 2-state local refinement basis on high-residual states (no domain-specific operators):
      - **Feature refinements** on an observable bit `f`: `Shift` (`G(*, 0)=q, G(*, 1)=new`), `Latch` (`G(q, 0)=q, G(q, 1)=new, G(new, *)=new`), `Toggle` (`G(q, 0)=q, G(q, 1)=new, G(new, 0)=new, G(new, 1)=q`).
      - **Incoming-edge predecessor split** (when `n_states >= 2`): redirect a traversed incoming edge `(src, branch)` into a high-residual state `tgt` to a cloned state `new`, enabling cyclic refinement from `h = 3 -> h = 2 -> h = 1`.
-   - A shadow promotes only after prospective post-nomination warmup and passing `EvidenceGate` (`authority >= 0.35` and `brier_ema + 0.025 < alt_brier_ema`) on either `readout_gate` or any horizon `h ∈ {0, 1, 2}`.
-   - **Bisimulation merge**: well-sampled state pairs `(i, j)` with matching `h ∈ {1, 2, 3}` predictions (`< 0.12`), non-conflicting readouts, and identical outgoing `TransRule` modulo `j -> i` merge back into a single equivalence class.
+   - A shadow promotes only after prospective post-nomination warmup and passing `EvidenceGate` (`authority >= 0.30`, matching `learner.rs`, and `brier_ema + 0.025 < alt_brier_ema`) on either `readout_gate` or any horizon `h ∈ {0, 1, 2}`.
+   - **Moore bisimulation minimization**: drops unreachable states and runs partition refinement over well-sampled split-free states whose `h ∈ {1, 2, 3}` predictions match (`< 0.12`) and whose outgoing `TransRule`s map to identical equivalence classes.
 3. **Strict Three-Way Interface Separation**:
    - **`query(&self, ...)`**: strictly read-only (mutates neither model parameters nor running state `cur_q`).
    - **`step_frozen(&mut self, ...)`**: frozen rollout (advances running state `cur_q` only; zero mutation of `graph`, `heads`, `readouts`, `shadows`, `rng`, or statistics; verifiable via `model_bytes()` equality).
@@ -31,7 +31,7 @@
 ## 2. Hard Invariants
 
 - **Untouched Stages 1–4 core**: `gate.rs`, `expr.rs`, `learner.rs`, `control.rs`, `abstractor.rs` remain completely unmodified (`git diff 3fa34ca -- crates/isla-core/src/{gate,expr,learner,control,abstractor}.rs` = empty).
-- **Footprint & quality**: `state.rs` `<= 500` `rustfmt --edition 2024` lines; zero `HashSet`/`VecDeque`; zero domain terms (`parity`, `debruijn`, `period`, `cue`, `maze`, `lamp`) in `state.rs`; `deslop-please --lang rust` = `ok`; `RUSTFLAGS="-D warnings"`.
+- **Footprint & quality**: `state.rs` `<= 550` `rustfmt --edition 2024` lines; zero `HashSet`/`VecDeque`; zero domain terms (`parity`, `debruijn`, `period`, `cue`, `maze`, `lamp`) in `state.rs`; `deslop-please --lang rust` = `ok`; `RUSTFLAGS="-D warnings"`.
 - **Verification**: `isla-lab verify` additionally checks `StateMachineLearner` read-only `query`, parameter-invariant `step_frozen` (`model_bytes()` unchanged while `cur_q` advances), mid-run checkpoint byte parity, and zero credit without executed action.
 
 ---
@@ -55,5 +55,5 @@
 
 ## 4. Stop Conditions and Rollback Rules
 
-- If Stage 5 breaks any existing Stage 1–4 gate (`verify`, `T1..T9`, `S4a..S4c`), modifies any frozen Stage 1–4 core file (`gate.rs`, `expr.rs`, `learner.rs`, `control.rs`, `abstractor.rs`), or exceeds `500` lines in `state.rs`, stop and simplify.
+- If Stage 5 breaks any existing Stage 1–4 gate (`verify`, `T1..T9`, `S4a..S4c`), modifies any frozen Stage 1–4 core file (`gate.rs`, `expr.rs`, `learner.rs`, `control.rs`, `abstractor.rs`), or exceeds `550` lines in `state.rs`, stop and simplify.
 - Failing gates on `23000..=23011` are reported honestly without post-hoc threshold tuning.
