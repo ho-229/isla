@@ -334,7 +334,7 @@ fn run_r5_spurious_state_immunity_and_merge() -> bool {
         for t in 600..1200usize {
             let _ = sm_c.observe(&[pat[t % 3]], None, 0.0);
         }
-        let ok_c = pre_st == 3 && sm_c.stats().1 >= 1 && sm_c.n_states() <= 2;
+        let ok_c = pre_st == 3 && sm_c.stats().bisim_merged >= 1 && sm_c.n_states() <= 2;
 
         let ok = ok_a && ok_b && ok_c;
         passed += usize::from(ok);
@@ -343,7 +343,7 @@ fn run_r5_spurious_state_immunity_and_merge() -> bool {
             sm_n.n_states(),
             sm_m.n_states(),
             sm_c.n_states(),
-            sm_c.stats().1,
+            sm_c.stats().bisim_merged,
             pf(ok)
         );
     }

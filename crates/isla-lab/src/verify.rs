@@ -283,10 +283,19 @@ fn check_stage5_recursive_state_contracts() -> bool {
         println!("  [FAIL] StateMachineLearner did not learn states in verify");
         return false;
     }
-    // 1. Read-only query must mutate neither model nor runtime state.
+    // 1. Read-only query must mutate neither model nor runtime state AND match step_frozen(obs, act).
     let full = save_bytes(&sm).unwrap();
-    let _ = sm.query(&[1], None);
-    let _ = sm.query(&[0], None);
+    for o in [0u8, 1u8] {
+        let qp = sm.query(&[o], None);
+        let mut probe = sm.clone();
+        let fp = probe.step_frozen(&[o], None);
+        if qp != fp {
+            println!(
+                "  [FAIL] StateMachineLearner::query disagreed with step_frozen on o={o}: {qp:?} vs {fp:?}"
+            );
+            return false;
+        }
+    }
     if full != save_bytes(&sm).unwrap() {
         println!("  [FAIL] StateMachineLearner::query mutated state");
         return false;
@@ -325,7 +334,7 @@ fn check_stage5_recursive_state_contracts() -> bool {
     for t in 0..80usize {
         let _ = ctrl.step_control(&[(t & 1) as u8, 1], None, 1.0, 0, true);
     }
-    if ctrl.n_states() != 1 || ctrl.stats() != (0, 0) {
+    if ctrl.n_states() != 1 || ctrl.stats().promotions != 0 || ctrl.stats().bisim_merged != 0 {
         println!("  [FAIL] StateMachineLearner::step_control learned with prev_act = None");
         return false;
     }

@@ -15,7 +15,7 @@ pub use gate::{EvidenceGate, brier_loss};
 pub use learner::{
     HypothesisLearner, LeafStats, LearnerConfig, MetaPrediction, MetacognitiveLearner,
 };
-pub use state::{StateConfig, StateMachineLearner, StatePred};
+pub use state::{StateConfig, StateMachineLearner, StatePred, StateStats};
 
 use serde::{Deserialize, Serialize};
 
