@@ -8,15 +8,15 @@ ISLA v2 is a backpropagation-free online learning prototype investigating how an
 
 ## Workspace Layout
 
-- **`crates/isla-core`** (`2,198` frozen Stage 1–4 lines + `548` additive Stage 5 `state.rs` lines; `gate.rs`, `expr.rs`, `learner.rs`, `control.rs`, and `abstractor.rs` untouched since `3fa34ca`):
+- **`crates/isla-core`** (`2,198` frozen Stage 1–4 lines + `1,018` additive Stage 5.1 `state.rs` lines; `gate.rs`, `expr.rs`, `learner.rs`, `control.rs`, and `abstractor.rs` untouched since `3fa34ca`):
   - `gate.rs` (`124` L): second-order `EvidenceGate` (discounted Beta-LCB + symmetric dual-sided Page-CUSUM + paired Brier calibration).
   - `expr.rs` (`311` L): unified anonymous `FeaturePool` (observations + action lags) and Tier-1 think-only acyclic `ConceptPool` supporting `Xor`/`And`, Stage 2 `OpCall` bindings with empty-slot quota (`cap`), full transitive dependency closure (`eval_into`, `sync_pins`, `reaches` invalidation & acyclicity), and 80-tick residency.
   - `learner.rs` (`720` L): dual-drive (`surprise + unexplained variance`) signed-residual proposer with per-feature `feat_epoch` version boundaries (`tick + 1`), shadow purge & joint valid-window variance/gain for depth-2 nomination, bounded depth-2 subtree prospective competition (`Propose != Validate`), parent-baseline pruning/merge, and dual-use **Functional Self** (`P(error_M | phi)`) backed by at most one bounded immutable `PriorSnapshot` for stable partial-reversal localization and clean retirement.
   - `control.rs` (`373` L): plausibility-weighted frontier disagreement querying (`FrontierTracker`) and concept-aware closed-loop `CausalAgent` broadcasting transitive concept invalidations across reward and effect learners, with Tier-3 interventional subgoal planning over both raw bits and derived concepts.
   - `abstractor.rs` (`642` L): step-counted elementary arithmetic/quantifier AST, Tier-1 reusable `OpLibrary`, zero-error idle anti-unification, and diversity-preserving MDL + compute frontier (`Abstractor`).
-  - `state.rs` (`548` L): deterministic recursive predictive state discovery (`StateMachineLearner`) starting from 1 equivalence class, refining via whole-shadow automata (`Shift`, `Latch`, `Toggle`, and traversed incoming-edge splits) over bounded multi-horizon futures (`H = 3`) and per-state conditional readouts (`HypothesisLearner`), minimizing via reachability + Moore bisimulation partition refinement, and strictly separating `query`, parameter-invariant `step_frozen`, and online learning.
+  - `state.rs` (`1,018` L, frozen at `2e828b9`): deterministic recursive predictive state discovery (`StateMachineLearner`) starting from 1 equivalence class, refining via a complete bit-symmetric 2-state local refinement basis plus stratified incoming-edge splits and outgoing rewires, validating shadows prospectively with paired Brier-advantage LCB against matched-age baselines (`H <= 3`, issue-time snapshots, lexicographic non-regression `ro > h=0 > h=1 > h=2`), learning episode start `init_q`, minimizing with separated reachability pruning and Moore bisimulation merge, and strictly aligning read-only `query == step_frozen`.
 - **`crates/isla-lab`**:
-  - CLI subcommands: `verify`, `stage1` (`T1..T4a` on `20100..=20111`), `probes` (`D1..D3` on `20200..=20211`), `stage2` (`T5a`, `T4b`, `T5b`, `T5c`, `T5d` on `20300..=20311` + `D4` on `20400..=20411`), `stage3` (`T6..T9` on `20500..=20511` + `D5` on `20600..=20611`), `stage4` (`S4a..S4c` on `20900..=20911` + `D6` on `21000..=21011`), `stage5` (`R1..R5` on `23000..=23011`), `blind` (frozen-core `3fa34ca` diagnostic map `B1..B5` on `22000..=22011`), and `all`.
+  - CLI subcommands: `verify`, `stage1` (`T1..T4a` on `20100..=20111`), `probes` (`D1..D3` on `20200..=20211`), `stage2` (`T5a`, `T4b`, `T5b`, `T5c`, `T5d` on `20300..=20311` + `D4` on `20400..=20411`), `stage3` (`T6..T9` on `20500..=20511` + `D5` on `20600..=20611`), `stage4` (`S4a..S4c` on `20900..=20911` + `D6` on `21000..=21011`), `stage5` (`R1..R8` on 24 unseen seeds `24000..=24023`), `blind` (frozen-core `3fa34ca` diagnostic map `B1..B5` on `22000..=22011`), and `all`.
 
 ## Quick Run
 
@@ -69,15 +69,26 @@ Non-gating out-of-distribution capability & epistemic-boundary map across five n
 - **Partial expressive ceilings**: `B2b` 5-bit majority (`0.819`, calibrated `hce = 0.007`), `B2c` exact count `sum == 2` (`0.747`, `hce = 0.025`, `brier = 0.181`, yet `rot_flag = 0/12` — no persistent representation-insufficiency alarm).
 - **Hard architectural walls & epistemic behavior**: `B1a` unobserved `t % 3 == 0` (`0/12` splits, `hce = 0.000`), `B3a` hidden 2-state parity FSM (`0/12` splits, `hce = 0.000`), `B3b` hidden 3-state ring control (`clear = 0.160` vs random `0.176`, `prop = 0.000`), `B4c` direct arity-3 `n0 + n1 == n2` (`abstain = 1.000`, `hce = 0.000`), and `B1b` non-zero remainder `n % 5 == 2` (`abstain = 0.833`, `validated = 1/12`, `hce = 0.063` — exposing that `Abstractor` can validate a correlated partial proxy `Not(n % 5 == 0) && ...` as a deterministic rule).
 
-## Stage 5 Status (`docs/SPEC-STAGE5.md`, Additive `state.rs`, Unseen Seeds `23000..=23011`)
+## Stage 5 Exploratory Record (`docs/SPEC-STAGE5.md`, `0d7912b` / `bd8a870`)
 
-- `verify` (`stage5_state`): **PASS** (read-only `query`, parameter-invariant `step_frozen` via `model_bytes()` while `cur_q` advances, mid-run checkpoint byte parity, zero credit on `prev_act = None`).
-- `R1` (Period-3 `100100...` Observed & Autonomous Feedback-Free Self-Rollout): **PASS** (`12/12`, exact `n_states = 3`, `obs = 1.000`, `auto = 1.000`).
-- `R2` (3rd-Order de Bruijn `00010111...`, Zero 1-Step & 2-Step Marginal Gain, Unlocked via `H = 3`): **PASS** (`12/12`, exact `n_states = 8`, `obs = 1.000`, `auto = 1.000`).
-- `R3` (Hidden 2-State Parity Automaton + 3 Distractors, 300-Step Feedback-Free Rollout): **PASS** (`10/12`, `mean_rollout300 = 0.921`; 10 passing seeds hit `300/300` with `n_states = 2`; 2 failing seeds `23001`/`23006` abstained cleanly at `n_states = 1`).
-- `R4` (Aliased Delayed-Cue Control — 2-Step Corridor, Identical Junction Obs, Opposite Actions; Memoryless Ceiling `0.500`): **PASS** (`10/12`, `mean_clear = 1.000` and `prop = 1.00` across `12/12`; seeds `23002`/`23008` cleared `1.000` with `5` and `7` states, exceeding the `<= 4` parsimony cap).
-- `R5` (Spurious State Immunity: White Noise + Period-3 Mixed Distractors + Moore Bisimulation Collapse): **PASS** (`11/12`; `12/12` white noise stayed `n_states = 1`, `11/12` mixed stream hit `n_states = 3, acc = 1.000`, `12/12` collapsed `3 -> 1` on constant-0 regime shift).
+- Original `0d7912b` pre-registration (`PROMOTE_AUTH = 0.35`, `MAX_SHADOWS = 4`) **FAILED** `R2` (`0/12` and `0/60`) because `EvidenceGate`'s `GAMMA = 0.985` forgetting caps a 75% signal near `~0.302–0.323`.
+- Commit `bd8a870` (`PROMOTE_AUTH = 0.30`, `MAX_SHADOWS = 6`) achieved `R1..R5` pass on `23000..=23011` (`12/12, 12/12, 10/12, 10/12, 11/12`), but independent audit exposed spec modification, polarity bias (`0/60` on bit-inverted `R3`), missing learned `init_q` (`29/59` inverted post-reset), `R5(c)` reachability-pruning conflation (`12/12` even with bisimulation off), `query`/`step_frozen` timing mismatch, and mutated delayed-horizon reads. Recorded strictly as **exploratory**.
+
+## Stage 5.1 Confirmatory Status (`docs/SPEC-STAGE5.1.md`, Frozen at `2e828b9`, 24 Unseen Seeds `24000..=24023`)
+
+Zero edits to `crates/isla-core/` or `docs/SPEC-STAGE5.1.md` after freeze commit `2e828b9`:
+
+- `verify` (`stage5_state`): **PASS** (`query(obs, act) == clone.step_frozen(obs, act)`, read-only `query`, parameter-invariant `step_frozen`, mid-run checkpoint parity, zero credit on `prev_act = None`).
+- `R1` (Period-3 `100100...` Observed & Autonomous Self-Rollout): **PASS** (`24/24`, `obs = 1.000`, `auto = 1.000`, exact `n_states = 3`).
+- `R2` (3rd-Order de Bruijn `00010111...` + `H = 1` Necessity Ablation): **FAIL** (`18/24` vs `>= 19/24` gate, `obs = 0.964`, `auto = 0.924`; `H = 1` ablation `0/24`, `auto = 0.750` — misses `24003/24009/24013/24015/24018/24019` stopped in 2/4/5/6-state basins after `Osc2` took an early 1-step `0.75` shortcut; gate kept `FAIL` without post-hoc tuning).
+- `R3` (Hidden 2-State Parity, 300-Step Feedback-Free Rollout): **PASS** (`24/24`, `mean_rollout300 = 1.000`, exact `n_states = 2`).
+- `R4` (Aliased Delayed-Cue Control, Memoryless Ceiling `0.500`): **PASS** (`23/24`, `mean_clear = 0.981`; only `24021` missed at `0.550`).
+- `R5` (White-Noise Zero-Spike Immunity + Mixed Distractors + Pure All-Reachable Moore Bisimulation + Ablation): **PASS** (`24/24` all-3: `24/24` white noise had `max_states_seen == 1`, `24/24` mixed hit `3` states `1.000`, `24/24` collapsed `3 -> 1` with `delta_bisim >= 2, delta_pruned == 0`; paired ablation `enable_bisim = false` collapsed `0/24`).
+- `R6` (Encoding Symmetry: Bit Inversion + Feature Permutation + Action Swap): **PASS** (`24/24` inverted+permuted parity `mean = 1.000`; `22/24` inverted+permuted+action-swapped control `mean = 0.960`, misses `24006/24018`).
+- `R7` (Multi-Episode State Initialization Reuse via `reset_runtime`, Inverted+Permuted Parity): **PASS** (`24/24`, `mean_post_reset = 1.000`, exact `n_states = 2`).
+- `R8a` (Independently Generated Random Minimal Non-Memoryless 2-State DFAs): **PASS** (`24/24`, `mean_acc = 1.000` vs `0.703` memoryless ceiling, exact `n_states = 2`).
+- `R8b` (Independently Generated Random Minimal Non-Memoryless 3-State DFAs — Honest Diagnostic): `8/24` exact (`>= 0.99`), `mean_acc = 0.876` (vs `0.759` memoryless ceiling), mapping the greedy 1-move structural valley and `Z_3`-like obstruction boundary.
 
 ## Specifications
 
-See [docs/SPEC.md](docs/SPEC.md) (Stage 1), [docs/SPEC-STAGE2.md](docs/SPEC-STAGE2.md) (Stage 2), [docs/SPEC-STAGE3.md](docs/SPEC-STAGE3.md) (Stage 3), [docs/SPEC-STAGE4.md](docs/SPEC-STAGE4.md) (Stage 4 Round 1), [docs/BLIND-PROBE.md](docs/BLIND-PROBE.md) (Frozen-Core Blind Probe Map), and [docs/SPEC-STAGE5.md](docs/SPEC-STAGE5.md) (Stage 5 Recursive State Discovery).
+See [docs/SPEC.md](docs/SPEC.md) (Stage 1), [docs/SPEC-STAGE2.md](docs/SPEC-STAGE2.md) (Stage 2), [docs/SPEC-STAGE3.md](docs/SPEC-STAGE3.md) (Stage 3), [docs/SPEC-STAGE4.md](docs/SPEC-STAGE4.md) (Stage 4 Round 1), [docs/BLIND-PROBE.md](docs/BLIND-PROBE.md) (Frozen-Core Blind Probe Map), [docs/SPEC-STAGE5.md](docs/SPEC-STAGE5.md) (Stage 5 Exploratory Record), and [docs/SPEC-STAGE5.1.md](docs/SPEC-STAGE5.1.md) (Stage 5.1 Frozen Pre-Registration).
