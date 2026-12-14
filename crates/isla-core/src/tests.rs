@@ -717,3 +717,135 @@ fn stage4_p1_immutable_prior_localizes_preserves_and_retires() {
     );
     assert!(ml_g.predict(&[1, 0]).pred < 0.15 && ml_g.predict(&[0, 0]).pred > 0.85);
 }
+
+#[test]
+fn p0_full_dependency_closure_and_direct_shadow_purge_regression() {
+    // 1. Direct shadow-purge regression: stops at the exact tick where a live shadow on feat 2
+    //    would promote within 4 more observations, invalidates feat 2, feeds those exact 4
+    //    observations, and asserts active_splits() == 0 (guaranteed to FAIL if purge_shadows is off).
+    let mut hl = HypothesisLearner::new(LearnerConfig::new(9991));
+    let mut rng = 9992u64;
+    let mut verified_purge = false;
+    for _ in 0..80 {
+        let mut probe = hl.clone();
+        let mut prng = rng;
+        let mut next4 = Vec::with_capacity(4);
+        for _ in 0..4 {
+            let x = [
+                (next_u32(&mut prng) & 1) as u8,
+                (next_u32(&mut prng) & 1) as u8,
+                (next_u32(&mut prng) & 1) as u8,
+            ];
+            let _ = probe.observe(&x, f32::from(x[2]), true);
+            next4.push(x);
+        }
+        if hl.active_splits() == 0 && probe.active_splits() >= 1 {
+            hl.invalidate_features(&[2]);
+            for x in &next4 {
+                let _ = hl.observe(x, f32::from(x[2]), true);
+            }
+            assert_eq!(
+                hl.active_splits(),
+                0,
+                "invalidated live shadow promoted instead of being purged!"
+            );
+            verified_purge = true;
+            break;
+        }
+        let x = [
+            (next_u32(&mut rng) & 1) as u8,
+            (next_u32(&mut rng) & 1) as u8,
+            (next_u32(&mut rng) & 1) as u8,
+        ];
+        let _ = hl.observe(&x, f32::from(x[2]), true);
+    }
+    assert!(verified_purge, "failed to reach pre-promotion shadow state");
+
+    // 2. Full transitive dependency closure (chain depth >= 4, reproducing 13->12->10->8->2):
+    //    Build a deep acyclic chain via public FeaturePool API, verify full transitive pinning
+    //    protects all ancestors from rotation, and verify unpinned ancestor rotation reports the
+    //    top feature whenever its truth table changes.
+    let mut pool = FeaturePool::new(FeatureConfig {
+        raw_dim: 1,
+        num_actions: 0,
+        lag_steps: 0,
+        max_concepts: 10,
+        seed: 9993,
+    });
+    let base = pool.base_dim();
+    let ars = [2usize, 2, 2, 2];
+    let eval_op = |id: usize, xs: &[u32]| match id {
+        0 => xs[0].is_multiple_of(xs[1].max(1)),
+        1 => xs[0] < xs[1],
+        2 => (xs[0] + xs[1]).is_multiple_of(3),
+        _ => (xs[0] + 2 * xs[1]).is_multiple_of(5),
+    };
+    let probes: Vec<([u8; 1], [u32; 2])> = (0..32u32)
+        .map(|k| ([(k & 1) as u8], [2 + (k * 7) % 29, 2 + (k * 3) % 11]))
+        .collect();
+    let signature = |p: &FeaturePool, feat: usize| -> Vec<u8> {
+        probes
+            .iter()
+            .map(|(r, n)| p.encode_ops(r, n, &eval_op, None)[feat])
+            .collect()
+    };
+
+    // Grow a chain of >= 5 transitively pinned concepts from a single top feature.
+    let mut top = base;
+    let mut best_chain = 0usize;
+    for t in 0..800u64 {
+        let _ = pool.sync_concepts_ops(t, &[top], 2, &ars, true);
+        for s in 0..10 {
+            let f = base + s;
+            let mut probe = pool.clone();
+            let _ = probe.sync_concepts_ops(t, &[f], 2, &ars, false);
+            let cnt = probe.pinned_concepts();
+            if cnt > best_chain {
+                best_chain = cnt;
+                top = f;
+            }
+        }
+        if best_chain >= 5 {
+            break;
+        }
+    }
+    assert!(
+        best_chain >= 5,
+        "failed to construct >=5-node dependency chain (got {best_chain})"
+    );
+
+    // While `top` alone is pinned, NO rotation may mutate `top`'s output signature!
+    let pinned_sig = signature(&pool, top);
+    for t in 900..1500u64 {
+        let inv = pool.sync_concepts_ops(t, &[top], 2, &ars, true);
+        assert!(
+            !inv.contains(&top),
+            "pinned top feature {top} was invalidated at t={t}"
+        );
+        assert_eq!(
+            signature(&pool, top),
+            pinned_sig,
+            "pinned deep-chain feature {top} silently changed semantics at t={t}"
+        );
+    }
+
+    // Once unpinned, EVERY rotation that alters `top`'s signature MUST report `top` in `inv`!
+    let mut prev_sig = pinned_sig;
+    let mut saw_reported_change = false;
+    for t in 1600..2800u64 {
+        let inv = pool.sync_concepts_ops(t, &[], 2, &ars, true);
+        let cur_sig = signature(&pool, top);
+        if cur_sig != prev_sig {
+            assert!(
+                inv.contains(&top),
+                "deep-chain feature {top} changed semantics without appearing in inv={inv:?} at t={t}"
+            );
+            saw_reported_change = true;
+            prev_sig = cur_sig;
+        }
+    }
+    assert!(
+        saw_reported_change,
+        "unpinned deep-chain feature never rotated during unpinned stress test"
+    );
+}

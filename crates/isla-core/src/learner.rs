@@ -200,10 +200,9 @@ impl TreeNode {
         }
     }
     fn purge_shadows(&mut self, feats: &[usize]) {
+        let hit = |f: usize| feats.contains(&f);
         match self {
-            Self::Leaf(l) => l.shadows.retain(|sh| {
-                !feats.contains(&sh.f1) && sh.f2.is_none_or(|f2| !feats.contains(&f2))
-            }),
+            Self::Leaf(l) => l.shadows.retain(|s| !hit(s.f1) && !s.f2.is_some_and(hit)),
             Self::Split(s) => {
                 s.left.purge_shadows(feats);
                 s.right.purge_shadows(feats);
@@ -224,7 +223,7 @@ impl LearnerConfig {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 struct LearnerMeta {
     max_depth: usize,
     rng: u64,
@@ -248,11 +247,7 @@ impl HypothesisLearner {
             meta: LearnerMeta {
                 max_depth: cfg.max_depth,
                 rng: cfg.seed ^ 0x51a7_2002,
-                promotions: 0,
-                merges: 0,
-                need_con: false,
-                tick: 0,
-                feat_epoch: Vec::new(),
+                ..Default::default()
             },
         }
     }
@@ -507,16 +502,18 @@ impl HypothesisLearner {
         let (mut active, mut best_1) = (Vec::new(), None::<(usize, f32)>);
         for f in (0..d).filter(|f| !path.contains(f)) {
             let ef = ep(f);
-            let (mut cnt, mut sum) = ([0.0f32; 2], [0.0f32; 2]);
+            let (mut cnt, mut sum, mut sq) = ([0.0f32; 2], [0.0f32; 2], 0.0f32);
             for (rt, x, r) in recent {
                 if *rt >= ef {
                     let b = bit(x, f) as usize;
                     cnt[b] += 1.0;
                     sum[b] += *r;
+                    sq += r * r;
                 }
             }
             let nf = cnt[0] + cnt[1];
-            if nf < 12.0 || cnt[0] < 3.0 || cnt[1] < 3.0 {
+            let mf = (sum[0] + sum[1]) / nf.max(1.0);
+            if nf < 12.0 || cnt[0] < 3.0 || cnt[1] < 3.0 || sq / nf - mf * mf < 0.015 {
                 continue;
             }
             active.push(f);
@@ -534,19 +531,23 @@ impl HypothesisLearner {
             for (i, &f1) in active.iter().enumerate() {
                 for &f2 in &active[(i + 1)..] {
                     let ep12 = ep(f1).max(ep(f2));
-                    let (mut cnt, mut sum) = ([0.0f32; 4], [0.0f32; 4]);
+                    let (mut cnt, mut sum, mut sq) = ([0.0f32; 4], [0.0f32; 4], 0.0f32);
                     for (rt, x, r) in recent {
                         if *rt >= ep12 {
                             let c = ((bit(x, f1) as usize) << 1) | bit(x, f2) as usize;
                             cnt[c] += 1.0;
                             sum[c] += *r;
+                            sq += r * r;
                         }
                     }
                     let n12: f32 = cnt.iter().sum();
-                    if n12 < 12.0 || cnt.iter().filter(|&&c| c >= 2.0).count() < 3 {
+                    let mean12: f32 = sum.iter().sum::<f32>() / n12.max(1.0);
+                    if n12 < 12.0
+                        || cnt.iter().filter(|&&c| c >= 2.0).count() < 3
+                        || sq / n12 - mean12 * mean12 < 0.015
+                    {
                         continue;
                     }
-                    let mean12: f32 = sum.iter().sum::<f32>() / n12;
                     let exp_ss: f32 = (0..4)
                         .filter(|&c| cnt[c] > 0.0)
                         .map(|c| sum[c] * sum[c] / cnt[c])
@@ -667,9 +668,8 @@ impl MetacognitiveLearner {
             && (pw - yc).abs() >= 0.45
             && self.world.is_mature()
         {
-            let model = self.world.clone();
             self.prior = Some(PriorSnapshot {
-                model,
+                model: self.world.clone(),
                 age: 0,
                 world_err_ema: 0.25,
                 prior_err_ema: 0.25,
