@@ -8,14 +8,14 @@ ISLA v2 is a backpropagation-free online learning prototype investigating how an
 
 ## Workspace Layout
 
-- **`crates/isla-core`** (`2,199` total production lines `< 2,200`; `lib.rs`, `gate.rs`, and `abstractor.rs` untouched in Stage 4 Round 1):
+- **`crates/isla-core`** (`2,198` total production lines `< 2,200`, **frozen at `3fa34ca`**; `lib.rs`, `gate.rs`, and `abstractor.rs` untouched since Stage 2):
   - `gate.rs` (`124` L): second-order `EvidenceGate` (discounted Beta-LCB + symmetric dual-sided Page-CUSUM + paired Brier calibration).
-  - `expr.rs` (`312` L): unified anonymous `FeaturePool` (observations + action lags) and Tier-1 think-only acyclic `ConceptPool` supporting `Xor`/`And`, Stage 2 `OpCall` bindings with empty-slot quota (`cap`), transitive dependency pinning, transitive slot-rotation invalidation, and 80-tick residency.
-  - `learner.rs` (`720` L): dual-drive (`surprise + unexplained variance`) signed-residual proposer with per-feature `feat_epoch` version boundaries (`tick + 1`), shadow purge & joint valid windows for depth-2 nomination, bounded depth-2 subtree prospective competition (`Propose != Validate`), parent-baseline pruning/merge, and dual-use **Functional Self** (`P(error_M | phi)`) backed by at most one bounded immutable `PriorSnapshot` for stable partial-reversal localization and clean retirement.
+  - `expr.rs` (`311` L): unified anonymous `FeaturePool` (observations + action lags) and Tier-1 think-only acyclic `ConceptPool` supporting `Xor`/`And`, Stage 2 `OpCall` bindings with empty-slot quota (`cap`), full transitive dependency closure (`eval_into`, `sync_pins`, `reaches` invalidation & acyclicity), and 80-tick residency.
+  - `learner.rs` (`720` L): dual-drive (`surprise + unexplained variance`) signed-residual proposer with per-feature `feat_epoch` version boundaries (`tick + 1`), shadow purge & joint valid-window variance/gain for depth-2 nomination, bounded depth-2 subtree prospective competition (`Propose != Validate`), parent-baseline pruning/merge, and dual-use **Functional Self** (`P(error_M | phi)`) backed by at most one bounded immutable `PriorSnapshot` for stable partial-reversal localization and clean retirement.
   - `control.rs` (`373` L): plausibility-weighted frontier disagreement querying (`FrontierTracker`) and concept-aware closed-loop `CausalAgent` broadcasting transitive concept invalidations across reward and effect learners, with Tier-3 interventional subgoal planning over both raw bits and derived concepts.
   - `abstractor.rs` (`642` L): step-counted elementary arithmetic/quantifier AST, Tier-1 reusable `OpLibrary`, zero-error idle anti-unification, and diversity-preserving MDL + compute frontier (`Abstractor`).
 - **`crates/isla-lab`**:
-  - CLI subcommands: `verify`, `stage1` (`T1..T4a` on `20100..=20111`), `probes` (`D1..D3` on `20200..=20211`), `stage2` (`T5a`, `T4b`, `T5b`, `T5c`, `T5d` on `20300..=20311` + `D4` on `20400..=20411`), `stage3` (`T6..T9` on `20500..=20511` + `D5` on `20600..=20611`), `stage4` (`S4a..S4c` on `20900..=20911` + `D6` on `21000..=21011`), and `all`.
+  - CLI subcommands: `verify`, `stage1` (`T1..T4a` on `20100..=20111`), `probes` (`D1..D3` on `20200..=20211`), `stage2` (`T5a`, `T4b`, `T5b`, `T5c`, `T5d` on `20300..=20311` + `D4` on `20400..=20411`), `stage3` (`T6..T9` on `20500..=20511` + `D5` on `20600..=20611`), `stage4` (`S4a..S4c` on `20900..=20911` + `D6` on `21000..=21011`), `blind` (frozen-core diagnostic map `B1..B5` on `22000..=22011`), and `all`.
 
 ## Quick Run
 
@@ -60,6 +60,14 @@ cargo run --release -j 2 -p isla-lab -- all
 - `S4c` (P1 Clean `PriorSnapshot` Retirement on Global Flip & Local Recovery Merge on `20900..=20911`): **PASS** (`12/12`, `prior_active = false`, `acc = 1.000`, post-recovery `active_splits = 1`).
 - Boundary Probe `D6` (`21000..=21011`, `S4b` trajectory under `10%` stochastic training reward noise): `end_ok = 12/12`, `t60..=1400 mean = 0.912`, yet `c1_susp = 0/12`, `full_ok = 0/12` — exposing a crisp stochastic-noise boundary where single-HCE snapshot capture (`cw >= 0.65`, `brier_ema <= 0.15`) collides with Phase-1 random flips.
 
+## Frozen-Core Blind Probe Map (`docs/BLIND-PROBE.md`, Core Frozen at `3fa34ca`)
+
+Non-gating out-of-distribution capability & epistemic-boundary map across five never-designed-for law families (`22000..=22011`, zero edits to `crates/isla-core/`):
+
+- **Solved OOD**: `B2a` 3-bit majority (`1.000`, `hce = 0.000`), `B4a` binary order `n0 < n1` (`12/12 = 1.000` transfer & control), `B4b` ternary ascending `n0 < n1 < n2` via autonomous `And(Lt, Lt)` composition (`12/12 = 1.000` vs raw binary bits `0.520`), and `B5` asynchronous 2-law drift (`p1 = 1.000`, unaffected `B` `0.976`, `end = 1.000`, `mid_hce = 0.008`, though `B` dipped to `0.782` during overlapping double flip).
+- **Partial expressive ceilings**: `B2b` 5-bit majority (`0.819`, calibrated `hce = 0.007`), `B2c` exact count `sum == 2` (`0.747`, `hce = 0.025`, `brier = 0.181`, yet `rot_flag = 0/12` — no persistent representation-insufficiency alarm).
+- **Hard architectural walls & epistemic behavior**: `B1a` unobserved `t % 3 == 0` (`0/12` splits, `hce = 0.000`), `B3a` hidden 2-state parity FSM (`0/12` splits, `hce = 0.000`), `B3b` hidden 3-state ring control (`clear = 0.160` vs random `0.176`, `prop = 0.000`), `B4c` direct arity-3 `n0 + n1 == n2` (`abstain = 1.000`, `hce = 0.000`), and `B1b` non-zero remainder `n % 5 == 2` (`abstain = 0.833`, `validated = 1/12`, `hce = 0.063` — exposing that `Abstractor` can validate a correlated partial proxy `Not(n % 5 == 0) && ...` as a deterministic rule).
+
 ## Specifications
 
-See [docs/SPEC.md](docs/SPEC.md) (Stage 1), [docs/SPEC-STAGE2.md](docs/SPEC-STAGE2.md) (Stage 2), [docs/SPEC-STAGE3.md](docs/SPEC-STAGE3.md) (Stage 3), and [docs/SPEC-STAGE4.md](docs/SPEC-STAGE4.md) (Stage 4 Round 1).
+See [docs/SPEC.md](docs/SPEC.md) (Stage 1), [docs/SPEC-STAGE2.md](docs/SPEC-STAGE2.md) (Stage 2), [docs/SPEC-STAGE3.md](docs/SPEC-STAGE3.md) (Stage 3), [docs/SPEC-STAGE4.md](docs/SPEC-STAGE4.md) (Stage 4 Round 1), and [docs/BLIND-PROBE.md](docs/BLIND-PROBE.md) (Frozen-Core Blind Probe Map).
