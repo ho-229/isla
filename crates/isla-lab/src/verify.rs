@@ -3,8 +3,9 @@
 use isla_core::expr::next_u32;
 use isla_core::{
     Abstractor, CausalAgent, FeatureConfig, FeaturePool, FrontierTracker, HypothesisLearner,
-    LearnerConfig, MetacognitiveLearner, OpLibrary, RelationAgent, RelationConfig, StateConfig,
-    StateMachineLearner, UnifiedAgent, UnifiedConfig, load_bytes, save_bytes,
+    LearnerConfig, MetacognitiveLearner, OpLibrary, Perm, RelationAgent, RelationConfig,
+    StateConfig, StateMachineLearner, TransKey, UnifiedAgent, UnifiedConfig, load_bytes,
+    save_bytes,
 };
 
 pub fn run_verify() -> bool {
@@ -17,9 +18,10 @@ pub fn run_verify() -> bool {
     let c6 = check_stage6_unified_transducer_contracts();
     let c7 = check_stage7_relation_contracts();
     let c71 = check_stage7_1_lifecycle_contracts();
-    let all = c1 && c2 && c3 && c4 && c5 && c6 && c7 && c71;
+    let c80 = check_stage8_0_identity_and_coexistence();
+    let all = c1 && c2 && c3 && c4 && c5 && c6 && c7 && c71 && c80;
     println!(
-        "VERIFY SUMMARY: readonly+checkpoint={} actionless={} noise_immunity={} stage4_p0_p1={} stage5_state={} stage6_unified={} stage7_relation={} stage7_1_lifecycle={} => {}",
+        "VERIFY SUMMARY: readonly+checkpoint={} actionless={} noise_immunity={} stage4_p0_p1={} stage5_state={} stage6_unified={} stage7_relation={} stage7_1_lifecycle={} stage8_0_coexistence={} => {}",
         ok_str(c1),
         ok_str(c2),
         ok_str(c3),
@@ -28,6 +30,7 @@ pub fn run_verify() -> bool {
         ok_str(c6),
         ok_str(c7),
         ok_str(c71),
+        ok_str(c80),
         if all { "PASS" } else { "FAIL" }
     );
     all
@@ -645,6 +648,143 @@ fn check_stage7_1_lifecycle_contracts() -> bool {
     }
     println!(
         "  [PASS] Stage 7.1 lifecycle (single-update / 1e-3..1e3 scale / Think gate / PlanGate / cont-act)"
+    );
+    true
+}
+
+fn check_stage8_0_identity_and_coexistence() -> bool {
+    let mut rng = 9480u64;
+    let unif = |r: &mut u64, lo: f64, hi: f64| -> f64 {
+        let u = f64::from(next_u32(r)) / f64::from(u32::MAX);
+        lo + u * (hi - lo)
+    };
+
+    // 1. Structural-change consistency: graph shrink must flush stale init_probes & latch_shadows
+    //    (regression guard for seed 27604 out-of-bounds panic).
+    let mut ag = RelationAgent::new(RelationConfig::binary(2, 2, 2, 9481));
+    for ep in 0..220usize {
+        ag.reset_episode();
+        let (mut q, mut pa) = (0u8, None);
+        for _ in 0..4 {
+            let p = (next_u32(&mut rng) & 1) as u8;
+            q ^= p;
+            let d = [p, (next_u32(&mut rng) & 1) as u8];
+            let x = [unif(&mut rng, -2.0, 2.0), unif(&mut rng, -2.0, 2.0)];
+            let a = ag.step_control(&x, &d, pa, 0.0, 40, true);
+            let r = if ep < 120 {
+                f64::from(a == u16::from(q))
+            } else {
+                f64::from(next_u32(&mut rng) & 1)
+            };
+            pa = Some(a);
+            let _ = ag.observe(&x, &d, pa, Some(a), Some(&[r]), true);
+        }
+    }
+    let mut pa = None;
+    for _ in 0..1400 {
+        let prev_n = ag.n_modes();
+        let d = [
+            (next_u32(&mut rng) & 1) as u8,
+            (next_u32(&mut rng) & 1) as u8,
+        ];
+        let x = [unif(&mut rng, -2.0, 2.0), unif(&mut rng, -2.0, 2.0)];
+        let r = f64::from(next_u32(&mut rng) & 1);
+        let a = ag.step_control(&x, &d, pa, r, 50, true);
+        pa = Some(a);
+        if ag.n_modes() < prev_n && (ag.init_probe_count() != 0 || ag.latch_shadow_count() != 0) {
+            println!("  [FAIL] Stage 8.0 shrink left stale init_probes or latch_shadows");
+            return false;
+        }
+    }
+
+    // 2. TransKey stability & imported concept zero pre-bound authority (`Perm::Think`).
+    let mut donor = RelationAgent::new(RelationConfig::binary(4, 0, 2, 9482));
+    let (mut pad, mut prd) = (None, 0.0);
+    for _ in 0..700 {
+        let x = [
+            unif(&mut rng, -5.0, 5.0),
+            unif(&mut rng, -5.0, 5.0),
+            unif(&mut rng, -5.0, 5.0),
+            unif(&mut rng, -5.0, 5.0),
+        ];
+        let a = donor.step_control(&x, &[], pad, prd, 15, true);
+        prd = f64::from(a == u16::from(x[0] > 0.0));
+        pad = Some(a);
+    }
+    let exported = donor.export_concepts();
+    if exported.is_empty() {
+        println!("  [FAIL] Stage 8.0 donor failed to learn exportable concept");
+        return false;
+    }
+
+    let mut host = RelationAgent::new(RelationConfig::binary(4, 2, 2, 9483));
+    let (mut qh, mut pah) = (0u8, None);
+    for _ in 0..500 {
+        let p = (next_u32(&mut rng) & 1) as u8;
+        qh ^= p;
+        let d = [p, (next_u32(&mut rng) & 1) as u8];
+        let r = pah.map_or(0.0, |a: u16| f64::from(a == u16::from(qh)));
+        let a = host.step_control(&[0.0; 4], &d, pah, r, 35, true);
+        pah = Some(a);
+    }
+    let rules_before = host.mode_rules().to_vec();
+    let imported = host.import_concepts(&exported);
+    if imported.len() != exported.len() {
+        println!("  [FAIL] Stage 8.0 import_concepts count mismatch");
+        return false;
+    }
+    if host.mode_rules() != rules_before.as_slice() {
+        println!("  [FAIL] Stage 8.0 concept import shifted existing ModeRule TransKeys");
+        return false;
+    }
+    if host
+        .mode_rules()
+        .iter()
+        .any(|r| matches!(r.key, TransKey::Concept(_)))
+    {
+        println!("  [FAIL] Stage 8.0 non-concept rules corrupted into Concept keys");
+        return false;
+    }
+    for &cid in &imported {
+        if host.binding_perm(0, cid) != Some(Perm::Think) {
+            println!("  [FAIL] Stage 8.0 imported concept bypassed Perm::Think boundary");
+            return false;
+        }
+    }
+
+    // 3. Version-immutable concept coexistence & frozen query / model_bytes parity.
+    let mut coex = RelationAgent::new(RelationConfig::binary(4, 0, 2, 9484));
+    let (mut pac, mut prc) = (None, 0.0);
+    for t in 0..1800usize {
+        let x = [
+            unif(&mut rng, -5.0, 5.0),
+            unif(&mut rng, -5.0, 5.0),
+            unif(&mut rng, -5.0, 5.0),
+            unif(&mut rng, -5.0, 5.0),
+        ];
+        let a = coex.step_control(&x, &[], pac, prc, 15, true);
+        let a_star = if t < 700 {
+            u16::from(x[0] > 0.0)
+        } else {
+            u16::from(x[1] > 0.0)
+        };
+        prc = f64::from(a == a_star);
+        pac = Some(a);
+    }
+    if coex.concept_infos().len() < 2 {
+        println!("  [FAIL] Stage 8.0 failed to retain coexisting concepts across channel shift");
+        return false;
+    }
+    let m_snap = coex.model_bytes().unwrap();
+    let x_probe = [3.0, -3.0, 0.0, 0.0];
+    let qa = coex.query_action(&x_probe, &[], None);
+    let fa = coex.clone().select_action_frozen(&x_probe, &[], None);
+    if qa != fa || m_snap != coex.model_bytes().unwrap() {
+        println!("  [FAIL] Stage 8.0 coexisting query_action violated frozen/byte invariance");
+        return false;
+    }
+    println!(
+        "  [PASS] Stage 8.0 coexistence (shrink-flush / TransKey stability / Think import / multi-concept parity)"
     );
     true
 }

@@ -19,8 +19,11 @@ pub use learner::{
 };
 pub use relation::{
     RelationAgent, RelationConfig, RelationPred, RelationStats,
-    evidence::{EquivState, Perm, SymmetryHyp},
-    metric::GeoPredKind,
+    concept::ConceptInfo,
+    evidence::{EquivState, HypId, Perm, SymmetryHyp},
+    metric::{GeoPredKind, GeoPredicate},
+    mode_graph::{ModeRule, TransKey},
+    telemetry::{LearningActionKind, LearningEvent, LearningTelemetry},
 };
 pub use state::{StateConfig, StateMachineLearner, StatePred, StateStats};
 pub use transducer::{UnifiedAgent, UnifiedConfig, UnifiedPred, UnifiedStats};
@@ -38,3 +41,5 @@ pub fn load_bytes<T: for<'de> Deserialize<'de>>(b: &[u8]) -> Result<T, String> {
 mod tests;
 #[cfg(test)]
 mod tests_stage7;
+#[cfg(test)]
+mod tests_stage8;

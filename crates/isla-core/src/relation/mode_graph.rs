@@ -1,19 +1,71 @@
 //! Complete bit-symmetric deterministic mode transition graph and Moore quotient
-//! refinement decoupled from caller-specific predictors and equivalence classifiers.
+//! refinement with semantically stable typed transition keys (`TransKey`).
+//!
+//! Using typed keys (`Disc(u8)`, `PrevAct(u8)`, `Concept(HypId)`) makes channel-index
+//! semantic drift impossible by construction when concepts are added, evolved, or evicted.
 
+use super::evidence::HypId;
 use serde::{Deserialize, Serialize};
+
+/// Semantically stable 1-bit transition input identifier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TransKey {
+    Disc(u8),
+    PrevAct(u8),
+    Concept(HypId),
+}
+
+/// Borrowed view of current transition inputs evaluated by `TransKey`.
+pub struct TransInput<'a> {
+    pub disc: &'a [u8],
+    pub disc_dim: usize,
+    pub prev_act: Option<u16>,
+    pub num_actions: usize,
+    pub concept_bits: &'a [(HypId, u8)],
+}
+
+impl<'a> TransInput<'a> {
+    pub fn bit(&self, key: TransKey) -> u8 {
+        match key {
+            TransKey::Disc(i) => {
+                let idx = i as usize;
+                if idx < self.disc_dim {
+                    u8::from(self.disc.get(idx).copied().unwrap_or(0) != 0)
+                } else {
+                    0
+                }
+            }
+            TransKey::PrevAct(a) => {
+                let idx = a as usize;
+                if idx < self.num_actions {
+                    u8::from(self.prev_act == Some(u16::from(a)))
+                } else {
+                    0
+                }
+            }
+            TransKey::Concept(cid) => self
+                .concept_bits
+                .iter()
+                .find(|(id, _)| *id == cid)
+                .map_or(0, |(_, b)| u8::from(*b != 0)),
+        }
+    }
+}
 
 /// Deterministic 1-bit transition rule out of a discrete mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ModeRule {
-    pub feat: u8,
+    pub key: TransKey,
     pub next0: u8,
     pub next1: u8,
 }
 
 impl ModeRule {
-    pub fn step(self, u: &[u8]) -> u8 {
-        if u.get(self.feat as usize).copied().unwrap_or(0) == 0 {
+    pub fn step(self, input: &TransInput<'_>) -> u8 {
+        if self.next0 == self.next1 {
+            return self.next0;
+        }
+        if input.bit(self.key) == 0 {
             self.next0
         } else {
             self.next1
@@ -24,21 +76,25 @@ impl ModeRule {
         let n0 = map[self.next0 as usize];
         let n1 = map[self.next1 as usize];
         Self {
-            feat: if n0 == n1 { 0 } else { self.feat },
+            key: if n0 == n1 {
+                TransKey::Disc(0)
+            } else {
+                self.key
+            },
             next0: n0,
             next1: n1,
         }
     }
 }
 
-/// Deterministic discrete mode graph `G(q, u) -> q'`.
+/// Deterministic discrete mode graph `G(q, input) -> q'`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ModeGraph(pub Vec<ModeRule>);
 
 impl ModeGraph {
     pub fn single() -> Self {
         Self(vec![ModeRule {
-            feat: 0,
+            key: TransKey::Disc(0),
             next0: 0,
             next1: 0,
         }])
@@ -52,8 +108,18 @@ impl ModeGraph {
         self.0.is_empty()
     }
 
-    pub fn step(&self, q: u8, u: &[u8]) -> u8 {
-        self.0[q as usize].step(u)
+    pub fn rules(&self) -> &[ModeRule] {
+        &self.0
+    }
+
+    pub fn step(&self, q: u8, input: &TransInput<'_>) -> u8 {
+        self.0[q as usize].step(input)
+    }
+
+    pub fn uses_concept(&self, cid: HypId) -> bool {
+        self.0
+            .iter()
+            .any(|r| r.next0 != r.next1 && r.key == TransKey::Concept(cid))
     }
 
     pub fn reachable_from(&self, start: u8) -> Vec<bool> {
@@ -74,18 +140,17 @@ impl ModeGraph {
         vis
     }
 
-    /// Generate candidate 1-move refinements: complete bit-symmetric 2-state local splits
-    /// (all 14 non-trivial pairs of transition rules on `(target, new_state)`), plus
-    /// outgoing rewires and incoming-edge predecessor splits.
-    pub fn candidates(&self, trans_dim: usize, max_states: usize) -> Vec<(ModeGraph, usize)> {
+    /// Generate candidate 1-move refinements over the provided stable `keys`:
+    /// complete bit-symmetric 2-state local splits (all 14 non-trivial pairs of transition
+    /// rules on `(target, new_state)`), incoming-edge predecessor splits, and outgoing rewires.
+    pub fn candidates(&self, keys: &[TransKey], max_states: usize) -> Vec<(ModeGraph, usize)> {
         let ns = self.0.len();
         let mut out = Vec::new();
         if ns < max_states {
             let new_q = ns as u8;
             for target in 0..ns {
                 let tq = target as u8;
-                for f in 0..trans_dim {
-                    let fu = f as u8;
+                for &key in keys {
                     for &r0 in &[(tq, new_q), (new_q, tq), (new_q, new_q), (tq, tq)] {
                         for &r1 in &[(tq, new_q), (new_q, tq), (new_q, new_q), (tq, tq)] {
                             if r0 == (tq, tq) || (r0 == (new_q, new_q) && r1 == (new_q, new_q)) {
@@ -93,12 +158,12 @@ impl ModeGraph {
                             }
                             let mut g = self.clone();
                             g.0[target] = ModeRule {
-                                feat: if r0.0 == r0.1 { 0 } else { fu },
+                                key: if r0.0 == r0.1 { TransKey::Disc(0) } else { key },
                                 next0: r0.0,
                                 next1: r0.1,
                             };
                             g.0.push(ModeRule {
-                                feat: if r1.0 == r1.1 { 0 } else { fu },
+                                key: if r1.0 == r1.1 { TransKey::Disc(0) } else { key },
                                 next0: r1.0,
                                 next1: r1.1,
                             });
@@ -111,7 +176,6 @@ impl ModeGraph {
                         }
                     }
                 }
-                // Incoming-edge predecessor split (useful for period-3 / multi-step cycles).
                 for src in 0..ns {
                     if src == target {
                         continue;
@@ -135,21 +199,22 @@ impl ModeGraph {
                 }
             }
         }
-        // Outgoing edge rewires across existing states (only when ns >= 2).
         if ns >= 2 {
             for q in 0..ns {
-                for f in 0..trans_dim {
+                for &key in keys {
                     for n0 in 0..ns {
                         for n1 in 0..ns {
                             let cand = ModeRule {
-                                feat: if n0 == n1 { 0 } else { f as u8 },
+                                key: if n0 == n1 { TransKey::Disc(0) } else { key },
                                 next0: n0 as u8,
                                 next1: n1 as u8,
                             };
                             if cand != self.0[q] {
                                 let mut g = self.clone();
                                 g.0[q] = cand;
-                                out.push((g, q));
+                                if !out.iter().any(|(prev, _)| prev == &g) {
+                                    out.push((g, q));
+                                }
                             }
                         }
                     }
@@ -182,8 +247,6 @@ impl ModeGraph {
         let mut cls = vec![0u8; ns];
 
         let k = if enable_bisim && active.len() >= 2 {
-            // Seed initial partition strictly from pairwise `TentativelyEquivalent` cliques:
-            // a state joins a class ONLY if it is equivalent to ALL members already in that class!
             let mut classes: Vec<Vec<usize>> = Vec::new();
             for &q in &active {
                 let mut placed = None;

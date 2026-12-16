@@ -86,10 +86,16 @@ impl PrequentialTest {
 
     /// Truly scale-invariant win check (`min_base_per_step` scales with target variance).
     pub fn wins_scaled(&self, min_n: u32, rel_gain: f64, min_base_per_step: f64) -> bool {
+        self.wins_z(min_n, rel_gain, Z_CRIT, min_base_per_step)
+    }
+
+    /// Scale-invariant win check with explicit studentized z-threshold (e.g. Bonferroni adjustment
+    /// across multiple coexisting library concepts).
+    pub fn wins_z(&self, min_n: u32, rel_gain: f64, z_crit: f64, min_base_per_step: f64) -> bool {
         self.n >= min_n
             && self.sum_base > min_base_per_step * f64::from(self.n)
             && self.mean_d > 0.0
-            && self.t_stat() >= Z_CRIT
+            && self.t_stat() >= z_crit
             && self.rel_reduction() >= rel_gain
     }
 
@@ -169,6 +175,27 @@ impl SurpriseMonitor {
         if err_sq > 6.0 * ref_mse {
             let excess = (err_sq / ref_mse).min(20.0) - 3.0;
             self.cusum = (self.cusum + excess.max(1.0)).min(100.0);
+        } else {
+            self.healthy_mse = 0.96 * self.healthy_mse + 0.04 * err_sq;
+            self.cusum = (self.cusum - 1.5).max(0.0);
+        }
+        self.cusum >= 12.0
+    }
+
+    /// Bounded-increment localized contradiction detector for binary `[0, 1]` Brier loss:
+    /// resists isolated boundary noise points (per-step increment capped at `4.0`) while
+    /// revoking fast on action swaps (~3 steps) and channel shifts (~10 steps).
+    pub fn observe_binary(&mut self, err_sq: f64) -> bool {
+        if self.n_healthy < 20 {
+            self.n_healthy += 1;
+            let a = 1.0 / f64::from(self.n_healthy);
+            self.healthy_mse = (1.0 - a) * self.healthy_mse + a * err_sq;
+            return false;
+        }
+        let ref_mse = self.healthy_mse.max(0.01);
+        if err_sq > 6.0 * ref_mse {
+            let excess = ((err_sq / ref_mse) - 3.0).clamp(1.0, 4.0);
+            self.cusum = (self.cusum + excess).min(40.0);
         } else {
             self.healthy_mse = 0.96 * self.healthy_mse + 0.04 * err_sq;
             self.cusum = (self.cusum - 1.5).max(0.0);
