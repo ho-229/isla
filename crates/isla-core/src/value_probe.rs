@@ -8,6 +8,7 @@
 
 use crate::relation::RelationAgent;
 use crate::relation::evidence::{MIN_PROSP_N, PrequentialTest, REL_GAIN};
+use crate::relation::mode_graph::ModeGraph;
 use serde::{Deserialize, Serialize};
 
 /// Multi-horizon learning-curve evaluation windows (in labeled/reward steps).
@@ -24,6 +25,10 @@ pub struct LearningValueSummary {
     pub rel_reduction: f64,
     pub t_stat: f64,
     pub significant: bool,
+    /// Candidate & coalition evaluations spent by `with_h` during this probe.
+    pub with_evals: u64,
+    /// Candidate & coalition evaluations spent by `without_h` during this probe.
+    pub without_evals: u64,
 }
 
 /// Strictly prequential paired shadow-fork probe for `V_learning(H, k)`.
@@ -35,10 +40,14 @@ pub struct LearningValueProbe {
     horizon_gain: [Option<f64>; 4],
     accum_gain: f64,
     n_steps: u64,
+    start_with_evals: u64,
+    start_without_evals: u64,
 }
 
 impl LearningValueProbe {
     pub fn new(with_h: RelationAgent, without_h: RelationAgent) -> Self {
+        let start_with_evals = with_h.telemetry().total_candidate_evals();
+        let start_without_evals = without_h.telemetry().total_candidate_evals();
         Self {
             with_h,
             without_h,
@@ -46,7 +55,27 @@ impl LearningValueProbe {
             horizon_gain: [None; 4],
             accum_gain: 0.0,
             n_steps: 0,
+            start_with_evals,
+            start_without_evals,
         }
+    }
+
+    /// Unbiased intrinsic structural learning-value probe `V_struct(H, k)`:
+    /// forks BOTH sides with identical slot re-initialization (`candidate_graph` vs current graph),
+    /// eliminating re-initialization bias on mature agents (`V_struct(same_graph, k) == 0`).
+    pub fn structural(src: &RelationAgent, candidate_graph: ModeGraph) -> Self {
+        let current_graph = src.mode_graph().clone();
+        Self::new(
+            src.fork_with_mode_graph(candidate_graph),
+            src.fork_with_mode_graph(current_graph),
+        )
+    }
+
+    /// Net adoption learning-value probe `V_net(H, k)`:
+    /// compares `fork_with_mode_graph(candidate_graph)` against an intact `src.clone()`,
+    /// honestly measuring switching & re-initialization amortization cost on mature agents.
+    pub fn net_adoption(src: &RelationAgent, candidate_graph: ModeGraph) -> Self {
+        Self::new(src.fork_with_mode_graph(candidate_graph), src.clone())
     }
 
     pub fn with_branch(&self) -> &RelationAgent {
@@ -107,6 +136,16 @@ impl LearningValueProbe {
             rel_reduction: self.paired.rel_reduction(),
             t_stat: self.paired.t_stat(),
             significant: self.paired.wins(MIN_PROSP_N, REL_GAIN),
+            with_evals: self
+                .with_h
+                .telemetry()
+                .total_candidate_evals()
+                .saturating_sub(self.start_with_evals),
+            without_evals: self
+                .without_h
+                .telemetry()
+                .total_candidate_evals()
+                .saturating_sub(self.start_without_evals),
         }
     }
 }

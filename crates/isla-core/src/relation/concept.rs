@@ -9,7 +9,7 @@
 //! 3. *Is a concept authorized at use-site `q`?* -> Controlled externally by per-(mode, concept)
 //!    `ConceptBinding` gates in `RelationAgent`.
 
-use super::evidence::{ActionOutcomeStats, HypId, Perm, PrequentialTest, REL_GAIN};
+use super::evidence::{ActionOutcomeStats, DimKey, HypId, Perm, PrequentialTest, REL_GAIN};
 use super::metric::{
     GeoPredKind, GeoPredicate, MIN_PROPOSE_BUF, SampleRing, brier, build_diag_ball,
     build_halfspace, build_iso_ball,
@@ -35,13 +35,22 @@ pub struct ConceptInfo {
     pub active_dims: Vec<usize>,
 }
 
-/// Stored concept entry inside `ConceptLibrary`.
+/// Stored concept entry inside `ConceptLibrary` with semantically stable `dim_keys`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct ConceptEntry {
     pub(crate) pred: GeoPredicate,
+    #[serde(default)]
+    pub(crate) dim_keys: Vec<DimKey>,
     pub(crate) origin_mode: Option<usize>,
     pub(crate) created_tick: u64,
     pub(crate) last_used_tick: u64,
+}
+
+fn keys_for_dims(active_dims: &[usize], live_keys: &[DimKey]) -> Vec<DimKey> {
+    active_dims
+        .iter()
+        .map(|&j| live_keys.get(j).copied().unwrap_or(DimKey::Raw(j)))
+        .collect()
 }
 
 impl ConceptEntry {
@@ -66,6 +75,8 @@ impl ConceptEntry {
 struct ConceptShadow {
     target_mode: usize,
     pred: GeoPredicate,
+    #[serde(default)]
+    dim_keys: Vec<DimKey>,
     bit_outcomes: [ActionOutcomeStats; 2],
     base_n: u64,
     base_sum: f64,
@@ -74,10 +85,11 @@ struct ConceptShadow {
 }
 
 impl ConceptShadow {
-    fn new(target_mode: usize, pred: GeoPredicate) -> Self {
+    fn new(target_mode: usize, pred: GeoPredicate, dim_keys: Vec<DimKey>) -> Self {
         Self {
             target_mode,
             pred,
+            dim_keys,
             bit_outcomes: [ActionOutcomeStats::default(), ActionOutcomeStats::default()],
             base_n: 0,
             base_sum: 0.0,
@@ -93,8 +105,9 @@ impl ConceptShadow {
     /// Contract-matched prediction: in action-control mode (`source_action.is_some()`),
     /// evaluate using the 1-bit partition outcome estimate (identical to deployed `ConceptBinding`);
     /// in pure classification (`source_action.is_none()`), evaluate continuous `predict_prob`.
-    fn eval_prob(&self, z: &[f64]) -> (f64, usize) {
-        let bit = usize::from(self.pred.predict_bit(z) != 0);
+    fn eval_prob(&self, z: &[f64], live_keys: &[DimKey]) -> Option<(f64, usize)> {
+        let p_raw = self.pred.predict_prob_keyed(z, &self.dim_keys, live_keys)?;
+        let bit = usize::from(p_raw >= 0.5);
         if self.pred.source_action.is_some() {
             let st = &self.bit_outcomes[bit];
             let p = if st.n_eff < 1.0 {
@@ -102,9 +115,9 @@ impl ConceptShadow {
             } else {
                 st.mean.clamp(0.0, 1.0)
             };
-            (p, bit)
+            Some((p, bit))
         } else {
-            (self.pred.predict_prob(z), bit)
+            Some((p_raw, bit))
         }
     }
 }
@@ -118,7 +131,10 @@ pub(crate) enum ConceptStepOutcome {
         parent: Option<HypId>,
         evicted: Option<HypId>,
     },
-    BindExisting(HypId),
+    BindExisting {
+        id: HypId,
+        inverted: bool,
+    },
 }
 
 /// Bounded version-immutable library of coexisting continuous geometric concepts.
@@ -182,26 +198,39 @@ impl ConceptLibrary {
         }
     }
 
-    pub(crate) fn eval_bits(&self, z: &[f64]) -> Vec<(HypId, u8)> {
+    pub(crate) fn eval_all(
+        &self,
+        z: &[f64],
+        live_keys: &[DimKey],
+    ) -> (Vec<(HypId, u8)>, Vec<(HypId, f64)>) {
+        let mut bits = Vec::with_capacity(self.concepts.len());
+        let mut probs = Vec::with_capacity(self.concepts.len());
+        for c in &self.concepts {
+            if let Some(p) = c.pred.predict_prob_keyed(z, &c.dim_keys, live_keys) {
+                bits.push((c.pred.id, u8::from(p >= 0.5)));
+                probs.push((c.pred.id, p));
+            }
+        }
+        (bits, probs)
+    }
+
+    pub(crate) fn concept_uses_latch(&self, cid: HypId, lid: HypId) -> bool {
         self.concepts
             .iter()
-            .map(|c| (c.pred.id, c.pred.predict_bit(z)))
-            .collect()
+            .find(|c| c.pred.id == cid)
+            .is_some_and(|c| c.dim_keys.contains(&DimKey::Latch(lid)))
     }
 
-    pub(crate) fn predict_prob_of(&self, id: Option<HypId>, z: &[f64]) -> f64 {
-        if let Some(cid) = id
-            && let Some(p) = self.get(cid)
-        {
-            return p.predict_prob(z);
-        }
-        (self.base_sum + 1.0) / (self.base_n as f64 + 2.0)
+    pub(crate) fn has_promising_shadow(&self, q: usize) -> bool {
+        self.shadows.iter().any(|s| {
+            s.target_mode == q
+                && s.vs_base.n >= 16
+                && s.vs_base.t_stat() >= 2.2
+                && s.vs_base.rel_reduction() >= 0.06
+        })
     }
 
-    pub(crate) fn expand_dim(&mut self, new_dim: usize) {
-        if new_dim == self.dim {
-            return;
-        }
+    pub(crate) fn reset_workspace_dim(&mut self, new_dim: usize) {
         self.dim = new_dim;
         self.shadows.clear();
         for mode_rings in &mut self.rings {
@@ -209,6 +238,13 @@ impl ConceptLibrary {
                 r.clear();
             }
         }
+    }
+
+    pub(crate) fn expand_dim(&mut self, new_dim: usize) {
+        if new_dim == self.dim {
+            return;
+        }
+        self.reset_workspace_dim(new_dim);
     }
 
     pub(crate) fn resize_modes(&mut self, n_modes: usize) {
@@ -259,8 +295,10 @@ impl ConceptLibrary {
             p.parent = None;
             p.perm = Perm::Think;
             p.locked = true;
+            let dim_keys = p.active_dims.iter().map(|&j| DimKey::Raw(j)).collect();
             self.concepts.push(ConceptEntry {
                 pred: p,
+                dim_keys,
                 origin_mode: None,
                 created_tick: tick,
                 last_used_tick: tick,
@@ -275,9 +313,11 @@ impl ConceptLibrary {
         &mut self,
         q: usize,
         active_cid: Option<HypId>,
+        active_cls_inverted: bool,
         active_loss: f64,
         active_brier: f64,
         z: &[f64],
+        dim_keys: &[DimKey],
         act: Option<u16>,
         y: f64,
         allow_freeze: bool,
@@ -299,8 +339,10 @@ impl ConceptLibrary {
             if sh.target_mode != q || sh.pred.source_action != act {
                 continue;
             }
+            let Some((cp, bit)) = sh.eval_prob(z, dim_keys) else {
+                continue;
+            };
             evals_spent += 1;
-            let (cp, bit) = sh.eval_prob(z);
             let bp = sh.base_prob();
             let warmed = sh.pred.source_action.is_none() || sh.bit_outcomes[bit].n_eff >= 1.0;
             if warmed {
@@ -310,7 +352,7 @@ impl ConceptLibrary {
                 sh.vs_active.record(cl, active_loss);
             }
             sh.bit_outcomes[bit].update(y);
-            sh.pred.update(z, y, false);
+            sh.pred.update_keyed(z, &sh.dim_keys, dim_keys, y, false);
             sh.base_n += 1;
             sh.base_sum += y;
             if sh.vs_base.wins(GEO_MIN_N, REL_GAIN) && sh.vs_active.wins(GEO_MIN_N, REL_GAIN) {
@@ -334,19 +376,30 @@ impl ConceptLibrary {
         }
 
         if let Some(idx) = winner {
-            let mut chosen = self.shadows.remove(idx).pred;
+            let removed_sh = self.shadows.remove(idx);
+            let mut chosen = removed_sh.pred;
+            let chosen_keys = removed_sh.dim_keys;
             let ring = &self.rings[q][ring_idx];
-            let dup = self.concepts.iter().find(|c| {
-                Some(c.pred.id) != chosen.parent
-                    && ring
-                        .agreement_rate(&c.pred, &chosen)
-                        .is_some_and(|r| !(DEDUP_AGREE_LO..DEDUP_AGREE_HI).contains(&r))
+            let dup = self.concepts.iter().find_map(|c| {
+                if Some(c.pred.id) == chosen.parent {
+                    return None;
+                }
+                let r =
+                    ring.agreement_rate(&c.pred, &c.dim_keys, &chosen, &chosen_keys, dim_keys)?;
+                if !(DEDUP_AGREE_LO..DEDUP_AGREE_HI).contains(&r) {
+                    Some((c.pred.id, r < DEDUP_AGREE_LO))
+                } else {
+                    None
+                }
             });
-            if let Some(existing) = dup {
-                let eid = existing.pred.id;
+            if let Some((eid, inverted)) = dup {
                 self.shadows.retain(|s| s.target_mode != q);
                 self.touch(eid, self.tick);
-                return (ConceptStepOutcome::BindExisting(eid), evals_spent, 0);
+                return (
+                    ConceptStepOutcome::BindExisting { id: eid, inverted },
+                    evals_spent,
+                    0,
+                );
             }
 
             let evicted = self.ensure_capacity(protected);
@@ -356,6 +409,7 @@ impl ConceptLibrary {
             // Single-update invariant: `chosen` already updated on `(z, y)` inside the shadow loop.
             self.concepts.push(ConceptEntry {
                 pred: chosen,
+                dim_keys: chosen_keys,
                 origin_mode: Some(q),
                 created_tick: self.tick,
                 last_used_tick: self.tick,
@@ -383,8 +437,14 @@ impl ConceptLibrary {
         {
             entry.last_used_tick = self.tick;
             let owner_ok = !allow_freeze || entry.origin_mode == Some(q);
-            if owner_ok && entry.pred.source_action == act && !entry.pred.locked {
-                entry.pred.update(z, y, allow_freeze);
+            if owner_ok
+                && !active_cls_inverted
+                && entry.pred.source_action == act
+                && !entry.pred.locked
+            {
+                entry
+                    .pred
+                    .update_keyed(z, &entry.dim_keys, dim_keys, y, allow_freeze);
             }
         }
 
@@ -404,7 +464,7 @@ impl ConceptLibrary {
             && self.shadows.len() < MAX_GEO_SHADOWS
             && need_new
         {
-            proposals_made = self.propose_for_mode(q, ring_idx, active_cid, act, next_id);
+            proposals_made = self.propose_for_mode(q, ring_idx, active_cid, act, dim_keys, next_id);
         }
         (ConceptStepOutcome::None, evals_spent, proposals_made)
     }
@@ -430,6 +490,7 @@ impl ConceptLibrary {
         ring_idx: usize,
         active_cid: Option<HypId>,
         source_action: Option<u16>,
+        dim_keys: &[DimKey],
         next_id: &mut u32,
     ) -> u64 {
         let d = self.dim;
@@ -439,13 +500,17 @@ impl ConceptLibrary {
         let mut added = 0u64;
 
         // 1. Derived child evolution (`v1 -> v2`) if a frozen parent is active but has residual error.
-        let mut parent_hs_dims: Option<Vec<usize>> = None;
+        let mut parent_hs_keys: Option<Vec<DimKey>> = None;
         if let Some(pid) = active_cid
-            && let Some(parent_pred) = self.get(pid).cloned()
-            && parent_pred.locked
+            && let Some(parent_entry) = self.concepts.iter().find(|c| c.pred.id == pid).cloned()
+            && parent_entry.pred.locked
+            && parent_entry
+                .pred
+                .resolve_dims(&parent_entry.dim_keys, dim_keys, d)
+                .is_some()
         {
-            if parent_pred.kind == GeoPredKind::Halfspace {
-                parent_hs_dims = Some(parent_pred.active_dims.clone());
+            if parent_entry.pred.kind == GeoPredKind::Halfspace {
+                parent_hs_keys = Some(parent_entry.dim_keys.clone());
             }
             let already = self.shadows.iter().any(|s| {
                 s.target_mode == q
@@ -454,10 +519,23 @@ impl ConceptLibrary {
             });
             if !already && self.shadows.len() < MAX_GEO_SHADOWS {
                 *next_id += 1;
-                let flip = self.rings[q][ring_idx].needs_polarity_flip(&parent_pred);
-                let mut child = parent_pred.derive_child(HypId(*next_id), source_action, flip);
-                self.rings[q][ring_idx].prefit_child(&mut child, 3);
-                self.shadows.push(ConceptShadow::new(q, child));
+                let flip = self.rings[q][ring_idx].needs_polarity_flip(
+                    &parent_entry.pred,
+                    &parent_entry.dim_keys,
+                    dim_keys,
+                );
+                let mut child =
+                    parent_entry
+                        .pred
+                        .derive_child(HypId(*next_id), source_action, flip);
+                self.rings[q][ring_idx].prefit_child(
+                    &mut child,
+                    &parent_entry.dim_keys,
+                    dim_keys,
+                    3,
+                );
+                self.shadows
+                    .push(ConceptShadow::new(q, child, parent_entry.dim_keys));
                 added += 1;
             }
         }
@@ -486,7 +564,8 @@ impl ConceptLibrary {
                     &v0,
                     next_id,
                 );
-                self.shadows.push(ConceptShadow::new(q, iso));
+                let ik = keys_for_dims(&iso.active_dims, dim_keys);
+                self.shadows.push(ConceptShadow::new(q, iso, ik));
                 added += 1;
             }
             return added;
@@ -501,11 +580,12 @@ impl ConceptLibrary {
             })
         {
             let mut hs = build_halfspace(d, source_action, &m1, &m0, &v1, &v0, n1, n0, next_id);
-            self.rings[q][ring_idx].prefit_child(&mut hs, 2);
-            let mut same_as_active = parent_hs_dims
+            let hs_keys = keys_for_dims(&hs.active_dims, dim_keys);
+            self.rings[q][ring_idx].prefit_child(&mut hs, &hs_keys, dim_keys, 2);
+            let mut same_as_active = parent_hs_keys
                 .as_ref()
-                .is_some_and(|pdims| *pdims == hs.active_dims);
-            // If an existing frozen library Halfspace's subspace is contained in `hs.active_dims`,
+                .is_some_and(|pkeys| *pkeys == hs_keys);
+            // If an existing frozen library Halfspace's subspace is contained in `hs_keys`,
             // also propose a clean subspace-preserving derived child (`v + 1`) to compete fairly.
             if let Some(lib_parent) = self
                 .concepts
@@ -513,18 +593,15 @@ impl ConceptLibrary {
                 .find(|c| {
                     c.pred.locked
                         && c.pred.kind == GeoPredKind::Halfspace
-                        && !c.pred.active_dims.is_empty()
-                        && c.pred
-                            .active_dims
-                            .iter()
-                            .all(|dim| hs.active_dims.contains(dim))
+                        && !c.dim_keys.is_empty()
+                        && c.dim_keys.iter().all(|dk| hs_keys.contains(dk))
                 })
-                .map(|c| c.pred.clone())
+                .cloned()
             {
-                if lib_parent.active_dims == hs.active_dims {
+                if lib_parent.dim_keys == hs_keys {
                     same_as_active = true;
                 }
-                let pid = lib_parent.id;
+                let pid = lib_parent.pred.id;
                 let has_child = self.shadows.iter().any(|s| {
                     s.target_mode == q
                         && s.pred.source_action == source_action
@@ -532,15 +609,28 @@ impl ConceptLibrary {
                 });
                 if !has_child && self.shadows.len() < MAX_GEO_SHADOWS {
                     *next_id += 1;
-                    let flip = self.rings[q][ring_idx].needs_polarity_flip(&lib_parent);
-                    let mut child = lib_parent.derive_child(HypId(*next_id), source_action, flip);
-                    self.rings[q][ring_idx].prefit_child(&mut child, 3);
-                    self.shadows.push(ConceptShadow::new(q, child));
+                    let flip = self.rings[q][ring_idx].needs_polarity_flip(
+                        &lib_parent.pred,
+                        &lib_parent.dim_keys,
+                        dim_keys,
+                    );
+                    let mut child =
+                        lib_parent
+                            .pred
+                            .derive_child(HypId(*next_id), source_action, flip);
+                    self.rings[q][ring_idx].prefit_child(
+                        &mut child,
+                        &lib_parent.dim_keys,
+                        dim_keys,
+                        3,
+                    );
+                    self.shadows
+                        .push(ConceptShadow::new(q, child, lib_parent.dim_keys));
                     added += 1;
                 }
             }
             if !same_as_active && self.shadows.len() < MAX_GEO_SHADOWS {
-                self.shadows.push(ConceptShadow::new(q, hs));
+                self.shadows.push(ConceptShadow::new(q, hs, hs_keys));
                 added += 1;
             }
         }
@@ -563,7 +653,8 @@ impl ConceptLibrary {
                 &v0,
                 next_id,
             );
-            self.shadows.push(ConceptShadow::new(q, db));
+            let dk = keys_for_dims(&db.active_dims, dim_keys);
+            self.shadows.push(ConceptShadow::new(q, db, dk));
             added += 1;
         }
         added

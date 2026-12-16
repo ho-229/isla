@@ -89,6 +89,7 @@ pub struct RelationStats {
     pub n_modes: usize,
     pub max_modes_seen: usize,
     pub latched_slots: usize,
+    pub dormant_latches: usize,
     pub concepts_stored: usize,
     pub promoted_relations: u64,
     pub promoted_predicates: u64,
@@ -99,6 +100,9 @@ pub struct RelationStats {
     pub pruned_unreachable: u64,
     pub unknown_blocks: u64,
     pub shared_pairs: usize,
+    pub coalition_joins: u64,
+    pub coalition_exits: u64,
+    pub plan_reactivations: u64,
     pub validated_symmetries: usize,
 }
 
@@ -115,6 +119,12 @@ pub enum LearningActionKind {
     LocalRevoke,
     ModeSplit,
     LatchPromote,
+    LatchDemote,
+    LatchReactivate,
+    CoalitionJoin,
+    CoalitionExit,
+    PlanRevoke,
+    PlanReactivate,
     QuotientMinimize,
 }
 
@@ -137,11 +147,18 @@ pub struct LearningTelemetry {
     pub shadow_evals_mode: u64,
     pub shadow_evals_latch: u64,
     pub reverify_evals: u64,
+    pub coalition_evals: u64,
     pub concept_proposals: u64,
     pub concept_promotions: u64,
     pub concept_evolutions: u64,
     pub local_revocations: u64,
     pub library_reactivations: u64,
+    pub latch_demotions: u64,
+    pub latch_reactivations: u64,
+    pub coalition_joins: u64,
+    pub coalition_exits: u64,
+    pub plan_revocations: u64,
+    pub plan_reactivations: u64,
     pub events: Vec<LearningEvent>,
 }
 
@@ -151,6 +168,7 @@ impl LearningTelemetry {
             .saturating_add(self.shadow_evals_mode)
             .saturating_add(self.shadow_evals_latch)
             .saturating_add(self.reverify_evals)
+            .saturating_add(self.coalition_evals)
     }
 
     pub fn record_event(

@@ -1,7 +1,7 @@
 //! Learned continuous geometric predicates (`Halfspace`, `DiagBall`, and paired `IsoBall`
 //! baseline) and per-mode sample ring buffers over unified workspace `z_t = [cont_t, latches_t]`.
 
-use super::evidence::{HypId, Perm};
+use super::evidence::{DimKey, HypId, Perm};
 use serde::{Deserialize, Serialize};
 
 pub(crate) const MAX_HALF_BUF: usize = 120;
@@ -57,18 +57,43 @@ pub struct GeoPredicate {
 }
 
 impl GeoPredicate {
-    pub fn predict_prob(&self, z: &[f64]) -> f64 {
+    /// Resolve semantic coordinate keys (`pred_keys`) against the live workspace `live_keys`.
+    /// Returns `None` if any required latch coordinate is currently dormant/absent.
+    pub fn resolve_dims(
+        &self,
+        pred_keys: &[DimKey],
+        live_keys: &[DimKey],
+        z_len: usize,
+    ) -> Option<Vec<usize>> {
+        if pred_keys.is_empty() {
+            if self.active_dims.iter().all(|&j| j < z_len) {
+                return Some(self.active_dims.clone());
+            }
+            return None;
+        }
+        let mut cols = Vec::with_capacity(pred_keys.len());
+        for &dk in pred_keys {
+            let pos = live_keys.iter().position(|&k| k == dk)?;
+            if pos >= z_len {
+                return None;
+            }
+            cols.push(pos);
+        }
+        Some(cols)
+    }
+
+    fn predict_prob_cols(&self, z: &[f64], cols: &[usize]) -> f64 {
         let logit = match self.kind {
             GeoPredKind::Halfspace => {
                 let mut acc = self.bias;
-                for (&j, &wj) in self.active_dims.iter().zip(self.lin.iter()) {
+                for (&j, &wj) in cols.iter().zip(self.lin.iter()) {
                     acc += wj * z.get(j).copied().unwrap_or(0.0);
                 }
                 acc
             }
             GeoPredKind::DiagBall => {
                 let mut qsum = 0.0;
-                for (k, &j) in self.active_dims.iter().enumerate() {
+                for (k, &j) in cols.iter().enumerate() {
                     let xj = z.get(j).copied().unwrap_or(0.0);
                     qsum += self.quad[k] * xj * xj + self.lin[k] * xj;
                 }
@@ -77,7 +102,7 @@ impl GeoPredicate {
             GeoPredKind::IsoBall => {
                 let q = self.quad.first().copied().unwrap_or(0.0);
                 let mut qsum = 0.0;
-                for (k, &j) in self.active_dims.iter().enumerate() {
+                for (k, &j) in cols.iter().enumerate() {
                     let xj = z.get(j).copied().unwrap_or(0.0);
                     qsum += q * xj * xj + self.lin[k] * xj;
                 }
@@ -87,8 +112,32 @@ impl GeoPredicate {
         sigmoid(logit)
     }
 
+    pub fn predict_prob(&self, z: &[f64]) -> f64 {
+        self.predict_prob_cols(z, &self.active_dims)
+    }
+
+    pub fn predict_prob_keyed(
+        &self,
+        z: &[f64],
+        pred_keys: &[DimKey],
+        live_keys: &[DimKey],
+    ) -> Option<f64> {
+        let cols = self.resolve_dims(pred_keys, live_keys, z.len())?;
+        Some(self.predict_prob_cols(z, &cols))
+    }
+
     pub fn predict_bit(&self, z: &[f64]) -> u8 {
         u8::from(self.predict_prob(z) >= 0.5)
+    }
+
+    pub fn predict_bit_keyed(
+        &self,
+        z: &[f64],
+        pred_keys: &[DimKey],
+        live_keys: &[DimKey],
+    ) -> Option<u8> {
+        self.predict_prob_keyed(z, pred_keys, live_keys)
+            .map(|p| u8::from(p >= 0.5))
     }
 
     /// Derive a mutable child version (`v + 1`) from an immutable parent without modifying the parent.
@@ -125,16 +174,39 @@ impl GeoPredicate {
 
     /// Post-prediction isolated projected AdaGrad step (skipped once version-immutable).
     pub fn update(&mut self, z: &[f64], y: f64, allow_freeze: bool) {
+        let cols = self.active_dims.clone();
+        self.update_cols(z, &cols, y, allow_freeze);
+    }
+
+    /// Semantically keyed AdaGrad step; no-op if locked or if any required latch is dormant.
+    pub fn update_keyed(
+        &mut self,
+        z: &[f64],
+        pred_keys: &[DimKey],
+        live_keys: &[DimKey],
+        y: f64,
+        allow_freeze: bool,
+    ) {
         if self.locked {
             return;
         }
-        let p = self.predict_prob(z);
+        let Some(cols) = self.resolve_dims(pred_keys, live_keys, z.len()) else {
+            return;
+        };
+        self.update_cols(z, &cols, y, allow_freeze);
+    }
+
+    fn update_cols(&mut self, z: &[f64], cols: &[usize], y: f64, allow_freeze: bool) {
+        if self.locked {
+            return;
+        }
+        let p = self.predict_prob_cols(z, cols);
         let err = y - p;
         let loss = err * err;
         self.brier_ema = 0.97 * self.brier_ema + 0.03 * loss;
         match self.kind {
             GeoPredKind::Halfspace => {
-                for (k, &j) in self.active_dims.iter().enumerate() {
+                for (k, &j) in cols.iter().enumerate() {
                     let xj = z.get(j).copied().unwrap_or(0.0);
                     let g = err * xj - L2_REG * self.lin[k];
                     self.g2_lin[k] += g * g;
@@ -145,7 +217,7 @@ impl GeoPredicate {
             }
             GeoPredKind::DiagBall => {
                 let g = self.sign * err;
-                for (k, &j) in self.active_dims.iter().enumerate() {
+                for (k, &j) in cols.iter().enumerate() {
                     let xj = z.get(j).copied().unwrap_or(0.0);
                     let gq = -g * xj * xj - L2_REG * self.quad[k];
                     let gl = -g * xj - L2_REG * self.lin[k];
@@ -161,7 +233,7 @@ impl GeoPredicate {
             GeoPredKind::IsoBall => {
                 let g = self.sign * err;
                 let mut sq_sum = 0.0;
-                for (k, &j) in self.active_dims.iter().enumerate() {
+                for (k, &j) in cols.iter().enumerate() {
                     let xj = z.get(j).copied().unwrap_or(0.0);
                     sq_sum += xj * xj;
                     let gl = -g * xj - L2_REG * self.lin[k];
@@ -244,18 +316,32 @@ impl SampleRing {
     }
 
     /// Fraction of ring samples on which two predicates output the same bit.
-    pub(crate) fn agreement_rate(&self, a: &GeoPredicate, b: &GeoPredicate) -> Option<f64> {
+    pub(crate) fn agreement_rate(
+        &self,
+        a: &GeoPredicate,
+        a_keys: &[DimKey],
+        b: &GeoPredicate,
+        b_keys: &[DimKey],
+        live_keys: &[DimKey],
+    ) -> Option<f64> {
         let total = self.len();
         if total < 24 {
             return None;
         }
         let mut same = 0usize;
+        let mut valid = 0usize;
         for x in self.pos.iter().chain(self.neg.iter()) {
-            if a.predict_bit(x) == b.predict_bit(x) {
+            let ba = a.predict_bit_keyed(x, a_keys, live_keys)?;
+            let bb = b.predict_bit_keyed(x, b_keys, live_keys)?;
+            valid += 1;
+            if ba == bb {
                 same += 1;
             }
         }
-        Some(same as f64 / total as f64)
+        if valid < 24 {
+            return None;
+        }
+        Some(same as f64 / valid as f64)
     }
 
     /// Offline proposal-time refinement of a derived child predicate on past buffered samples ONLY
@@ -264,7 +350,13 @@ impl SampleRing {
     /// For a `Halfspace` child, preserves the parent's exact unit subspace direction while
     /// re-centering its threshold analytically to the ring's class midpoint before fine-tuning,
     /// avoiding slow AdaGrad bias drift when the parent's mature weights have large norm.
-    pub(crate) fn prefit_child(&self, child: &mut GeoPredicate, passes: usize) {
+    pub(crate) fn prefit_child(
+        &self,
+        child: &mut GeoPredicate,
+        child_keys: &[DimKey],
+        live_keys: &[DimKey],
+        passes: usize,
+    ) {
         let saved_updates = child.update_count;
         if child.kind == GeoPredKind::Halfspace && !child.lin.is_empty() {
             let norm = child.lin.iter().map(|w| w * w).sum::<f64>().sqrt();
@@ -274,24 +366,26 @@ impl SampleRing {
                 }
                 let (mut s1, mut n1, mut s0, mut n0) = (0.0, 0.0, 0.0, 0.0);
                 for x in &self.pos {
-                    let dot: f64 = child
-                        .active_dims
-                        .iter()
-                        .zip(child.lin.iter())
-                        .map(|(&j, &wj)| wj * x.get(j).copied().unwrap_or(0.0))
-                        .sum();
-                    s1 += dot;
-                    n1 += 1.0;
+                    if let Some(cols) = child.resolve_dims(child_keys, live_keys, x.len()) {
+                        let dot: f64 = cols
+                            .iter()
+                            .zip(child.lin.iter())
+                            .map(|(&j, &wj)| wj * x.get(j).copied().unwrap_or(0.0))
+                            .sum();
+                        s1 += dot;
+                        n1 += 1.0;
+                    }
                 }
                 for x in &self.neg {
-                    let dot: f64 = child
-                        .active_dims
-                        .iter()
-                        .zip(child.lin.iter())
-                        .map(|(&j, &wj)| wj * x.get(j).copied().unwrap_or(0.0))
-                        .sum();
-                    s0 += dot;
-                    n0 += 1.0;
+                    if let Some(cols) = child.resolve_dims(child_keys, live_keys, x.len()) {
+                        let dot: f64 = cols
+                            .iter()
+                            .zip(child.lin.iter())
+                            .map(|(&j, &wj)| wj * x.get(j).copied().unwrap_or(0.0))
+                            .sum();
+                        s0 += dot;
+                        n0 += 1.0;
+                    }
                 }
                 if n1 >= 4.0 && n0 >= 4.0 {
                     let mid = 0.5 * (s1 / n1 + s0 / n0);
@@ -307,10 +401,10 @@ impl SampleRing {
             let m = self.pos.len().max(self.neg.len());
             for i in 0..m {
                 if let Some(xp) = self.pos.get(i) {
-                    child.update(xp, 1.0, false);
+                    child.update_keyed(xp, child_keys, live_keys, 1.0, false);
                 }
                 if let Some(xn) = self.neg.get(i) {
-                    child.update(xn, 0.0, false);
+                    child.update_keyed(xn, child_keys, live_keys, 0.0, false);
                 }
             }
         }
@@ -323,10 +417,18 @@ impl SampleRing {
     }
 
     /// Check whether a predicate correlates positively or negatively with `y` on this ring.
-    pub(crate) fn needs_polarity_flip(&self, pred: &GeoPredicate) -> bool {
+    pub(crate) fn needs_polarity_flip(
+        &self,
+        pred: &GeoPredicate,
+        pred_keys: &[DimKey],
+        live_keys: &[DimKey],
+    ) -> bool {
         let (mut s1, mut n1, mut s0, mut n0) = (0.0, 0.0, 0.0, 0.0);
         for x in &self.pos {
-            if pred.predict_bit(x) == 1 {
+            let Some(bit) = pred.predict_bit_keyed(x, pred_keys, live_keys) else {
+                continue;
+            };
+            if bit == 1 {
                 s1 += 1.0;
                 n1 += 1.0;
             } else {
@@ -335,7 +437,10 @@ impl SampleRing {
             }
         }
         for x in &self.neg {
-            if pred.predict_bit(x) == 1 {
+            let Some(bit) = pred.predict_bit_keyed(x, pred_keys, live_keys) else {
+                continue;
+            };
+            if bit == 1 {
                 n1 += 1.0;
             } else {
                 n0 += 1.0;

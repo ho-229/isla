@@ -15,6 +15,14 @@ pub const REL_GAIN: f64 = 0.15;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct HypId(pub u32);
 
+/// Semantically stable continuous workspace coordinate identifier.
+/// Prevents silent dimension-index drift when active latches hibernate or rotate slots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DimKey {
+    Raw(usize),
+    Latch(HypId),
+}
+
 /// Explicit dependency on a specific version of another hypothesis.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Dep {
@@ -260,6 +268,41 @@ impl ActionOutcomeStats {
         self.shift_cusum = 0.0;
     }
 
+    /// Pool another state's statistics into `self` upon certified hard quotient collapse
+    /// (weighted fast track + exact Chan parallel Welford merge on the stationary slow track).
+    pub fn merge_from(&mut self, other: &Self) {
+        if other.n_total == 0 {
+            return;
+        }
+        self.n_total = self.n_total.saturating_add(other.n_total);
+        let w1 = self.n_eff.max(0.0);
+        let w2 = other.n_eff.max(0.0);
+        if w1 + w2 > 1e-12 {
+            let mean_new = (w1 * self.mean + w2 * other.mean) / (w1 + w2);
+            let v1 = self.var + (self.mean - mean_new).powi(2);
+            let v2 = other.var + (other.mean - mean_new).powi(2);
+            self.var = ((w1 * v1 + w2 * v2) / (w1 + w2)).max(0.0);
+            self.mean = mean_new;
+            self.n_eff = (w1 + w2).min(1.0 / (1.0 - Self::GAMMA));
+        }
+        if other.n_long > 0 {
+            if self.n_long == 0 {
+                self.n_long = other.n_long;
+                self.mean_long = other.mean_long;
+                self.m2_long = other.m2_long;
+            } else {
+                let na = self.n_long as f64;
+                let nb = other.n_long as f64;
+                let n_tot = na + nb;
+                let delta = other.mean_long - self.mean_long;
+                self.mean_long += delta * (nb / n_tot);
+                self.m2_long += other.m2_long + delta * delta * (na * nb / n_tot);
+                self.n_long = self.n_long.saturating_add(other.n_long);
+            }
+        }
+        self.shift_cusum = 0.0;
+    }
+
     pub fn se(&self) -> f64 {
         if self.n_eff <= 1.0 {
             1.0
@@ -313,5 +356,11 @@ pub struct SymmetryHyp {
     pub base_sum: f64,
     pub vs_marginal: PrequentialTest,
     pub vs_identity: PrequentialTest,
+    #[serde(default)]
+    pub recent_adv: ActionOutcomeStats,
+    #[serde(default)]
+    pub recent_marg_adv: ActionOutcomeStats,
+    #[serde(default)]
+    pub revoked: bool,
     pub perm_tier: Perm,
 }

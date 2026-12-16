@@ -12,9 +12,11 @@ const MAX_SCREEN_CANDS: usize = 96;
 const MIN_SCREEN_OBS: u32 = 40;
 
 /// Per-dimension Welford online standardizer (`z_std = clamp((z - mu) / (sd + 1e-3), -4, 4)`).
+/// Maintains independent per-dimension sample counts so newly promoted or rotated latch
+/// coordinates normalize accurately from their own observations without dilution by global ticks.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct OnlineZNorm {
-    n: u64,
+    counts: Vec<u64>,
     mean: Vec<f64>,
     m2: Vec<f64>,
 }
@@ -22,7 +24,7 @@ pub(crate) struct OnlineZNorm {
 impl OnlineZNorm {
     pub(crate) fn new(dim: usize) -> Self {
         Self {
-            n: 0,
+            counts: vec![0; dim],
             mean: vec![0.0; dim],
             m2: vec![0.0; dim],
         }
@@ -30,18 +32,42 @@ impl OnlineZNorm {
 
     pub(crate) fn resize(&mut self, dim: usize) {
         if self.mean.len() < dim {
+            self.counts.resize(dim, 0);
             self.mean.resize(dim, 0.0);
             self.m2.resize(dim, 0.0);
         }
+    }
+
+    pub(crate) fn sd(&self, j: usize) -> f64 {
+        let nj = self.counts.get(j).copied().unwrap_or(0);
+        if j >= self.m2.len() || nj < 4 {
+            return 1.0;
+        }
+        let denom_n = (nj.saturating_sub(1)).max(1) as f64;
+        (self.m2[j] / denom_n).max(0.0).sqrt().max(1e-3)
+    }
+
+    /// Remove a hibernated latch column `drop_j` and append a fresh zero-initialized slot
+    /// for a newly promoted latch, preserving all raw and surviving latch normalizers.
+    pub(crate) fn drop_and_append_col(&mut self, drop_j: usize) {
+        if drop_j < self.mean.len() {
+            self.counts.remove(drop_j);
+            self.mean.remove(drop_j);
+            self.m2.remove(drop_j);
+        }
+        self.counts.push(0);
+        self.mean.push(0.0);
+        self.m2.push(0.0);
     }
 
     /// Standardize without mutating statistics (safe for read-only queries & prequential steps).
     pub(crate) fn normalize(&self, z: &[f64]) -> Vec<f64> {
         let d = self.mean.len().min(z.len());
         let mut out = Vec::with_capacity(d);
-        let denom_n = (self.n.saturating_sub(1)).max(1) as f64;
         for j in 0..d {
-            let sd = if self.n >= 4 {
+            let nj = self.counts.get(j).copied().unwrap_or(0);
+            let sd = if nj >= 4 {
+                let denom_n = (nj.saturating_sub(1)).max(1) as f64;
                 (self.m2[j] / denom_n).max(0.0).sqrt()
             } else {
                 1.0
@@ -54,9 +80,9 @@ impl OnlineZNorm {
 
     pub(crate) fn update(&mut self, z: &[f64]) {
         self.resize(z.len());
-        self.n = self.n.saturating_add(1);
-        let nf = self.n as f64;
         for (j, &xj) in z.iter().enumerate() {
+            self.counts[j] = self.counts[j].saturating_add(1);
+            let nf = self.counts[j] as f64;
             let d = xj - self.mean[j];
             self.mean[j] += d / nf;
             self.m2[j] += d * (xj - self.mean[j]);

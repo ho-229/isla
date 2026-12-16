@@ -21,7 +21,7 @@ pub use learner::{
 pub use relation::{
     RelationAgent, RelationConfig, RelationPred, RelationStats,
     concept::ConceptInfo,
-    evidence::{EquivState, HypId, Perm, SymmetryHyp},
+    evidence::{DimKey, EquivState, HypId, Perm, SymmetryHyp},
     metric::{GeoPredKind, GeoPredicate},
     mode_graph::{ModeGraph, ModeRule, TransKey},
     telemetry::{LearningActionKind, LearningEvent, LearningTelemetry},
@@ -47,3 +47,5 @@ mod tests_stage7;
 mod tests_stage8;
 #[cfg(test)]
 mod tests_stage8_1;
+#[cfg(test)]
+mod tests_stage8_2;

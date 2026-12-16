@@ -1,6 +1,7 @@
 //! Section 2 hard architectural invariant checks (`isla-lab verify`).
 
 use isla_core::expr::next_u32;
+use isla_core::relation::affine::RlsAffine;
 use isla_core::{
     Abstractor, CausalAgent, EquivState, FeatureConfig, FeaturePool, FrontierTracker,
     HypothesisLearner, LearnerConfig, LearningValueProbe, MetacognitiveLearner, ModeGraph,
@@ -20,9 +21,10 @@ pub fn run_verify() -> bool {
     let c71 = check_stage7_1_lifecycle_contracts();
     let c80 = check_stage8_0_identity_and_coexistence();
     let c81 = check_stage8_1_visibility_and_cont_equiv();
-    let all = c1 && c2 && c3 && c4 && c5 && c6 && c7 && c71 && c80 && c81;
+    let c82 = check_stage8_2_reversibility();
+    let all = c1 && c2 && c3 && c4 && c5 && c6 && c7 && c71 && c80 && c81 && c82;
     println!(
-        "VERIFY SUMMARY: readonly+checkpoint={} actionless={} noise_immunity={} stage4_p0_p1={} stage5_state={} stage6_unified={} stage7_relation={} stage7_1_lifecycle={} stage8_0_coexistence={} stage8_1_visibility={} => {}",
+        "VERIFY SUMMARY: readonly+checkpoint={} actionless={} noise_immunity={} stage4_p0_p1={} stage5_state={} stage6_unified={} stage7_relation={} stage7_1_lifecycle={} stage8_0_coexistence={} stage8_1_visibility={} stage8_2_reversibility={} => {}",
         ok_str(c1),
         ok_str(c2),
         ok_str(c3),
@@ -33,6 +35,7 @@ pub fn run_verify() -> bool {
         ok_str(c71),
         ok_str(c80),
         ok_str(c81),
+        ok_str(c82),
         if all { "PASS" } else { "FAIL" }
     );
     all
@@ -957,6 +960,313 @@ fn check_stage8_1_visibility_and_cont_equiv() -> bool {
     }
     println!(
         "  [PASS] Stage 8.1 visibility & equivalence (cont-equiv / screener silence / bin_cont Predict-only / V_learning Unknown)"
+    );
+    true
+}
+
+fn check_stage8_2_reversibility() -> bool {
+    let mut rng = 9280u64;
+    let unif = |r: &mut u64, lo: f64, hi: f64| -> f64 {
+        lo + (f64::from(next_u32(r)) / f64::from(u32::MAX)) * (hi - lo)
+    };
+
+    // 1. Unified pure-classification reversibility + frozen-definition preservation + read-only parity.
+    let mut ag_cls = RelationAgent::new(RelationConfig::binary(2, 0, 0, 9281));
+    for _ in 0..1000 {
+        let x = [unif(&mut rng, -5.0, 5.0), unif(&mut rng, -5.0, 5.0)];
+        let _ = ag_cls.observe(&x, &[], None, None, Some(&[f64::from(x[0] > 0.0)]), true);
+    }
+    let c0_id = ag_cls.active_concept_of_mode(0);
+    let c0_bytes = c0_id.and_then(|id| {
+        ag_cls
+            .export_concepts()
+            .into_iter()
+            .find(|p| p.id == id)
+            .map(|p| save_bytes(&p).unwrap())
+    });
+    for _ in 0..500 {
+        let x = [unif(&mut rng, -5.0, 5.0), unif(&mut rng, -5.0, 5.0)];
+        let _ = ag_cls.observe(&x, &[], None, None, Some(&[f64::from(x[0] <= 0.0)]), true);
+    }
+    let m_snap = ag_cls.model_bytes().unwrap();
+    let qp = ag_cls.query(&[-3.0, 0.0], &[], None, None);
+    let fp = ag_cls.clone().step_frozen(&[-3.0, 0.0], &[], None, None);
+    let c0_after = c0_id.and_then(|id| {
+        ag_cls
+            .export_concepts()
+            .into_iter()
+            .find(|p| p.id == id)
+            .map(|p| save_bytes(&p).unwrap())
+    });
+    if c0_id.is_none()
+        || c0_bytes != c0_after
+        || qp != fp
+        || qp.values[0] <= 0.80
+        || m_snap != ag_cls.model_bytes().unwrap()
+    {
+        println!("  [FAIL] Stage 8.2 pure-cls reversal / frozen-D invariance failed");
+        return false;
+    }
+
+    // 2. Per-action continuous affine isolation: flipping action 0 must NOT wipe action 1.
+    let mut ag_act = RelationAgent::new(RelationConfig {
+        enable_modes: false,
+        enable_latch: false,
+        ..RelationConfig::continuous(1, 0, 2, 1, 9282)
+    });
+    for i in 0..400usize {
+        let a = (i & 1) as u16;
+        let x = unif(&mut rng, -4.0, 4.0);
+        let y = if a == 0 { x } else { 2.0 * x };
+        let _ = ag_act.observe(&[x], &[], None, Some(a), Some(&[y]), true);
+    }
+    let a1_before = ag_act.mode_action_affine_updates(0, Some(1));
+    for _ in 0..200 {
+        let x = unif(&mut rng, -4.0, 4.0);
+        let _ = ag_act.observe(&[x], &[], None, Some(0), Some(&[-x]), true);
+    }
+    let a1_after = ag_act.mode_action_affine_updates(0, Some(1));
+    let p1 = ag_act.query(&[1.0], &[], None, Some(1));
+    let p0 = ag_act.query(&[1.0], &[], None, Some(0));
+    if a1_after != a1_before
+        || p1.perm != Perm::Predict
+        || (p1.values[0] - 2.0).abs() > 0.05
+        || (p0.values[0] + 1.0).abs() > 0.15
+    {
+        println!("  [FAIL] Stage 8.2 per-action continuous isolation violated");
+        return false;
+    }
+
+    // 3. RlsAffine::drop_col exact Schur-complement precision + finite-capacity latch archival & reactivation.
+    let mut rls_full = RlsAffine::new(3, 1, 0.05);
+    let mut rls_sub = RlsAffine::new(2, 1, 0.05);
+    for _ in 0..80 {
+        let z0 = unif(&mut rng, -3.0, 3.0);
+        let z1 = unif(&mut rng, -3.0, 3.0);
+        let z2 = unif(&mut rng, -3.0, 3.0);
+        let y = 1.5 * z0 - 2.0 * z2 + 0.4 + unif(&mut rng, -0.05, 0.05);
+        rls_full.update(&[z0, z1, z2], &[y]);
+        rls_sub.update(&[z0, z2], &[y]);
+    }
+    let dropped = rls_full.drop_col(1);
+    let schur_err = (dropped.predict(&[2.0, -1.5])[0] - rls_sub.predict(&[2.0, -1.5])[0]).abs();
+    if schur_err > 1e-10 {
+        println!("  [FAIL] Stage 8.2 RlsAffine::drop_col Schur error too large ({schur_err:.3e})");
+        return false;
+    }
+    let mut ag_l = RelationAgent::new(RelationConfig {
+        enable_modes: false,
+        ..RelationConfig::continuous(5, 1, 0, 1, 9283)
+    });
+    let mut dim0_id = None;
+    for (ph, &dim) in [0usize, 1, 2, 3, 4, 0].iter().enumerate() {
+        for _ in 0..500 {
+            ag_l.reset_episode();
+            let cue: Vec<f64> = (0..5).map(|_| unif(&mut rng, -5.0, 5.0)).collect();
+            let _ = ag_l.observe(&cue, &[1], None, None, None, true);
+            let n1: Vec<f64> = (0..5).map(|_| unif(&mut rng, -5.0, 5.0)).collect();
+            let _ = ag_l.observe(&n1, &[0], None, None, None, true);
+            let qx: Vec<f64> = (0..5).map(|_| unif(&mut rng, -5.0, 5.0)).collect();
+            let _ = ag_l.observe(&qx, &[0], None, None, Some(&[cue[dim]]), true);
+        }
+        if ph == 0 {
+            dim0_id = ag_l.active_latch_ids().first().copied();
+        }
+        if ag_l.latched_slots() > 4 {
+            println!("  [FAIL] Stage 8.2 latch capacity exceeded");
+            return false;
+        }
+    }
+    if ag_l.dormant_latches() == 0
+        || ag_l.telemetry().latch_reactivations == 0
+        || !dim0_id.is_some_and(|id| ag_l.active_latch_ids().contains(&id))
+    {
+        println!("  [FAIL] Stage 8.2 latch archival / reactivation contract failed");
+        return false;
+    }
+
+    // 4. Reversible coalition minority unilateral exit (15% minority).
+    let g_ctx = ModeGraph(vec![
+        ModeRule {
+            key: TransKey::Disc(0),
+            next0: 0,
+            next1: 1,
+        },
+        ModeRule {
+            key: TransKey::Disc(0),
+            next0: 0,
+            next1: 1,
+        },
+    ]);
+    let mut ag_m = RelationAgent::new(RelationConfig {
+        enable_modes: false,
+        enable_latch: false,
+        enable_geo_predicates: false,
+        ..RelationConfig::binary(0, 1, 2, 9284)
+    })
+    .fork_with_mode_graph(g_ctx);
+    for _ in 0..320 {
+        let q = u8::from((next_u32(&mut rng) % 100) < 15);
+        let a = (next_u32(&mut rng) & 1) as u16;
+        let _ = ag_m.observe(&[], &[q], None, Some(a), Some(&[f64::from(a == 0)]), true);
+        if ag_m.coalition_count() >= 1 {
+            break;
+        }
+    }
+    let joined = ag_m.coalition_count() >= 1;
+    for _ in 0..600 {
+        let q = u8::from((next_u32(&mut rng) % 100) < 15);
+        let a = (next_u32(&mut rng) & 1) as u16;
+        let prefer = u16::from(q == 1);
+        let r = f64::from(unif(&mut rng, 0.0, 1.0) < if a == prefer { 0.85 } else { 0.15 });
+        let _ = ag_m.observe(&[], &[q], None, Some(a), Some(&[r]), true);
+    }
+    if !joined
+        || ag_m.n_modes() != 2
+        || ag_m.stats().coalition_exits == 0
+        || ag_m.query_action(&[], &[0], None) != Some(0)
+        || ag_m.query_action(&[], &[1], None) != Some(1)
+    {
+        println!(
+            "  [FAIL] Stage 8.2 reversible coalition minority exit failed (joined={joined} modes={} exits={} qa0={:?} qa1={:?})",
+            ag_m.n_modes(),
+            ag_m.stats().coalition_exits,
+            ag_m.query_action(&[], &[0], None),
+            ag_m.query_action(&[], &[1], None),
+        );
+        return false;
+    }
+
+    // 5. PlanGate fast veto, wrong-prep counterfactual safety, and passive-triggered reactivation.
+    let g_key = ModeGraph(vec![
+        ModeRule {
+            key: TransKey::PrevAct(0),
+            next0: 0,
+            next1: 1,
+        },
+        ModeRule {
+            key: TransKey::PrevAct(1),
+            next0: 1,
+            next1: 0,
+        },
+    ]);
+    let mut ag_p = RelationAgent::new(RelationConfig {
+        enable_modes: false,
+        enable_latch: false,
+        enable_geo_predicates: false,
+        enable_bisim: false,
+        ..RelationConfig::binary(0, 0, 3, 9286)
+    })
+    .fork_with_mode_graph(g_key);
+    let run_plan_ep = |a: &mut RelationAgent, ok_plan: bool, exp_pct: u32| {
+        a.reset_episode();
+        let mut s = 0u8;
+        let (mut pa, mut pr) = (None, 0.0);
+        for _ in 0..4 {
+            let act = a.step_control(&[], &[], pa, pr, exp_pct, true);
+            if s == 0 && act == 0 {
+                s = 1;
+                pr = 0.0;
+            } else if s == 1 && act == 1 {
+                s = 0;
+                pr = f64::from(ok_plan);
+            } else {
+                pr = 0.0;
+            }
+            pa = Some(act);
+        }
+        let _ = a.step_control(&[], &[], pa, pr, exp_pct, true);
+    };
+    for _ in 0..220 {
+        run_plan_ep(&mut ag_p, true, 30);
+    }
+    for _ in 0..16 {
+        run_plan_ep(&mut ag_p, false, 0);
+    }
+    let vetoed_after_break = ag_p.plan_gate_vetoed(0, 1);
+    // Counterfactual wrong-prep (prep=2 -> goal=1) never re-enables vetoed (0 -> 1).
+    let mut cf_p = ag_p.clone();
+    for _ in 0..12 {
+        cf_p.reset_episode();
+        let _ = cf_p.observe(&[], &[], None, Some(2), Some(&[0.0]), true);
+        let _ = cf_p.observe(&[], &[], Some(2), Some(1), Some(&[1.0]), true);
+    }
+    let cf_stayed_vetoed = cf_p.plan_gate_vetoed(0, 1);
+    for _ in 0..450 {
+        run_plan_ep(&mut ag_p, true, 40);
+    }
+    let mut pf = ag_p.clone();
+    pf.reset_runtime();
+    let f0 = pf.select_action_frozen(&[], &[], None);
+    let f1 = pf.select_action_frozen(&[], &[], f0);
+    if !vetoed_after_break
+        || !cf_stayed_vetoed
+        || ag_p.plan_gate_vetoed(0, 1)
+        || ag_p.stats().plan_reactivations == 0
+        || f0 != Some(0)
+        || f1 != Some(1)
+    {
+        println!(
+            "  [FAIL] Stage 8.2 PlanGate veto/re-entry failed (veto={vetoed_after_break} cf={cf_stayed_vetoed} still_veto={} react={} f=({f0:?},{f1:?}))",
+            ag_p.plan_gate_vetoed(0, 1),
+            ag_p.stats().plan_reactivations
+        );
+        return false;
+    }
+
+    // 6. LearningValueProbe::structural exact zero identity bias on a mature agent.
+    let g_tog = ModeGraph(vec![
+        ModeRule {
+            key: TransKey::Disc(0),
+            next0: 0,
+            next1: 1,
+        },
+        ModeRule {
+            key: TransKey::Disc(0),
+            next0: 1,
+            next1: 0,
+        },
+    ]);
+    let mut mature = RelationAgent::new(RelationConfig {
+        enable_modes: false,
+        enable_latch: false,
+        enable_bisim: false,
+        ..RelationConfig::binary(1, 1, 2, 9285)
+    })
+    .fork_with_mode_graph(g_tog);
+    let mut q = 0u8;
+    for _ in 0..400 {
+        let tog = (next_u32(&mut rng) & 1) as u8;
+        q ^= tog;
+        let x = unif(&mut rng, -5.0, 5.0);
+        let a = (next_u32(&mut rng) & 1) as u16;
+        let r = f64::from(a == u16::from((x > 0.0) ^ (q == 1)));
+        let _ = mature.observe(&[x], &[tog], None, Some(a), Some(&[r]), true);
+    }
+    let same = mature.mode_graph().clone();
+    let mut ps = LearningValueProbe::structural(&mature, same.clone());
+    let mut pn = LearningValueProbe::net_adoption(&mature, same);
+    for _ in 0..64 {
+        let tog = (next_u32(&mut rng) & 1) as u8;
+        q ^= tog;
+        let x = unif(&mut rng, -5.0, 5.0);
+        let a = (next_u32(&mut rng) & 1) as u16;
+        let r = f64::from(a == u16::from((x > 0.0) ^ (q == 1)));
+        ps.observe_reward(&[x], &[tog], None, Some(a), r);
+        pn.observe_reward(&[x], &[tog], None, Some(a), r);
+    }
+    let ss = ps.summary();
+    let sn = pn.summary();
+    if ss.horizon_gain[0].is_none_or(|v| v.abs() > 1e-12)
+        || ss.with_evals != ss.without_evals
+        || sn.horizon_gain[0].is_none_or(|v| v >= -0.05)
+    {
+        println!("  [FAIL] Stage 8.2 LearningValueProbe structural/net decomposition failed");
+        return false;
+    }
+
+    println!(
+        "  [PASS] Stage 8.2 reversible lifecycle (pure-cls / per-action affine / latch archival / coalition exit / unbiased V_struct)"
     );
     true
 }

@@ -136,6 +136,65 @@ impl RlsAffine {
         }
         self.n = self.n.saturating_add(1);
     }
+
+    /// Maximum absolute weight magnitude on input column `col < in_dim` across outputs.
+    pub fn col_weight_norm(&self, col: usize) -> f64 {
+        if col >= self.in_dim {
+            return 0.0;
+        }
+        let p = self.in_dim + 1;
+        let mut best = 0.0f64;
+        for o in 0..self.out_dim {
+            best = best.max(self.w[o * p + col].abs());
+        }
+        best
+    }
+
+    /// Exact Schur-complement column deletion (`drop_j < in_dim`):
+    /// computes the exact RLS weights and inverse-covariance for the remaining columns
+    /// `(X_{\setminus j}^T X_{\setminus j} + \lambda I)^{-1}` without retraining.
+    pub fn drop_col(&self, drop_j: usize) -> Self {
+        assert!(drop_j < self.in_dim, "drop_col index out of bounds");
+        let old_p = self.in_dim + 1;
+        let new_in = self.in_dim - 1;
+        let new_p = new_in + 1;
+        let keep: Vec<usize> = (0..old_p).filter(|&i| i != drop_j).collect();
+        let p_bb = self.p_mat[drop_j * old_p + drop_j].max(1e-12);
+        let mut new_w = vec![0.0; self.out_dim * new_p];
+        for o in 0..self.out_dim {
+            let wb = self.w[o * old_p + drop_j];
+            for (ni, &oi) in keep.iter().enumerate() {
+                let p_ib = self.p_mat[oi * old_p + drop_j];
+                new_w[o * new_p + ni] = self.w[o * old_p + oi] - (wb / p_bb) * p_ib;
+            }
+        }
+        let mut new_p_mat = vec![0.0; new_p * new_p];
+        for (ni, &oi) in keep.iter().enumerate() {
+            let p_ib = self.p_mat[oi * old_p + drop_j];
+            for (nj, &oj) in keep.iter().enumerate() {
+                let p_bj = self.p_mat[drop_j * old_p + oj];
+                new_p_mat[ni * new_p + nj] = self.p_mat[oi * old_p + oj] - (p_ib * p_bj) / p_bb;
+            }
+        }
+        for i in 0..new_p {
+            for j in (i + 1)..new_p {
+                let avg = 0.5 * (new_p_mat[i * new_p + j] + new_p_mat[j * new_p + i]);
+                new_p_mat[i * new_p + j] = avg;
+                new_p_mat[j * new_p + i] = avg;
+            }
+            if new_p_mat[i * new_p + i] < 1e-12 {
+                new_p_mat[i * new_p + i] = 1e-12;
+            }
+        }
+        Self {
+            in_dim: new_in,
+            out_dim: self.out_dim,
+            w: new_w,
+            p_mat: new_p_mat,
+            n: self.n,
+            sum_y: self.sum_y.clone(),
+        }
+    }
 }
 
 /// Simple constant running-mean continuous vector baseline (matched-age reference).
