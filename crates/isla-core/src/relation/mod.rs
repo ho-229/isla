@@ -8,6 +8,7 @@ pub mod concept;
 pub mod evidence;
 pub mod metric;
 pub mod mode_graph;
+pub mod screen;
 pub mod telemetry;
 pub mod use_site;
 
@@ -19,8 +20,10 @@ use evidence::{
 };
 use metric::{GeoPredKind, GeoPredicate};
 use mode_graph::{ModeGraph, ModeRule, TransInput, TransKey};
+use screen::{ModeScreener, OnlineZNorm};
 use serde::{Deserialize, Serialize};
 use telemetry::{LearningActionKind, LearningTelemetry};
+pub use telemetry::{RelationConfig, RelationPred, RelationStats};
 use use_site::{
     BinShadowSlot, ModeSlot, N_COV, RLS_RIDGE, classify_pair_slots, nominate_symmetries_for,
     update_symmetries_for,
@@ -37,101 +40,6 @@ const BIN_MODE_WARMUP: u32 = 24;
 const BIN_MODE_FAIL_AGE: u32 = 96;
 const N_ACT_MIN: f64 = 4.0;
 const INIT_LOSS_GAMMA: f64 = 0.94;
-
-/// Configuration for `RelationAgent`.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct RelationConfig {
-    pub cont_dim: usize,
-    pub disc_dim: usize,
-    pub num_actions: usize,
-    pub out_dim: usize,
-    pub binary_target: bool,
-    pub enable_latch: bool,
-    pub enable_modes: bool,
-    pub enable_bisim: bool,
-    pub enable_geo_predicates: bool,
-    pub allow_concept_freeze: bool,
-    pub scalar_surprise_only: bool,
-    pub scalar_surprise_zero_center: bool,
-    pub isotropic_metric_only: bool,
-    pub max_states: usize,
-    pub seed: u64,
-}
-
-impl RelationConfig {
-    pub fn continuous(
-        cont_dim: usize,
-        disc_dim: usize,
-        num_actions: usize,
-        out_dim: usize,
-        seed: u64,
-    ) -> Self {
-        Self {
-            cont_dim,
-            disc_dim,
-            num_actions,
-            out_dim: out_dim.max(1),
-            binary_target: false,
-            enable_latch: cont_dim > 0 && disc_dim > 0,
-            enable_modes: disc_dim > 0 || num_actions > 0,
-            enable_bisim: true,
-            enable_geo_predicates: false,
-            allow_concept_freeze: true,
-            scalar_surprise_only: false,
-            scalar_surprise_zero_center: false,
-            isotropic_metric_only: false,
-            max_states: 6,
-            seed,
-        }
-    }
-
-    pub fn binary(cont_dim: usize, disc_dim: usize, num_actions: usize, seed: u64) -> Self {
-        Self {
-            cont_dim,
-            disc_dim,
-            num_actions,
-            out_dim: 1,
-            binary_target: true,
-            enable_latch: cont_dim > 0 && disc_dim > 0,
-            enable_modes: disc_dim > 0 || num_actions > 0,
-            enable_bisim: true,
-            enable_geo_predicates: cont_dim > 0,
-            allow_concept_freeze: true,
-            scalar_surprise_only: false,
-            scalar_surprise_zero_center: false,
-            isotropic_metric_only: false,
-            max_states: 6,
-            seed,
-        }
-    }
-}
-
-/// Output of `query`, `step_frozen`, and `observe`.
-#[derive(Clone, Debug, PartialEq)]
-pub struct RelationPred {
-    pub values: Vec<f64>,
-    pub mode: u8,
-    pub perm: Perm,
-}
-
-/// Diagnostic telemetry snapshot for `RelationAgent`.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct RelationStats {
-    pub n_modes: usize,
-    pub max_modes_seen: usize,
-    pub latched_slots: usize,
-    pub concepts_stored: usize,
-    pub promoted_relations: u64,
-    pub promoted_predicates: u64,
-    pub concept_evolutions: u64,
-    pub library_reactivations: u64,
-    pub revocations: u64,
-    pub bisim_merged: u64,
-    pub pruned_unreachable: u64,
-    pub unknown_blocks: u64,
-    pub shared_pairs: usize,
-    pub validated_symmetries: usize,
-}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct LatchHyp {
@@ -200,6 +108,8 @@ struct RelationModel {
     has_episodes: bool,
     latches: Vec<LatchHyp>,
     concepts: ConceptLibrary,
+    znorm: OnlineZNorm,
+    screener: ModeScreener,
     scale: ScalarScale,
     latch_shadows: Vec<LatchShadow>,
     mode_shadows: Vec<ModeShadow>,
@@ -252,6 +162,7 @@ impl RelationAgent {
         next_id += 1;
         let concepts =
             ConceptLibrary::new(cfg.cont_dim, cfg.num_actions, cfg.isotropic_metric_only);
+        let znorm = OnlineZNorm::new(cfg.cont_dim);
         let seed = cfg.seed.max(1);
         let model = RelationModel {
             cfg,
@@ -268,6 +179,8 @@ impl RelationAgent {
             has_episodes: false,
             latches: Vec::new(),
             concepts,
+            znorm,
+            screener: ModeScreener::default(),
             scale: ScalarScale::default(),
             latch_shadows: Vec::new(),
             mode_shadows: Vec::new(),
@@ -341,6 +254,52 @@ impl RelationAgent {
 
     pub fn mode_rules(&self) -> &[ModeRule] {
         self.model.graph.rules()
+    }
+
+    pub fn mode_graph(&self) -> &ModeGraph {
+        &self.model.graph
+    }
+
+    /// Fork a local shadow copy of this agent with a candidate `ModeGraph` installed
+    /// (for paired learning-value probing `V_learning(H, k)` without mutating `self`).
+    pub fn fork_with_mode_graph(&self, graph: ModeGraph) -> Self {
+        let mut copy = self.clone();
+        let ns = graph.len().max(1);
+        let in_dim = copy.model.cfg.cont_dim + copy.model.latches.len();
+        let out_dim = copy.model.cfg.out_dim;
+        let na = copy.model.cfg.num_actions;
+        let cids = copy.model.concepts.ids();
+        let deps = copy.current_deps();
+        copy.model.graph = graph;
+        copy.model.slots = (0..ns)
+            .map(|_| {
+                copy.model.next_id += 1;
+                ModeSlot::new(
+                    HypId(copy.model.next_id),
+                    in_dim,
+                    out_dim,
+                    na,
+                    &cids,
+                    deps.clone(),
+                )
+            })
+            .collect();
+        copy.model.init_q = 0;
+        copy.model.init_loss = vec![0.0; ns];
+        copy.model.init_cal_eps = 0;
+        copy.model.init_locked = false;
+        copy.model.mode_shadows.clear();
+        copy.model.latch_shadows.clear();
+        copy.model.recent_rejected.clear();
+        copy.model.symmetries.clear();
+        copy.model.screener.clear();
+        copy.model.concepts.resize_modes(ns);
+        copy.rt.cur_q = 0;
+        copy.rt.init_probes.clear();
+        copy.rt.probe_valid = false;
+        copy.rt.prev_ctrl = None;
+        copy.rt.active_plan = None;
+        copy
     }
 
     pub fn latch_shadow_count(&self) -> usize {
@@ -439,7 +398,16 @@ impl RelationAgent {
 
     pub fn reset_episode(&mut self) {
         self.model.has_episodes = true;
-        if !self.model.init_locked
+        let any_validated = if self.model.cfg.binary_target {
+            self.model
+                .slots
+                .iter()
+                .any(ModeSlot::has_validated_bin_predictor)
+        } else {
+            self.model.slots.iter().any(|s| s.perm() != Perm::Think)
+        };
+        if any_validated
+            && !self.model.init_locked
             && self.rt.probe_valid
             && self.rt.init_probes.len() == self.model.graph.len()
         {
@@ -456,7 +424,9 @@ impl RelationAgent {
                 self.model.init_cal_eps = self.model.init_cal_eps.saturating_add(1);
                 let mut order: Vec<usize> = (0..self.model.init_loss.len()).collect();
                 order.sort_by(|&a, &b| self.model.init_loss[a].total_cmp(&self.model.init_loss[b]));
-                self.model.init_q = order[0] as u8;
+                if self.model.init_cal_eps >= 8 {
+                    self.model.init_q = order[0] as u8;
+                }
                 if self.model.init_cal_eps >= 35
                     && order.len() >= 2
                     && self.model.init_loss[order[1]] > 0.05
@@ -477,6 +447,7 @@ impl RelationAgent {
             sh.cur_q = self.model.init_q.min((sh.graph.len() - 1) as u8);
             sh.base_q = self.rt.cur_q;
         }
+        self.model.screener.reset_cursors(self.model.init_q);
         self.rt.init_probes = (0..ns as u8).map(|s| (s, 0.0, 0)).collect();
         self.rt.probe_valid = ns >= 2 && !self.model.init_locked;
         self.rt.prev_ctrl = None;
@@ -604,7 +575,9 @@ impl RelationAgent {
             .map(|(a, _)| a)
     }
 
-    /// Read-only pooled binary outcome estimate honoring `SharedTentative` knowledge sharing.
+    /// Read-only pooled binary outcome estimate for action selection (uses validated discrete
+    /// `ConceptBinding` or `base_outcomes` with `SharedTentative` pooling; continuous linear
+    /// readouts stay strictly at `Perm::Predict` and never bypass concept-gated `Perm::Act`).
     fn shared_bin_prob(&self, q: usize, cbits: &[(HypId, u8)], act: Option<u16>) -> f64 {
         let own = self.model.slots[q].active_outcome(cbits, act);
         let mut w_sum = own.n_eff.max(0.0);
@@ -630,9 +603,10 @@ impl RelationAgent {
         if na == 0 {
             return None;
         }
+        let slot = &self.model.slots[q as usize];
         let mut best: Option<(u16, f64)> = None;
         for a in 0..na {
-            let st = self.model.slots[q as usize].active_outcome(cbits, Some(a as u16));
+            let st = slot.active_outcome(cbits, Some(a as u16));
             if st.n_eff < N_ACT_MIN {
                 continue;
             }
@@ -708,8 +682,16 @@ impl RelationAgent {
                     perm,
                 };
             }
+            let slot = &self.model.slots[q as usize];
+            if slot.active_concept().is_none() && slot.has_bin_cont_authority() {
+                return RelationPred {
+                    values: vec![slot.predict_bin_with_z(z, cbits, query_act)],
+                    mode: q,
+                    perm: Perm::Predict,
+                };
+            }
             let p = self.shared_bin_prob(q as usize, cbits, query_act);
-            let st = self.model.slots[q as usize].active_outcome(cbits, query_act);
+            let st = slot.active_outcome(cbits, query_act);
             let perm = if st.n_eff >= N_COV {
                 if cfg.num_actions > 0 && p >= 0.55 {
                     Perm::Act
@@ -752,6 +734,9 @@ impl RelationAgent {
         let cfg_na = self.model.cfg.num_actions;
         let advance_mode = prev_act.is_some() || cfg_na == 0 || self.model.cfg.disc_dim > 0;
         if advance_mode {
+            if learn && self.model.cfg.binary_target && self.model.cfg.enable_modes {
+                self.ensure_screener_ready();
+            }
             let tin = self.trans_input(disc, prev_act, &cbits);
             self.rt.cur_q = self.model.graph.step(self.rt.cur_q, &tin);
             if self.rt.probe_valid && self.rt.init_probes.len() == self.model.graph.len() {
@@ -759,9 +744,12 @@ impl RelationAgent {
                     *pq = self.model.graph.step(*pq, &tin);
                 }
             }
-            for sh in &mut self.model.mode_shadows {
-                sh.cur_q = sh.graph.step(sh.cur_q, &tin);
-                sh.base_q = self.model.graph.step(sh.base_q, &tin);
+            if learn {
+                for sh in &mut self.model.mode_shadows {
+                    sh.cur_q = sh.graph.step(sh.cur_q, &tin);
+                    sh.base_q = self.model.graph.step(sh.base_q, &tin);
+                }
+                self.model.screener.step_all(&tin);
             }
         }
         let pred = self.predict_at(self.rt.cur_q, &z, &cbits, act_for_target);
@@ -843,6 +831,9 @@ impl RelationAgent {
         let cbits = self.model.concepts.eval_bits(&z);
         let advance_mode = prev_act.is_some() || self.model.cfg.disc_dim > 0;
         if advance_mode {
+            if learn && self.model.cfg.enable_modes {
+                self.ensure_screener_ready();
+            }
             let tin = self.trans_input(disc, prev_act, &cbits);
             self.rt.cur_q = self.model.graph.step(self.rt.cur_q, &tin);
             if self.rt.probe_valid && self.rt.init_probes.len() == self.model.graph.len() {
@@ -850,9 +841,12 @@ impl RelationAgent {
                     *pq = self.model.graph.step(*pq, &tin);
                 }
             }
-            for sh in &mut self.model.mode_shadows {
-                sh.cur_q = sh.graph.step(sh.cur_q, &tin);
-                sh.base_q = self.model.graph.step(sh.base_q, &tin);
+            if learn {
+                for sh in &mut self.model.mode_shadows {
+                    sh.cur_q = sh.graph.step(sh.cur_q, &tin);
+                    sh.base_q = self.model.graph.step(sh.base_q, &tin);
+                }
+                self.model.screener.step_all(&tin);
             }
         }
         let shadow_vals: Vec<_> = self
@@ -863,7 +857,7 @@ impl RelationAgent {
             .collect();
         self.rt.prev_ctrl = Some(PrevCtrl {
             q: self.rt.cur_q,
-            z,
+            z: z.clone(),
             concept_bits: cbits.clone(),
             shadow_vals,
         });
@@ -1014,16 +1008,23 @@ impl RelationAgent {
                 .concepts
                 .predict_prob_of(self.model.slots[q].active_concept(), z)
         } else {
-            self.model.slots[q].predict_bin_raw(cbits, act)
+            self.model.slots[q].predict_bin_with_z(z, cbits, act)
         };
         let base_p = self.model.slots[q].predict_base_bin(act);
         let main_loss = (y - main_p) * (y - main_p);
         let base_loss = (y - base_p) * (y - base_p);
         self.model.telemetry.observe_step_loss(main_loss);
+        let z_std = self.model.znorm.normalize(z);
+        if self.model.cfg.enable_modes
+            && !z_std.is_empty()
+            && self.model.graph.len() < self.model.cfg.max_states
+        {
+            self.model.screener.observe(&z_std, act, y - main_p);
+        }
 
         if self.rt.probe_valid && self.rt.init_probes.len() == self.model.slots.len() {
             for (pq, sum_l, cnt) in &mut self.rt.init_probes {
-                let p = self.model.slots[*pq as usize].predict_bin_raw(cbits, act);
+                let p = self.model.slots[*pq as usize].predict_bin_with_z(z, cbits, act);
                 *sum_l += (y - p) * (y - p);
                 *cnt += 1;
             }
@@ -1036,6 +1037,11 @@ impl RelationAgent {
                 self.update_latch_shadows(z, q, shadow_vals, act, &[y], main_loss, 1e-4);
         }
 
+        let concept_active_loss = if self.model.slots[q].active_concept().is_some() {
+            main_loss
+        } else {
+            base_loss
+        };
         let mut binding_activated = false;
         if !latch_promoted
             && !pure_cls
@@ -1050,8 +1056,15 @@ impl RelationAgent {
             } else {
                 Perm::Predict
             };
-            let (win_opt, evals) = self.model.slots[q]
-                .step_dormant_reverify(cbits, act, y, base_loss, main_loss, z_crit, perm);
+            let (win_opt, evals) = self.model.slots[q].step_dormant_reverify(
+                cbits,
+                act,
+                y,
+                base_loss,
+                concept_active_loss,
+                z_crit,
+                perm,
+            );
             self.model.telemetry.reverify_evals += evals;
             if let Some(win_cid) = win_opt {
                 self.model.concepts.touch(win_cid, self.model.tick);
@@ -1128,7 +1141,7 @@ impl RelationAgent {
             && self.model.cfg.enable_modes
             && self.model.struct_cooldown == 0
         {
-            mode_promoted = self.update_mode_shadows_bin(cbits, act, y, main_loss);
+            mode_promoted = self.update_mode_shadows_bin(z, &z_std, cbits, act, y, main_loss);
         }
 
         if let Some(a) = act
@@ -1149,6 +1162,7 @@ impl RelationAgent {
 
         if !latch_promoted && !binding_activated && !concept_promoted && !mode_promoted {
             let q_now = self.rt.cur_q as usize;
+            let na = self.model.cfg.num_actions;
             self.model.slots[q_now].update_base_bin(act, y);
             if !pure_cls && self.model.slots[q_now].observe_active_concept(cbits, act, y) {
                 self.model.concepts.clear_mode_rings(q_now);
@@ -1161,6 +1175,12 @@ impl RelationAgent {
                     main_loss,
                 );
             }
+            if !pure_cls && !z.is_empty() {
+                self.model.slots[q_now].observe_bin_continuous(z, &z_std, act, y, base_loss, na);
+            }
+        }
+        if !z.is_empty() {
+            self.model.znorm.update(z);
         }
 
         if self.model.tick.is_multiple_of(40) {
@@ -1186,8 +1206,35 @@ impl RelationAgent {
             nominate_symmetries_for(
                 &self.model.slots,
                 self.model.cfg.num_actions,
+                if self.model.cfg.binary_target {
+                    self.model.cfg.cont_dim
+                } else {
+                    0
+                },
                 &mut self.model.symmetries,
                 &mut self.model.next_id,
+            );
+        }
+    }
+
+    fn ensure_screener_ready(&mut self) {
+        let in_dim = self.model.cfg.cont_dim + self.model.latches.len();
+        if in_dim == 0 || self.model.graph.len() >= self.model.cfg.max_states {
+            return;
+        }
+        let keys = self.transition_keys();
+        if self
+            .model
+            .screener
+            .needs_rebuild(self.model.graph.len(), in_dim, keys.len())
+        {
+            self.model.screener.rebuild(
+                &self.model.graph,
+                &keys,
+                self.model.cfg.max_states,
+                in_dim,
+                self.model.cfg.num_actions,
+                self.rt.cur_q,
             );
         }
     }
@@ -1243,6 +1290,7 @@ impl RelationAgent {
         );
         self.model.mode_shadows.clear();
         self.model.recent_rejected.clear();
+        self.model.screener.clear();
     }
 
     fn current_deps(&self) -> Vec<Dep> {
@@ -1340,18 +1388,19 @@ impl RelationAgent {
             self.rt.latch_vals.push(chosen.val);
             let new_in = self.model.cfg.cont_dim + self.model.latches.len();
             self.model.concepts.expand_dim(new_in);
+            self.model.znorm.resize(new_in);
             let out_dim = self.model.cfg.out_dim;
             let na = self.model.cfg.num_actions;
+            let ldeps: Vec<Dep> = self
+                .model
+                .latches
+                .iter()
+                .map(|l| Dep {
+                    id: l.id,
+                    version: l.version,
+                })
+                .collect();
             if !binary {
-                let ldeps: Vec<Dep> = self
-                    .model
-                    .latches
-                    .iter()
-                    .map(|l| Dep {
-                        id: l.id,
-                        version: l.version,
-                    })
-                    .collect();
                 for (q_i, s) in self.model.slots.iter_mut().enumerate() {
                     s.install_affine_after_latch(
                         new_in,
@@ -1359,6 +1408,17 @@ impl RelationAgent {
                         na,
                         ldeps.clone(),
                         chosen.cand.get(q_i * chosen.act_slots),
+                    );
+                }
+            } else {
+                for (q_i, s) in self.model.slots.iter_mut().enumerate() {
+                    s.install_bin_affine_after_latch(
+                        new_in,
+                        na,
+                        ldeps.clone(),
+                        &chosen.cand,
+                        q_i,
+                        chosen.act_slots,
                     );
                 }
             }
@@ -1372,12 +1432,16 @@ impl RelationAgent {
             self.model.latch_shadows.clear();
             self.model.mode_shadows.clear();
             self.model.recent_rejected.clear();
+            self.model.screener.clear();
             return true;
         }
         self.model.latch_shadows.retain(|ls| {
-            ls.cand.len() == ns * ls.act_slots
+            let cells = ns * ls.act_slots;
+            let fail_n = ((SHADOW_FAIL_AGE as usize * cells) / 2)
+                .clamp(SHADOW_FAIL_AGE as usize, 160) as u32;
+            ls.cand.len() == cells
                 && ls.vs_base.n < SHADOW_MAX_AGE
-                && !ls.vs_base.clearly_loses(SHADOW_FAIL_AGE)
+                && !ls.vs_base.clearly_loses(fail_n)
         });
         false
     }
@@ -1486,6 +1550,8 @@ impl RelationAgent {
 
     fn update_mode_shadows_bin(
         &mut self,
+        z: &[f64],
+        z_std: &[f64],
         cbits: &[(HypId, u8)],
         act: Option<u16>,
         y: f64,
@@ -1498,16 +1564,16 @@ impl RelationAgent {
             evals += 1;
             let cq = sh.cur_q as usize;
             let bq = sh.base_q as usize;
-            let cp = sh.bin_slots[cq].predict(cbits, act);
-            let bp = sh.bin_base_slots[bq].predict(cbits, act);
+            let cp = sh.bin_slots[cq].predict(z, cbits, act);
+            let bp = sh.bin_base_slots[bq].predict(z, cbits, act);
             let cl = (y - cp) * (y - cp);
             let bl = (y - bp) * (y - bp);
             if sh.age >= BIN_MODE_WARMUP {
                 sh.vs_base.record(cl, bl);
                 sh.vs_main.record(cl, main_loss);
             }
-            sh.bin_slots[cq].update(cbits, act, y);
-            sh.bin_base_slots[bq].update(cbits, act, y);
+            sh.bin_slots[cq].update(z, z_std, cbits, act, y);
+            sh.bin_base_slots[bq].update(z, z_std, cbits, act, y);
             sh.age += 1;
             if sh.vs_base.wins(MIN_PROSP_N, REL_GAIN) && sh.vs_main.wins(MIN_PROSP_N, REL_GAIN) {
                 let r = sh.vs_base.rel_reduction();
@@ -1599,6 +1665,7 @@ impl RelationAgent {
             self.model.latch_shadows.clear();
             self.model.recent_rejected.clear();
             self.model.symmetries.clear();
+            self.model.screener.clear();
             self.model.stats.max_modes_seen = self.model.stats.max_modes_seen.max(new_ns);
             self.model.stats.promoted_relations += 1;
             self.model.telemetry.record_event(
@@ -1680,14 +1747,44 @@ impl RelationAgent {
         let deps = self.current_deps();
         let binary = self.model.cfg.binary_target;
 
-        while !cands.is_empty() && self.model.mode_shadows.len() < MAX_MODE_SHADOWS {
+        // Allocate up to 75% of open shadow slots to top residual-covariance screened candidates,
+        // reserving at least 25% for uniform random exploration (never monopolizes discovery).
+        let mut chosen_graphs = Vec::new();
+        let avail = MAX_MODE_SHADOWS.saturating_sub(self.model.mode_shadows.len());
+        if binary && self.model.screener.is_ready() && avail > 0 {
+            let active_gs: Vec<ModeGraph> = self
+                .model
+                .mode_shadows
+                .iter()
+                .map(|s| s.graph.clone())
+                .collect();
+            let top_cap = (avail * 3).div_ceil(4);
+            let screened = self.model.screener.top_candidates(
+                &active_gs,
+                &self.model.recent_rejected,
+                top_cap,
+            );
+            for g in screened {
+                if let Some(pos) = cands.iter().position(|(cg, _)| cg == &g) {
+                    cands.swap_remove(pos);
+                    chosen_graphs.push(g);
+                }
+            }
+        }
+        while !cands.is_empty() && chosen_graphs.len() < avail {
             let pick = (next_u32(&mut self.model.rng) as usize) % cands.len();
             let (g, _) = cands.swap_remove(pick);
+            chosen_graphs.push(g);
+        }
+
+        for g in chosen_graphs {
             let n_new = g.len();
             let (slots, base_slots, bin_slots, bin_base_slots) = if binary {
-                let bs = (0..n_new).map(|_| BinShadowSlot::new(na, &cids)).collect();
+                let bs = (0..n_new)
+                    .map(|_| BinShadowSlot::new(na, in_dim, &cids))
+                    .collect();
                 let bbs = (0..ns_base)
-                    .map(|_| BinShadowSlot::new(na, &cids))
+                    .map(|_| BinShadowSlot::new(na, in_dim, &cids))
                     .collect();
                 (Vec::new(), Vec::new(), bs, bbs)
             } else {
@@ -1736,7 +1833,18 @@ impl RelationAgent {
     }
 
     pub fn classify_pair(&self, q_i: usize, q_j: usize) -> EquivState {
-        classify_pair_slots(&self.model.slots, q_i, q_j, self.model.cfg.num_actions)
+        let cont_dim = if self.model.cfg.binary_target {
+            self.model.cfg.cont_dim
+        } else {
+            0
+        };
+        classify_pair_slots(
+            &self.model.slots,
+            q_i,
+            q_j,
+            self.model.cfg.num_actions,
+            cont_dim,
+        )
     }
 
     pub fn distinguishing_probe(&self) -> Option<(u8, u16)> {
@@ -1815,6 +1923,7 @@ impl RelationAgent {
         self.model.latch_shadows.clear();
         self.model.recent_rejected.clear();
         self.model.symmetries.clear();
+        self.model.screener.clear();
         self.model.concepts.resize_modes(new_k);
         self.model.stats.pruned_unreachable += pruned as u64;
         self.model.stats.bisim_merged += merged as u64;

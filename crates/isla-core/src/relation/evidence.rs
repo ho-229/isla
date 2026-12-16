@@ -253,6 +253,13 @@ impl ActionOutcomeStats {
         self.m2_long += dl * (y - self.mean_long);
     }
 
+    pub fn reset_slow_track(&mut self) {
+        self.n_long = 0;
+        self.mean_long = 0.0;
+        self.m2_long = 0.0;
+        self.shift_cusum = 0.0;
+    }
+
     pub fn se(&self) -> f64 {
         if self.n_eff <= 1.0 {
             1.0

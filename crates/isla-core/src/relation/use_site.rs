@@ -1,11 +1,7 @@
 //! Per-mode operational use-site (`ModeSlot`), per-(mode, concept) authorization
-//! (`ConceptBinding`), lightweight binary `ModeShadow` evaluators (`BinShadowSlot`),
-//! concept-aware four-state interventional equivalence (`classify_pair_slots`), and
-//! action-permutation symmetry discovery (`nominate_symmetries_for` / `update_symmetries_for`).
-//!
-//! Decouples *concept definition* (`ConceptLibrary`) from *use-site authority*:
-//! revoking a concept at mode `q_b` leaves the concept intact in the library and
-//! leaves its authority at mode `q_a` completely untouched.
+//! (`ConceptBinding`), continuous+concept binary `ModeShadow` evaluators (`BinShadowSlot`),
+//! continuous-response-aware four-state interventional equivalence (`classify_pair_slots`),
+//! and action-permutation symmetry discovery (`nominate_symmetries_for` / `update_symmetries_for`).
 
 use super::affine::{MeanVecBaseline, RlsAffine, vec_mse};
 use super::evidence::{
@@ -16,7 +12,9 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) const N_COV: f64 = 8.0;
 pub(crate) const DIST_MARGIN: f64 = 0.15;
+pub(crate) const CONT_DIST_MARGIN: f64 = 0.12;
 pub(crate) const EQ_TOST_TOL: f64 = 0.20;
+pub(crate) const CONT_EQ_TOST_TOL: f64 = 0.25;
 pub(crate) const SYM_TOL: f64 = 0.15;
 pub(crate) const RLS_RIDGE: f64 = 0.05;
 const REVERIFY_FAIL_N: u32 = 48;
@@ -33,15 +31,15 @@ pub(crate) fn lookup_bit(concept_bits: &[(HypId, u8)], cid: HypId) -> u8 {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct ConceptBinding {
     pub(crate) concept_id: HypId,
-    pub(crate) outcomes: [Vec<ActionOutcomeStats>; 2],
+    outcomes: [Vec<ActionOutcomeStats>; 2],
     reverify_outcomes: [Vec<ActionOutcomeStats>; 2],
     reverify_vs_base: PrequentialTest,
     reverify_vs_active: PrequentialTest,
     reverify_brier_ema: f64,
     surprise: SurpriseMonitor,
-    pub(crate) recent_brier: f64,
-    pub(crate) perm: Perm,
-    pub(crate) revoked: bool,
+    recent_brier: f64,
+    perm: Perm,
+    revoked: bool,
 }
 
 impl ConceptBinding {
@@ -203,7 +201,16 @@ impl ConceptBinding {
     }
 }
 
-/// Operational mode slot encapsulating both continuous affine relations and per-concept bindings.
+/// Winning predictor type discovered inside a binary `ModeShadow` state.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum ShadowBest {
+    Base,
+    Concept(HypId, f64),
+    ContAffine(f64),
+}
+
+/// Operational mode slot encapsulating continuous affine relations, continuous binary readouts,
+/// per-(action, dim) continuous response statistics, and per-concept bindings.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct ModeSlot {
     id: HypId,
@@ -218,6 +225,12 @@ pub(crate) struct ModeSlot {
     base_outcomes: Vec<ActionOutcomeStats>,
     bindings: Vec<ConceptBinding>,
     active_concept: Option<HypId>,
+    bin_cont_perm: Perm,
+    bin_cont_vs_base: PrequentialTest,
+    bin_cont_brier: f64,
+    bin_cont_surprise: SurpriseMonitor,
+    /// Per-(action, cont_dim) standardized response statistics `E[(y - 0.5) * z_std[j] | q, a]`.
+    cont_resp: Vec<Vec<ActionOutcomeStats>>,
     surprise: SurpriseMonitor,
 }
 
@@ -252,6 +265,11 @@ impl ModeSlot {
             base_outcomes: vec![ActionOutcomeStats::default(); act_n],
             bindings,
             active_concept: None,
+            bin_cont_perm: Perm::Think,
+            bin_cont_vs_base: PrequentialTest::default(),
+            bin_cont_brier: 0.25,
+            bin_cont_surprise: SurpriseMonitor::new(),
+            cont_resp: vec![vec![ActionOutcomeStats::default(); in_dim]; act_n],
             surprise: SurpriseMonitor::new(),
         }
     }
@@ -280,6 +298,19 @@ impl ModeSlot {
         self.active_concept
     }
 
+    pub(crate) fn has_bin_cont_authority(&self) -> bool {
+        self.bin_cont_perm != Perm::Think
+    }
+
+    pub(crate) fn has_validated_bin_predictor(&self) -> bool {
+        self.active_concept.is_some()
+            || self.bin_cont_perm != Perm::Think
+            || self
+                .base_outcomes
+                .iter()
+                .any(|st| st.n_eff >= N_COV && (st.mean - 0.5).abs() >= 0.12)
+    }
+
     pub(crate) fn binding_perm(&self, cid: HypId) -> Option<Perm> {
         self.binding(cid).map(|b| b.perm)
     }
@@ -298,6 +329,42 @@ impl ModeSlot {
             self.affine = src.clone();
         }
         self.perm = Perm::Predict;
+    }
+
+    /// Expand binary-mode continuous linear readouts when a new continuous latch promotes.
+    pub(crate) fn install_bin_affine_after_latch(
+        &mut self,
+        new_in: usize,
+        num_actions: usize,
+        deps: Vec<Dep>,
+        cands: &[RlsAffine],
+        q_idx: usize,
+        act_slots: usize,
+    ) {
+        self.deps = deps;
+        self.affine = RlsAffine::new(new_in, 1, RLS_RIDGE);
+        self.act_affines = (0..num_actions)
+            .map(|a| {
+                cands
+                    .get(q_idx * act_slots + a.min(act_slots - 1))
+                    .cloned()
+                    .unwrap_or_else(|| RlsAffine::new(new_in, 1, RLS_RIDGE))
+            })
+            .collect();
+        if num_actions == 0
+            && let Some(src) = cands.get(q_idx * act_slots)
+        {
+            self.affine = src.clone();
+        }
+        for row in &mut self.cont_resp {
+            if row.len() < new_in {
+                row.resize(new_in, ActionOutcomeStats::default());
+            }
+        }
+        self.bin_cont_perm = Perm::Predict;
+        self.bin_cont_brier = 0.12;
+        self.bin_cont_vs_base = PrequentialTest::default();
+        self.bin_cont_surprise = SurpriseMonitor::new();
     }
 
     fn reset_continuous(&mut self, in_dim: usize, out_dim: usize, num_actions: usize) {
@@ -333,7 +400,6 @@ impl ModeSlot {
         }
     }
 
-    /// Shadow continuous predictor (always uses full affine inside shadow evaluation).
     pub(crate) fn predict_shadow_cont(&self, z: &[f64], act: Option<u16>) -> Vec<f64> {
         if let Some(a) = act
             && let Some(af) = self.act_affines.get(a as usize)
@@ -344,7 +410,6 @@ impl ModeSlot {
         }
     }
 
-    /// Update shadow scalar-mean baseline.
     pub(crate) fn update_shadow_mean(&mut self, act: Option<u16>, tgt: &[f64]) {
         if let Some(a) = act {
             self.act_means[a as usize].update(tgt);
@@ -353,7 +418,6 @@ impl ModeSlot {
         }
     }
 
-    /// Update shadow continuous affine + baseline.
     pub(crate) fn update_shadow_cont(&mut self, z: &[f64], act: Option<u16>, tgt: &[f64]) {
         if let Some(a) = act {
             self.act_means[a as usize].update(tgt);
@@ -364,8 +428,6 @@ impl ModeSlot {
         }
     }
 
-    /// Continuous live observation with localized surprise revocation and `Think -> Predict` promotion.
-    /// Returns `(revoked, promoted)`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn observe_continuous_live(
         &mut self,
@@ -436,6 +498,21 @@ impl ModeSlot {
         }
     }
 
+    fn predict_bin_cont_raw(&self, z: &[f64], act: Option<u16>) -> Option<f64> {
+        if z.is_empty() {
+            return None;
+        }
+        let af = if let Some(a) = act {
+            self.act_affines.get(a as usize)?
+        } else {
+            &self.affine
+        };
+        if af.in_dim != z.len() || af.n < (af.in_dim as u64 + 2) {
+            return None;
+        }
+        Some(af.predict(z)[0].clamp(0.0, 1.0))
+    }
+
     fn binding(&self, cid: HypId) -> Option<&ConceptBinding> {
         self.bindings.iter().find(|b| b.concept_id == cid)
     }
@@ -488,6 +565,29 @@ impl ModeSlot {
         self.base_outcome(act)
     }
 
+    /// Unified binary predictor: Priority 1 active 1-bit `ConceptBinding`; Priority 2 validated
+    /// continuous linear readout (`bin_cont_perm != Think`); Priority 3 scalar `base_outcomes`.
+    pub(crate) fn predict_bin_with_z(
+        &self,
+        z: &[f64],
+        concept_bits: &[(HypId, u8)],
+        act: Option<u16>,
+    ) -> f64 {
+        if let Some(cid) = self.active_concept
+            && let Some(b) = self.binding(cid)
+            && b.perm != Perm::Think
+        {
+            let bit = lookup_bit(concept_bits, cid);
+            return b.predict(bit, act);
+        }
+        if self.bin_cont_perm != Perm::Think
+            && let Some(p) = self.predict_bin_cont_raw(z, act)
+        {
+            return p;
+        }
+        self.predict_base_bin(act)
+    }
+
     pub(crate) fn predict_bin_raw(&self, concept_bits: &[(HypId, u8)], act: Option<u16>) -> f64 {
         let st = self.active_outcome(concept_bits, act);
         if st.n_eff < 1.0 {
@@ -497,8 +597,79 @@ impl ModeSlot {
         }
     }
 
-    /// Run dormant `reverify` probes for all non-active concepts at this use-site.
-    /// Returns `(activated_concept_id, evals_spent)`.
+    /// Update continuous response statistics `E[(y - 0.5) * z_std[j] | q, a]` and (when no
+    /// concept is bound) prequentially maintain the live binary continuous linear readout.
+    pub(crate) fn observe_bin_continuous(
+        &mut self,
+        z: &[f64],
+        z_std: &[f64],
+        act: Option<u16>,
+        y: f64,
+        base_loss: f64,
+        num_actions: usize,
+    ) {
+        if z.is_empty() {
+            return;
+        }
+        let a_idx = act.map_or(0, usize::from).min(self.cont_resp.len() - 1);
+        let d = z_std.len();
+        if self.cont_resp[a_idx].len() < d {
+            self.cont_resp[a_idx].resize(d, ActionOutcomeStats::default());
+        }
+        let yc = y - 0.5;
+        for (j, &zj) in z_std.iter().enumerate() {
+            let prod = (yc * zj).clamp(-2.0, 2.0);
+            self.cont_resp[a_idx][j].update(prod);
+        }
+
+        // Maintain continuous linear binary readout whenever no 1-bit concept is bound.
+        if self.active_concept.is_some() {
+            return;
+        }
+        let z_dim = z.len();
+        if let Some(a) = act {
+            let ai = a as usize;
+            if ai < self.act_affines.len() && self.act_affines[ai].in_dim != z_dim {
+                self.act_affines[ai] = RlsAffine::new(z_dim, 1, RLS_RIDGE);
+                self.bin_cont_perm = Perm::Think;
+                self.bin_cont_vs_base = PrequentialTest::default();
+            }
+        } else if self.affine.in_dim != z_dim {
+            self.affine = RlsAffine::new(z_dim, 1, RLS_RIDGE);
+            self.bin_cont_perm = Perm::Think;
+            self.bin_cont_vs_base = PrequentialTest::default();
+        }
+
+        let pred_opt = self.predict_bin_cont_raw(z, act);
+        if let Some(p_lin) = pred_opt {
+            let l_lin = (y - p_lin) * (y - p_lin);
+            self.bin_cont_brier = 0.96 * self.bin_cont_brier + 0.04 * l_lin;
+            self.bin_cont_vs_base.record(l_lin, base_loss);
+            if self.bin_cont_perm != Perm::Think && self.bin_cont_surprise.observe_binary(l_lin) {
+                self.bin_cont_perm = Perm::Think;
+                self.bin_cont_brier = 0.25;
+                self.bin_cont_vs_base = PrequentialTest::default();
+                self.bin_cont_surprise.reset_after_revoke();
+                self.act_affines = (0..num_actions)
+                    .map(|_| RlsAffine::new(z_dim, 1, RLS_RIDGE))
+                    .collect();
+                self.affine = RlsAffine::new(z_dim, 1, RLS_RIDGE);
+                self.reset_slow_tracks();
+            } else if self.bin_cont_perm == Perm::Think
+                && self.bin_cont_vs_base.wins(MIN_PROSP_N, REL_GAIN)
+            {
+                self.bin_cont_perm = Perm::Predict;
+            }
+        }
+        if let Some(a) = act
+            && let Some(af) = self.act_affines.get_mut(a as usize)
+        {
+            af.update(z, &[y]);
+        } else {
+            self.affine.update(z, &[y]);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn step_dormant_reverify(
         &mut self,
@@ -546,7 +717,6 @@ impl ModeSlot {
         (None, evals)
     }
 
-    /// Bind a newly promoted or existing concept at this use-site, demoting any prior active concept.
     pub(crate) fn bind_concept(&mut self, cid: HypId, num_actions: usize, perm: Perm) {
         let old_cid = self.active_concept;
         if let Some(old) = old_cid
@@ -563,8 +733,17 @@ impl ModeSlot {
         self.reset_all_reverify();
     }
 
-    /// Update active concept binding and check localized binary surprise revocation.
-    /// Returns `true` iff the active concept binding at this use-site was locally revoked.
+    fn reset_slow_tracks(&mut self) {
+        for st in &mut self.base_outcomes {
+            st.reset_slow_track();
+        }
+        for row in &mut self.cont_resp {
+            for st in row {
+                st.reset_slow_track();
+            }
+        }
+    }
+
     pub(crate) fn observe_active_concept(
         &mut self,
         cbits: &[(HypId, u8)],
@@ -581,11 +760,11 @@ impl ModeSlot {
         if did_revoke {
             self.active_concept = None;
             self.reset_all_reverify();
+            self.reset_slow_tracks();
         }
         did_revoke
     }
 
-    /// Transfer a winning binary `ModeShadow` state into a live `ModeSlot`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_bin_shadow(
         id: HypId,
@@ -599,30 +778,48 @@ impl ModeSlot {
     ) -> Self {
         let mut s = Self::new(id, in_dim, out_dim, num_actions, concept_ids, deps);
         s.base_outcomes = bs.base.clone();
-        if let Some((best_cid, avg_loss)) = bs.best_concept()
-            && let Some((_, tbl, _)) = bs.concepts.iter().find(|(c, _, _)| *c == best_cid)
-            && let Some(b) = s.binding_mut(best_cid)
-        {
-            b.install_from_shadow(tbl.clone(), avg_loss, perm);
-            s.active_concept = Some(best_cid);
+        s.cont_resp = bs.cont_resp.clone();
+        match bs.best_predictor() {
+            ShadowBest::Concept(best_cid, avg_loss) => {
+                if let Some((_, tbl, _)) = bs.concepts.iter().find(|(c, _, _)| *c == best_cid)
+                    && let Some(b) = s.binding_mut(best_cid)
+                {
+                    b.install_from_shadow(tbl.clone(), avg_loss, perm);
+                    s.active_concept = Some(best_cid);
+                }
+            }
+            ShadowBest::ContAffine(avg_loss) => {
+                if num_actions > 0 {
+                    s.act_affines = bs.cont_affines.clone();
+                } else if let Some(first) = bs.cont_affines.first() {
+                    s.affine = first.clone();
+                }
+                s.bin_cont_perm = Perm::Predict;
+                s.bin_cont_brier = avg_loss;
+            }
+            ShadowBest::Base => {}
         }
         s
     }
 }
 
-/// Lightweight per-state multi-concept evaluator inside a binary `ModeShadow`.
+/// Multi-concept + continuous-linear evaluator inside a binary `ModeShadow`.
 ///
-/// Grants `Perm::Think` concepts read-only combinatorial access inside candidate mode splits
-/// so a concept revoked at an unsplit parent (e.g. `M4b -> M4c`) can immediately prove its
-/// value inside the split modes.
+/// Evaluates `base`, all `ConceptLibrary` concepts (`Perm::Think` access), AND per-action
+/// continuous linear readouts over `z` strictly prequentially so candidate mode splits that
+/// expose opposite continuous slopes (e.g. `M4c-cold`, `C2-cold`, `S80-D`) prove their value.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct BinShadowSlot {
     pub(crate) base: Vec<ActionOutcomeStats>,
     pub(crate) concepts: Vec<(HypId, [Vec<ActionOutcomeStats>; 2], PrequentialTest)>,
+    pub(crate) cont_affines: Vec<RlsAffine>,
+    pub(crate) cont_test: PrequentialTest,
+    pub(crate) cont_resp: Vec<Vec<ActionOutcomeStats>>,
+    in_dim: usize,
 }
 
 impl BinShadowSlot {
-    pub(crate) fn new(num_actions: usize, concept_ids: &[HypId]) -> Self {
+    pub(crate) fn new(num_actions: usize, in_dim: usize, concept_ids: &[HypId]) -> Self {
         let na = num_actions.max(1);
         let concepts = concept_ids
             .iter()
@@ -637,9 +834,20 @@ impl BinShadowSlot {
                 )
             })
             .collect();
+        let cont_affines = if in_dim > 0 {
+            (0..na)
+                .map(|_| RlsAffine::new(in_dim, 1, RLS_RIDGE))
+                .collect()
+        } else {
+            Vec::new()
+        };
         Self {
             base: vec![ActionOutcomeStats::default(); na],
             concepts,
+            cont_affines,
+            cont_test: PrequentialTest::default(),
+            cont_resp: vec![vec![ActionOutcomeStats::default(); in_dim]; na],
+            in_dim,
         }
     }
 
@@ -653,7 +861,19 @@ impl BinShadowSlot {
         }
     }
 
-    pub(crate) fn predict(&self, concept_bits: &[(HypId, u8)], act: Option<u16>) -> f64 {
+    fn cont_pred(&self, z: &[f64], act: Option<u16>) -> Option<f64> {
+        if self.in_dim == 0 || z.len() != self.in_dim || self.cont_affines.is_empty() {
+            return None;
+        }
+        let a = act.map_or(0, usize::from).min(self.cont_affines.len() - 1);
+        let af = &self.cont_affines[a];
+        if af.n < (self.in_dim as u64 + 2) {
+            return None;
+        }
+        Some(af.predict(z)[0].clamp(0.0, 1.0))
+    }
+
+    pub(crate) fn predict(&self, z: &[f64], concept_bits: &[(HypId, u8)], act: Option<u16>) -> f64 {
         let mut best_p = self.base_pred(act);
         let mut best_avg = f64::INFINITY;
         for (cid, tbl, test) in &self.concepts {
@@ -673,10 +893,26 @@ impl BinShadowSlot {
                 }
             }
         }
+        if self.cont_test.n >= 6
+            && self.cont_test.sum_cand < self.cont_test.sum_base * 0.95
+            && let Some(cp) = self.cont_pred(z, act)
+        {
+            let avg = self.cont_test.sum_cand / f64::from(self.cont_test.n);
+            if avg < best_avg {
+                best_p = cp;
+            }
+        }
         best_p
     }
 
-    pub(crate) fn update(&mut self, concept_bits: &[(HypId, u8)], act: Option<u16>, y: f64) {
+    pub(crate) fn update(
+        &mut self,
+        z: &[f64],
+        z_std: &[f64],
+        concept_bits: &[(HypId, u8)],
+        act: Option<u16>,
+        y: f64,
+    ) {
         let a = act.map_or(0, usize::from).min(self.base.len() - 1);
         let bp = self.base_pred(act);
         let bl = (y - bp) * (y - bp);
@@ -686,39 +922,68 @@ impl BinShadowSlot {
             if let Some(&(_, bit)) = concept_bits.iter().find(|(id, _)| id == cid) {
                 let b = usize::from(bit != 0);
                 let st = &tbl[b][a];
-                let cp = if st.n_eff < 1.0 {
-                    0.5
-                } else {
-                    st.mean.clamp(0.0, 1.0)
-                };
-                let cl = (y - cp) * (y - cp);
-                test.record(cl, bl);
+                if st.n_eff >= 1.0 {
+                    let cp = st.mean.clamp(0.0, 1.0);
+                    let cl = (y - cp) * (y - cp);
+                    test.record(cl, bl);
+                }
                 tbl[b][a].update(y);
+            }
+        }
+
+        if self.in_dim > 0 && z.len() == self.in_dim && a < self.cont_affines.len() {
+            if let Some(cp) = self.cont_pred(z, act) {
+                let cl = (y - cp) * (y - cp);
+                self.cont_test.record(cl, bl);
+            }
+            self.cont_affines[a].update(z, &[y]);
+            let yc = y - 0.5;
+            for (j, &zj) in z_std.iter().take(self.in_dim).enumerate() {
+                self.cont_resp[a][j].update((yc * zj).clamp(-2.0, 2.0));
             }
         }
     }
 
-    pub(crate) fn best_concept(&self) -> Option<(HypId, f64)> {
-        let mut best: Option<(HypId, f64)> = None;
+    pub(crate) fn best_predictor(&self) -> ShadowBest {
+        let mut best_concept: Option<(HypId, f64)> = None;
         for (cid, _, test) in &self.concepts {
             if test.n < 8 || test.sum_cand >= test.sum_base * 0.85 {
                 continue;
             }
             let avg = test.sum_cand / f64::from(test.n);
-            if best.is_none_or(|(_, ba)| avg < ba) {
-                best = Some((*cid, avg));
+            if best_concept.is_none_or(|(_, ba)| avg < ba) {
+                best_concept = Some((*cid, avg));
             }
         }
-        best
+        let best_cont =
+            if self.cont_test.n >= 8 && self.cont_test.sum_cand < self.cont_test.sum_base * 0.85 {
+                Some(self.cont_test.sum_cand / f64::from(self.cont_test.n))
+            } else {
+                None
+            };
+        match (best_concept, best_cont) {
+            (Some((cid, ca)), Some(la)) => {
+                // Prefer symbolic 1-bit concept unless continuous linear readout beats it clearly.
+                if ca <= la + 0.02 {
+                    ShadowBest::Concept(cid, ca)
+                } else {
+                    ShadowBest::ContAffine(la)
+                }
+            }
+            (Some((cid, ca)), None) => ShadowBest::Concept(cid, ca),
+            (None, Some(la)) => ShadowBest::ContAffine(la),
+            (None, None) => ShadowBest::Base,
+        }
     }
 }
 
-/// Concept-aware four-state interventional equivalence classifier over two `ModeSlot`s.
+/// Concept- and continuous-response-aware four-state interventional equivalence classifier.
 pub(crate) fn classify_pair_slots(
     slots: &[ModeSlot],
     q_i: usize,
     q_j: usize,
     num_actions: usize,
+    cont_dim: usize,
 ) -> EquivState {
     if q_i == q_j {
         return EquivState::VerifiedEquivalent;
@@ -804,6 +1069,66 @@ pub(crate) fn classify_pair_slots(
         }
     }
 
+    // Continuous-response equivalence check: prevents merging two modes with identical
+    // marginal reward (e.g. 0.50 vs 0.50) but opposite continuous slopes (+x vs -x).
+    if cont_dim > 0 && ci_active.is_none() {
+        for a in 0..na {
+            let ri = &si_slot.cont_resp[a];
+            let rj = &sj_slot.cont_resp[a];
+            let d = cont_dim.min(ri.len()).min(rj.len());
+            for j in 0..d {
+                let si = &ri[j];
+                let sj = &rj[j];
+                let ci = si.n_eff >= N_COV;
+                let cj = sj.n_eff >= N_COV;
+                if si.n_total >= 8 && sj.n_total >= 8 {
+                    let early_diff = (si.mean - sj.mean).abs();
+                    if early_diff >= 0.45 && (!ci || !cj) {
+                        return EquivState::Distinguishable {
+                            action: a as u16,
+                            gap: early_diff,
+                        };
+                    }
+                }
+                if !ci || !cj {
+                    if uncovered.is_none() {
+                        let target_q = if si.n_eff <= sj.n_eff {
+                            q_i as u8
+                        } else {
+                            q_j as u8
+                        };
+                        uncovered = Some((target_q, a as u16));
+                    }
+                    continue;
+                }
+                let diff_f = (si.mean - sj.mean).abs();
+                let se_f = (si.se().powi(2) + sj.se().powi(2)).sqrt();
+                if diff_f - 3.0 * se_f >= CONT_DIST_MARGIN {
+                    return EquivState::Distinguishable {
+                        action: a as u16,
+                        gap: diff_f,
+                    };
+                }
+                if si.n_long >= 16 && sj.n_long >= 16 {
+                    let diff_l = (si.mean_long - sj.mean_long).abs();
+                    let se_l = (si.se_long().powi(2) + sj.se_long().powi(2)).sqrt();
+                    if diff_l - 3.0 * se_l >= CONT_DIST_MARGIN {
+                        return EquivState::Distinguishable {
+                            action: a as u16,
+                            gap: diff_l,
+                        };
+                    }
+                    let tost_ub = diff_l + 3.0 * se_l;
+                    if tost_ub > CONT_EQ_TOST_TOL || diff_f > 0.25 {
+                        all_tost_ok = false;
+                    }
+                } else {
+                    all_tost_ok = false;
+                }
+            }
+        }
+    }
+
     if let Some((probe_state, probe_action)) = uncovered {
         return EquivState::Unknown {
             probe_state,
@@ -845,10 +1170,10 @@ fn permutations_non_id(n: usize) -> Vec<Vec<u16>> {
     out
 }
 
-/// Nominate non-identity action-permutation symmetries between distinguishable covered mode pairs.
 pub(crate) fn nominate_symmetries_for(
     slots: &[ModeSlot],
     num_actions: usize,
+    cont_dim: usize,
     symmetries: &mut Vec<SymmetryHyp>,
     next_id: &mut u32,
 ) {
@@ -860,7 +1185,7 @@ pub(crate) fn nominate_symmetries_for(
     for i in 0..ns {
         for j in (i + 1)..ns {
             if !matches!(
-                classify_pair_slots(slots, i, j, num_actions),
+                classify_pair_slots(slots, i, j, num_actions, cont_dim),
                 EquivState::Distinguishable { .. }
             ) {
                 continue;
@@ -931,7 +1256,6 @@ pub(crate) fn nominate_symmetries_for(
     }
 }
 
-/// Strictly prequential update & pruning of candidate action-permutation symmetries.
 pub(crate) fn update_symmetries_for(
     slots: &[ModeSlot],
     symmetries: &mut Vec<SymmetryHyp>,

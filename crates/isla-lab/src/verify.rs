@@ -2,10 +2,10 @@
 
 use isla_core::expr::next_u32;
 use isla_core::{
-    Abstractor, CausalAgent, FeatureConfig, FeaturePool, FrontierTracker, HypothesisLearner,
-    LearnerConfig, MetacognitiveLearner, OpLibrary, Perm, RelationAgent, RelationConfig,
-    StateConfig, StateMachineLearner, TransKey, UnifiedAgent, UnifiedConfig, load_bytes,
-    save_bytes,
+    Abstractor, CausalAgent, EquivState, FeatureConfig, FeaturePool, FrontierTracker,
+    HypothesisLearner, LearnerConfig, LearningValueProbe, MetacognitiveLearner, ModeGraph,
+    ModeRule, OpLibrary, Perm, RelationAgent, RelationConfig, StateConfig, StateMachineLearner,
+    TransKey, UnifiedAgent, UnifiedConfig, load_bytes, save_bytes,
 };
 
 pub fn run_verify() -> bool {
@@ -19,9 +19,10 @@ pub fn run_verify() -> bool {
     let c7 = check_stage7_relation_contracts();
     let c71 = check_stage7_1_lifecycle_contracts();
     let c80 = check_stage8_0_identity_and_coexistence();
-    let all = c1 && c2 && c3 && c4 && c5 && c6 && c7 && c71 && c80;
+    let c81 = check_stage8_1_visibility_and_cont_equiv();
+    let all = c1 && c2 && c3 && c4 && c5 && c6 && c7 && c71 && c80 && c81;
     println!(
-        "VERIFY SUMMARY: readonly+checkpoint={} actionless={} noise_immunity={} stage4_p0_p1={} stage5_state={} stage6_unified={} stage7_relation={} stage7_1_lifecycle={} stage8_0_coexistence={} => {}",
+        "VERIFY SUMMARY: readonly+checkpoint={} actionless={} noise_immunity={} stage4_p0_p1={} stage5_state={} stage6_unified={} stage7_relation={} stage7_1_lifecycle={} stage8_0_coexistence={} stage8_1_visibility={} => {}",
         ok_str(c1),
         ok_str(c2),
         ok_str(c3),
@@ -31,6 +32,7 @@ pub fn run_verify() -> bool {
         ok_str(c7),
         ok_str(c71),
         ok_str(c80),
+        ok_str(c81),
         if all { "PASS" } else { "FAIL" }
     );
     all
@@ -785,6 +787,176 @@ fn check_stage8_0_identity_and_coexistence() -> bool {
     }
     println!(
         "  [PASS] Stage 8.0 coexistence (shrink-flush / TransKey stability / Think import / multi-concept parity)"
+    );
+    true
+}
+
+fn check_stage8_1_visibility_and_cont_equiv() -> bool {
+    let mut rng = 9380u64;
+    let unif = |r: &mut u64, lo: f64, hi: f64| -> f64 {
+        let u = f64::from(next_u32(r)) / f64::from(u32::MAX);
+        lo + u * (hi - lo)
+    };
+
+    // 1. Continuous-response equivalence guard: opposite slopes with identical 0.50 marginal
+    //    reward must classify `Distinguishable` with zero false merges, then collapse `2 -> 1`
+    //    when switched to fair-coin noise (`bisim_on` only).
+    let mut ag = RelationAgent::new(RelationConfig::binary(2, 2, 2, 9381));
+    let mut ag_off = RelationAgent::new(RelationConfig {
+        enable_bisim: false,
+        ..RelationConfig::binary(2, 2, 2, 9381)
+    });
+    let (mut q, mut pa, mut pr, mut pao, mut pro) = (0u8, None, 0.0, None, 0.0);
+    for _ in 0..1400 {
+        let tog = (next_u32(&mut rng) & 1) as u8;
+        q ^= tog;
+        let x0 = unif(&mut rng, -5.0, 5.0);
+        let x = [x0, unif(&mut rng, -5.0, 5.0)];
+        let d = [tog, (next_u32(&mut rng) & 1) as u8];
+        let a = ag.step_control(&x, &d, pa, pr, 15, true);
+        let ao = ag_off.step_control(&x, &d, pao, pro, 15, true);
+        let a_star = u16::from((x0 > 0.0) ^ (q == 1));
+        pr = f64::from(a == a_star);
+        pro = f64::from(ao == a_star);
+        pa = Some(a);
+        pao = Some(ao);
+    }
+    if ag.n_modes() != 2
+        || ag.stats().bisim_merged != 0
+        || !matches!(ag.classify_pair(0, 1), EquivState::Distinguishable { .. })
+    {
+        println!(
+            "  [FAIL] Stage 8.1 opposite-slope equivalence guard failed (modes={} merged={} state={:?})",
+            ag.n_modes(),
+            ag.stats().bisim_merged,
+            ag.classify_pair(0, 1)
+        );
+        return false;
+    }
+    let mut ag_on = ag.clone();
+    let (mut pa1, mut pr1, mut pa2, mut pr2) = (None, 0.0, None, 0.0);
+    for _ in 0..1600 {
+        let d = [
+            (next_u32(&mut rng) & 1) as u8,
+            (next_u32(&mut rng) & 1) as u8,
+        ];
+        let x = [unif(&mut rng, -5.0, 5.0), unif(&mut rng, -5.0, 5.0)];
+        let r = f64::from(next_u32(&mut rng) & 1);
+        let a1 = ag_on.step_control(&x, &d, pa1, pr1, 40, true);
+        let a2 = ag_off.step_control(&x, &d, pa2, pr2, 40, true);
+        pa1 = Some(a1);
+        pr1 = r;
+        pa2 = Some(a2);
+        pr2 = r;
+    }
+    if ag_on.n_modes() != 1 || ag_off.n_modes() != 2 {
+        println!(
+            "  [FAIL] Stage 8.1 continuous fair-coin collapse failed (on={} off={})",
+            ag_on.n_modes(),
+            ag_off.n_modes()
+        );
+        return false;
+    }
+
+    // 2. ModeScreener + continuous readout white-noise silence (600 steps -> 0 promotions).
+    let mut ag_n = RelationAgent::new(RelationConfig::binary(3, 3, 2, 9382));
+    let (mut pan, mut prn) = (None, 0.0);
+    for _ in 0..600 {
+        let x = [
+            unif(&mut rng, -5.0, 5.0),
+            unif(&mut rng, -5.0, 5.0),
+            unif(&mut rng, -5.0, 5.0),
+        ];
+        let d = [
+            (next_u32(&mut rng) & 1) as u8,
+            (next_u32(&mut rng) & 1) as u8,
+            (next_u32(&mut rng) & 1) as u8,
+        ];
+        let a = ag_n.step_control(&x, &d, pan, prn, 20, true);
+        prn = f64::from(next_u32(&mut rng) & 1);
+        pan = Some(a);
+    }
+    if ag_n.n_modes() != 1 || ag_n.latched_slots() != 0 || !ag_n.concept_infos().is_empty() {
+        println!("  [FAIL] Stage 8.1 ModeScreener promoted on continuous white noise");
+        return false;
+    }
+
+    // 3. `bin_cont` stays strictly `Perm::Predict` (never bypasses concept-gated `Perm::Act`),
+    //    and obeys read-only `query == step_frozen` & `model_bytes()` invariance.
+    let mut ag_bc = RelationAgent::new(RelationConfig {
+        enable_geo_predicates: false,
+        enable_modes: false,
+        ..RelationConfig::binary(2, 0, 2, 9383)
+    });
+    let (mut pab, mut prb) = (None, 0.0);
+    for _ in 0..240 {
+        let x = [unif(&mut rng, -5.0, 5.0), unif(&mut rng, -5.0, 5.0)];
+        let a = ag_bc.step_control(&x, &[], pab, prb, 50, true);
+        prb = f64::from(a == u16::from(x[0] > 0.0));
+        pab = Some(a);
+    }
+    let m_snap = ag_bc.model_bytes().unwrap();
+    let qp_pos = ag_bc.query(&[3.0, 0.0], &[], None, Some(1));
+    let qp_neg = ag_bc.query(&[-3.0, 0.0], &[], None, Some(1));
+    let fp_pos = ag_bc.clone().step_frozen(&[3.0, 0.0], &[], None, Some(1));
+    let qa_pos = ag_bc.query_action(&[3.0, 0.0], &[], None);
+    let qa_neg = ag_bc.query_action(&[-3.0, 0.0], &[], None);
+    if qp_pos != fp_pos
+        || qp_pos.perm != Perm::Predict
+        || qp_pos.values[0] <= 0.70
+        || qp_neg.values[0] >= 0.30
+        || qa_pos != qa_neg
+        || m_snap != ag_bc.model_bytes().unwrap()
+    {
+        println!(
+            "  [FAIL] Stage 8.1 bin_cont Predict-tier / read-only boundary violated (perm={:?} pos={:.3} neg={:.3} qa={qa_pos:?}/{qa_neg:?})",
+            qp_pos.perm, qp_pos.values[0], qp_neg.values[0]
+        );
+        return false;
+    }
+
+    // 4. LearningValueProbe fork isolation + incomplete-horizon `None` (`Unknown`) contract.
+    let src = RelationAgent::new(RelationConfig {
+        enable_modes: false,
+        ..RelationConfig::binary(2, 2, 2, 9384)
+    });
+    let src_bytes = src.model_bytes().unwrap();
+    let g_tog = ModeGraph(vec![
+        ModeRule {
+            key: TransKey::Disc(0),
+            next0: 0,
+            next1: 1,
+        },
+        ModeRule {
+            key: TransKey::Disc(0),
+            next0: 1,
+            next1: 0,
+        },
+    ]);
+    let mut probe = LearningValueProbe::new(src.fork_with_mode_graph(g_tog), src.clone());
+    for _ in 0..48 {
+        let x = [unif(&mut rng, -5.0, 5.0), unif(&mut rng, -5.0, 5.0)];
+        let d = [
+            (next_u32(&mut rng) & 1) as u8,
+            (next_u32(&mut rng) & 1) as u8,
+        ];
+        probe.observe_reward(&x, &d, None, Some(1), f64::from(x[0] > 0.0));
+    }
+    let s = probe.summary();
+    if src_bytes != src.model_bytes().unwrap()
+        || s.n_steps != 48
+        || s.horizon_gain[0].is_none()
+        || s.horizon_gain[1].is_some()
+        || s.horizon_gain[2].is_some()
+        || s.horizon_gain[3].is_some()
+    {
+        println!(
+            "  [FAIL] Stage 8.1 LearningValueProbe isolation / Unknown horizon contract violated"
+        );
+        return false;
+    }
+    println!(
+        "  [PASS] Stage 8.1 visibility & equivalence (cont-equiv / screener silence / bin_cont Predict-only / V_learning Unknown)"
     );
     true
 }

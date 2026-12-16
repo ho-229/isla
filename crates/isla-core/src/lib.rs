@@ -9,6 +9,7 @@ pub mod learner;
 pub mod relation;
 pub mod state;
 pub mod transducer;
+pub mod value_probe;
 
 pub use abstractor::{Abstractor, BinOp, BoolExpr, CmpOp, NumExpr, OpLibrary, ProgramHyp};
 pub use control::{CausalAgent, FrontierTracker};
@@ -22,11 +23,12 @@ pub use relation::{
     concept::ConceptInfo,
     evidence::{EquivState, HypId, Perm, SymmetryHyp},
     metric::{GeoPredKind, GeoPredicate},
-    mode_graph::{ModeRule, TransKey},
+    mode_graph::{ModeGraph, ModeRule, TransKey},
     telemetry::{LearningActionKind, LearningEvent, LearningTelemetry},
 };
 pub use state::{StateConfig, StateMachineLearner, StatePred, StateStats};
 pub use transducer::{UnifiedAgent, UnifiedConfig, UnifiedPred, UnifiedStats};
+pub use value_probe::{LearningValueProbe, LearningValueSummary, PROBE_HORIZONS};
 
 use serde::{Deserialize, Serialize};
 
@@ -43,3 +45,5 @@ mod tests;
 mod tests_stage7;
 #[cfg(test)]
 mod tests_stage8;
+#[cfg(test)]
+mod tests_stage8_1;

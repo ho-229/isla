@@ -4,7 +4,103 @@
 //! Strictly observational in Stage 8: zero influence on predictions, nominations,
 //! actions, or updates. Incomplete horizons stay `None` (`Unknown`), never zero-filled.
 
+use super::evidence::Perm;
 use serde::{Deserialize, Serialize};
+
+/// Configuration for `RelationAgent`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RelationConfig {
+    pub cont_dim: usize,
+    pub disc_dim: usize,
+    pub num_actions: usize,
+    pub out_dim: usize,
+    pub binary_target: bool,
+    pub enable_latch: bool,
+    pub enable_modes: bool,
+    pub enable_bisim: bool,
+    pub enable_geo_predicates: bool,
+    pub allow_concept_freeze: bool,
+    pub scalar_surprise_only: bool,
+    pub scalar_surprise_zero_center: bool,
+    pub isotropic_metric_only: bool,
+    pub max_states: usize,
+    pub seed: u64,
+}
+
+impl RelationConfig {
+    pub fn continuous(
+        cont_dim: usize,
+        disc_dim: usize,
+        num_actions: usize,
+        out_dim: usize,
+        seed: u64,
+    ) -> Self {
+        Self {
+            cont_dim,
+            disc_dim,
+            num_actions,
+            out_dim: out_dim.max(1),
+            binary_target: false,
+            enable_latch: cont_dim > 0 && disc_dim > 0,
+            enable_modes: disc_dim > 0 || num_actions > 0,
+            enable_bisim: true,
+            enable_geo_predicates: false,
+            allow_concept_freeze: true,
+            scalar_surprise_only: false,
+            scalar_surprise_zero_center: false,
+            isotropic_metric_only: false,
+            max_states: 6,
+            seed,
+        }
+    }
+
+    pub fn binary(cont_dim: usize, disc_dim: usize, num_actions: usize, seed: u64) -> Self {
+        Self {
+            cont_dim,
+            disc_dim,
+            num_actions,
+            out_dim: 1,
+            binary_target: true,
+            enable_latch: cont_dim > 0 && disc_dim > 0,
+            enable_modes: disc_dim > 0 || num_actions > 0,
+            enable_bisim: true,
+            enable_geo_predicates: cont_dim > 0,
+            allow_concept_freeze: true,
+            scalar_surprise_only: false,
+            scalar_surprise_zero_center: false,
+            isotropic_metric_only: false,
+            max_states: 6,
+            seed,
+        }
+    }
+}
+
+/// Output of `query`, `step_frozen`, and `observe`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RelationPred {
+    pub values: Vec<f64>,
+    pub mode: u8,
+    pub perm: Perm,
+}
+
+/// Diagnostic telemetry snapshot for `RelationAgent`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RelationStats {
+    pub n_modes: usize,
+    pub max_modes_seen: usize,
+    pub latched_slots: usize,
+    pub concepts_stored: usize,
+    pub promoted_relations: u64,
+    pub promoted_predicates: u64,
+    pub concept_evolutions: u64,
+    pub library_reactivations: u64,
+    pub revocations: u64,
+    pub bisim_merged: u64,
+    pub pruned_unreachable: u64,
+    pub unknown_blocks: u64,
+    pub shared_pairs: usize,
+    pub validated_symmetries: usize,
+}
 
 /// Multi-horizon post-action evaluation windows (in learning ticks).
 pub const EVENT_HORIZONS: [u64; 4] = [8, 32, 128, 512];

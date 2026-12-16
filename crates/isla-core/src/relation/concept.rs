@@ -39,6 +39,7 @@ pub struct ConceptInfo {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct ConceptEntry {
     pub(crate) pred: GeoPredicate,
+    pub(crate) origin_mode: Option<usize>,
     pub(crate) created_tick: u64,
     pub(crate) last_used_tick: u64,
 }
@@ -212,6 +213,11 @@ impl ConceptLibrary {
 
     pub(crate) fn resize_modes(&mut self, n_modes: usize) {
         let nm = n_modes.max(1);
+        if self.rings.len() != nm {
+            for c in &mut self.concepts {
+                c.origin_mode = None;
+            }
+        }
         self.rings = (0..nm)
             .map(|_| (0..self.act_slots).map(|_| SampleRing::new()).collect())
             .collect();
@@ -255,6 +261,7 @@ impl ConceptLibrary {
             p.locked = true;
             self.concepts.push(ConceptEntry {
                 pred: p,
+                origin_mode: None,
                 created_tick: tick,
                 last_used_tick: tick,
             });
@@ -295,10 +302,13 @@ impl ConceptLibrary {
             evals_spent += 1;
             let (cp, bit) = sh.eval_prob(z);
             let bp = sh.base_prob();
-            let cl = brier(cp, y);
-            let bl = brier(bp, y);
-            sh.vs_base.record(cl, bl);
-            sh.vs_active.record(cl, active_loss);
+            let warmed = sh.pred.source_action.is_none() || sh.bit_outcomes[bit].n_eff >= 1.0;
+            if warmed {
+                let cl = brier(cp, y);
+                let bl = brier(bp, y);
+                sh.vs_base.record(cl, bl);
+                sh.vs_active.record(cl, active_loss);
+            }
             sh.bit_outcomes[bit].update(y);
             sh.pred.update(z, y, false);
             sh.base_n += 1;
@@ -346,6 +356,7 @@ impl ConceptLibrary {
             // Single-update invariant: `chosen` already updated on `(z, y)` inside the shadow loop.
             self.concepts.push(ConceptEntry {
                 pred: chosen,
+                origin_mode: Some(q),
                 created_tick: self.tick,
                 last_used_tick: self.tick,
             });
@@ -371,7 +382,8 @@ impl ConceptLibrary {
             && let Some(entry) = self.concepts.iter_mut().find(|c| c.pred.id == cid)
         {
             entry.last_used_tick = self.tick;
-            if entry.pred.source_action == act && !entry.pred.locked {
+            let owner_ok = !allow_freeze || entry.origin_mode == Some(q);
+            if owner_ok && entry.pred.source_action == act && !entry.pred.locked {
                 entry.pred.update(z, y, allow_freeze);
             }
         }
@@ -488,8 +500,9 @@ impl ConceptLibrary {
                     && s.pred.parent.is_none()
             })
         {
-            let hs = build_halfspace(d, source_action, &m1, &m0, &v1, &v0, n1, n0, next_id);
-            let same_as_active = parent_hs_dims
+            let mut hs = build_halfspace(d, source_action, &m1, &m0, &v1, &v0, n1, n0, next_id);
+            self.rings[q][ring_idx].prefit_child(&mut hs, 2);
+            let mut same_as_active = parent_hs_dims
                 .as_ref()
                 .is_some_and(|pdims| *pdims == hs.active_dims);
             // If an existing frozen library Halfspace's subspace is contained in `hs.active_dims`,
@@ -508,6 +521,9 @@ impl ConceptLibrary {
                 })
                 .map(|c| c.pred.clone())
             {
+                if lib_parent.active_dims == hs.active_dims {
+                    same_as_active = true;
+                }
                 let pid = lib_parent.id;
                 let has_child = self.shadows.iter().any(|s| {
                     s.target_mode == q

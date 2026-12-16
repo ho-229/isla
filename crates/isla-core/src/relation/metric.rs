@@ -4,9 +4,9 @@
 use super::evidence::{HypId, Perm};
 use serde::{Deserialize, Serialize};
 
-pub(crate) const MAX_BUF: usize = 240;
+pub(crate) const MAX_HALF_BUF: usize = 120;
 pub(crate) const MIN_PROPOSE_BUF: usize = 96;
-pub(crate) const MIN_CLASS_BUF: f64 = 20.0;
+pub(crate) const MIN_CLASS_BUF: f64 = 14.0;
 const ADAGRAD_LR: f64 = 0.25;
 const L2_REG: f64 = 1e-4;
 const FREEZE_FAST_POST: u64 = 60;
@@ -190,19 +190,25 @@ impl GeoPredicate {
     }
 }
 
-/// Bounded per-(mode, action) sliding sample ring used strictly for offline proposal (`Propose != Validate`).
+/// Class-balanced per-(mode, action) sliding sample ring (`120` positive + `120` negative FIFO)
+/// used strictly for offline proposal (`Propose != Validate`). Prevents high on-policy accuracy
+/// from evicting minority-class failure examples needed to refine continuous boundaries.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct SampleRing {
-    items: Vec<(Vec<f64>, f64)>,
-    pos: usize,
+    pos: Vec<Vec<f64>>,
+    pos_idx: usize,
+    neg: Vec<Vec<f64>>,
+    neg_idx: usize,
     pub(crate) brier_ema: f64,
 }
 
 impl SampleRing {
     pub(crate) fn new() -> Self {
         Self {
-            items: Vec::new(),
-            pos: 0,
+            pos: Vec::new(),
+            pos_idx: 0,
+            neg: Vec::new(),
+            neg_idx: 0,
             brier_ema: 0.25,
         }
     }
@@ -210,36 +216,46 @@ impl SampleRing {
     pub(crate) fn push(&mut self, z: &[f64], dim: usize, y: f64, loss: f64) {
         self.brier_ema = 0.97 * self.brier_ema + 0.03 * loss;
         let zv = z[..dim.min(z.len())].to_vec();
-        if self.items.len() < MAX_BUF {
-            self.items.push((zv, y));
+        if y >= 0.5 {
+            if self.pos.len() < MAX_HALF_BUF {
+                self.pos.push(zv);
+            } else {
+                self.pos[self.pos_idx] = zv;
+                self.pos_idx = (self.pos_idx + 1) % MAX_HALF_BUF;
+            }
+        } else if self.neg.len() < MAX_HALF_BUF {
+            self.neg.push(zv);
         } else {
-            self.items[self.pos] = (zv, y);
-            self.pos = (self.pos + 1) % MAX_BUF;
+            self.neg[self.neg_idx] = zv;
+            self.neg_idx = (self.neg_idx + 1) % MAX_HALF_BUF;
         }
     }
 
     pub(crate) fn clear(&mut self) {
-        self.items.clear();
-        self.pos = 0;
+        self.pos.clear();
+        self.pos_idx = 0;
+        self.neg.clear();
+        self.neg_idx = 0;
         self.brier_ema = 0.25;
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.items.len()
+        self.pos.len() + self.neg.len()
     }
 
     /// Fraction of ring samples on which two predicates output the same bit.
     pub(crate) fn agreement_rate(&self, a: &GeoPredicate, b: &GeoPredicate) -> Option<f64> {
-        if self.items.len() < 24 {
+        let total = self.len();
+        if total < 24 {
             return None;
         }
         let mut same = 0usize;
-        for (x, _) in &self.items {
+        for x in self.pos.iter().chain(self.neg.iter()) {
             if a.predict_bit(x) == b.predict_bit(x) {
                 same += 1;
             }
         }
-        Some(same as f64 / self.items.len() as f64)
+        Some(same as f64 / total as f64)
     }
 
     /// Offline proposal-time refinement of a derived child predicate on past buffered samples ONLY
@@ -257,25 +273,29 @@ impl SampleRing {
                     *w /= norm;
                 }
                 let (mut s1, mut n1, mut s0, mut n0) = (0.0, 0.0, 0.0, 0.0);
-                for (x, y) in &self.items {
+                for x in &self.pos {
                     let dot: f64 = child
                         .active_dims
                         .iter()
                         .zip(child.lin.iter())
                         .map(|(&j, &wj)| wj * x.get(j).copied().unwrap_or(0.0))
                         .sum();
-                    if *y >= 0.5 {
-                        s1 += dot;
-                        n1 += 1.0;
-                    } else {
-                        s0 += dot;
-                        n0 += 1.0;
-                    }
+                    s1 += dot;
+                    n1 += 1.0;
+                }
+                for x in &self.neg {
+                    let dot: f64 = child
+                        .active_dims
+                        .iter()
+                        .zip(child.lin.iter())
+                        .map(|(&j, &wj)| wj * x.get(j).copied().unwrap_or(0.0))
+                        .sum();
+                    s0 += dot;
+                    n0 += 1.0;
                 }
                 if n1 >= 4.0 && n0 >= 4.0 {
                     let mid = 0.5 * (s1 / n1 + s0 / n0);
                     child.bias = -mid;
-                    // Also scale unit vector modestly for sharp initial calibration.
                     for w in &mut child.lin {
                         *w *= 2.0;
                     }
@@ -284,8 +304,14 @@ impl SampleRing {
             }
         }
         for _ in 0..passes {
-            for (x, y) in &self.items {
-                child.update(x, *y, false);
+            let m = self.pos.len().max(self.neg.len());
+            for i in 0..m {
+                if let Some(xp) = self.pos.get(i) {
+                    child.update(xp, 1.0, false);
+                }
+                if let Some(xn) = self.neg.get(i) {
+                    child.update(xn, 0.0, false);
+                }
             }
         }
         child.update_count = saved_updates;
@@ -299,12 +325,19 @@ impl SampleRing {
     /// Check whether a predicate correlates positively or negatively with `y` on this ring.
     pub(crate) fn needs_polarity_flip(&self, pred: &GeoPredicate) -> bool {
         let (mut s1, mut n1, mut s0, mut n0) = (0.0, 0.0, 0.0, 0.0);
-        for (x, y) in &self.items {
+        for x in &self.pos {
             if pred.predict_bit(x) == 1 {
-                s1 += *y;
+                s1 += 1.0;
                 n1 += 1.0;
             } else {
-                s0 += *y;
+                s0 += 1.0;
+                n0 += 1.0;
+            }
+        }
+        for x in &self.neg {
+            if pred.predict_bit(x) == 1 {
+                n1 += 1.0;
+            } else {
                 n0 += 1.0;
             }
         }
@@ -316,20 +349,22 @@ impl SampleRing {
         d: usize,
     ) -> Option<(Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, f64, f64)> {
         let (mut m1, mut m0, mut n1, mut n0) = (vec![0.0; d], vec![0.0; d], 0.0, 0.0);
-        for (x, y) in &self.items {
+        for x in &self.pos {
             if x.len() < d {
                 continue;
             }
-            if *y >= 0.5 {
-                n1 += 1.0;
-                for j in 0..d {
-                    m1[j] += x[j];
-                }
-            } else {
-                n0 += 1.0;
-                for j in 0..d {
-                    m0[j] += x[j];
-                }
+            n1 += 1.0;
+            for j in 0..d {
+                m1[j] += x[j];
+            }
+        }
+        for x in &self.neg {
+            if x.len() < d {
+                continue;
+            }
+            n0 += 1.0;
+            for j in 0..d {
+                m0[j] += x[j];
             }
         }
         if n1 < MIN_CLASS_BUF || n0 < MIN_CLASS_BUF {
@@ -340,20 +375,22 @@ impl SampleRing {
             m0[j] /= n0;
         }
         let (mut v1, mut v0) = (vec![0.0; d], vec![0.0; d]);
-        for (x, y) in &self.items {
+        for x in &self.pos {
             if x.len() < d {
                 continue;
             }
-            if *y >= 0.5 {
-                for j in 0..d {
-                    let e = x[j] - m1[j];
-                    v1[j] += e * e;
-                }
-            } else {
-                for j in 0..d {
-                    let e = x[j] - m0[j];
-                    v0[j] += e * e;
-                }
+            for j in 0..d {
+                let e = x[j] - m1[j];
+                v1[j] += e * e;
+            }
+        }
+        for x in &self.neg {
+            if x.len() < d {
+                continue;
+            }
+            for j in 0..d {
+                let e = x[j] - m0[j];
+                v0[j] += e * e;
             }
         }
         for j in 0..d {
@@ -372,7 +409,7 @@ impl SampleRing {
         iso: bool,
     ) -> f64 {
         let (mut s1, mut n1, mut s0, mut n0) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
-        for (x, y) in &self.items {
+        for x in &self.pos {
             if x.len() < d {
                 continue;
             }
@@ -381,13 +418,20 @@ impl SampleRing {
                 let q = if iso { quad[0] } else { quad[i] };
                 val += q * x[j] * x[j] + lin[i] * x[j];
             }
-            if *y >= 0.5 {
-                s1 += val;
-                n1 += 1.0;
-            } else {
-                s0 += val;
-                n0 += 1.0;
+            s1 += val;
+            n1 += 1.0;
+        }
+        for x in &self.neg {
+            if x.len() < d {
+                continue;
             }
+            let mut val = 0.0;
+            for (i, &j) in active.iter().enumerate() {
+                let q = if iso { quad[0] } else { quad[i] };
+                val += q * x[j] * x[j] + lin[i] * x[j];
+            }
+            s0 += val;
+            n0 += 1.0;
         }
         0.5 * (s1 / n1.max(1.0) + s0 / n0.max(1.0))
     }
