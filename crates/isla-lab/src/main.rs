@@ -1,19 +1,17 @@
-//! ISLA v2 laboratory runner: `verify`, `stage1..stage7`, `stage7_1`, `stage8_0`, `stage8_1`, `stage8_2`, `probes`, `blind`, or `all`.
+//! ISLA v2 laboratory runner: `verify`, `stage1..stage7`, `stage7_1`, `stage8_0`, `stage8_1`, `stage8_2`, `stage9`, `probes`, `blind`, or `all`.
 
 mod blind;
 mod probes;
-mod stage1;
-mod stage2;
-mod stage3;
-mod stage4;
-mod stage5;
-mod stage6;
 mod stage7;
 mod stage7_1;
 mod stage8_0;
 mod stage8_1;
 mod stage8_2;
+mod stage9;
+mod symbolic;
 mod verify;
+
+use symbolic::{stage1, stage2, stage3, stage4, stage5, stage6};
 
 fn main() {
     let cmd = std::env::args().nth(1).unwrap_or_else(|| "all".to_string());
@@ -30,6 +28,7 @@ fn main() {
         "stage8_0" => stage8_0::run_stage8_0(),
         "stage8_1" => stage8_1::run_stage8_1(),
         "stage8_2" => stage8_2::run_stage8_2(),
+        "stage9" => stage9::run_stage9(),
         "blind" => {
             blind::run_blind();
             true
@@ -52,11 +51,12 @@ fn main() {
             let s80 = stage8_0::run_stage8_0();
             let s81 = stage8_1::run_stage8_1();
             let s82 = stage8_2::run_stage8_2();
-            v && s1 && s2 && s3 && s4 && s5 && s6 && s7 && s71 && s80 && s81 && s82
+            let s9 = stage9::run_stage9();
+            v && s1 && s2 && s3 && s4 && s5 && s6 && s7 && s71 && s80 && s81 && s82 && s9
         }
         other => {
             eprintln!(
-                "Usage: isla-lab [verify|stage1|probes|stage2|stage3|stage4|stage5|stage6|stage7|stage7_1|stage8_0|stage8_1|stage8_2|blind|all] (got `{other}`)"
+                "Usage: isla-lab [verify|stage1|probes|stage2|stage3|stage4|stage5|stage6|stage7|stage7_1|stage8_0|stage8_1|stage8_2|stage9|blind|all] (got `{other}`)"
             );
             std::process::exit(2);
         }
