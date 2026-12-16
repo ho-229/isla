@@ -3,8 +3,8 @@
 use isla_core::expr::next_u32;
 use isla_core::{
     Abstractor, CausalAgent, FeatureConfig, FeaturePool, FrontierTracker, HypothesisLearner,
-    LearnerConfig, MetacognitiveLearner, OpLibrary, StateConfig, StateMachineLearner, UnifiedAgent,
-    UnifiedConfig, load_bytes, save_bytes,
+    LearnerConfig, MetacognitiveLearner, OpLibrary, RelationAgent, RelationConfig, StateConfig,
+    StateMachineLearner, UnifiedAgent, UnifiedConfig, load_bytes, save_bytes,
 };
 
 pub fn run_verify() -> bool {
@@ -15,15 +15,17 @@ pub fn run_verify() -> bool {
     let c4 = check_stage4_p0_p1_invariants();
     let c5 = check_stage5_recursive_state_contracts();
     let c6 = check_stage6_unified_transducer_contracts();
-    let all = c1 && c2 && c3 && c4 && c5 && c6;
+    let c7 = check_stage7_relation_contracts();
+    let all = c1 && c2 && c3 && c4 && c5 && c6 && c7;
     println!(
-        "VERIFY SUMMARY: readonly+checkpoint={} actionless={} noise_immunity={} stage4_p0_p1={} stage5_state={} stage6_unified={} => {}",
+        "VERIFY SUMMARY: readonly+checkpoint={} actionless={} noise_immunity={} stage4_p0_p1={} stage5_state={} stage6_unified={} stage7_relation={} => {}",
         ok_str(c1),
         ok_str(c2),
         ok_str(c3),
         ok_str(c4),
         ok_str(c5),
         ok_str(c6),
+        ok_str(c7),
         if all { "PASS" } else { "FAIL" }
     );
     all
@@ -426,6 +428,81 @@ fn check_stage6_unified_transducer_contracts() -> bool {
     }
     println!(
         "  [PASS] Stage 6 UnifiedAgent triple contract (query==frozen / model_bytes / checkpoint / actionless)"
+    );
+    true
+}
+
+fn check_stage7_relation_contracts() -> bool {
+    let mut ag = RelationAgent::new(RelationConfig::binary(0, 1, 0, 9690));
+    for t in 0..450usize {
+        let o = [u8::from(t % 3 == 0)];
+        let y = [f64::from(u8::from((t + 1) % 3 == 0))];
+        let _ = ag.observe(&[], &o, None, None, Some(&y), true);
+    }
+    if ag.n_modes() < 2 {
+        println!("  [FAIL] RelationAgent did not learn modes in verify");
+        return false;
+    }
+    let full = save_bytes(&ag).unwrap();
+    for o in [0u8, 1u8] {
+        let qp = ag.query(&[], &[o], None, None);
+        let fp = ag.clone().step_frozen(&[], &[o], None, None);
+        if qp != fp {
+            println!("  [FAIL] RelationAgent::query disagreed with step_frozen on o={o}");
+            return false;
+        }
+    }
+    if full != save_bytes(&ag).unwrap() {
+        println!("  [FAIL] RelationAgent::query mutated state");
+        return false;
+    }
+    let m_snap = ag.model_bytes().unwrap();
+    let mut saw_mode_change = false;
+    let first_m = ag.query(&[], &[0], None, None).mode;
+    for t in 0..12usize {
+        let p = ag.step_frozen(&[], &[u8::from(t % 3 == 0)], None, None);
+        if p.mode != first_m {
+            saw_mode_change = true;
+        }
+    }
+    if !saw_mode_change || m_snap != ag.model_bytes().unwrap() {
+        println!("  [FAIL] RelationAgent::step_frozen violated model_bytes invariance");
+        return false;
+    }
+    let mut ag_a: RelationAgent = load_bytes(&full).unwrap();
+    let mut ag_b: RelationAgent = load_bytes(&full).unwrap();
+    for t in 450..530usize {
+        let o = [u8::from(t % 3 == 0)];
+        let y = [f64::from(u8::from((t + 1) % 3 == 0))];
+        if ag_a.observe(&[], &o, None, None, Some(&y), true)
+            != ag_b.observe(&[], &o, None, None, Some(&y), true)
+        {
+            println!("  [FAIL] RelationAgent checkpoint continuation diverged");
+            return false;
+        }
+    }
+    if save_bytes(&ag_a).unwrap() != save_bytes(&ag_b).unwrap() {
+        println!("  [FAIL] RelationAgent post-checkpoint bytes diverged");
+        return false;
+    }
+    let mut ctrl = RelationAgent::new(RelationConfig::binary(0, 2, 2, 9691));
+    for t in 0..80usize {
+        let o = [(t & 1) as u8, 1];
+        let qa = ctrl.query_action(&[], &o, None);
+        let fa = ctrl.clone().select_action_frozen(&[], &o, None);
+        if qa != fa {
+            println!("  [FAIL] RelationAgent::query_action != select_action_frozen");
+            return false;
+        }
+        let _ = ctrl.step_control(&[], &o, None, 1.0, 0, true);
+    }
+    let st = ctrl.stats();
+    if st.n_modes != 1 || st.promoted_relations != 0 || st.bisim_merged != 0 {
+        println!("  [FAIL] RelationAgent::step_control learned with prev_act = None");
+        return false;
+    }
+    println!(
+        "  [PASS] Stage 7 RelationAgent triple contract (query==frozen / model_bytes / checkpoint / actionless)"
     );
     true
 }

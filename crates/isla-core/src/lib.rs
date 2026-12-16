@@ -6,6 +6,7 @@ pub mod control;
 pub mod expr;
 pub mod gate;
 pub mod learner;
+pub mod relation;
 pub mod state;
 pub mod transducer;
 
@@ -15,6 +16,11 @@ pub use expr::{ConceptExpr, ConceptPool, FeatureConfig, FeaturePool};
 pub use gate::{EvidenceGate, brier_loss};
 pub use learner::{
     HypothesisLearner, LeafStats, LearnerConfig, MetaPrediction, MetacognitiveLearner,
+};
+pub use relation::{
+    RelationAgent, RelationConfig, RelationPred, RelationStats,
+    evidence::{EquivState, Perm, SymmetryHyp},
+    metric::GeoPredKind,
 };
 pub use state::{StateConfig, StateMachineLearner, StatePred, StateStats};
 pub use transducer::{UnifiedAgent, UnifiedConfig, UnifiedPred, UnifiedStats};
@@ -30,3 +36,5 @@ pub fn load_bytes<T: for<'de> Deserialize<'de>>(b: &[u8]) -> Result<T, String> {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_stage7;
