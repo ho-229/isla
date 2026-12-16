@@ -7,6 +7,7 @@ pub mod expr;
 pub mod gate;
 pub mod learner;
 pub mod state;
+pub mod transducer;
 
 pub use abstractor::{Abstractor, BinOp, BoolExpr, CmpOp, NumExpr, OpLibrary, ProgramHyp};
 pub use control::{CausalAgent, FrontierTracker};
@@ -16,6 +17,7 @@ pub use learner::{
     HypothesisLearner, LeafStats, LearnerConfig, MetaPrediction, MetacognitiveLearner,
 };
 pub use state::{StateConfig, StateMachineLearner, StatePred, StateStats};
+pub use transducer::{UnifiedAgent, UnifiedConfig, UnifiedPred, UnifiedStats};
 
 use serde::{Deserialize, Serialize};
 

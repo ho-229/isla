@@ -3,8 +3,8 @@
 use isla_core::expr::next_u32;
 use isla_core::{
     Abstractor, CausalAgent, FeatureConfig, FeaturePool, FrontierTracker, HypothesisLearner,
-    LearnerConfig, MetacognitiveLearner, OpLibrary, StateConfig, StateMachineLearner, load_bytes,
-    save_bytes,
+    LearnerConfig, MetacognitiveLearner, OpLibrary, StateConfig, StateMachineLearner, UnifiedAgent,
+    UnifiedConfig, load_bytes, save_bytes,
 };
 
 pub fn run_verify() -> bool {
@@ -14,14 +14,16 @@ pub fn run_verify() -> bool {
     let c3 = check_white_noise_and_noisy_tv();
     let c4 = check_stage4_p0_p1_invariants();
     let c5 = check_stage5_recursive_state_contracts();
-    let all = c1 && c2 && c3 && c4 && c5;
+    let c6 = check_stage6_unified_transducer_contracts();
+    let all = c1 && c2 && c3 && c4 && c5 && c6;
     println!(
-        "VERIFY SUMMARY: readonly+checkpoint={} actionless={} noise_immunity={} stage4_p0_p1={} stage5_state={} => {}",
+        "VERIFY SUMMARY: readonly+checkpoint={} actionless={} noise_immunity={} stage4_p0_p1={} stage5_state={} stage6_unified={} => {}",
         ok_str(c1),
         ok_str(c2),
         ok_str(c3),
         ok_str(c4),
         ok_str(c5),
+        ok_str(c6),
         if all { "PASS" } else { "FAIL" }
     );
     all
@@ -340,6 +342,90 @@ fn check_stage5_recursive_state_contracts() -> bool {
     }
     println!(
         "  [PASS] Stage 5 StateMachineLearner triple contract (query / step_frozen / checkpoint / actionless)"
+    );
+    true
+}
+
+fn check_stage6_unified_transducer_contracts() -> bool {
+    let empty = OpLibrary::new();
+    let mut ag = UnifiedAgent::new(UnifiedConfig::new(1, 0, 9977));
+    for t in 0..400usize {
+        let _ = ag.observe_pred(
+            &[u8::from(t % 3 == 0)],
+            &[],
+            &empty,
+            f32::from((t + 1) % 3 == 0),
+        );
+    }
+    if ag.n_states() < 2 {
+        println!("  [FAIL] UnifiedAgent did not learn states in verify");
+        return false;
+    }
+    // 1. Read-only query_pred must equal clone().step_pred_frozen() AND mutate zero bytes.
+    let full = save_bytes(&ag).unwrap();
+    for o in [0u8, 1u8] {
+        let qp = ag.query_pred(&[o], &[], &empty);
+        let fp = ag.clone().step_pred_frozen(&[o], &[], &empty);
+        if qp != fp {
+            println!("  [FAIL] UnifiedAgent::query_pred disagreed with step_pred_frozen on o={o}");
+            return false;
+        }
+    }
+    if full != save_bytes(&ag).unwrap() {
+        println!("  [FAIL] UnifiedAgent::query_pred mutated state");
+        return false;
+    }
+    // 2. step_pred_frozen advances cur_q while keeping model_bytes() byte-exact.
+    let m_snap = ag.model_bytes().unwrap();
+    let init_q = ag.current_state();
+    let mut saw_change = false;
+    for t in 0..12usize {
+        let _ = ag.step_pred_frozen(&[u8::from(t % 3 == 0)], &[], &empty);
+        if ag.current_state() != init_q {
+            saw_change = true;
+        }
+    }
+    if !saw_change || m_snap != ag.model_bytes().unwrap() {
+        println!("  [FAIL] UnifiedAgent::step_pred_frozen violated parameter invariance");
+        return false;
+    }
+    // 3. Mid-run checkpoint byte-exact continuation.
+    let mut ag_a: UnifiedAgent = load_bytes(&full).unwrap();
+    let mut ag_b: UnifiedAgent = load_bytes(&full).unwrap();
+    for t in 400..480usize {
+        let o = [u8::from(t % 3 == 0)];
+        let y = f32::from((t + 1) % 3 == 0);
+        if ag_a.observe_pred(&o, &[], &empty, y) != ag_b.observe_pred(&o, &[], &empty, y) {
+            println!("  [FAIL] UnifiedAgent checkpoint continuation diverged");
+            return false;
+        }
+    }
+    if save_bytes(&ag_a).unwrap() != save_bytes(&ag_b).unwrap() {
+        println!("  [FAIL] UnifiedAgent post-checkpoint bytes diverged");
+        return false;
+    }
+    // 4. Zero action/state credit when prev_act = None in step_num & query_action_num == select_action_frozen.
+    let mut ctrl = UnifiedAgent::new(UnifiedConfig::new(2, 3, 9978));
+    for t in 0..80usize {
+        let o = [(t & 1) as u8, 1];
+        let qa = ctrl.query_action_num(&o, &[], &empty, None).map(|(a, _)| a);
+        let fa = ctrl.clone().select_action_frozen(&o, &[], &empty, None);
+        if qa != fa {
+            println!("  [FAIL] UnifiedAgent::query_action_num disagreed with select_action_frozen");
+            return false;
+        }
+        let _ = ctrl.step_num(&o, &[], &empty, None, 1.0, 0, true);
+    }
+    if ctrl.n_states() != 1
+        || ctrl.stats().promotions != 0
+        || ctrl.stats().bisim_merged != 0
+        || ctrl.reward_diagnostics().0 != 0
+    {
+        println!("  [FAIL] UnifiedAgent::step_num learned with prev_act = None");
+        return false;
+    }
+    println!(
+        "  [PASS] Stage 6 UnifiedAgent triple contract (query==frozen / model_bytes / checkpoint / actionless)"
     );
     true
 }

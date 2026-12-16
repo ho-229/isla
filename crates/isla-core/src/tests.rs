@@ -2,7 +2,7 @@ use crate::expr::next_u32;
 use crate::{
     Abstractor, BinOp, BoolExpr, CausalAgent, CmpOp, EvidenceGate, FeatureConfig, FeaturePool,
     FrontierTracker, HypothesisLearner, LearnerConfig, MetacognitiveLearner, NumExpr, OpLibrary,
-    StateConfig, StateMachineLearner, load_bytes, save_bytes,
+    StateConfig, StateMachineLearner, UnifiedAgent, UnifiedConfig, load_bytes, save_bytes,
 };
 
 #[test]
@@ -1178,4 +1178,393 @@ fn stage5_recursive_state_contracts_cycles_parity_aliased_control_and_merge() {
             sm_d.n_states()
         );
     }
+}
+
+#[test]
+fn stage6_unified_transducer_toggle_hidden_key_self_and_op_composition() {
+    let empty = OpLibrary::new();
+
+    // 1. U1: Action-driven Involution (Toggle-Lamp: f^2 = id, invisible h, persistent want, FakeBtn).
+    // Actions permuted: 0=FakeBtn, 1=Claim, 2=Toggle!
+    let mut rng = 9701u64;
+    let mut ag1 = UnifiedAgent::new(UnifiedConfig::new(3, 3, 9700));
+    for ep in 0..450usize {
+        ag1.reset_episode();
+        let mut h = 0u8;
+        let mut want = (next_u32(&mut rng) & 1) as u8;
+        let mut fake_led = 0u8;
+        let exp = if ep < 220 {
+            50
+        } else if ep < 360 {
+            15
+        } else {
+            5
+        };
+        let (mut pa, mut rew) = (None, 0.0f32);
+        for step in 0..12usize {
+            let d0 = (next_u32(&mut rng) & 1) as u8;
+            let obs = [1 - want, fake_led, d0]; // inverted want!
+            let act = ag1.step_num(&obs, &[], &empty, pa, rew, exp, true);
+            pa = Some(act);
+            rew = 0.0;
+            match act {
+                2 => h ^= 1,       // Toggle (f^2 = id)
+                0 => fake_led = 1, // FakeBtn
+                _ => {
+                    if h == want {
+                        rew = 1.0;
+                        want = (next_u32(&mut rng) & 1) as u8;
+                    }
+                }
+            }
+            if step == 11 {
+                let d0n = (next_u32(&mut rng) & 1) as u8;
+                let _ = ag1.step_num(&[1 - want, fake_led, d0n], &[], &empty, pa, rew, 0, true);
+            }
+        }
+    }
+    let snap1 = ag1.model_bytes().unwrap();
+    let (mut u1_rew, mut u1_fake, mut u1_flips_back) = (0usize, 0usize, 0usize);
+    for _ in 0..40 {
+        ag1.reset_runtime();
+        let mut h = 0u8;
+        let mut want = 1u8; // force 0->1 first, then alternate 1->0!
+        let mut fake_led = 0u8;
+        let mut pa = None;
+        for _ in 0..8usize {
+            let d0 = (next_u32(&mut rng) & 1) as u8;
+            let obs = [1 - want, fake_led, d0];
+            let qa = ag1.query_action_num(&obs, &[], &empty, pa).map(|(a, _)| a);
+            let act = ag1.select_action_frozen(&obs, &[], &empty, pa);
+            assert_eq!(
+                qa, act,
+                "U1 query_action_num disagreed with select_action_frozen"
+            );
+            let a = act.unwrap_or(0);
+            pa = Some(a);
+            match a {
+                2 => {
+                    if h == 1 {
+                        u1_flips_back += 1;
+                    }
+                    h ^= 1;
+                }
+                0 => {
+                    fake_led = 1;
+                    u1_fake += 1;
+                }
+                _ => {
+                    if h == want {
+                        u1_rew += 1;
+                        want ^= 1; // strictly forces alternating 0->1 and 1->0!
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(snap1, ag1.model_bytes().unwrap(), "U1 frozen mutated model");
+    assert!(
+        u1_rew >= 152 && u1_fake <= 4 && u1_flips_back >= 70 && ag1.n_states() == 2,
+        "U1 Toggle-Lamp failed: rew={u1_rew}/160 fake={u1_fake} fb={u1_flips_back} st={}",
+        ag1.n_states()
+    );
+
+    // 2. U2: Invisible Key + Visible Fake Switch + DropKey + Action Swap.
+    let mut ag2 = UnifiedAgent::new(UnifiedConfig::new(2, 4, 9710));
+    let eval_hidden_t3 = |ag: &mut UnifiedAgent, swap: bool, r: &mut u64| -> (usize, usize) {
+        let (grab_a, fake_a, open_a) = if swap {
+            (1u16, 0u16, 2u16)
+        } else {
+            (0u16, 1u16, 2u16)
+        };
+        let (mut clears, mut fakes) = (0usize, 0usize);
+        for _ in 0..40 {
+            ag.reset_runtime();
+            let (mut key, mut light, mut pa) = (0u8, 0u8, None);
+            for _ in 0..6usize {
+                let obs = [light, (next_u32(r) & 1) as u8];
+                let act = ag
+                    .select_action_frozen(&obs, &[], &empty, pa)
+                    .unwrap_or(fake_a);
+                pa = Some(act);
+                if act == grab_a {
+                    key = 1;
+                    light = 1;
+                } else if act == fake_a {
+                    light = 1;
+                    fakes += 1;
+                } else if act == open_a && key == 1 {
+                    clears += 1;
+                    break;
+                } else if act == 3 {
+                    key = 0;
+                }
+            }
+        }
+        (clears, fakes)
+    };
+    for phase in 0..2usize {
+        let swap = phase == 1;
+        let (grab_a, fake_a, open_a) = if swap {
+            (1u16, 0u16, 2u16)
+        } else {
+            (0u16, 1u16, 2u16)
+        };
+        let eps = if swap { 600 } else { 450 };
+        for ep in 0..eps {
+            ag2.reset_episode();
+            let (mut key, mut light, mut pa, mut rew) = (0u8, 0u8, None, 0.0f32);
+            let exp = if ep < 250 {
+                45
+            } else if ep < 400 {
+                15
+            } else {
+                5
+            };
+            for _ in 0..6usize {
+                let obs = [light, (next_u32(&mut rng) & 1) as u8];
+                let act = ag2.step_num(&obs, &[], &empty, pa, rew, exp, true);
+                pa = Some(act);
+                rew = 0.0;
+                if act == grab_a {
+                    key = 1;
+                    light = 1;
+                } else if act == fake_a {
+                    light = 1;
+                } else if act == open_a {
+                    if key == 1 {
+                        rew = 1.0;
+                        let _ = ag2.step_num(&[light, 0], &[], &empty, pa, rew, 0, true);
+                        break;
+                    }
+                } else if act == 3 {
+                    key = 0;
+                }
+            }
+        }
+        let (cl, fk) = eval_hidden_t3(&mut ag2, swap, &mut rng);
+        assert!(
+            cl >= 36 && fk <= 4,
+            "U2 Hidden-T3 phase={phase} failed: clears={cl}/40 fakes={fk}"
+        );
+    }
+
+    // 3. U3: Unified Functional Self + Recursive Hidden State (Hidden-S4b mid-reversal preservation).
+    let mut ag3 = UnifiedAgent::new(UnifiedConfig::new(4, 0, 9720));
+    let mut h = 0u8;
+    for _ in 0..900 {
+        let s = (next_u32(&mut rng) & 1) as u8;
+        let ctx = (next_u32(&mut rng) & 1) as u8;
+        h ^= s;
+        let obs = [
+            s,
+            ctx,
+            (next_u32(&mut rng) & 1) as u8,
+            (next_u32(&mut rng) & 1) as u8,
+        ];
+        let _ = ag3.observe_pred(&obs, &[], &empty, f32::from(h));
+    }
+    let pre_st3 = ag3.n_states();
+    let (mut min_c0, mut sum_c0, mut chk_n, mut saw_susp, mut saw_prior) =
+        (1.0f32, 0.0f32, 0usize, false, false);
+    for t in 1..=900usize {
+        let s = (next_u32(&mut rng) & 1) as u8;
+        let ctx = (next_u32(&mut rng) & 1) as u8;
+        h ^= s;
+        let obs = [
+            s,
+            ctx,
+            (next_u32(&mut rng) & 1) as u8,
+            (next_u32(&mut rng) & 1) as u8,
+        ];
+        let _ = ag3.observe_pred(&obs, &[], &empty, f32::from(h ^ ctx));
+        if ag3.has_prior() {
+            saw_prior = true;
+        }
+        if t >= 20 && t % 20 == 0 {
+            let mut probe = ag3.clone();
+            let mut ph = h;
+            let mut ok0 = 0usize;
+            for _ in 0..40 {
+                let ps = (next_u32(&mut rng) & 1) as u8;
+                ph ^= ps;
+                let p0 = probe.step_pred_frozen(&[ps, 0, 0, 0], &[], &empty);
+                ok0 += usize::from((p0.pred >= 0.5) == (ph == 1));
+                if probe.query_pred(&[0, 1, 0, 0], &[], &empty).suspended {
+                    saw_susp = true;
+                }
+            }
+            if t >= 60 {
+                let a0 = ok0 as f32 / 40.0;
+                min_c0 = min_c0.min(a0);
+                sum_c0 += a0;
+                chk_n += 1;
+            }
+        }
+    }
+    let mut probe = ag3.clone();
+    let mut ph = h;
+    let (mut e0, mut e1) = (0usize, 0usize);
+    for _ in 0..100 {
+        let ps = (next_u32(&mut rng) & 1) as u8;
+        ph ^= ps;
+        let p0 = probe.step_pred_frozen(&[ps, 0, 0, 0], &[], &empty);
+        e0 += usize::from((p0.pred >= 0.5) == (ph == 1));
+        let p1 = probe.query_pred(&[0, 1, 0, 0], &[], &empty);
+        e1 += usize::from((p1.pred >= 0.5) == ((ph ^ 1) == 1));
+    }
+    let m0 = sum_c0 / chk_n.max(1) as f32;
+    assert!(
+        pre_st3 == 2
+            && ag3.n_states() == 2
+            && saw_prior
+            && !ag3.has_prior()
+            && saw_susp
+            && m0 >= 0.95
+            && min_c0 >= 0.85
+            && e0 >= 98
+            && e1 >= 95,
+        "U3 Hidden-S4b failed: pre={pre_st3} end={} prior={saw_prior}/{} susp={saw_susp} m0={m0:.3} min0={min_c0:.3} e=({e0},{e1})",
+        ag3.n_states(),
+        ag3.has_prior()
+    );
+
+    // 4. U4: Hidden Mode Lock (FlipMode f^2=id) x Stage 2 OpLibrary (unseen 70..=500).
+    let mut lib = OpLibrary::new();
+    let mut abs0 = Abstractor::new(2);
+    for t in 0..90u32 {
+        let b = 2 + (next_u32(&mut rng) % 10);
+        let q = 1 + (next_u32(&mut rng) % 8);
+        let a = if t % 2 == 0 {
+            b * q
+        } else {
+            b * q + 1 + (next_u32(&mut rng) % (b - 1))
+        };
+        let _ = abs0.observe(&[a, b], a.is_multiple_of(b), &mut lib, true);
+    }
+    assert_eq!(lib.len(), 1);
+    let mut cfg4 = UnifiedConfig::new(2, 3, 9730);
+    cfg4.num_dim = 2;
+    cfg4.max_concepts = 6;
+    let mut ag4 = UnifiedAgent::new(cfg4);
+    let gen_pair = |lo_b: u32, span_b: u32, lo_q: u32, span_q: u32, want_div: bool, r: &mut u64| {
+        let b = lo_b + (next_u32(r) % span_b);
+        let q = lo_q + (next_u32(r) % span_q);
+        let a = if want_div {
+            b * q
+        } else {
+            b * q + 1 + (next_u32(r) % (b - 1))
+        };
+        (a, b)
+    };
+    for ep in 0..400usize {
+        ag4.reset_episode();
+        let mut mode = 0u8;
+        let (mut a, mut b) = gen_pair(2, 9, 1, 6, (next_u32(&mut rng) & 1) == 0, &mut rng);
+        let exp = if ep < 200 {
+            50
+        } else if ep < 320 {
+            15
+        } else {
+            5
+        };
+        let (mut pa, mut rew) = (None, 0.0f32);
+        for step in 0..10usize {
+            let obs = [
+                (next_u32(&mut rng) & 1) as u8,
+                (next_u32(&mut rng) & 1) as u8,
+            ];
+            let act = ag4.step_num(&obs, &[a, b], &lib, pa, rew, exp, true);
+            pa = Some(act);
+            rew = 0.0;
+            if act == 1 {
+                mode ^= 1;
+            } else if act == 0 && mode == u8::from(a.is_multiple_of(b)) {
+                rew = 1.0;
+                (a, b) = gen_pair(2, 9, 1, 6, (next_u32(&mut rng) & 1) == 0, &mut rng);
+            }
+            if step == 9 {
+                let obs2 = [
+                    (next_u32(&mut rng) & 1) as u8,
+                    (next_u32(&mut rng) & 1) as u8,
+                ];
+                let _ = ag4.step_num(&obs2, &[a, b], &lib, pa, rew, 0, true);
+            }
+        }
+    }
+    let snap4 = ag4.model_bytes().unwrap();
+    let (mut ok4, mut fk4, mut fb4) = (0usize, 0usize, 0usize);
+    for _ in 0..30 {
+        ag4.reset_runtime();
+        let mut mode = 0u8;
+        let mut want_div = true;
+        let (mut a, mut b) = gen_pair(13, 18, 5, 10, want_div, &mut rng);
+        let mut pa = None;
+        for _ in 0..8usize {
+            let obs = [
+                (next_u32(&mut rng) & 1) as u8,
+                (next_u32(&mut rng) & 1) as u8,
+            ];
+            let act = ag4
+                .select_action_frozen(&obs, &[a, b], &lib, pa)
+                .unwrap_or(2);
+            pa = Some(act);
+            if act == 1 {
+                if mode == 1 {
+                    fb4 += 1;
+                }
+                mode ^= 1;
+            } else if act == 2 {
+                fk4 += 1;
+            } else if act == 0 && mode == u8::from(a.is_multiple_of(b)) {
+                ok4 += 1;
+                want_div = !want_div;
+                (a, b) = gen_pair(13, 18, 5, 10, want_div, &mut rng);
+            }
+        }
+    }
+    assert_eq!(snap4, ag4.model_bytes().unwrap());
+    assert!(
+        ok4 >= 114 && fk4 <= 4 && fb4 >= 50 && ag4.n_states() <= 4 && ag4.pinned_concepts() >= 1,
+        "U4 HiddenMode x OpLibrary failed: rew={ok4}/120 fk={fk4} fb={fb4} st={} pinned={}",
+        ag4.n_states(),
+        ag4.pinned_concepts()
+    );
+
+    // 5. U6: Zero-spike interactive white noise & pure bisimulation collapse (+ ablation).
+    let mut ag6n = UnifiedAgent::new(UnifiedConfig::new(3, 3, 9731));
+    let (mut pa, mut rew) = (None, 0.0f32);
+    for _ in 0..1000 {
+        let obs = [
+            (next_u32(&mut rng) & 1) as u8,
+            (next_u32(&mut rng) & 1) as u8,
+            (next_u32(&mut rng) & 1) as u8,
+        ];
+        let act = ag6n.step_num(&obs, &[], &empty, pa, rew, 100, true);
+        pa = Some(act);
+        rew = f32::from((next_u32(&mut rng) & 1) as u8);
+    }
+    assert_eq!((ag6n.n_states(), ag6n.stats().max_states_seen), (1, 1));
+    let pat = [1u8, 0, 0];
+    let mut ag6b = UnifiedAgent::new(UnifiedConfig::new(1, 0, 9732));
+    let mut ag6boff = UnifiedAgent::new(UnifiedConfig {
+        enable_bisim: false,
+        ..UnifiedConfig::new(1, 0, 9732)
+    });
+    for t in 0..600usize {
+        let _ = ag6b.observe_pred(&[pat[t % 3]], &[], &empty, f32::from(pat[(t + 1) % 3]));
+        let _ = ag6boff.observe_pred(&[pat[t % 3]], &[], &empty, f32::from(pat[(t + 1) % 3]));
+    }
+    let ps6 = ag6b.stats();
+    for t in 600..1200usize {
+        let _ = ag6b.observe_pred(&[pat[t % 3]], &[], &empty, 0.0);
+        let _ = ag6boff.observe_pred(&[pat[t % 3]], &[], &empty, 0.0);
+    }
+    assert!(
+        ag6b.stats().bisim_merged - ps6.bisim_merged >= 2
+            && ag6b.stats().pruned_unreachable - ps6.pruned_unreachable == 0
+            && ag6b.n_states() == 1
+            && ag6boff.n_states() >= 3,
+        "U6 pure bisimulation/ablation failed"
+    );
 }
