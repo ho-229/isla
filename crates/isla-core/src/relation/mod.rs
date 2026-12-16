@@ -1,11 +1,13 @@
-//! Stage 7: Unified revocable relational hypotheses (`RelationAgent`).
+//! Stage 7.1: Unified revocable relational hypotheses (`RelationAgent`).
 //!
-//! Unites discrete hidden modes (`ModeGraph`), gated continuous latches (`LatchSpec`),
-//! isolated private continuous affine relations (`RlsAffine`), learned diagonal-metric
-//! continuous predicates (`GeoPredicatePool`), scale-invariant prequential evidence
-//! (`PrequentialTest`), localized residual revocation (`SurpriseMonitor`), three-state
-//! interventional equivalence (`Distinguishable / Unknown / TentativelyEquivalent`),
-//! and action-permutation symmetry discovery (`SymmetryHyp`).
+//! Unites gated continuous latches (`LatchSpec`), learned diagonal-metric geometric predicates
+//! (`GeoPredicatePool` over unified workspace `z_t = [cont_t, latches_t]`), isolated private
+//! continuous affine relations (`RlsAffine`), signed vector-residual & binary hidden-mode
+//! discovery (`ModeGraph` over `[disc_t, geo_bits, one_hot(prev_act)]`), single-update-per-sample
+//! promotion, truly scale-invariant prequential evidence (`PrequentialTest`), localized
+//! revocation (`SurpriseMonitor`), four-state interventional equivalence separating read-only
+//! knowledge sharing (`SharedTentative`) from state destruction (`VerifiedEquivalent`),
+//! action-permutation symmetry discovery (`SymmetryHyp`), and verified 2-step `PlanGate`s.
 
 pub mod affine;
 pub mod evidence;
@@ -29,7 +31,9 @@ const MAX_MODE_SHADOWS: usize = 12;
 const SHADOW_MAX_AGE: u32 = 360;
 const SHADOW_FAIL_AGE: u32 = 48;
 const N_COV: f64 = 8.0;
+const N_ACT_MIN: f64 = 4.0;
 const DIST_MARGIN: f64 = 0.15;
+const EQ_TOST_TOL: f64 = 0.20;
 const SYM_TOL: f64 = 0.15;
 const RLS_RIDGE: f64 = 0.05;
 const INIT_LOSS_GAMMA: f64 = 0.94;
@@ -47,6 +51,7 @@ pub struct RelationConfig {
     pub enable_bisim: bool,
     pub enable_geo_predicates: bool,
     pub scalar_surprise_only: bool,
+    pub scalar_surprise_zero_center: bool,
     pub isotropic_metric_only: bool,
     pub max_states: usize,
     pub seed: u64,
@@ -66,11 +71,12 @@ impl RelationConfig {
             num_actions,
             out_dim: out_dim.max(1),
             binary_target: false,
-            enable_latch: true,
-            enable_modes: true,
+            enable_latch: cont_dim > 0 && disc_dim > 0,
+            enable_modes: disc_dim > 0 || num_actions > 0,
             enable_bisim: true,
             enable_geo_predicates: false,
             scalar_surprise_only: false,
+            scalar_surprise_zero_center: false,
             isotropic_metric_only: false,
             max_states: 6,
             seed,
@@ -84,11 +90,12 @@ impl RelationConfig {
             num_actions,
             out_dim: 1,
             binary_target: true,
-            enable_latch: false,
+            enable_latch: cont_dim > 0 && disc_dim > 0,
             enable_modes: disc_dim > 0 || num_actions > 0,
             enable_bisim: true,
             enable_geo_predicates: cont_dim > 0,
             scalar_surprise_only: false,
+            scalar_surprise_zero_center: false,
             isotropic_metric_only: false,
             max_states: 6,
             seed,
@@ -116,6 +123,7 @@ pub struct RelationStats {
     pub bisim_merged: u64,
     pub pruned_unreachable: u64,
     pub unknown_blocks: u64,
+    pub shared_pairs: usize,
     pub validated_symmetries: usize,
 }
 
@@ -138,13 +146,22 @@ struct ModeSlot {
     act_affines: Vec<RlsAffine>,
     act_means: Vec<MeanVecBaseline>,
     affine_vs_mean: PrequentialTest,
-    act_outcomes: Vec<ActionOutcomeStats>,
+    /// Per-(geo_ctx, action) two-track outcome statistics (`len = n_ctx`, inner `len = num_actions.max(1)`).
+    ctx_outcomes: Vec<Vec<ActionOutcomeStats>>,
     surprise: SurpriseMonitor,
 }
 
 impl ModeSlot {
-    fn new(id: HypId, in_dim: usize, out_dim: usize, num_actions: usize, deps: Vec<Dep>) -> Self {
+    fn new(
+        id: HypId,
+        in_dim: usize,
+        out_dim: usize,
+        num_actions: usize,
+        n_ctx: usize,
+        deps: Vec<Dep>,
+    ) -> Self {
         let act_n = num_actions.max(1);
+        let ctx_n = n_ctx.max(1);
         Self {
             id,
             version: 1,
@@ -159,7 +176,7 @@ impl ModeSlot {
                 .map(|_| MeanVecBaseline::new(out_dim))
                 .collect(),
             affine_vs_mean: PrequentialTest::default(),
-            act_outcomes: vec![ActionOutcomeStats::default(); act_n],
+            ctx_outcomes: vec![vec![ActionOutcomeStats::default(); act_n]; ctx_n],
             surprise: SurpriseMonitor::new(),
         }
     }
@@ -178,26 +195,48 @@ impl ModeSlot {
         self.affine_vs_mean = PrequentialTest::default();
     }
 
-    fn predict_cont(&self, z: &[f64], act: Option<u16>, use_affine: bool) -> Vec<f64> {
+    fn reset_ctx_outcomes(&mut self, n_ctx: usize, num_actions: usize) {
+        let act_n = num_actions.max(1);
+        self.ctx_outcomes = vec![vec![ActionOutcomeStats::default(); act_n]; n_ctx.max(1)];
+    }
+
+    /// Strict `Think` gate: `Perm::Think` never exposes unvalidated affine weights externally.
+    fn predict_cont(&self, z: &[f64], act: Option<u16>, allow_affine: bool) -> Vec<f64> {
+        let can_use = allow_affine && self.perm != Perm::Think;
         if let Some(a) = act
             && let Some(af) = self.act_affines.get(a as usize)
         {
-            return if use_affine && af.n >= 4 {
+            return if can_use {
                 af.predict(z)
             } else {
                 self.act_means[a as usize].predict()
             };
         }
-        if use_affine && self.perm != Perm::Think {
+        if can_use {
             self.affine.predict(z)
         } else {
             self.mean_base.predict()
         }
     }
 
-    fn predict_bin(&self, act: Option<u16>) -> f64 {
-        let idx = act.map_or(0, usize::from);
-        let st = self.act_outcomes.get(idx).unwrap_or(&self.act_outcomes[0]);
+    fn outcome(&self, ctx: usize, act: Option<u16>) -> &ActionOutcomeStats {
+        let c = ctx.min(self.ctx_outcomes.len() - 1);
+        let a = act
+            .map_or(0, usize::from)
+            .min(self.ctx_outcomes[c].len() - 1);
+        &self.ctx_outcomes[c][a]
+    }
+
+    fn outcome_mut(&mut self, ctx: usize, act: Option<u16>) -> &mut ActionOutcomeStats {
+        let c = ctx.min(self.ctx_outcomes.len() - 1);
+        let a = act
+            .map_or(0, usize::from)
+            .min(self.ctx_outcomes[c].len() - 1);
+        &mut self.ctx_outcomes[c][a]
+    }
+
+    fn predict_bin(&self, ctx: usize, act: Option<u16>) -> f64 {
+        let st = self.outcome(ctx, act);
         if st.n_eff < 1.0 {
             0.5
         } else {
@@ -210,8 +249,10 @@ impl ModeSlot {
 struct LatchShadow {
     spec: LatchSpec,
     deps: Vec<Dep>,
+    /// Length `ns * act_slots`, indexed by `q * act_slots + a_idx`.
     cand: Vec<RlsAffine>,
     base: Vec<RlsAffine>,
+    act_slots: usize,
     vs_base: PrequentialTest,
     vs_main: PrequentialTest,
     val: f64,
@@ -234,8 +275,9 @@ struct ModeShadow {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct PrevCtrl {
     q: u8,
-    cont: Vec<f64>,
-    disc: Vec<u8>,
+    z: Vec<f64>,
+    geo_ctx: usize,
+    shadow_vals: Vec<(LatchSpec, f64)>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -282,7 +324,7 @@ struct RelationRuntime {
     prev_prev_act: Option<u16>,
 }
 
-/// Unified Stage 7 relational hypothesis agent.
+/// Unified Stage 7.1 relational hypothesis agent.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RelationAgent {
     model: RelationModel,
@@ -292,19 +334,33 @@ pub struct RelationAgent {
 fn build_trans_u(
     disc: &[u8],
     disc_dim: usize,
+    geo_bit: Option<u8>,
     prev_act: Option<u16>,
     num_actions: usize,
 ) -> Vec<u8> {
-    let mut u = vec![0u8; disc_dim + num_actions];
+    let g_len = usize::from(geo_bit.is_some());
+    let mut u = vec![0u8; disc_dim + g_len + num_actions];
     for (i, &b) in disc.iter().take(disc_dim).enumerate() {
         u[i] = u8::from(b != 0);
+    }
+    if let Some(gb) = geo_bit {
+        u[disc_dim] = gb;
     }
     if let Some(a) = prev_act
         && (a as usize) < num_actions
     {
-        u[disc_dim + a as usize] = 1;
+        u[disc_dim + g_len + a as usize] = 1;
     }
     u
+}
+
+fn build_cont_z(cont: &[f64], cont_dim: usize, latch_vals: &[f64]) -> Vec<f64> {
+    let mut z = Vec::with_capacity(cont_dim + latch_vals.len());
+    for i in 0..cont_dim {
+        z.push(cont.get(i).copied().unwrap_or(0.0));
+    }
+    z.extend_from_slice(latch_vals);
+    z
 }
 
 fn permutations_non_id(n: usize) -> Vec<Vec<u16>> {
@@ -343,10 +399,11 @@ impl RelationAgent {
             cfg.cont_dim,
             cfg.out_dim,
             cfg.num_actions,
+            1,
             Vec::new(),
         );
         next_id += 1;
-        let geo = GeoPredicatePool::new(cfg.cont_dim, cfg.isotropic_metric_only);
+        let geo = GeoPredicatePool::new(cfg.cont_dim, cfg.num_actions, cfg.isotropic_metric_only);
         let seed = cfg.seed.max(1);
         let model = RelationModel {
             cfg,
@@ -388,7 +445,6 @@ impl RelationAgent {
         Self { model, rt }
     }
 
-    /// Serializes model parameters only (must remain byte-invariant during frozen rollouts).
     pub fn model_bytes(&self) -> Result<Vec<u8>, String> {
         crate::save_bytes(&self.model)
     }
@@ -409,6 +465,26 @@ impl RelationAgent {
         self.model.geo.active_kind()
     }
 
+    pub fn active_geo_update_count(&self) -> u64 {
+        self.model.geo.active_update_count()
+    }
+
+    pub fn mode_affine_updates(&self, q: usize) -> u64 {
+        self.model.slots.get(q).map_or(0, |s| s.affine.n)
+    }
+
+    pub fn plan_gate_count(&self, prep: u16, goal: u16) -> u64 {
+        self.model
+            .plan_gates
+            .iter()
+            .find(|g| g.prep == prep && g.goal == goal)
+            .map_or(0, |g| g.stats.n_total)
+    }
+
+    pub fn active_plan(&self) -> Option<(u16, u16, bool)> {
+        self.rt.active_plan
+    }
+
     pub fn stats(&self) -> RelationStats {
         let mut s = self.model.stats.clone();
         s.n_modes = self.model.graph.len();
@@ -420,6 +496,16 @@ impl RelationAgent {
             .iter()
             .filter(|h| h.perm_tier != Perm::Think)
             .count();
+        let ns = self.model.graph.len();
+        let mut shared = 0usize;
+        for i in 0..ns {
+            for j in (i + 1)..ns {
+                if self.classify_pair(i, j) == EquivState::SharedTentative {
+                    shared += 1;
+                }
+            }
+        }
+        s.shared_pairs = shared;
         s
     }
 
@@ -432,7 +518,6 @@ impl RelationAgent {
             .collect()
     }
 
-    /// Pure runtime reset (zero model parameter mutation).
     pub fn reset_runtime(&mut self) {
         self.rt.cur_q = self.model.init_q.min((self.model.graph.len() - 1) as u8);
         self.rt.latch_vals = vec![0.0; self.model.latches.len()];
@@ -443,7 +528,6 @@ impl RelationAgent {
         self.rt.prev_prev_act = None;
     }
 
-    /// Training episode boundary: settles previous episode's `init_q` probes and resets cursors.
     pub fn reset_episode(&mut self) {
         self.model.has_episodes = true;
         if !self.model.init_locked
@@ -491,7 +575,34 @@ impl RelationAgent {
         self.rt.prev_prev_act = None;
     }
 
-    /// Strictly read-only prediction, semantically identical to `clone().step_frozen(...)`.
+    fn next_latches_ro(&self, cont: &[f64], disc: &[u8]) -> Vec<f64> {
+        let mut lvals = self.rt.latch_vals.clone();
+        for (i, lh) in self.model.latches.iter().enumerate() {
+            if lh.spec.matches(disc) {
+                lvals[i] = lh.spec.extract(cont);
+            }
+        }
+        lvals
+    }
+
+    fn advance_runtime_latches(&mut self, cont: &[f64], disc: &[u8]) {
+        for (i, lh) in self.model.latches.iter().enumerate() {
+            if lh.spec.matches(disc) {
+                self.rt.latch_vals[i] = lh.spec.extract(cont);
+            }
+        }
+    }
+
+    fn advance_shadow_latches(&mut self, cont: &[f64], disc: &[u8]) {
+        for ls in &mut self.model.latch_shadows {
+            if ls.spec.matches(disc) {
+                ls.val = ls.spec.extract(cont);
+                ls.has_val = true;
+            }
+        }
+    }
+
+    /// Strictly read-only prediction, identical to `clone().step_frozen(...)`.
     pub fn query(
         &self,
         cont: &[f64],
@@ -499,27 +610,27 @@ impl RelationAgent {
         prev_act: Option<u16>,
         query_act: Option<u16>,
     ) -> RelationPred {
+        let lvals = self.next_latches_ro(cont, disc);
+        let z = build_cont_z(cont, self.model.cfg.cont_dim, &lvals);
+        let gbit = self.model.geo.active_bit(&z);
         let u = build_trans_u(
             disc,
             self.model.cfg.disc_dim,
+            gbit,
             prev_act,
             self.model.cfg.num_actions,
         );
-        let nq = if prev_act.is_some() || self.model.cfg.num_actions == 0 {
+        let advance_mode =
+            prev_act.is_some() || self.model.cfg.num_actions == 0 || self.model.cfg.disc_dim > 0;
+        let nq = if advance_mode {
             self.model.graph.step(self.rt.cur_q, &u)
         } else {
             self.rt.cur_q
         };
-        let mut lvals = self.rt.latch_vals.clone();
-        for (i, lh) in self.model.latches.iter().enumerate() {
-            if lh.spec.matches(disc) {
-                lvals[i] = lh.spec.extract(cont);
-            }
-        }
-        self.predict_at(nq, cont, &lvals, query_act)
+        self.predict_at(nq, &z, gbit.unwrap_or(0) as usize, query_act)
     }
 
-    /// Frozen step: advances runtime mode & latch cursors ONLY (`model_bytes()` 100% invariant).
+    /// Frozen step advancing runtime mode & latch cursors ONLY (`model_bytes()` invariant).
     pub fn step_frozen(
         &mut self,
         cont: &[f64],
@@ -527,96 +638,174 @@ impl RelationAgent {
         prev_act: Option<u16>,
         query_act: Option<u16>,
     ) -> RelationPred {
+        self.advance_runtime_latches(cont, disc);
+        let z = build_cont_z(cont, self.model.cfg.cont_dim, &self.rt.latch_vals);
+        let gbit = self.model.geo.active_bit(&z);
         let u = build_trans_u(
             disc,
             self.model.cfg.disc_dim,
+            gbit,
             prev_act,
             self.model.cfg.num_actions,
         );
-        if prev_act.is_some() || self.model.cfg.num_actions == 0 {
+        let advance_mode =
+            prev_act.is_some() || self.model.cfg.num_actions == 0 || self.model.cfg.disc_dim > 0;
+        if advance_mode {
             self.rt.cur_q = self.model.graph.step(self.rt.cur_q, &u);
         }
-        for (i, lh) in self.model.latches.iter().enumerate() {
-            if lh.spec.matches(disc) {
-                self.rt.latch_vals[i] = lh.spec.extract(cont);
-            }
-        }
-        let lvals = self.rt.latch_vals.clone();
-        self.predict_at(self.rt.cur_q, cont, &lvals, query_act)
+        self.predict_at(self.rt.cur_q, &z, gbit.unwrap_or(0) as usize, query_act)
     }
 
-    /// Strictly read-only greedy action query (matches `clone().select_action_frozen(...)`).
-    pub fn query_action(&self, _cont: &[f64], disc: &[u8], prev_act: Option<u16>) -> Option<u16> {
+    /// Strictly read-only greedy/planned action query using continuous inputs, latches,
+    /// learned geometric predicates, and hidden modes (`== clone().select_action_frozen(...)`).
+    pub fn query_action(&self, cont: &[f64], disc: &[u8], prev_act: Option<u16>) -> Option<u16> {
+        let lvals = self.next_latches_ro(cont, disc);
+        let z = build_cont_z(cont, self.model.cfg.cont_dim, &lvals);
+        let gbit = self.model.geo.active_bit(&z);
         let u = build_trans_u(
             disc,
             self.model.cfg.disc_dim,
+            gbit,
             prev_act,
             self.model.cfg.num_actions,
         );
-        let nq = if prev_act.is_some() || self.model.cfg.num_actions == 0 {
+        let advance_mode =
+            prev_act.is_some() || self.model.cfg.num_actions == 0 || self.model.cfg.disc_dim > 0;
+        let nq = if advance_mode {
             self.model.graph.step(self.rt.cur_q, &u)
         } else {
             self.rt.cur_q
         };
-        self.best_action_at(nq)
+        self.select_action_at(nq, disc, gbit).map(|(a, _)| a)
     }
 
-    /// Frozen action selection advancing runtime cursors ONLY (`model_bytes()` 100% invariant).
+    /// Frozen action selection advancing runtime cursors ONLY (`model_bytes()` invariant).
     pub fn select_action_frozen(
         &mut self,
-        _cont: &[f64],
+        cont: &[f64],
         disc: &[u8],
         prev_act: Option<u16>,
     ) -> Option<u16> {
+        self.advance_runtime_latches(cont, disc);
+        let z = build_cont_z(cont, self.model.cfg.cont_dim, &self.rt.latch_vals);
+        let gbit = self.model.geo.active_bit(&z);
         let u = build_trans_u(
             disc,
             self.model.cfg.disc_dim,
+            gbit,
             prev_act,
             self.model.cfg.num_actions,
         );
-        if prev_act.is_some() || self.model.cfg.num_actions == 0 {
+        let advance_mode =
+            prev_act.is_some() || self.model.cfg.num_actions == 0 || self.model.cfg.disc_dim > 0;
+        if advance_mode {
             self.rt.cur_q = self.model.graph.step(self.rt.cur_q, &u);
         }
-        self.best_action_at(self.rt.cur_q)
+        self.select_action_at(self.rt.cur_q, disc, gbit)
+            .map(|(a, _)| a)
     }
 
-    fn best_action_at(&self, q: u8) -> Option<u16> {
+    /// Read-only pooled binary outcome estimate honoring `SharedTentative` sharing.
+    fn shared_bin_prob(&self, q: usize, ctx: usize, act: Option<u16>) -> f64 {
+        let own = self.model.slots[q].outcome(ctx, act);
+        let mut w_sum = own.n_eff.max(0.0);
+        let mut val_sum = w_sum * own.mean;
+        let ns = self.model.slots.len();
+        for other in 0..ns {
+            if other != q && self.classify_pair(q, other) == EquivState::SharedTentative {
+                let ost = self.model.slots[other].outcome(ctx, act);
+                let ow = ost.n_eff.max(0.0);
+                w_sum += ow;
+                val_sum += ow * ost.mean;
+            }
+        }
+        if w_sum < 1.0 {
+            0.5
+        } else {
+            (val_sum / w_sum).clamp(0.0, 1.0)
+        }
+    }
+
+    fn best_direct_action(&self, q: u8, ctx: usize) -> Option<u16> {
         let na = self.model.cfg.num_actions;
         if na == 0 {
             return None;
         }
-        let slot = &self.model.slots[q as usize];
         let mut best: Option<(u16, f64)> = None;
         for a in 0..na {
-            let st = &slot.act_outcomes[a];
-            if st.n_eff >= 2.0 && best.is_none_or(|(_, bp)| st.mean > bp + 1e-6) {
-                best = Some((a as u16, st.mean));
+            let st = self.model.slots[q as usize].outcome(ctx, Some(a as u16));
+            if st.n_eff < N_ACT_MIN {
+                continue;
+            }
+            let p = self.shared_bin_prob(q as usize, ctx, Some(a as u16));
+            if best.is_none_or(|(_, bp)| p > bp + 1e-6) {
+                best = Some((a as u16, p));
             }
         }
         best.filter(|(_, p)| *p >= 0.55).map(|(a, _)| a)
     }
 
-    fn predict_at(
+    /// Unified action selector: Priority 1 direct `Perm::Act` action; Priority 2 read-only
+    /// 2-step `ModeGraph` subgoal plan `(prep -> goal)` gated by `PlanGate`.
+    fn select_action_at(
         &self,
         q: u8,
-        cont: &[f64],
-        lvals: &[f64],
-        query_act: Option<u16>,
-    ) -> RelationPred {
+        disc: &[u8],
+        gbit: Option<u8>,
+    ) -> Option<(u16, Option<(u16, u16)>)> {
+        let ctx = gbit.unwrap_or(0) as usize;
+        if let Some(a) = self.best_direct_action(q, ctx) {
+            return Some((a, None));
+        }
+        let na = self.model.cfg.num_actions;
+        if na < 2 || self.model.graph.len() < 2 {
+            return None;
+        }
+        let mut best_plan: Option<(u16, u16, f64)> = None;
+        for prep in 0..na as u16 {
+            let u = build_trans_u(disc, self.model.cfg.disc_dim, gbit, Some(prep), na);
+            let nq = self.model.graph.step(q, &u);
+            if nq == q {
+                continue;
+            }
+            let Some(goal) = self.best_direct_action(nq, ctx) else {
+                continue;
+            };
+            let gate_ok = self
+                .model
+                .plan_gates
+                .iter()
+                .find(|g| g.prep == prep && g.goal == goal)
+                .is_none_or(|g| g.stats.n_eff < 6.0 || g.stats.mean >= 0.45);
+            if !gate_ok {
+                continue;
+            }
+            let score = self.shared_bin_prob(nq as usize, ctx, Some(goal));
+            if best_plan.is_none_or(|(_, _, bs)| score > bs + 1e-6) {
+                best_plan = Some((prep, goal, score));
+            }
+        }
+        best_plan.map(|(p, g, _)| (p, Some((p, g))))
+    }
+
+    fn predict_at(&self, q: u8, z: &[f64], ctx: usize, query_act: Option<u16>) -> RelationPred {
         let cfg = &self.model.cfg;
         if cfg.binary_target {
-            let p = if cfg.cont_dim > 0 && cfg.enable_geo_predicates {
-                self.model.geo.predict_prob(cont)
-            } else {
-                self.model.slots[q as usize].predict_bin(query_act)
-            };
-            let perm = if cfg.cont_dim > 0 && cfg.enable_geo_predicates {
-                self.model.geo.active_perm()
-            } else if self.model.slots[q as usize].act_outcomes[query_act.map_or(0, usize::from)]
-                .n_eff
-                >= N_COV
-            {
-                Perm::Predict
+            if cfg.num_actions == 0 && cfg.cont_dim > 0 && cfg.enable_geo_predicates {
+                return RelationPred {
+                    values: vec![self.model.geo.predict_prob(z)],
+                    mode: q,
+                    perm: self.model.geo.active_perm(),
+                };
+            }
+            let p = self.shared_bin_prob(q as usize, ctx, query_act);
+            let st = self.model.slots[q as usize].outcome(ctx, query_act);
+            let perm = if st.n_eff >= N_COV {
+                if cfg.num_actions > 0 && p >= 0.55 {
+                    Perm::Act
+                } else {
+                    Perm::Predict
+                }
             } else {
                 Perm::Think
             };
@@ -626,9 +815,8 @@ impl RelationAgent {
                 perm,
             };
         }
-        let z = build_cont_z(cont, cfg.cont_dim, lvals);
         let slot = &self.model.slots[q as usize];
-        let vals = slot.predict_cont(&z, query_act, true);
+        let vals = slot.predict_cont(z, query_act, true);
         RelationPred {
             values: vals,
             mode: q,
@@ -636,9 +824,7 @@ impl RelationAgent {
         }
     }
 
-    /// Online observation step (supports continuous targets, binary targets, and silent
-    /// `target = None` delay steps). Enforces strict zero action credit when `prev_act = None`
-    /// in action-bearing environments (`num_actions > 0`) unless `act_for_target` is supplied.
+    /// Online observation step across continuous, binary, and silent (`target = None`) steps.
     pub fn observe(
         &mut self,
         cont: &[f64],
@@ -648,9 +834,15 @@ impl RelationAgent {
         target: Option<&[f64]>,
         learn: bool,
     ) -> RelationPred {
-        let cfg_num_actions = self.model.cfg.num_actions;
-        let u = build_trans_u(disc, self.model.cfg.disc_dim, prev_act, cfg_num_actions);
-        let advance_mode = prev_act.is_some() || cfg_num_actions == 0;
+        self.advance_runtime_latches(cont, disc);
+        if learn {
+            self.advance_shadow_latches(cont, disc);
+        }
+        let z = build_cont_z(cont, self.model.cfg.cont_dim, &self.rt.latch_vals);
+        let gbit = self.model.geo.active_bit(&z);
+        let cfg_na = self.model.cfg.num_actions;
+        let u = build_trans_u(disc, self.model.cfg.disc_dim, gbit, prev_act, cfg_na);
+        let advance_mode = prev_act.is_some() || cfg_na == 0 || self.model.cfg.disc_dim > 0;
         if advance_mode {
             self.rt.cur_q = self.model.graph.step(self.rt.cur_q, &u);
             for (pq, _, _) in &mut self.rt.init_probes {
@@ -661,27 +853,15 @@ impl RelationAgent {
                 sh.base_q = self.model.graph.step(sh.base_q, &u);
             }
         }
-        for (i, lh) in self.model.latches.iter().enumerate() {
-            if lh.spec.matches(disc) {
-                self.rt.latch_vals[i] = lh.spec.extract(cont);
-            }
-        }
-        for ls in &mut self.model.latch_shadows {
-            if ls.spec.matches(disc) {
-                ls.val = ls.spec.extract(cont);
-                ls.has_val = true;
-            }
-        }
-
-        let pred = self.predict_at(self.rt.cur_q, cont, &self.rt.latch_vals, act_for_target);
+        let ctx = gbit.unwrap_or(0) as usize;
+        let pred = self.predict_at(self.rt.cur_q, &z, ctx, act_for_target);
         if !learn {
             return pred;
         }
         let Some(tgt) = target else {
             return pred;
         };
-        // Strict zero-credit guard for action-conditioned targets with no executed action.
-        if cfg_num_actions > 0 && prev_act.is_none() && act_for_target.is_none() {
+        if cfg_na > 0 && prev_act.is_none() && act_for_target.is_none() {
             return pred;
         }
         self.model.tick = self.model.tick.saturating_add(1);
@@ -692,19 +872,21 @@ impl RelationAgent {
 
         if self.model.cfg.binary_target {
             let y = tgt.first().copied().unwrap_or(0.0).clamp(0.0, 1.0);
-            if self.model.cfg.cont_dim > 0 && self.model.cfg.enable_geo_predicates {
-                let _ = self.model.geo.observe(cont, y, &mut self.model.next_id);
-                return pred;
-            }
-            self.learn_binary_step(act_for_target, y);
+            let svals: Vec<_> = self
+                .model
+                .latch_shadows
+                .iter()
+                .map(|ls| (ls.spec, ls.val))
+                .collect();
+            self.learn_binary_step(&z, ctx, &svals, act_for_target, y);
         } else {
-            self.learn_continuous_step(cont, act_for_target, tgt);
+            self.learn_continuous_step(&z, act_for_target, tgt);
         }
         pred
     }
 
-    /// Interactive closed-loop control step with strict action-receipt credit and
-    /// verified plan-gate updates (`prev_act = None` yields strictly zero action credit).
+    /// Unified closed-loop control step with continuous workspace, learned geometric predicates,
+    /// strict `prev_act` action receipts, and verified 2-step `active_plan` transitions.
     pub fn step_control(
         &mut self,
         cont: &[f64],
@@ -715,19 +897,28 @@ impl RelationAgent {
         learn: bool,
     ) -> u16 {
         let na = self.model.cfg.num_actions.max(1);
-        if let (Some(_prev), Some(a)) = (self.rt.prev_ctrl.take(), prev_act) {
+        if let (Some(prev), Some(a)) = (self.rt.prev_ctrl.take(), prev_act) {
             if learn {
                 self.model.tick = self.model.tick.saturating_add(1);
                 self.model.query_ticks = self.model.query_ticks.saturating_add(1);
-                self.learn_binary_step(Some(a), reward.clamp(0.0, 1.0));
-                // Strictly verify executed preparation action before crediting any plan gate.
-                if let Some((prep, goal, true)) = self.rt.active_plan
-                    && a == goal
-                    && self.rt.prev_prev_act == Some(prep)
-                {
-                    self.update_plan_gate(prep, goal, reward.clamp(0.0, 1.0));
-                    self.rt.active_plan = None;
+                if self.model.struct_cooldown > 0 {
+                    self.model.struct_cooldown -= 1;
                 }
+                let r = reward.clamp(0.0, 1.0);
+                self.learn_binary_step(&prev.z, prev.geo_ctx, &prev.shadow_vals, Some(a), r);
+                // Strictly verify executed action receipts before advancing or crediting PlanGate.
+                self.rt.active_plan = match self.rt.active_plan {
+                    Some((prep, goal, true))
+                        if a == goal && self.rt.prev_prev_act == Some(prep) =>
+                    {
+                        self.update_plan_gate(prep, goal, r);
+                        None
+                    }
+                    Some((prep, goal, false)) if a == prep => Some((prep, goal, true)),
+                    _ => None,
+                };
+            } else {
+                self.rt.active_plan = None;
             }
             self.rt.prev_prev_act = Some(a);
         } else {
@@ -735,29 +926,55 @@ impl RelationAgent {
             self.rt.prev_prev_act = None;
         }
 
+        self.advance_runtime_latches(cont, disc);
+        if learn {
+            self.advance_shadow_latches(cont, disc);
+        }
+        let z = build_cont_z(cont, self.model.cfg.cont_dim, &self.rt.latch_vals);
+        let gbit = self.model.geo.active_bit(&z);
         let u = build_trans_u(
             disc,
             self.model.cfg.disc_dim,
+            gbit,
             prev_act,
             self.model.cfg.num_actions,
         );
-        if prev_act.is_some() {
+        let advance_mode = prev_act.is_some() || self.model.cfg.disc_dim > 0;
+        if advance_mode {
             self.rt.cur_q = self.model.graph.step(self.rt.cur_q, &u);
+            for (pq, _, _) in &mut self.rt.init_probes {
+                *pq = self.model.graph.step(*pq, &u);
+            }
             for sh in &mut self.model.mode_shadows {
                 sh.cur_q = sh.graph.step(sh.cur_q, &u);
                 sh.base_q = self.model.graph.step(sh.base_q, &u);
             }
         }
+        let geo_ctx = gbit.unwrap_or(0) as usize;
+        let shadow_vals: Vec<_> = self
+            .model
+            .latch_shadows
+            .iter()
+            .map(|ls| (ls.spec, ls.val))
+            .collect();
         self.rt.prev_ctrl = Some(PrevCtrl {
             q: self.rt.cur_q,
-            cont: cont.to_vec(),
-            disc: disc.to_vec(),
+            z,
+            geo_ctx,
+            shadow_vals,
         });
 
         let explore = learn && (next_u32(&mut self.model.rng) % 100) < exp_pct;
-        if !explore && let Some(a) = self.best_action_at(self.rt.cur_q) {
-            return a;
+        if !explore && let Some((act, plan_opt)) = self.select_action_at(self.rt.cur_q, disc, gbit)
+        {
+            if self.rt.active_plan.is_none()
+                && let Some((p, g)) = plan_opt
+            {
+                self.rt.active_plan = Some((p, g, false));
+            }
+            return act;
         }
+        self.rt.active_plan = None;
         if learn {
             (next_u32(&mut self.model.rng) as usize % na) as u16
         } else {
@@ -780,90 +997,114 @@ impl RelationAgent {
         }
     }
 
-    fn learn_continuous_step(&mut self, cont: &[f64], act: Option<u16>, tgt: &[f64]) {
+    fn learn_continuous_step(&mut self, z: &[f64], act: Option<u16>, tgt: &[f64]) {
         if let Some(&y0) = tgt.first() {
             self.model.scale.update(y0);
         }
         let scale_var = self.model.scale.var();
+        let min_base = 0.005 * scale_var.max(1e-24);
         let q = self.rt.cur_q as usize;
-        let z = build_cont_z(cont, self.model.cfg.cont_dim, &self.rt.latch_vals);
-        let main_pred = self.model.slots[q].predict_cont(&z, act, true);
+        let main_pred = self.model.slots[q].predict_cont(z, act, true);
         let main_loss = vec_mse(&main_pred, tgt);
-        let scalar_surp = main_loss.sqrt();
+        let scalar_surp = if self.model.cfg.scalar_surprise_zero_center {
+            let zeros = vec![0.0; tgt.len()];
+            vec_mse(&zeros, tgt).sqrt()
+        } else {
+            main_loss.sqrt()
+        };
 
-        // Update episode-start `init_q` probes using prequential loss per candidate start state.
         if self.rt.probe_valid && self.rt.init_probes.len() == self.model.slots.len() {
             for (pq, sum_l, cnt) in &mut self.rt.init_probes {
-                let p = self.model.slots[*pq as usize].predict_cont(&z, act, true);
+                let p = self.model.slots[*pq as usize].predict_cont(z, act, true);
                 *sum_l += vec_mse(&p, tgt);
                 *cnt += 1;
             }
         }
 
-        // 1. Score & update latch shadows (strictly prequential, before updating main).
+        // Single-update-per-sample: track whether a shadow already updated & promoted into live slots.
+        let mut promoted_this_step = false;
         if self.model.cfg.enable_latch
             && self.model.cfg.cont_dim > 0
             && self.model.cfg.disc_dim > 0
             && act.is_none()
         {
-            self.update_latch_shadows(&z, q, tgt, main_loss);
+            let svals: Vec<_> = self
+                .model
+                .latch_shadows
+                .iter()
+                .map(|ls| (ls.spec, ls.val))
+                .collect();
+            if self.update_latch_shadows(z, q, &svals, None, tgt, main_loss, min_base) {
+                promoted_this_step = true;
+            }
         }
 
-        // 2. Score & update mode shadows (signed vector loss vs scalar-surprise ablation).
-        if self.model.cfg.enable_modes && self.model.struct_cooldown == 0 {
-            self.update_mode_shadows_cont(&z, act, tgt, main_loss, scalar_surp);
-        }
-
-        // 3. Localized prequential contradiction check -> revoke ONLY contradicted mode `q`.
-        let q_now = self.rt.cur_q as usize;
-        let revoked = if self.model.slots[q_now].perm != Perm::Think {
-            let pre_now = self.model.slots[q_now].predict_cont(&z, act, true);
-            let err_now = vec_mse(&pre_now, tgt);
-            self.model.slots[q_now].surprise.observe(err_now, scale_var)
-        } else {
-            false
-        };
-        if revoked {
-            let in_dim = self.model.cfg.cont_dim + self.model.latches.len();
-            let out_dim = self.model.cfg.out_dim;
-            let na = self.model.cfg.num_actions;
-            self.model.slots[q_now].reset_continuous(in_dim, out_dim, na);
-            self.model.slots[q_now].surprise.reset_after_revoke();
-            self.model.stats.revocations = self.model.stats.revocations.saturating_add(1);
-            self.purge_stale_shadows();
-            self.model.mode_shadows.clear();
-            self.model.struct_cooldown = 40;
-        }
-
-        // 4. Update active mode slot's private baseline and private RLS relation.
-        let slot = &mut self.model.slots[q_now];
-        if let Some(a) = act
-            && let Some(af) = slot.act_affines.get_mut(a as usize)
+        if !promoted_this_step
+            && self.model.cfg.enable_modes
+            && self.model.struct_cooldown == 0
+            && self.update_mode_shadows_cont(z, act, tgt, main_loss, scalar_surp, min_base)
         {
-            let mp = slot.act_means[a as usize].predict();
-            let ap = af.predict(&z);
-            slot.affine_vs_mean
-                .record(vec_mse(&ap, tgt), vec_mse(&mp, tgt));
-            slot.act_means[a as usize].update(tgt);
-            af.update(&z, tgt);
-            if slot.perm == Perm::Think && slot.affine_vs_mean.wins(MIN_PROSP_N, REL_GAIN) {
-                slot.perm = Perm::Predict;
-                self.model.stats.promoted_relations += 1;
+            promoted_this_step = true;
+        }
+
+        if !promoted_this_step {
+            let q_now = self.rt.cur_q as usize;
+            let revoked = if self.model.slots[q_now].perm != Perm::Think {
+                let pre_now = self.model.slots[q_now].predict_cont(z, act, true);
+                let err_now = vec_mse(&pre_now, tgt);
+                self.model.slots[q_now].surprise.observe(err_now, scale_var)
+            } else {
+                false
+            };
+            if revoked {
+                let in_dim = self.model.cfg.cont_dim + self.model.latches.len();
+                let out_dim = self.model.cfg.out_dim;
+                let na = self.model.cfg.num_actions;
+                self.model.slots[q_now].reset_continuous(in_dim, out_dim, na);
+                self.model.slots[q_now].surprise.reset_after_revoke();
+                self.model.stats.revocations = self.model.stats.revocations.saturating_add(1);
+                self.purge_stale_shadows();
+                self.model.mode_shadows.clear();
+                self.model.struct_cooldown = 40;
             }
-        } else {
-            let mp = slot.mean_base.predict();
-            let ap = slot.affine.predict(&z);
-            slot.affine_vs_mean
-                .record(vec_mse(&ap, tgt), vec_mse(&mp, tgt));
-            slot.mean_base.update(tgt);
-            slot.affine.update(&z, tgt);
-            if slot.perm == Perm::Think && slot.affine_vs_mean.wins(MIN_PROSP_N, REL_GAIN) {
-                slot.perm = Perm::Predict;
-                self.model.stats.promoted_relations += 1;
+
+            let slot = &mut self.model.slots[q_now];
+            if let Some(a) = act
+                && let Some(af) = slot.act_affines.get_mut(a as usize)
+            {
+                let mp = slot.act_means[a as usize].predict();
+                let ap = af.predict(z);
+                slot.affine_vs_mean
+                    .record(vec_mse(&ap, tgt), vec_mse(&mp, tgt));
+                slot.act_means[a as usize].update(tgt);
+                af.update(z, tgt);
+                if slot.perm == Perm::Think
+                    && slot
+                        .affine_vs_mean
+                        .wins_scaled(MIN_PROSP_N, REL_GAIN, min_base)
+                {
+                    slot.perm = Perm::Predict;
+                    self.model.stats.promoted_relations += 1;
+                }
+            } else {
+                let mp = slot.mean_base.predict();
+                let ap = slot.affine.predict(z);
+                slot.affine_vs_mean
+                    .record(vec_mse(&ap, tgt), vec_mse(&mp, tgt));
+                slot.mean_base.update(tgt);
+                slot.affine.update(z, tgt);
+                if slot.perm == Perm::Think
+                    && slot
+                        .affine_vs_mean
+                        .wins_scaled(MIN_PROSP_N, REL_GAIN, min_base)
+                {
+                    slot.perm = Perm::Predict;
+                    self.model.stats.promoted_relations += 1;
+                }
             }
         }
 
-        // 5. Nominate fresh latch & mode shadows on schedule.
+        // Nomination scheduling runs even on promotion ticks so fresh search never stalls.
         if self.model.cfg.enable_latch
             && self.model.cfg.cont_dim > 0
             && self.model.cfg.disc_dim > 0
@@ -884,34 +1125,92 @@ impl RelationAgent {
         }
     }
 
-    fn learn_binary_step(&mut self, act: Option<u16>, y: f64) {
+    fn learn_binary_step(
+        &mut self,
+        z: &[f64],
+        ctx: usize,
+        shadow_vals: &[(LatchSpec, f64)],
+        act: Option<u16>,
+        y: f64,
+    ) {
         let q = self.rt.cur_q as usize;
-        let main_p = self.model.slots[q].predict_bin(act);
+        let main_p = self.model.slots[q].predict_bin(ctx, act);
         let main_loss = (y - main_p) * (y - main_p);
 
-        // 1. Update mode shadows (strictly prequential).
-        if self.model.cfg.enable_modes && self.model.struct_cooldown == 0 {
-            self.update_mode_shadows_bin(act, y, main_loss);
+        if self.rt.probe_valid && self.rt.init_probes.len() == self.model.slots.len() {
+            for (pq, sum_l, cnt) in &mut self.rt.init_probes {
+                let p = self.model.slots[*pq as usize].predict_bin(ctx, act);
+                *sum_l += (y - p) * (y - p);
+                *cnt += 1;
+            }
         }
 
-        // 2. Update symmetry hypotheses prospectively BEFORE updating target state's stats.
-        if let Some(a) = act {
-            self.update_symmetries(q as u8, a, y, main_loss);
+        // 1. Continuous latch discovery from binary reward residuals (unified for M4b!).
+        let mut latch_promoted = false;
+        if self.model.cfg.enable_latch && self.model.cfg.cont_dim > 0 && self.model.cfg.disc_dim > 0
+        {
+            latch_promoted =
+                self.update_latch_shadows(z, q, shadow_vals, act, &[y], main_loss, 1e-4);
         }
 
-        // 3. Visit-gated update ONLY on the actually executed `(q, a)`.
-        let q_now = self.rt.cur_q as usize;
-        let a_idx = act.map_or(0, usize::from);
-        if a_idx < self.model.slots[q_now].act_outcomes.len() {
-            self.model.slots[q_now].act_outcomes[a_idx].update(y);
+        // 2. Geometric predicate discovery over unified workspace `z = [cont, latches]`.
+        let mut geo_promoted = false;
+        if !latch_promoted
+            && self.model.cfg.cont_dim > 0
+            && self.model.cfg.enable_geo_predicates
+            && z.len() == self.model.cfg.cont_dim + self.model.latches.len()
+        {
+            let (_, gp) = self.model.geo.observe(z, act, y, &mut self.model.next_id);
+            if gp {
+                geo_promoted = true;
+                let na = self.model.cfg.num_actions;
+                for s in &mut self.model.slots {
+                    s.reset_ctx_outcomes(2, na);
+                }
+                self.model.mode_shadows.clear();
+                self.model.recent_rejected.clear();
+            }
         }
 
-        // 4. Quotient minimization (3-state interventional equivalence + Unknown guard).
+        // 3. Mode shadow discovery using `(ctx, act)` outcome tables (reuses learned `geo`!).
+        let mut mode_promoted = false;
+        if !latch_promoted
+            && !geo_promoted
+            && self.model.cfg.enable_modes
+            && self.model.struct_cooldown == 0
+        {
+            mode_promoted = self.update_mode_shadows_bin(ctx, act, y, main_loss);
+        }
+
+        // 4. Symmetry updates (prequential, before updating target state's stats).
+        if let Some(a) = act
+            && !mode_promoted
+            && !geo_promoted
+        {
+            self.update_symmetries(q as u8, ctx, a, y);
+        }
+
+        // 5. Visit-gated update ONLY on actually executed `(q, ctx, a)` (single-update invariant!).
+        if !mode_promoted && !geo_promoted {
+            let q_now = self.rt.cur_q as usize;
+            self.model.slots[q_now].outcome_mut(ctx, act).update(y);
+        }
+
+        // 6. Quotient minimization (4-state interventional equivalence + Unknown/Shared guard).
         if self.model.tick.is_multiple_of(40) {
             self.try_minimize_quotient();
         }
 
-        // 5. Nominate mode shadows & action-permutation symmetry hypotheses.
+        // 7. Nominate latch, mode & symmetry shadows on schedule.
+        if self.model.cfg.enable_latch
+            && self.model.cfg.cont_dim > 0
+            && self.model.cfg.disc_dim > 0
+            && self.model.latches.len() < MAX_LATCHES
+            && self.model.latch_shadows.len() < MAX_LATCH_SHADOWS
+            && (self.model.latch_shadows.is_empty() || self.model.tick.is_multiple_of(8))
+        {
+            self.nominate_latch_shadows();
+        }
         if self.model.cfg.enable_modes
             && self.model.struct_cooldown == 0
             && self.model.mode_shadows.len() < MAX_MODE_SHADOWS
@@ -924,25 +1223,54 @@ impl RelationAgent {
         }
     }
 
-    fn update_latch_shadows(&mut self, z: &[f64], q: usize, tgt: &[f64], main_loss: f64) {
+    #[allow(clippy::too_many_arguments)]
+    fn update_latch_shadows(
+        &mut self,
+        z: &[f64],
+        q: usize,
+        shadow_vals: &[(LatchSpec, f64)],
+        act: Option<u16>,
+        tgt: &[f64],
+        main_loss: f64,
+        min_base: f64,
+    ) -> bool {
         let mut winner: Option<usize> = None;
         let mut best_rel = 0.0;
         let ns = self.model.slots.len();
+        let binary = self.model.cfg.binary_target;
+        let expected_in = self.model.cfg.cont_dim + self.model.latches.len();
+        if z.len() != expected_in {
+            return false;
+        }
         for (i, ls) in self.model.latch_shadows.iter_mut().enumerate() {
-            if ls.cand.len() != ns {
+            let a_idx = act.map_or(0, usize::from).min(ls.act_slots - 1);
+            let slot_idx = q * ls.act_slots + a_idx;
+            if ls.cand.len() != ns * ls.act_slots || slot_idx >= ls.cand.len() {
                 continue;
             }
+            let sval = shadow_vals
+                .iter()
+                .find(|(sp, _)| *sp == ls.spec)
+                .map_or(ls.val, |(_, v)| *v);
             let mut z_ext = z.to_vec();
-            z_ext.push(ls.val);
-            let cp = ls.cand[q].predict(&z_ext);
-            let bp = ls.base[q].predict(z);
-            let cl = vec_mse(&cp, tgt);
-            let bl = vec_mse(&bp, tgt);
+            z_ext.push(sval);
+            let cp = ls.cand[slot_idx].predict(&z_ext);
+            let bp = ls.base[slot_idx].predict(z);
+            let (cl, bl) = if binary {
+                let y = tgt[0];
+                let pc = cp[0].clamp(0.0, 1.0);
+                let pb = bp[0].clamp(0.0, 1.0);
+                ((y - pc) * (y - pc), (y - pb) * (y - pb))
+            } else {
+                (vec_mse(&cp, tgt), vec_mse(&bp, tgt))
+            };
             ls.vs_base.record(cl, bl);
             ls.vs_main.record(cl, main_loss);
-            ls.cand[q].update(&z_ext, tgt);
-            ls.base[q].update(z, tgt);
-            if ls.vs_base.wins(MIN_PROSP_N, REL_GAIN) && ls.vs_main.wins(MIN_PROSP_N, REL_GAIN) {
+            ls.cand[slot_idx].update(&z_ext, tgt);
+            ls.base[slot_idx].update(z, tgt);
+            if ls.vs_base.wins_scaled(MIN_PROSP_N, REL_GAIN, min_base)
+                && ls.vs_main.wins_scaled(MIN_PROSP_N, REL_GAIN, min_base)
+            {
                 let r = ls.vs_base.rel_reduction();
                 if r > best_rel {
                     best_rel = r;
@@ -962,26 +1290,32 @@ impl RelationAgent {
             });
             self.rt.latch_vals.push(chosen.val);
             let new_in = self.model.cfg.cont_dim + self.model.latches.len();
+            self.model.geo.expand_dim(new_in);
             let out_dim = self.model.cfg.out_dim;
             let na = self.model.cfg.num_actions;
-            for (s, af) in self.model.slots.iter_mut().zip(chosen.cand.into_iter()) {
-                s.reset_continuous(new_in, out_dim, na);
-                s.deps.push(Dep {
-                    id: lid,
-                    version: 1,
-                });
-                s.affine = af;
-                s.perm = Perm::Predict;
+            if !binary {
+                for (q_i, s) in self.model.slots.iter_mut().enumerate() {
+                    s.reset_continuous(new_in, out_dim, na);
+                    s.deps.push(Dep {
+                        id: lid,
+                        version: 1,
+                    });
+                    if let Some(af) = chosen.cand.get(q_i * chosen.act_slots) {
+                        s.affine = af.clone();
+                    }
+                    s.perm = Perm::Predict;
+                }
             }
             self.model.stats.promoted_relations += 1;
             self.model.latch_shadows.clear();
             self.model.mode_shadows.clear();
             self.model.recent_rejected.clear();
-        } else {
-            self.model.latch_shadows.retain(|ls| {
-                ls.vs_base.n < SHADOW_MAX_AGE && !ls.vs_base.clearly_loses(SHADOW_FAIL_AGE)
-            });
+            return true;
         }
+        self.model.latch_shadows.retain(|ls| {
+            ls.vs_base.n < SHADOW_MAX_AGE && !ls.vs_base.clearly_loses(SHADOW_FAIL_AGE)
+        });
+        false
     }
 
     fn nominate_latch_shadows(&mut self) {
@@ -1005,6 +1339,11 @@ impl RelationAgent {
         let in_dim = self.model.cfg.cont_dim + self.model.latches.len();
         let out_dim = self.model.cfg.out_dim;
         let ns = self.model.slots.len();
+        let act_slots = if self.model.cfg.binary_target {
+            self.model.cfg.num_actions.max(1)
+        } else {
+            1
+        };
         let deps = self.current_deps();
         while !all_specs.is_empty() && self.model.latch_shadows.len() < MAX_LATCH_SHADOWS {
             let pick = (next_u32(&mut self.model.rng) as usize) % all_specs.len();
@@ -1012,12 +1351,13 @@ impl RelationAgent {
             self.model.latch_shadows.push(LatchShadow {
                 spec,
                 deps: deps.clone(),
-                cand: (0..ns)
+                cand: (0..ns * act_slots)
                     .map(|_| RlsAffine::new(in_dim + 1, out_dim, RLS_RIDGE))
                     .collect(),
-                base: (0..ns)
+                base: (0..ns * act_slots)
                     .map(|_| RlsAffine::new(in_dim, out_dim, RLS_RIDGE))
                     .collect(),
+                act_slots,
                 vs_base: PrequentialTest::default(),
                 vs_main: PrequentialTest::default(),
                 val: 0.0,
@@ -1033,10 +1373,11 @@ impl RelationAgent {
         tgt: &[f64],
         main_loss: f64,
         scalar_surp: f64,
-    ) {
-        let scalar_only = self.model.cfg.scalar_surprise_only;
+        min_base: f64,
+    ) -> bool {
+        let scalar_only =
+            self.model.cfg.scalar_surprise_only || self.model.cfg.scalar_surprise_zero_center;
         let scalar_tgt = [scalar_surp];
-        let min_base = (0.005 * self.model.scale.var()).max(1e-4);
         let mut winner: Option<usize> = None;
         let mut best_rel = 0.0;
 
@@ -1087,8 +1428,6 @@ impl RelationAgent {
                     sh.base_slots[bq].mean_base.update(tgt);
                     sh.base_slots[bq].affine.update(z, tgt);
                 }
-                sh.slots[cq].perm = Perm::Predict;
-                sh.base_slots[bq].perm = Perm::Predict;
             }
             sh.age += 1;
             if sh.vs_base.wins_scaled(MIN_PROSP_N, REL_GAIN, min_base)
@@ -1101,28 +1440,29 @@ impl RelationAgent {
                 }
             }
         }
-        self.finalize_mode_shadows(winner);
+        self.finalize_mode_shadows(winner, scalar_only)
     }
 
-    fn update_mode_shadows_bin(&mut self, act: Option<u16>, y: f64, main_loss: f64) {
+    fn update_mode_shadows_bin(
+        &mut self,
+        ctx: usize,
+        act: Option<u16>,
+        y: f64,
+        main_loss: f64,
+    ) -> bool {
         let mut winner: Option<usize> = None;
         let mut best_rel = 0.0;
-        let a_idx = act.map_or(0, usize::from);
         for (i, sh) in self.model.mode_shadows.iter_mut().enumerate() {
             let cq = sh.cur_q as usize;
             let bq = sh.base_q as usize;
-            let cp = sh.slots[cq].predict_bin(act);
-            let bp = sh.base_slots[bq].predict_bin(act);
+            let cp = sh.slots[cq].predict_bin(ctx, act);
+            let bp = sh.base_slots[bq].predict_bin(ctx, act);
             let cl = (y - cp) * (y - cp);
             let bl = (y - bp) * (y - bp);
             sh.vs_base.record(cl, bl);
             sh.vs_main.record(cl, main_loss);
-            if a_idx < sh.slots[cq].act_outcomes.len() {
-                sh.slots[cq].act_outcomes[a_idx].update(y);
-            }
-            if a_idx < sh.base_slots[bq].act_outcomes.len() {
-                sh.base_slots[bq].act_outcomes[a_idx].update(y);
-            }
+            sh.slots[cq].outcome_mut(ctx, act).update(y);
+            sh.base_slots[bq].outcome_mut(ctx, act).update(y);
             sh.age += 1;
             if sh.vs_base.wins(MIN_PROSP_N, REL_GAIN) && sh.vs_main.wins(MIN_PROSP_N, REL_GAIN) {
                 let r = sh.vs_base.rel_reduction();
@@ -1132,18 +1472,46 @@ impl RelationAgent {
                 }
             }
         }
-        self.finalize_mode_shadows(winner);
+        self.finalize_mode_shadows(winner, false)
     }
 
-    fn finalize_mode_shadows(&mut self, winner: Option<usize>) {
+    fn finalize_mode_shadows(&mut self, winner: Option<usize>, scalar_topology_only: bool) -> bool {
         if let Some(idx) = winner {
             let chosen = self.model.mode_shadows.remove(idx);
             let new_ns = chosen.graph.len();
             self.model.graph = chosen.graph;
-            self.model.slots = chosen.slots;
-            for s in &mut self.model.slots {
+            if scalar_topology_only {
+                // Preserve true `cfg.out_dim` continuous predictors rather than overwriting with 1D scalar slots!
+                let in_dim = self.model.cfg.cont_dim + self.model.latches.len();
+                let out_dim = self.model.cfg.out_dim;
+                let na = self.model.cfg.num_actions;
+                let n_ctx = if self.model.geo.active_kind().is_some() {
+                    2
+                } else {
+                    1
+                };
+                let deps = self.current_deps();
+                self.model.slots = (0..new_ns)
+                    .map(|_| {
+                        self.model.next_id += 1;
+                        let mut s = ModeSlot::new(
+                            HypId(self.model.next_id),
+                            in_dim,
+                            out_dim,
+                            na,
+                            n_ctx,
+                            deps.clone(),
+                        );
+                        s.perm = Perm::Predict;
+                        s
+                    })
+                    .collect();
+            } else {
+                self.model.slots = chosen.slots;
                 if !self.model.cfg.binary_target {
-                    s.perm = Perm::Predict;
+                    for s in &mut self.model.slots {
+                        s.perm = Perm::Predict;
+                    }
                 }
             }
             self.rt.cur_q = chosen.cur_q;
@@ -1158,7 +1526,7 @@ impl RelationAgent {
             self.model.symmetries.clear();
             self.model.stats.max_modes_seen = self.model.stats.max_modes_seen.max(new_ns);
             self.model.stats.promoted_relations += 1;
-            return;
+            return true;
         }
         let mut rejected = Vec::new();
         self.model.mode_shadows.retain(|sh| {
@@ -1176,10 +1544,12 @@ impl RelationAgent {
             }
             self.model.recent_rejected.push(g);
         }
+        false
     }
 
     fn nominate_mode_shadows(&mut self) {
-        let trans_dim = self.model.cfg.disc_dim + self.model.cfg.num_actions;
+        let g_len = usize::from(self.model.geo.active_kind().is_some());
+        let trans_dim = self.model.cfg.disc_dim + g_len + self.model.cfg.num_actions;
         if trans_dim == 0 {
             return;
         }
@@ -1196,12 +1566,19 @@ impl RelationAgent {
             return;
         }
         let in_dim = self.model.cfg.cont_dim + self.model.latches.len();
-        let out_dim = if self.model.cfg.scalar_surprise_only {
+        let scalar_only =
+            self.model.cfg.scalar_surprise_only || self.model.cfg.scalar_surprise_zero_center;
+        let out_dim = if scalar_only {
             1
         } else {
             self.model.cfg.out_dim
         };
         let na = self.model.cfg.num_actions;
+        let n_ctx = if self.model.geo.active_kind().is_some() {
+            2
+        } else {
+            1
+        };
         let ns_base = self.model.graph.len();
         let deps = self.current_deps();
         while !cands.is_empty() && self.model.mode_shadows.len() < MAX_MODE_SHADOWS {
@@ -1211,13 +1588,27 @@ impl RelationAgent {
             let slots: Vec<_> = (0..n_new)
                 .map(|_| {
                     self.model.next_id += 1;
-                    ModeSlot::new(HypId(self.model.next_id), in_dim, out_dim, na, deps.clone())
+                    ModeSlot::new(
+                        HypId(self.model.next_id),
+                        in_dim,
+                        out_dim,
+                        na,
+                        n_ctx,
+                        deps.clone(),
+                    )
                 })
                 .collect();
             let base_slots: Vec<_> = (0..ns_base)
                 .map(|_| {
                     self.model.next_id += 1;
-                    ModeSlot::new(HypId(self.model.next_id), in_dim, out_dim, na, deps.clone())
+                    ModeSlot::new(
+                        HypId(self.model.next_id),
+                        in_dim,
+                        out_dim,
+                        na,
+                        n_ctx,
+                        deps.clone(),
+                    )
                 })
                 .collect();
             self.model.mode_shadows.push(ModeShadow {
@@ -1234,53 +1625,95 @@ impl RelationAgent {
         }
     }
 
-    /// Three-state interventional equivalence classifier between modes `q_i` and `q_j`.
-    ///
-    /// Never merges on on-policy marginal similarity when actions exist; explicitly separates
-    /// `Distinguishable`, `Unknown` (coverage gap -> forbids merge), and `TentativelyEquivalent`.
+    /// Four-state interventional equivalence classifier over all `(ctx, action)` cells:
+    /// - Enforces BOTH unilateral AND bilateral coverage guards (`Unknown` if any cell `< N_COV`),
+    ///   while still catching early sharp contradiction (`n_total >= 4`, `diff >= 0.60`).
+    /// - Separates `SharedTentative` (covered & currently indistinguishable -> share readout only)
+    ///   from `VerifiedEquivalent` (unbounded stationary TOST `|diff_long| + 3*se_long <= 0.20`
+    ///   AND fast agreement -> safe for Moore bisimulation state destruction).
     pub fn classify_pair(&self, q_i: usize, q_j: usize) -> EquivState {
         if q_i == q_j {
-            return EquivState::TentativelyEquivalent;
+            return EquivState::VerifiedEquivalent;
         }
+        let n_ctx = self.model.slots[q_i]
+            .ctx_outcomes
+            .len()
+            .min(self.model.slots[q_j].ctx_outcomes.len());
         let na = self.model.cfg.num_actions.max(1);
-        let si = &self.model.slots[q_i].act_outcomes;
-        let sj = &self.model.slots[q_j].act_outcomes;
         let mut uncovered: Option<(u8, u16)> = None;
-        let mut covered_both = 0usize;
+        let mut all_tost_ok = true;
 
-        for a in 0..na {
-            let ci = si[a].n_eff >= N_COV;
-            let cj = sj[a].n_eff >= N_COV;
-            if ci && cj {
-                covered_both += 1;
-                let diff = (si[a].mean - sj[a].mean).abs();
-                let se = (si[a].se().powi(2) + sj[a].se().powi(2)).sqrt();
-                if diff - 3.0 * se >= DIST_MARGIN {
+        for c in 0..n_ctx {
+            for a in 0..na {
+                let si = &self.model.slots[q_i].ctx_outcomes[c][a];
+                let sj = &self.model.slots[q_j].ctx_outcomes[c][a];
+                let ci = si.n_eff >= N_COV;
+                let cj = sj.n_eff >= N_COV;
+
+                // Early sharp contradiction guard (e.g. 5 wins vs 5 losses before reaching N_COV).
+                if si.n_total >= 4 && sj.n_total >= 4 {
+                    let early_diff = (si.mean - sj.mean).abs();
+                    if early_diff >= 0.60 && (!ci || !cj) {
+                        return EquivState::Distinguishable {
+                            action: a as u16,
+                            gap: early_diff,
+                        };
+                    }
+                }
+
+                if !ci || !cj {
+                    if uncovered.is_none() {
+                        let target_q = if si.n_eff <= sj.n_eff {
+                            q_i as u8
+                        } else {
+                            q_j as u8
+                        };
+                        uncovered = Some((target_q, a as u16));
+                    }
+                    continue;
+                }
+
+                // Fast-track & slow-track distinguishability checks.
+                let diff_f = (si.mean - sj.mean).abs();
+                let se_f = (si.se().powi(2) + sj.se().powi(2)).sqrt();
+                if diff_f - 3.0 * se_f >= DIST_MARGIN {
                     return EquivState::Distinguishable {
                         action: a as u16,
-                        gap: diff,
+                        gap: diff_f,
                     };
                 }
-            } else if ci != cj && uncovered.is_none() {
-                uncovered = Some((if ci { q_j as u8 } else { q_i as u8 }, a as u16));
+                if si.n_long >= 16 && sj.n_long >= 16 {
+                    let diff_l = (si.mean_long - sj.mean_long).abs();
+                    let se_l = (si.se_long().powi(2) + sj.se_long().powi(2)).sqrt();
+                    if diff_l - 3.0 * se_l >= DIST_MARGIN {
+                        return EquivState::Distinguishable {
+                            action: a as u16,
+                            gap: diff_l,
+                        };
+                    }
+                    let tost_ub = diff_l + 3.0 * se_l;
+                    if tost_ub > EQ_TOST_TOL || diff_f > 0.25 {
+                        all_tost_ok = false;
+                    }
+                } else {
+                    all_tost_ok = false;
+                }
             }
         }
+
         if let Some((probe_state, probe_action)) = uncovered {
             return EquivState::Unknown {
                 probe_state,
                 probe_action,
             };
         }
-        if covered_both == 0 {
-            return EquivState::Unknown {
-                probe_state: q_i as u8,
-                probe_action: 0,
-            };
+        if all_tost_ok {
+            EquivState::VerifiedEquivalent
+        } else {
+            EquivState::SharedTentative
         }
-        EquivState::TentativelyEquivalent
     }
 
-    /// Returns the highest-priority `(mode, action)` distinguishing probe for any `Unknown` pair.
     pub fn distinguishing_probe(&self) -> Option<(u8, u16)> {
         let ns = self.model.graph.len();
         for i in 0..ns {
@@ -1308,9 +1741,9 @@ impl RelationAgent {
             row[i] = true;
             for (j, cell) in row.iter_mut().enumerate().skip(i + 1) {
                 match self.classify_pair(i, j) {
-                    EquivState::TentativelyEquivalent => *cell = true,
+                    EquivState::VerifiedEquivalent => *cell = true,
                     EquivState::Unknown { .. } => any_unknown = true,
-                    EquivState::Distinguishable { .. } => {}
+                    EquivState::Distinguishable { .. } | EquivState::SharedTentative => {}
                 }
             }
         }
@@ -1371,9 +1804,15 @@ impl RelationAgent {
                 if !matches!(self.classify_pair(i, j), EquivState::Distinguishable { .. }) {
                     continue;
                 }
-                let full_cov = (0..na).all(|a| {
-                    self.model.slots[i].act_outcomes[a].n_eff >= N_COV
-                        && self.model.slots[j].act_outcomes[a].n_eff >= N_COV
+                let n_ctx = self.model.slots[i]
+                    .ctx_outcomes
+                    .len()
+                    .min(self.model.slots[j].ctx_outcomes.len());
+                let full_cov = (0..n_ctx).all(|c| {
+                    (0..na).all(|a| {
+                        self.model.slots[i].ctx_outcomes[c][a].n_eff >= N_COV
+                            && self.model.slots[j].ctx_outcomes[c][a].n_eff >= N_COV
+                    })
                 });
                 if !full_cov {
                     continue;
@@ -1387,10 +1826,12 @@ impl RelationAgent {
                     if exists {
                         continue;
                     }
-                    let aligned = (0..na).all(|a| {
-                        let vi = self.model.slots[i].act_outcomes[p[a] as usize].mean;
-                        let vj = self.model.slots[j].act_outcomes[a].mean;
-                        (vi - vj).abs() < SYM_TOL
+                    let aligned = (0..n_ctx).all(|c| {
+                        (0..na).all(|a| {
+                            let vi = self.model.slots[i].ctx_outcomes[c][p[a] as usize].mean;
+                            let vj = self.model.slots[j].ctx_outcomes[c][a].mean;
+                            (vi - vj).abs() < SYM_TOL
+                        })
                     });
                     if aligned {
                         self.model.next_id += 1;
@@ -1411,7 +1852,7 @@ impl RelationAgent {
         }
     }
 
-    fn update_symmetries(&mut self, q: u8, act: u16, y: f64, _main_loss: f64) {
+    fn update_symmetries(&mut self, q: u8, ctx: usize, act: u16, y: f64) {
         let a_idx = act as usize;
         for sym in &mut self.model.symmetries {
             if sym.state_b != q {
@@ -1421,8 +1862,8 @@ impl RelationAgent {
                 continue;
             };
             let sa = &self.model.slots[sym.state_a as usize];
-            let p_sym = sa.predict_bin(Some(mapped));
-            let p_id = sa.predict_bin(Some(act));
+            let p_sym = sa.predict_bin(ctx, Some(mapped));
+            let p_id = sa.predict_bin(ctx, Some(act));
             let p_marg = (sym.base_sum + 1.0) / (sym.base_n as f64 + 2.0);
             let cl = (y - p_sym) * (y - p_sym);
             let ml = (y - p_marg) * (y - p_marg);
@@ -1470,13 +1911,4 @@ impl RelationAgent {
         self.model.latch_shadows.retain(|s| valid(&s.deps));
         self.model.mode_shadows.retain(|s| valid(&s.deps));
     }
-}
-
-fn build_cont_z(cont: &[f64], cont_dim: usize, latch_vals: &[f64]) -> Vec<f64> {
-    let mut z = Vec::with_capacity(cont_dim + latch_vals.len());
-    for i in 0..cont_dim {
-        z.push(cont.get(i).copied().unwrap_or(0.0));
-    }
-    z.extend_from_slice(latch_vals);
-    z
 }

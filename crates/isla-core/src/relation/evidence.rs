@@ -1,5 +1,6 @@
 //! Scale-invariant prequential evidence testing, hypothesis identity/versioning,
-//! permissions, and localized scale-normalized surprise monitoring.
+//! permissions, localized surprise monitoring, and two-track (fast discounted +
+//! slow unbounded stationary) outcome statistics for four-state equivalence.
 
 use serde::{Deserialize, Serialize};
 
@@ -31,9 +32,8 @@ pub enum Perm {
 
 /// Strictly one-step-ahead (prequential) paired loss comparator.
 ///
-/// Compares a candidate predictor against a baseline on identical prospective steps
-/// (`d_t = base_loss_t - cand_loss_t`), enforcing scale-invariant acceptance via
-/// studentized t-LCB and relative cumulative loss reduction.
+/// Enforces true scale-invariant acceptance (no absolute `mean_d` floor) via studentized
+/// t-LCB and relative cumulative loss reduction.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct PrequentialTest {
     pub n: u32,
@@ -64,30 +64,31 @@ impl PrequentialTest {
         let nf = f64::from(self.n);
         let var = (self.m2_d / (nf - 1.0)).max(0.0);
         let se = (var / nf).sqrt();
-        if se <= 1e-12 {
-            if self.mean_d > 1e-9 { 100.0 } else { 0.0 }
+        let tiny = 1e-12 * (self.sum_base / nf).max(1e-30);
+        if se <= tiny {
+            if self.mean_d > tiny { 100.0 } else { 0.0 }
         } else {
             self.mean_d / se
         }
     }
 
     pub fn rel_reduction(&self) -> f64 {
-        if self.sum_base <= 1e-9 {
+        if self.sum_base <= 1e-30 {
             return 0.0;
         }
         (self.sum_base - self.sum_cand) / self.sum_base
     }
 
-    /// True iff candidate achieves statistically significant, scale-invariant loss reduction.
+    /// Binary-scale convenience wrapper (`min_base_per_step = 1e-4` on `[0, 1]` Brier loss).
     pub fn wins(&self, min_n: u32, rel_gain: f64) -> bool {
         self.wins_scaled(min_n, rel_gain, 1e-4)
     }
 
-    /// Scale-aware variant enforcing `sum_base > min_base_per_step * n`.
+    /// Truly scale-invariant win check (`min_base_per_step` scales with target variance).
     pub fn wins_scaled(&self, min_n: u32, rel_gain: f64, min_base_per_step: f64) -> bool {
         self.n >= min_n
             && self.sum_base > min_base_per_step * f64::from(self.n)
-            && self.mean_d > 1e-4
+            && self.mean_d > 0.0
             && self.t_stat() >= Z_CRIT
             && self.rel_reduction() >= rel_gain
     }
@@ -98,7 +99,7 @@ impl PrequentialTest {
     }
 }
 
-/// Running scalar target variance tracker (for scale normalization).
+/// Running scalar target variance tracker (for scale normalization; `1e-30` floor).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ScalarScale {
     pub n: u64,
@@ -118,15 +119,12 @@ impl ScalarScale {
         if self.n < 2 {
             1.0
         } else {
-            (self.m2 / ((self.n - 1) as f64)).max(1e-6)
+            (self.m2 / ((self.n - 1) as f64)).max(1e-30)
         }
     }
 }
 
 /// Per-hypothesis localized prequential contradiction detector.
-///
-/// Tracks healthy baseline MSE and triggers localized revocation on persistent
-/// high-magnitude residual spikes without disturbing unrelated hypotheses.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SurpriseMonitor {
     pub n_healthy: u32,
@@ -158,10 +156,9 @@ impl SurpriseMonitor {
         self.revocations = self.revocations.saturating_add(1);
     }
 
-    /// Update with prequential squared error `err_sq` and global target scale `scale_var`.
-    /// Returns `true` iff persistent contradiction triggers localized revocation.
+    /// Scale-normalized contradiction detector (`floor` scales linearly with `scale_var`).
     pub fn observe(&mut self, err_sq: f64, scale_var: f64) -> bool {
-        let floor = 0.01 * scale_var.max(1e-4) + 1e-4;
+        let floor = 0.01 * scale_var.max(1e-24);
         if self.n_healthy < 20 {
             self.n_healthy += 1;
             let a = 1.0 / f64::from(self.n_healthy);
@@ -180,16 +177,21 @@ impl SurpriseMonitor {
     }
 }
 
-/// Exponentially weighted per-(state, action) outcome statistics with visit-gated decay.
-///
-/// Decay occurs ONLY when `(q, a)` is actually executed, preventing on-policy
-/// dominance of another action from erasing counterfactual evidence about `a`.
+/// Two-track per-(state, context, action) outcome statistics with visit-gated decay:
+/// - **Fast discounted track** (`GAMMA = 0.97`): tracks regime shifts & sharp differences.
+/// - **Slow unbounded stationary track** (`n_long`, `mean_long`, `m2_long`): tightens
+///   equivalence confidence bounds even under high stochastic noise; resets cleanly when
+///   fast track detects a genuine regime shift (`|mean_fast - mean_long| > 3*se + 0.15`).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ActionOutcomeStats {
     pub n_total: u64,
     pub n_eff: f64,
     pub mean: f64,
     pub var: f64,
+    pub n_long: u64,
+    pub mean_long: f64,
+    pub m2_long: f64,
+    pub shift_cusum: f64,
 }
 
 impl ActionOutcomeStats {
@@ -205,6 +207,23 @@ impl ActionOutcomeStats {
         self.var = (self.var * n_prev + d * d2) / n_new;
         self.mean = mean_new;
         self.n_eff = n_new;
+
+        // Persistent CUSUM shift detection before accumulating into the stationary slow track.
+        if self.n_eff >= 10.0 && self.n_long >= 16 {
+            let z = (self.mean - self.mean_long).abs() / (self.se() + 0.02);
+            self.shift_cusum = (self.shift_cusum + z - 2.2).max(0.0);
+            if self.shift_cusum >= 10.0 {
+                self.n_long = self.n_eff.round().max(1.0) as u64;
+                self.mean_long = self.mean;
+                self.m2_long = self.var.max(0.0) * (self.n_long.saturating_sub(1) as f64);
+                self.shift_cusum = 0.0;
+                return;
+            }
+        }
+        self.n_long = self.n_long.saturating_add(1);
+        let dl = y - self.mean_long;
+        self.mean_long += dl / (self.n_long as f64);
+        self.m2_long += dl * (y - self.mean_long);
     }
 
     pub fn se(&self) -> f64 {
@@ -214,14 +233,37 @@ impl ActionOutcomeStats {
             (self.var.max(1e-4) / self.n_eff).sqrt()
         }
     }
+
+    pub fn se_long(&self) -> f64 {
+        if self.n_long < 2 {
+            1.0
+        } else {
+            let nf = self.n_long as f64;
+            let v = (self.m2_long / (nf - 1.0)).max(1e-4);
+            (v / nf).sqrt()
+        }
+    }
+
+    /// Read-only pooled mean for `SharedTentative` knowledge sharing without state destruction.
+    pub fn pooled_mean(&self, other: &Self) -> f64 {
+        let w1 = self.n_eff.max(0.0);
+        let w2 = other.n_eff.max(0.0);
+        if w1 + w2 <= 1e-9 {
+            0.5
+        } else {
+            (w1 * self.mean + w2 * other.mean) / (w1 + w2)
+        }
+    }
 }
 
-/// Three-state interventional equivalence classification between two discrete modes.
+/// Four-state interventional equivalence classification between two discrete modes:
+/// separates read-only sharing (`SharedTentative`) from state destruction (`VerifiedEquivalent`).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum EquivState {
     Distinguishable { action: u16, gap: f64 },
     Unknown { probe_state: u8, probe_action: u16 },
-    TentativelyEquivalent,
+    SharedTentative,
+    VerifiedEquivalent,
 }
 
 /// Validated or shadow action-permutation symmetry hypothesis between two modes.

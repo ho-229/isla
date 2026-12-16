@@ -16,9 +16,10 @@ pub fn run_verify() -> bool {
     let c5 = check_stage5_recursive_state_contracts();
     let c6 = check_stage6_unified_transducer_contracts();
     let c7 = check_stage7_relation_contracts();
-    let all = c1 && c2 && c3 && c4 && c5 && c6 && c7;
+    let c71 = check_stage7_1_lifecycle_contracts();
+    let all = c1 && c2 && c3 && c4 && c5 && c6 && c7 && c71;
     println!(
-        "VERIFY SUMMARY: readonly+checkpoint={} actionless={} noise_immunity={} stage4_p0_p1={} stage5_state={} stage6_unified={} stage7_relation={} => {}",
+        "VERIFY SUMMARY: readonly+checkpoint={} actionless={} noise_immunity={} stage4_p0_p1={} stage5_state={} stage6_unified={} stage7_relation={} stage7_1_lifecycle={} => {}",
         ok_str(c1),
         ok_str(c2),
         ok_str(c3),
@@ -26,6 +27,7 @@ pub fn run_verify() -> bool {
         ok_str(c5),
         ok_str(c6),
         ok_str(c7),
+        ok_str(c71),
         if all { "PASS" } else { "FAIL" }
     );
     all
@@ -503,6 +505,146 @@ fn check_stage7_relation_contracts() -> bool {
     }
     println!(
         "  [PASS] Stage 7 RelationAgent triple contract (query==frozen / model_bytes / checkpoint / actionless)"
+    );
+    true
+}
+
+fn check_stage7_1_lifecycle_contracts() -> bool {
+    let mut rng = 9590u64;
+    let gauss = |r: &mut u64| -> f64 {
+        let u1 = (f64::from(next_u32(r)) + 1.0) / (f64::from(u32::MAX) + 2.0);
+        let u2 = (f64::from(next_u32(r)) + 1.0) / (f64::from(u32::MAX) + 2.0);
+        (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
+    };
+
+    // 1. Single-update-per-sample on GeoPredicate promotion + zero Think leakage before promotion.
+    let mut ag_g = RelationAgent::new(RelationConfig::binary(3, 0, 0, 9591));
+    let mut saw_geo_promo = false;
+    for t in 0..500u64 {
+        let x = [gauss(&mut rng), gauss(&mut rng), gauss(&mut rng)];
+        let y = [f64::from(u8::from(x[0] > 0.0))];
+        let pre_prom = ag_g.stats().promoted_predicates;
+        if pre_prom == 0 {
+            let p_pos = ag_g.query(&[3.0, 0.0, 0.0], &[], None, None).values[0];
+            let p_neg = ag_g.query(&[-3.0, 0.0, 0.0], &[], None, None).values[0];
+            if (p_pos - p_neg).abs() > 1e-12 {
+                println!(
+                    "  [FAIL] Stage 7.1 Think GeoPredicate leaked into output before promotion"
+                );
+                return false;
+            }
+        }
+        let _ = ag_g.observe(&x, &[], None, None, Some(&y), true);
+        if ag_g.stats().promoted_predicates > pre_prom {
+            let cnt = ag_g.active_geo_update_count();
+            if cnt > t + 1 {
+                println!("  [FAIL] Stage 7.1 GeoPredicate double-updated on promotion tick");
+                return false;
+            }
+            // Next single step must increment update_count by at most 1.
+            let x2 = [gauss(&mut rng), gauss(&mut rng), gauss(&mut rng)];
+            let y2 = [f64::from(u8::from(x2[0] > 0.0))];
+            let _ = ag_g.observe(&x2, &[], None, None, Some(&y2), true);
+            if ag_g.active_geo_update_count() != cnt + 1 {
+                println!("  [FAIL] Stage 7.1 post-promotion update count diverged");
+                return false;
+            }
+            saw_geo_promo = true;
+            break;
+        }
+    }
+    if !saw_geo_promo {
+        println!("  [FAIL] Stage 7.1 GeoPredicate failed to promote in verify");
+        return false;
+    }
+
+    // 2. Scale invariance (1e-3x and 1e+3x) on continuous 2D hidden dynamics discovery.
+    for scale in [1e-3f64, 1e3f64] {
+        let mut ag_s = RelationAgent::new(RelationConfig::continuous(2, 3, 2, 2, 9592));
+        let (mut q, mut pa) = (0u8, None);
+        for _ in 0..900 {
+            let p = (next_u32(&mut rng) & 1) as u8;
+            q ^= p;
+            let disc = [
+                p,
+                (next_u32(&mut rng) & 1) as u8,
+                (next_u32(&mut rng) & 1) as u8,
+            ];
+            let a = (next_u32(&mut rng) & 1) as u16;
+            let s = (if q == 0 { 1.0 } else { -1.0 }) * (if a == 1 { 1.0 } else { -1.0 });
+            let dx = [scale * s, scale * 0.5 * s];
+            let _ = ag_s.observe(&[0.0, 0.0], &disc, pa, Some(a), Some(&dx), true);
+            pa = Some(a);
+        }
+        if ag_s.n_modes() != 2 {
+            println!(
+                "  [FAIL] Stage 7.1 scale={scale} failed mode discovery (modes={})",
+                ag_s.n_modes()
+            );
+            return false;
+        }
+    }
+
+    // 3. Verified 2-step PlanGate counterfactual: plan `prep -> goal`, execute WRONG action `2 -> goal`
+    //    => PlanGate(prep, goal) MUST receive zero credit!
+    let mut ag_p = RelationAgent::new(RelationConfig::binary(0, 1, 3, 9593));
+    for _ in 0..300 {
+        ag_p.reset_episode();
+        let (mut h, mut pa, mut rew) = (0u8, None, 0.0);
+        for step in 0..4usize {
+            let a = ag_p.step_control(&[], &[0], pa, rew, 100, true);
+            pa = Some(a);
+            rew = 0.0;
+            if a == 0 {
+                h = 1;
+            } else if a == 1 && h == 1 {
+                rew = 1.0;
+                let _ = ag_p.step_control(&[], &[0], pa, rew, 0, true);
+                break;
+            }
+            if step == 3 {
+                let _ = ag_p.step_control(&[], &[0], pa, rew, 0, true);
+            }
+        }
+    }
+    ag_p.reset_runtime();
+    let _ = ag_p.step_control(&[], &[0], None, 0.0, 0, true);
+    if let Some((prep, goal, false)) = ag_p.active_plan() {
+        let before = ag_p.plan_gate_count(prep, goal);
+        let wrong = (0..3u16).find(|&x| x != prep && x != goal).unwrap();
+        // Inject wrong executed preparation action `wrong` instead of `prep`, then `goal` with reward 1.0!
+        let _ = ag_p.step_control(&[], &[0], Some(wrong), 0.0, 0, true);
+        let _ = ag_p.step_control(&[], &[0], Some(goal), 1.0, 0, true);
+        if ag_p.plan_gate_count(prep, goal) != before {
+            println!("  [FAIL] Stage 7.1 PlanGate credited mismatched preparation action!");
+            return false;
+        }
+    }
+
+    // 4. Continuous query_action == select_action_frozen & model_bytes invariance.
+    let mut ag_c = RelationAgent::new(RelationConfig::binary(3, 0, 2, 9594));
+    let (mut pac, mut rwc) = (None, 0.0);
+    for _ in 0..600 {
+        let x = [gauss(&mut rng), gauss(&mut rng), gauss(&mut rng)];
+        let a = ag_c.step_control(&x, &[], pac, rwc, 100, true);
+        pac = Some(a);
+        rwc = f64::from(u8::from(a == u16::from(x[0] > 0.0)));
+    }
+    let m_snap = ag_c.model_bytes().unwrap();
+    for v in [-2.5f64, 2.5f64] {
+        let qa = ag_c.query_action(&[v, 0.0, 0.0], &[], pac);
+        let fa = ag_c.clone().select_action_frozen(&[v, 0.0, 0.0], &[], pac);
+        if qa != fa {
+            println!("  [FAIL] Stage 7.1 continuous query_action != select_action_frozen");
+            return false;
+        }
+    }
+    if m_snap != ag_c.model_bytes().unwrap() {
+        println!("  [FAIL] Stage 7.1 continuous query_action mutated model_bytes");
+        return false;
+    }
+    println!(
+        "  [PASS] Stage 7.1 lifecycle (single-update / 1e-3..1e3 scale / Think gate / PlanGate / cont-act)"
     );
     true
 }
