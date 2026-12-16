@@ -22,9 +22,10 @@ pub fn run_verify() -> bool {
     let c80 = check_stage8_0_identity_and_coexistence();
     let c81 = check_stage8_1_visibility_and_cont_equiv();
     let c82 = check_stage8_2_reversibility();
-    let all = c1 && c2 && c3 && c4 && c5 && c6 && c7 && c71 && c80 && c81 && c82;
+    let c9 = check_stage9_budget_and_recurrence();
+    let all = c1 && c2 && c3 && c4 && c5 && c6 && c7 && c71 && c80 && c81 && c82 && c9;
     println!(
-        "VERIFY SUMMARY: readonly+checkpoint={} actionless={} noise_immunity={} stage4_p0_p1={} stage5_state={} stage6_unified={} stage7_relation={} stage7_1_lifecycle={} stage8_0_coexistence={} stage8_1_visibility={} stage8_2_reversibility={} => {}",
+        "VERIFY SUMMARY: readonly+checkpoint={} actionless={} noise_immunity={} stage4_p0_p1={} stage5_state={} stage6_unified={} stage7_relation={} stage7_1_lifecycle={} stage8_0_coexistence={} stage8_1_visibility={} stage8_2_reversibility={} stage9_budget_recurrence={} => {}",
         ok_str(c1),
         ok_str(c2),
         ok_str(c3),
@@ -36,6 +37,7 @@ pub fn run_verify() -> bool {
         ok_str(c80),
         ok_str(c81),
         ok_str(c82),
+        ok_str(c9),
         if all { "PASS" } else { "FAIL" }
     );
     all
@@ -1267,6 +1269,136 @@ fn check_stage8_2_reversibility() -> bool {
 
     println!(
         "  [PASS] Stage 8.2 reversible lifecycle (pure-cls / per-action affine / latch archival / coalition exit / unbiased V_struct)"
+    );
+    true
+}
+
+fn check_stage9_budget_and_recurrence() -> bool {
+    let mut rng = 9180u64;
+    let unif = |r: &mut u64, lo: f64, hi: f64| -> f64 {
+        lo + (f64::from(next_u32(r)) / f64::from(u32::MAX)) * (hi - lo)
+    };
+
+    // 1. Binary per-action `bin_cont` isolation: flipping action 0 must NOT wipe action 1.
+    let mut ag_b = RelationAgent::new(RelationConfig {
+        enable_modes: false,
+        enable_geo_predicates: false,
+        enable_latch: false,
+        ..RelationConfig::binary(1, 0, 2, 9181)
+    });
+    for i in 0..512usize {
+        let a = (i & 1) as u16;
+        let x = unif(&mut rng, -4.0, 4.0);
+        let _ = ag_b.observe(&[x], &[], None, Some(a), Some(&[f64::from(x > 0.0)]), true);
+    }
+    let a1_before = ag_b.mode_action_affine_updates(0, Some(1));
+    for _ in 0..256 {
+        let x = unif(&mut rng, -4.0, 4.0);
+        let _ = ag_b.observe(&[x], &[], None, Some(0), Some(&[f64::from(x <= 0.0)]), true);
+    }
+    let a1_after = ag_b.mode_action_affine_updates(0, Some(1));
+    let p1_pos = ag_b.query(&[3.0], &[], None, Some(1));
+    let p0_neg = ag_b.query(&[-3.0], &[], None, Some(0));
+    if a1_before != 256
+        || a1_after != a1_before
+        || p1_pos.perm != Perm::Predict
+        || p1_pos.values[0] < 0.75
+        || p0_neg.perm != Perm::Predict
+        || p0_neg.values[0] < 0.75
+    {
+        println!(
+            "  [FAIL] Stage 9 binary per-action bin_cont isolation failed (cnt={a1_before}->{a1_after} p1={:.3}/{:?} p0={:.3}/{:?})",
+            p1_pos.values[0], p1_pos.perm, p0_neg.values[0], p0_neg.perm
+        );
+        return false;
+    }
+
+    // 2. Exact capacity-replacement validation (`deploy == validate`): reject k=0.75, accept k=2.0.
+    let mut base = RelationAgent::new(RelationConfig {
+        enable_modes: false,
+        ..RelationConfig::continuous(5, 1, 0, 1, 9182)
+    });
+    for _ in 0..1000 {
+        base.reset_episode();
+        let c: Vec<f64> = (0..5).map(|_| unif(&mut rng, -1.0, 1.0)).collect();
+        let _ = base.observe(&c, &[1], None, None, None, true);
+        let n1: Vec<f64> = (0..5).map(|_| unif(&mut rng, -1.0, 1.0)).collect();
+        let _ = base.observe(&n1, &[0], None, None, None, true);
+        let qx: Vec<f64> = (0..5).map(|_| unif(&mut rng, -1.0, 1.0)).collect();
+        let _ = base.observe(
+            &qx,
+            &[0],
+            None,
+            None,
+            Some(&[c[0] + c[1] + c[2] + c[3]]),
+            true,
+        );
+    }
+    let pre_ids = base.active_latch_ids();
+    let mut b075 = base.clone();
+    let mut b200 = base.clone();
+    for _ in 0..600 {
+        b075.reset_episode();
+        b200.reset_episode();
+        let c: Vec<f64> = (0..5).map(|_| unif(&mut rng, -1.0, 1.0)).collect();
+        let _ = b075.observe(&c, &[1], None, None, None, true);
+        let _ = b200.observe(&c, &[1], None, None, None, true);
+        let n1: Vec<f64> = (0..5).map(|_| unif(&mut rng, -1.0, 1.0)).collect();
+        let _ = b075.observe(&n1, &[0], None, None, None, true);
+        let _ = b200.observe(&n1, &[0], None, None, None, true);
+        let qx: Vec<f64> = (0..5).map(|_| unif(&mut rng, -1.0, 1.0)).collect();
+        let s4 = c[0] + c[1] + c[2] + c[3];
+        let _ = b075.observe(&qx, &[0], None, None, Some(&[s4 + 0.75 * c[4]]), true);
+        let _ = b200.observe(&qx, &[0], None, None, Some(&[s4 + 2.0 * c[4]]), true);
+    }
+    if pre_ids.len() != 4
+        || b075.active_latch_ids() != pre_ids
+        || b200.active_latch_ids() == pre_ids
+    {
+        println!(
+            "  [FAIL] Stage 9 exact capacity-replacement monotonicity failed (pre={pre_ids:?} k075={:?} k200={:?})",
+            b075.active_latch_ids(),
+            b200.active_latch_ids()
+        );
+        return false;
+    }
+
+    // 3. Compositional recurrent state node (`a - b`) read-only `query == step_frozen` & `model_bytes()` parity.
+    let mut ag_c = RelationAgent::new(RelationConfig {
+        enable_modes: false,
+        ..RelationConfig::continuous(2, 1, 0, 1, 9183)
+    });
+    for _ in 0..600 {
+        ag_c.reset_episode();
+        let a_v = unif(&mut rng, -4.0, 4.0);
+        let b_v = unif(&mut rng, -4.0, 4.0);
+        let _ = ag_c.observe(&[a_v, 0.0], &[1], None, None, None, true);
+        let _ = ag_c.observe(&[0.0, 0.0], &[0], None, None, None, true);
+        let _ = ag_c.observe(&[b_v, 0.0], &[1], None, None, None, true);
+        let _ = ag_c.observe(&[0.0, 0.0], &[0], None, None, Some(&[a_v - b_v]), true);
+    }
+    let m_snap = ag_c.model_bytes().unwrap();
+    let mut f1 = ag_c.clone();
+    f1.reset_runtime();
+    let _ = f1.step_frozen(&[3.0, 0.0], &[1], None, None);
+    let _ = f1.step_frozen(&[0.0, 0.0], &[0], None, None);
+    let _ = f1.step_frozen(&[-1.5, 0.0], &[1], None, None);
+    let qp = f1.query(&[0.0, 0.0], &[0], None, None);
+    let fp = f1.clone().step_frozen(&[0.0, 0.0], &[0], None, None);
+    if qp != fp
+        || (qp.values[0] - 4.5).abs() > 0.05
+        || m_snap != ag_c.model_bytes().unwrap()
+        || f1.model_bytes().unwrap() != m_snap
+    {
+        println!(
+            "  [FAIL] Stage 9 compositional recurrent read-only parity failed (pred={:.4}, expected=4.5)",
+            qp.values[0]
+        );
+        return false;
+    }
+
+    println!(
+        "  [PASS] Stage 9 budget & recurrence (binary per-action isolation / exact k=0.75 vs 2.0 swap / compositional query==frozen parity)"
     );
     true
 }

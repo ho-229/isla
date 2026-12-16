@@ -579,7 +579,18 @@ impl ConceptLibrary {
                     && s.pred.parent.is_none()
             })
         {
-            let mut hs = build_halfspace(d, source_action, &m1, &m0, &v1, &v0, n1, n0, next_id);
+            let mut hs = build_halfspace(
+                &self.rings[q][ring_idx],
+                d,
+                source_action,
+                &m1,
+                &m0,
+                &v1,
+                &v0,
+                n1,
+                n0,
+                next_id,
+            );
             let hs_keys = keys_for_dims(&hs.active_dims, dim_keys);
             self.rings[q][ring_idx].prefit_child(&mut hs, &hs_keys, dim_keys, 2);
             let mut same_as_active = parent_hs_keys

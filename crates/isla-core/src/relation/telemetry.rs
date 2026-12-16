@@ -7,6 +7,14 @@
 use super::evidence::Perm;
 use serde::{Deserialize, Serialize};
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_state_eval_budget() -> usize {
+    24
+}
+
 /// Configuration for `RelationAgent`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RelationConfig {
@@ -16,6 +24,12 @@ pub struct RelationConfig {
     pub out_dim: usize,
     pub binary_target: bool,
     pub enable_latch: bool,
+    #[serde(default = "default_true")]
+    pub enable_recurrent_states: bool,
+    #[serde(default = "default_true")]
+    pub adaptive_verification_budget: bool,
+    #[serde(default = "default_state_eval_budget")]
+    pub state_eval_budget: usize,
     pub enable_modes: bool,
     pub enable_bisim: bool,
     pub enable_geo_predicates: bool,
@@ -42,6 +56,9 @@ impl RelationConfig {
             out_dim: out_dim.max(1),
             binary_target: false,
             enable_latch: cont_dim > 0 && disc_dim > 0,
+            enable_recurrent_states: true,
+            adaptive_verification_budget: true,
+            state_eval_budget: default_state_eval_budget(),
             enable_modes: disc_dim > 0 || num_actions > 0,
             enable_bisim: true,
             enable_geo_predicates: false,
@@ -62,6 +79,9 @@ impl RelationConfig {
             out_dim: 1,
             binary_target: true,
             enable_latch: cont_dim > 0 && disc_dim > 0,
+            enable_recurrent_states: true,
+            adaptive_verification_budget: true,
+            state_eval_budget: default_state_eval_budget(),
             enable_modes: disc_dim > 0 || num_actions > 0,
             enable_bisim: true,
             enable_geo_predicates: cont_dim > 0,
@@ -104,6 +124,12 @@ pub struct RelationStats {
     pub coalition_exits: u64,
     pub plan_reactivations: u64,
     pub validated_symmetries: usize,
+    #[serde(default)]
+    pub budget_extensions: u64,
+    #[serde(default)]
+    pub budget_early_drops: u64,
+    #[serde(default)]
+    pub swap_replacements: u64,
 }
 
 /// Multi-horizon post-action evaluation windows (in learning ticks).
@@ -159,6 +185,12 @@ pub struct LearningTelemetry {
     pub coalition_exits: u64,
     pub plan_revocations: u64,
     pub plan_reactivations: u64,
+    #[serde(default)]
+    pub budget_extensions: u64,
+    #[serde(default)]
+    pub budget_early_drops: u64,
+    #[serde(default)]
+    pub swap_replacements: u64,
     pub events: Vec<LearningEvent>,
 }
 

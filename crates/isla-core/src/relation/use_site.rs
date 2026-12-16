@@ -351,9 +351,9 @@ impl ConceptBinding {
     }
 }
 
-/// Isolated per-(mode, action) continuous affine cell: owns private parameters, baseline,
-/// prospective validation, surprise detector, and `Perm` authority so failure in one action
-/// never corrupts or resets intact sibling actions.
+/// Isolated per-(mode, action) continuous/binary affine cell: owns private parameters, baseline,
+/// prospective validation, surprise detector, recent error EMA, and `Perm` authority so failure
+/// in one action never corrupts or resets intact sibling actions.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct ContAffineCell {
     perm: Perm,
@@ -361,6 +361,8 @@ struct ContAffineCell {
     affine: RlsAffine,
     vs_mean: PrequentialTest,
     surprise: SurpriseMonitor,
+    #[serde(default)]
+    recent_mse: f64,
 }
 
 impl ContAffineCell {
@@ -371,6 +373,7 @@ impl ContAffineCell {
             affine: RlsAffine::new(in_dim, out_dim, RLS_RIDGE),
             vs_mean: PrequentialTest::default(),
             surprise: SurpriseMonitor::new(),
+            recent_mse: 0.25,
         }
     }
 
@@ -379,6 +382,7 @@ impl ContAffineCell {
         self.mean_base = MeanVecBaseline::new(out_dim);
         self.affine = RlsAffine::new(in_dim, out_dim, RLS_RIDGE);
         self.vs_mean = PrequentialTest::default();
+        self.recent_mse = 0.25;
     }
 
     fn from_promoted(in_dim: usize, out_dim: usize, af: Option<&RlsAffine>, perm: Perm) -> Self {
@@ -387,6 +391,19 @@ impl ContAffineCell {
             cell.affine = src.clone();
         }
         cell.perm = perm;
+        cell.recent_mse = 0.0;
+        cell
+    }
+
+    fn from_promoted_bin(in_dim: usize, af: Option<&RlsAffine>) -> Self {
+        let mut cell = Self::new(in_dim, 1);
+        if let Some(src) = af {
+            cell.affine = src.clone();
+            if src.n >= (in_dim as u64 + 2) {
+                cell.perm = Perm::Predict;
+                cell.recent_mse = 0.12;
+            }
+        }
         cell
     }
 
@@ -398,13 +415,31 @@ impl ContAffineCell {
         perm: Perm,
     ) -> Self {
         let mut cell = Self::new(new_in, out_dim);
-        if let Some(src) = af
-            && drop_col < src.in_dim
-            && src.in_dim == new_in + 1
-        {
-            cell.affine = src.drop_col(drop_col);
+        if let Some(src) = af {
+            if src.in_dim == new_in {
+                cell.affine = src.clone();
+            } else if drop_col < src.in_dim && src.in_dim == new_in + 1 {
+                cell.affine = src.drop_col(drop_col);
+            }
         }
         cell.perm = perm;
+        cell.recent_mse = 0.0;
+        cell
+    }
+
+    fn from_replaced_bin(new_in: usize, drop_col: usize, af: Option<&RlsAffine>) -> Self {
+        let mut cell = Self::new(new_in, 1);
+        if let Some(src) = af {
+            if src.in_dim == new_in {
+                cell.affine = src.clone();
+            } else if drop_col < src.in_dim && src.in_dim == new_in + 1 {
+                cell.affine = src.drop_col(drop_col);
+            }
+            if cell.affine.n >= (new_in as u64 + 2) {
+                cell.perm = Perm::Predict;
+                cell.recent_mse = 0.12;
+            }
+        }
         cell
     }
 
@@ -414,6 +449,11 @@ impl ContAffineCell {
 
     fn updates(&self) -> u64 {
         self.affine.n
+    }
+
+    fn has_unexplained_error(&self, scale_var: f64) -> bool {
+        self.perm == Perm::Think
+            || (self.affine.n >= 20 && self.recent_mse > 0.02 * scale_var.max(1e-24))
     }
 
     fn promote_if_ready(&mut self, force: bool, require_full_warm: bool) {
@@ -436,10 +476,6 @@ impl ContAffineCell {
         }
     }
 
-    fn reset_bin_affine(&mut self, z_dim: usize) {
-        self.affine = RlsAffine::new(z_dim, 1, RLS_RIDGE);
-    }
-
     fn predict_bin_raw(&self, z: &[f64]) -> Option<f64> {
         if self.affine.in_dim != z.len() || self.affine.n < (self.affine.in_dim as u64 + 2) {
             return None;
@@ -447,8 +483,35 @@ impl ContAffineCell {
         Some(self.affine.predict(z)[0].clamp(0.0, 1.0))
     }
 
-    fn update_bin_raw(&mut self, z: &[f64], y: f64) {
+    fn observe_bin_live(&mut self, z: &[f64], y: f64, base_loss: f64) -> bool {
+        let z_dim = z.len();
+        if self.ensure_bin_dim(z_dim) {
+            self.perm = Perm::Think;
+            self.vs_mean = PrequentialTest::default();
+            self.recent_mse = 0.25;
+        }
+        let mut revoked = false;
+        if let Some(p_lin) = self.predict_bin_raw(z) {
+            let l_lin = (y - p_lin) * (y - p_lin);
+            self.recent_mse = 0.96 * self.recent_mse + 0.04 * l_lin;
+            self.vs_mean.record(l_lin, base_loss);
+            if self.perm != Perm::Think && self.surprise.observe_binary(l_lin) {
+                self.perm = Perm::Think;
+                self.recent_mse = 0.25;
+                self.vs_mean = PrequentialTest::default();
+                self.surprise.reset_after_revoke();
+                self.affine = RlsAffine::new(z_dim, 1, RLS_RIDGE);
+                revoked = true;
+            } else if self.perm == Perm::Think {
+                if self.vs_mean.wins(MIN_PROSP_N, REL_GAIN) {
+                    self.perm = Perm::Predict;
+                } else if self.vs_mean.n >= 120 || self.vs_mean.clearly_loses(48) {
+                    self.vs_mean = PrequentialTest::default();
+                }
+            }
+        }
         self.affine.update(z, &[y]);
+        revoked
     }
 
     fn predict_raw(&self, z: &[f64]) -> Vec<f64> {
@@ -500,7 +563,13 @@ impl ContAffineCell {
     ) -> (bool, bool) {
         let revoked = if self.perm != Perm::Think {
             let pre = self.predict(z, true);
-            self.surprise.observe(vec_mse(&pre, tgt), scale_var)
+            let mse = vec_mse(&pre, tgt);
+            self.recent_mse = if self.affine.n <= 1 {
+                mse
+            } else {
+                0.90 * self.recent_mse + 0.10 * mse
+            };
+            self.surprise.observe(mse, scale_var)
         } else {
             false
         };
@@ -510,7 +579,15 @@ impl ContAffineCell {
         }
         let mp = self.mean_base.predict();
         let ap = self.affine.predict(z);
-        self.vs_mean.record(vec_mse(&ap, tgt), vec_mse(&mp, tgt));
+        let al = vec_mse(&ap, tgt);
+        if self.perm == Perm::Think {
+            self.recent_mse = if self.affine.n <= 1 {
+                al
+            } else {
+                0.90 * self.recent_mse + 0.10 * al
+            };
+        }
+        self.vs_mean.record(al, vec_mse(&mp, tgt));
         self.mean_base.update(tgt);
         self.affine.update(z, tgt);
         let mut promoted = false;
@@ -549,10 +626,6 @@ pub(crate) struct ModeSlot {
     base_outcomes: Vec<ActionOutcomeStats>,
     bindings: Vec<ConceptBinding>,
     active_concept: Option<HypId>,
-    bin_cont_perm: Perm,
-    bin_cont_vs_base: PrequentialTest,
-    bin_cont_brier: f64,
-    bin_cont_surprise: SurpriseMonitor,
     /// Per-(action, cont_dim) standardized response statistics `E[(y - 0.5) * z_std[j] | q, a]`.
     cont_resp: Vec<Vec<ActionOutcomeStats>>,
 }
@@ -582,10 +655,6 @@ impl ModeSlot {
             base_outcomes: vec![ActionOutcomeStats::default(); act_n],
             bindings,
             active_concept: None,
-            bin_cont_perm: Perm::Think,
-            bin_cont_vs_base: PrequentialTest::default(),
-            bin_cont_brier: 0.25,
-            bin_cont_surprise: SurpriseMonitor::new(),
             cont_resp: vec![vec![ActionOutcomeStats::default(); in_dim]; act_n],
         }
     }
@@ -624,11 +693,13 @@ impl ModeSlot {
             || self.cont_acts.iter().any(|c| c.perm() != Perm::Think)
     }
 
-    pub(crate) fn any_cont_unvalidated(&self, num_actions: usize) -> bool {
+    pub(crate) fn needs_cont_state_search(&self, num_actions: usize, scale_var: f64) -> bool {
         if num_actions == 0 {
-            self.cont_no_act.perm() == Perm::Think
+            self.cont_no_act.has_unexplained_error(scale_var)
         } else {
-            self.cont_acts.iter().any(|c| c.perm() == Perm::Think)
+            self.cont_acts
+                .iter()
+                .any(|c| c.has_unexplained_error(scale_var))
         }
     }
 
@@ -658,10 +729,8 @@ impl ModeSlot {
                 best = best.max(c.col_importance(col, sds, 32, true));
             }
         } else {
-            if self.bin_cont_perm != Perm::Think {
-                for c in std::iter::once(&self.cont_no_act).chain(self.cont_acts.iter()) {
-                    best = best.max(c.col_importance(col, sds, 16, false));
-                }
+            for c in std::iter::once(&self.cont_no_act).chain(self.cont_acts.iter()) {
+                best = best.max(c.col_importance(col, sds, 16, true));
             }
             for row in &self.cont_resp {
                 if let Some(st) = row.get(col)
@@ -684,13 +753,13 @@ impl ModeSlot {
             .is_some_and(|b| b.cls_inverted)
     }
 
-    pub(crate) fn has_bin_cont_authority(&self) -> bool {
-        self.bin_cont_perm != Perm::Think
+    pub(crate) fn has_bin_cont_authority_for(&self, act: Option<u16>) -> bool {
+        self.cont_cell(act).perm() != Perm::Think
     }
 
     pub(crate) fn has_validated_bin_predictor(&self) -> bool {
         self.active_concept.is_some()
-            || self.bin_cont_perm != Perm::Think
+            || self.any_cont_validated()
             || self
                 .base_outcomes
                 .iter()
@@ -757,7 +826,7 @@ impl ModeSlot {
             .collect();
     }
 
-    /// Expand binary-mode continuous linear readouts when a new continuous latch promotes.
+    /// Expand binary-mode continuous linear readouts when a new state node promotes.
     pub(crate) fn install_bin_affine_after_latch(
         &mut self,
         new_in: usize,
@@ -769,17 +838,15 @@ impl ModeSlot {
     ) {
         self.deps = deps;
         self.cont_no_act = if num_actions == 0 {
-            ContAffineCell::from_promoted(new_in, 1, cands.get(q_idx * act_slots), Perm::Think)
+            ContAffineCell::from_promoted_bin(new_in, cands.get(q_idx * act_slots))
         } else {
             ContAffineCell::new(new_in, 1)
         };
         self.cont_acts = (0..num_actions)
             .map(|a| {
-                ContAffineCell::from_promoted(
+                ContAffineCell::from_promoted_bin(
                     new_in,
-                    1,
                     cands.get(q_idx * act_slots + a.min(act_slots - 1)),
-                    Perm::Think,
                 )
             })
             .collect();
@@ -788,13 +855,9 @@ impl ModeSlot {
                 row.resize(new_in, ActionOutcomeStats::default());
             }
         }
-        self.bin_cont_perm = Perm::Predict;
-        self.bin_cont_brier = 0.12;
-        self.bin_cont_vs_base = PrequentialTest::default();
-        self.bin_cont_surprise = SurpriseMonitor::new();
     }
 
-    /// Replace a hibernated latch column (`drop_col`) in binary-mode linear readouts & `cont_resp`.
+    /// Replace a hibernated state column (`drop_col`) in binary-mode linear readouts & `cont_resp`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn install_bin_affine_after_latch_replace(
         &mut self,
@@ -808,24 +871,16 @@ impl ModeSlot {
     ) {
         self.deps = deps;
         self.cont_no_act = if num_actions == 0 {
-            ContAffineCell::from_replaced(
-                new_in,
-                1,
-                drop_col,
-                cands.get(q_idx * act_slots),
-                Perm::Think,
-            )
+            ContAffineCell::from_replaced_bin(new_in, drop_col, cands.get(q_idx * act_slots))
         } else {
             ContAffineCell::new(new_in, 1)
         };
         self.cont_acts = (0..num_actions)
             .map(|a| {
-                ContAffineCell::from_replaced(
+                ContAffineCell::from_replaced_bin(
                     new_in,
-                    1,
                     drop_col,
                     cands.get(q_idx * act_slots + a.min(act_slots - 1)),
-                    Perm::Think,
                 )
             })
             .collect();
@@ -837,10 +892,6 @@ impl ModeSlot {
                 row.resize(new_in, ActionOutcomeStats::default());
             }
         }
-        self.bin_cont_perm = Perm::Predict;
-        self.bin_cont_brier = 0.12;
-        self.bin_cont_vs_base = PrequentialTest::default();
-        self.bin_cont_surprise = SurpriseMonitor::new();
     }
 
     /// Strict `Think` gate: `Perm::Think` never exposes unvalidated affine weights externally.
@@ -960,8 +1011,8 @@ impl ModeSlot {
         self.base_outcome(act)
     }
 
-    /// Unified binary predictor: Priority 1 active 1-bit `ConceptBinding`; Priority 2 validated
-    /// continuous linear readout (`bin_cont_perm != Think`); Priority 3 scalar `base_outcomes`.
+    /// Unified binary predictor: Priority 1 active 1-bit `ConceptBinding`; Priority 2 per-action
+    /// validated continuous linear readout (`cont_cell(act).perm != Think`); Priority 3 `base_outcomes`.
     pub(crate) fn predict_bin_with_z(
         &self,
         z: &[f64],
@@ -975,7 +1026,7 @@ impl ModeSlot {
             let bit = lookup_bit(concept_bits, cid);
             return b.predict(bit, act);
         }
-        if self.bin_cont_perm != Perm::Think
+        if self.cont_cell(act).perm() != Perm::Think
             && let Some(p) = self.predict_bin_cont_raw(z, act)
         {
             return p;
@@ -993,7 +1044,7 @@ impl ModeSlot {
     }
 
     /// Update continuous response statistics `E[(y - 0.5) * z_std[j] | q, a]` and (when no
-    /// concept is bound) prequentially maintain the live binary continuous linear readout.
+    /// concept is bound) prequentially maintain the isolated per-action binary continuous readout.
     pub(crate) fn observe_bin_continuous(
         &mut self,
         z: &[f64],
@@ -1017,55 +1068,24 @@ impl ModeSlot {
             self.cont_resp[a_idx][j].update(prod);
         }
 
-        // Maintain continuous linear binary readout whenever no 1-bit concept is bound.
+        // Maintain isolated per-action continuous linear binary readout whenever no 1-bit concept is bound.
         if self.active_concept.is_some() {
             return;
         }
-        let z_dim = z.len();
-        let resized = if let Some(a) = act
-            && let Some(cell) = self.cont_acts.get_mut(a as usize)
-        {
-            cell.ensure_bin_dim(z_dim)
-        } else {
-            self.cont_no_act.ensure_bin_dim(z_dim)
-        };
-        if resized {
-            self.bin_cont_perm = Perm::Think;
-            self.bin_cont_vs_base = PrequentialTest::default();
+        if self.cont_acts.len() < num_actions {
+            self.cont_acts = (0..num_actions)
+                .map(|_| ContAffineCell::new(z.len(), 1))
+                .collect();
         }
-
-        let pred_opt = self.predict_bin_cont_raw(z, act);
-        if let Some(p_lin) = pred_opt {
-            let l_lin = (y - p_lin) * (y - p_lin);
-            self.bin_cont_brier = 0.96 * self.bin_cont_brier + 0.04 * l_lin;
-            self.bin_cont_vs_base.record(l_lin, base_loss);
-            if self.bin_cont_perm != Perm::Think && self.bin_cont_surprise.observe_binary(l_lin) {
-                self.bin_cont_perm = Perm::Think;
-                self.bin_cont_brier = 0.25;
-                self.bin_cont_vs_base = PrequentialTest::default();
-                self.bin_cont_surprise.reset_after_revoke();
-                for cell in &mut self.cont_acts {
-                    cell.reset_bin_affine(z_dim);
-                }
-                if self.cont_acts.len() < num_actions {
-                    self.cont_acts = (0..num_actions)
-                        .map(|_| ContAffineCell::new(z_dim, 1))
-                        .collect();
-                }
-                self.cont_no_act.reset_bin_affine(z_dim);
-                self.reset_slow_tracks();
-            } else if self.bin_cont_perm == Perm::Think {
-                if self.bin_cont_vs_base.wins(MIN_PROSP_N, REL_GAIN) {
-                    self.bin_cont_perm = Perm::Predict;
-                } else if self.bin_cont_vs_base.n >= 120 || self.bin_cont_vs_base.clearly_loses(48)
-                {
-                    // Drop cold-start RLS overfitting losses so a warmed-up linear readout
-                    // gets a fresh prospective test window.
-                    self.bin_cont_vs_base = PrequentialTest::default();
+        let revoked = self.cont_cell_mut(act).observe_bin_live(z, y, base_loss);
+        if revoked {
+            self.base_outcomes[a_idx].reset_slow_track();
+            if let Some(row) = self.cont_resp.get_mut(a_idx) {
+                for st in row {
+                    st.reset_slow_track();
                 }
             }
         }
-        self.cont_cell_mut(act).update_bin_raw(z, y);
     }
 
     /// Unified smooth pure-classification prediction routed through `ConceptBinding`:
@@ -1303,17 +1323,14 @@ impl ModeSlot {
                     s.active_concept = Some(best_cid);
                 }
             }
-            ShadowBest::ContAffine(affines, avg_loss) => {
+            ShadowBest::ContAffine(affines, _avg_loss) => {
                 if num_actions > 0 {
                     for (cell, src) in s.cont_acts.iter_mut().zip(affines.iter()) {
-                        *cell = ContAffineCell::from_promoted(in_dim, 1, Some(src), Perm::Think);
+                        *cell = ContAffineCell::from_promoted_bin(in_dim, Some(src));
                     }
                 } else if let Some(first) = affines.first() {
-                    s.cont_no_act =
-                        ContAffineCell::from_promoted(in_dim, 1, Some(first), Perm::Think);
+                    s.cont_no_act = ContAffineCell::from_promoted_bin(in_dim, Some(first));
                 }
-                s.bin_cont_perm = Perm::Predict;
-                s.bin_cont_brier = avg_loss;
             }
             ShadowBest::Base => {}
         }

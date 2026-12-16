@@ -4,26 +4,93 @@
 //! gradient coupling, enabling exact out-of-range extrapolation, read-only composition,
 //! and localized revocation.
 
+use super::evidence::HypId;
 use serde::{Deserialize, Serialize};
 
-/// Specification of a gated continuous working-memory latch.
-///
-/// When `disc_obs[disc_idx] == polarity`, copies `cont_obs[cont_idx]` into the slot
-/// and holds it across silent/distractor steps until the next trigger or episode reset.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LatchSpec {
-    pub disc_idx: usize,
-    pub polarity: u8,
-    pub cont_idx: usize,
+/// Input source read by a gated recurrent state node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum StateInput {
+    /// Raw continuous observation channel `cont_obs[idx]`.
+    Raw(usize),
+    /// Previous-tick value of an existing active state node (stable `HypId`, compositional).
+    PrevState(HypId),
+    /// Constant unit impulse `1.0` (enables trigger counting / elapsed-event tracking).
+    Unit,
 }
 
-impl LatchSpec {
+/// Update operator executed when the state node's trigger condition holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum StateMode {
+    /// Overwrite: `s_t = u_t` when triggered, else `s_{t-1}` (recovers Latch & Shift chains).
+    Assign,
+    /// Integration: `s_t = s_{t-1} + u_t` when triggered, else `s_{t-1}`.
+    Accumulate,
+}
+
+/// Unified gated linear recurrent state node specification (subsumes overwrite latches).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct StateSpec {
+    pub disc_idx: usize,
+    pub polarity: u8,
+    pub input: StateInput,
+    pub mode: StateMode,
+}
+
+impl StateSpec {
+    pub fn latch(disc_idx: usize, polarity: u8, cont_idx: usize) -> Self {
+        Self {
+            disc_idx,
+            polarity,
+            input: StateInput::Raw(cont_idx),
+            mode: StateMode::Assign,
+        }
+    }
+
     pub fn matches(&self, disc: &[u8]) -> bool {
         disc.get(self.disc_idx).copied().unwrap_or(0) == self.polarity
     }
 
-    pub fn extract(&self, cont: &[f64]) -> f64 {
-        cont.get(self.cont_idx).copied().unwrap_or(0.0)
+    /// Synchronous state transition reading raw `cont` and pre-tick active values `(prev_ids, prev_vals)`.
+    pub fn eval_step(
+        &self,
+        cur_val: f64,
+        cont: &[f64],
+        disc: &[u8],
+        prev_ids: &[HypId],
+        prev_vals: &[f64],
+    ) -> f64 {
+        if !self.matches(disc) {
+            return cur_val;
+        }
+        let u = match self.input {
+            StateInput::Raw(j) => cont.get(j).copied().unwrap_or(0.0),
+            StateInput::PrevState(src_id) => prev_ids
+                .iter()
+                .position(|&id| id == src_id)
+                .and_then(|idx| prev_vals.get(idx).copied())
+                .unwrap_or(0.0),
+            StateInput::Unit => 1.0,
+        };
+        match self.mode {
+            StateMode::Assign => u,
+            StateMode::Accumulate => (cur_val + u).clamp(-1e6, 1e6),
+        }
+    }
+
+    /// Canonical simplicity rank for tie-breaking equally accurate candidates (lower is simpler).
+    pub fn mdl_rank(&self) -> u8 {
+        match (self.mode, self.input) {
+            (StateMode::Assign, StateInput::Raw(_)) => 0,
+            (StateMode::Accumulate, StateInput::Raw(_)) => 1,
+            (StateMode::Accumulate, StateInput::Unit) => 2,
+            (StateMode::Assign, StateInput::PrevState(_)) => 3,
+            (StateMode::Accumulate, StateInput::PrevState(_)) => 4,
+            (StateMode::Assign, StateInput::Unit) => 5,
+        }
+    }
+
+    pub fn depends_on_state(&self, id: HypId) -> bool {
+        matches!(self.input, StateInput::PrevState(src) if src == id)
     }
 }
 

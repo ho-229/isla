@@ -1,6 +1,7 @@
 //! Learned continuous geometric predicates (`Halfspace`, `DiagBall`, and paired `IsoBall`
 //! baseline) and per-mode sample ring buffers over unified workspace `z_t = [cont_t, latches_t]`.
 
+use super::affine::RlsAffine;
 use super::evidence::{DimKey, HypId, Perm};
 use serde::{Deserialize, Serialize};
 
@@ -540,10 +541,81 @@ impl SampleRing {
         }
         0.5 * (s1 / n1.max(1.0) + s0 / n0.max(1.0))
     }
+
+    pub(crate) fn fit_ridge_linear(&self, d: usize, ridge: f64) -> RlsAffine {
+        let mut rls = RlsAffine::new(d, 1, ridge);
+        let pairs = self.pos.len().max(self.neg.len());
+        for idx in 0..pairs {
+            if let Some(x) = self.pos.get(idx)
+                && x.len() >= d
+            {
+                rls.update(&x[..d], &[1.0]);
+            }
+            if let Some(x) = self.neg.get(idx)
+                && x.len() >= d
+            {
+                rls.update(&x[..d], &[0.0]);
+            }
+        }
+        rls
+    }
+
+    pub(crate) fn ridge_subset_cv_mse(&self, d: usize, dims: &[usize], ridge: f64) -> f64 {
+        let k = dims.len();
+        let mut sub = vec![0.0; k];
+        let pairs = self.pos.len().max(self.neg.len());
+        let (mut sq, mut cnt) = (0.0, 0usize);
+        for fold in 0..2usize {
+            let mut rls = RlsAffine::new(k, 1, ridge);
+            for idx in 0..pairs {
+                if idx % 2 == fold {
+                    continue;
+                }
+                if let Some(x) = self.pos.get(idx)
+                    && x.len() >= d
+                {
+                    for (i, &j) in dims.iter().enumerate() {
+                        sub[i] = x[j];
+                    }
+                    rls.update(&sub, &[1.0]);
+                }
+                if let Some(x) = self.neg.get(idx)
+                    && x.len() >= d
+                {
+                    for (i, &j) in dims.iter().enumerate() {
+                        sub[i] = x[j];
+                    }
+                    rls.update(&sub, &[0.0]);
+                }
+            }
+            for (idx, x) in self.pos.iter().enumerate() {
+                if idx % 2 == fold && x.len() >= d {
+                    for (i, &j) in dims.iter().enumerate() {
+                        sub[i] = x[j];
+                    }
+                    let p = rls.predict(&sub)[0].clamp(0.0, 1.0);
+                    sq += (1.0 - p) * (1.0 - p);
+                    cnt += 1;
+                }
+            }
+            for (idx, x) in self.neg.iter().enumerate() {
+                if idx % 2 == fold && x.len() >= d {
+                    for (i, &j) in dims.iter().enumerate() {
+                        sub[i] = x[j];
+                    }
+                    let p = rls.predict(&sub)[0].clamp(0.0, 1.0);
+                    sq += p * p;
+                    cnt += 1;
+                }
+            }
+        }
+        if cnt > 0 { sq / (cnt as f64) } else { 0.25 }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_halfspace(
+    ring: &SampleRing,
     d: usize,
     source_action: Option<u16>,
     m1: &[f64],
@@ -557,7 +629,34 @@ pub(crate) fn build_halfspace(
     let ts: Vec<f64> = (0..d)
         .map(|j| (m1[j] - m0[j]).abs() / (v1[j] / n1 + v0[j] / n0 + 1e-6).sqrt())
         .collect();
-    let mut active: Vec<usize> = (0..d).filter(|&j| ts[j] >= 2.2).collect();
+    let t_crit = 2.2 + 0.30 * (d.max(1) as f64).ln();
+    let mut active: Vec<usize> = (0..d).filter(|&j| ts[j] >= t_crit).collect();
+    let mut rls_fit: Option<RlsAffine> = None;
+    // Multivariate suppressor recovery: when at least one dimension separates classes marginally,
+    // check via 2-fold CV ridge fit on the buffered ring whether adding correlated suppressor dims
+    // (zero marginal gap, e.g. `a + b` paired with `b` for `a > b`) cuts held-out MSE by >= 25%.
+    if !active.is_empty() && active.len() < d && d <= 12 && n1 >= 8.0 && n0 >= 8.0 {
+        let rls_all = ring.fit_ridge_linear(d, 0.25);
+        let contrib: Vec<f64> = (0..d)
+            .map(|j| rls_all.col_weight_norm(j) * (0.5 * (v1[j] + v0[j])).sqrt())
+            .collect();
+        let max_c = active.iter().map(|&j| contrib[j]).fold(0.0f64, f64::max);
+        let mut cand_dims = active.clone();
+        for (j, &c) in contrib.iter().enumerate() {
+            if !cand_dims.contains(&j) && max_c > 0.0 && c >= 0.30 * max_c && c >= 0.15 {
+                cand_dims.push(j);
+            }
+        }
+        if cand_dims.len() > active.len() {
+            cand_dims.sort_unstable();
+            let mse_marg = ring.ridge_subset_cv_mse(d, &active, 0.25);
+            let mse_ext = ring.ridge_subset_cv_mse(d, &cand_dims, 0.25);
+            if mse_marg > 0.02 && mse_ext <= 0.75 * mse_marg {
+                active = cand_dims;
+                rls_fit = Some(rls_all);
+            }
+        }
+    }
     if active.is_empty() {
         let mut order: Vec<usize> = (0..d).collect();
         order.sort_by(|&a, &b| ts[b].total_cmp(&ts[a]));
@@ -565,16 +664,23 @@ pub(crate) fn build_halfspace(
         active.sort_unstable();
     }
     let k = active.len();
-    let lin: Vec<f64> = active
-        .iter()
-        .map(|&j| (m1[j] - m0[j]) / (0.5 * (v1[j] + v0[j]) + 0.1))
-        .collect();
-    let bias: f64 = -0.5
-        * active
+    let (lin, bias) = if let Some(ref rls) = rls_fit {
+        let lin: Vec<f64> = active.iter().map(|&j| 4.0 * rls.w[j]).collect();
+        let bias = 4.0 * (rls.w[d] - 0.5);
+        (lin, bias)
+    } else {
+        let lin: Vec<f64> = active
             .iter()
-            .enumerate()
-            .map(|(i, &j)| lin[i] * (m1[j] + m0[j]))
-            .sum::<f64>();
+            .map(|&j| (m1[j] - m0[j]) / (0.5 * (v1[j] + v0[j]) + 0.1))
+            .collect();
+        let bias: f64 = -0.5
+            * active
+                .iter()
+                .enumerate()
+                .map(|(i, &j)| lin[i] * (m1[j] + m0[j]))
+                .sum::<f64>();
+        (lin, bias)
+    };
     *next_id += 1;
     let id = HypId(*next_id);
     GeoPredicate {

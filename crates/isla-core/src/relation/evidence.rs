@@ -65,6 +65,24 @@ impl PrequentialTest {
         self.sum_base += bl;
     }
 
+    pub fn se(&self) -> f64 {
+        if self.n < 2 {
+            return f64::INFINITY;
+        }
+        let nf = f64::from(self.n);
+        let var = (self.m2_d / (nf - 1.0)).max(0.0);
+        (var / nf).sqrt()
+    }
+
+    pub fn ucb_rel(&self, z: f64, min_base_per_step: f64) -> f64 {
+        if self.n < 2 {
+            return f64::INFINITY;
+        }
+        let nf = f64::from(self.n);
+        let denom = (self.sum_base / nf).max(min_base_per_step).max(1e-30);
+        (self.mean_d + z * self.se()) / denom
+    }
+
     pub fn t_stat(&self) -> f64 {
         if self.n < 2 {
             return 0.0;

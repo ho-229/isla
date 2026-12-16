@@ -20,6 +20,7 @@ pub use learner::{
 };
 pub use relation::{
     RelationAgent, RelationConfig, RelationPred, RelationStats,
+    affine::{StateInput, StateMode, StateSpec},
     concept::ConceptInfo,
     evidence::{DimKey, EquivState, HypId, Perm, SymmetryHyp},
     metric::{GeoPredKind, GeoPredicate},
