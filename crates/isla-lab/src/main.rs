@@ -1,4 +1,4 @@
-//! ISLA v2 laboratory runner: `verify`, `stage1..stage5`, `probes`, `blind`, or `all`.
+//! ISLA v2 laboratory runner: `verify`, `stage1..stage6`, `probes`, `blind`, or `all`.
 
 mod blind;
 mod probes;
@@ -7,6 +7,7 @@ mod stage2;
 mod stage3;
 mod stage4;
 mod stage5;
+mod stage6;
 mod verify;
 
 fn main() {
@@ -18,6 +19,7 @@ fn main() {
         "stage3" => stage3::run_stage3(),
         "stage4" => stage4::run_stage4(),
         "stage5" => stage5::run_stage5(),
+        "stage6" => stage6::run_stage6(),
         "blind" => {
             blind::run_blind();
             true
@@ -34,11 +36,12 @@ fn main() {
             let s3 = stage3::run_stage3();
             let s4 = stage4::run_stage4();
             let s5 = stage5::run_stage5();
-            v && s1 && s2 && s3 && s4 && s5
+            let s6 = stage6::run_stage6();
+            v && s1 && s2 && s3 && s4 && s5 && s6
         }
         other => {
             eprintln!(
-                "Usage: isla-lab [verify|stage1|probes|stage2|stage3|stage4|stage5|blind|all] (got `{other}`)"
+                "Usage: isla-lab [verify|stage1|probes|stage2|stage3|stage4|stage5|stage6|blind|all] (got `{other}`)"
             );
             std::process::exit(2);
         }
