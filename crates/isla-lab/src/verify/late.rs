@@ -1,11 +1,11 @@
-//! Late-stage hard architectural invariant checks (Stages 8.2–11.1).
+//! Late-stage hard architectural invariant checks (Stages 8.2–11.2).
 
 use isla_core::expr::next_u32;
 use isla_core::relation::affine::RlsAffine;
 use isla_core::{
-    GeoPredKind, HypId, LearningValueProbe, MetaRegulator, ModeGraph, ModeRule, Perm,
-    RelationAgent, RelationConfig, StateInput, StateMode, ThinkPolicy, TransKey, load_bytes,
-    save_bytes,
+    GeoPredKind, HypId, LearningValueProbe, MetaRegulator, ModeGraph, ModeRule, Perm, PurposeAgent,
+    PurposeConfig, PurposeSource, RelationAgent, RelationConfig, StateInput, StateMode,
+    ThinkPolicy, TransKey, load_bytes, save_bytes,
 };
 
 pub(super) fn check_stage8_2_reversibility() -> bool {
@@ -1575,6 +1575,325 @@ pub(super) fn check_stage11_1_relations_and_regimes() -> bool {
 
     println!(
         "  [PASS] Stage 11.1 relations & regimes (PrevRaw+PrevAct triple+invariance / SubspaceQuad distance+sparse-noise / SpatialRegime triple+WN+15%-fail)"
+    );
+    true
+}
+
+/// Check #18 (Stage 11.2): P0-B compositional permission monotonicity, `RuntimeCursor` bit-exact
+/// parity, `PurposeAgent` triple+checkpoint contract, uncontrollable-cue blocking, and noise silence (`8480..=8499`).
+pub(super) fn check_stage11_2_purpose_and_cursor() -> bool {
+    let mut env_rng = 8480u64;
+    let mut pol_rng = 8490u64;
+    let u = |r: &mut u64, lo: f64, hi: f64| {
+        lo + (f64::from(next_u32(r)) / f64::from(u32::MAX)) * (hi - lo)
+    };
+    let thrusts = [
+        [0.35, 0.0],
+        [-0.35, 0.0],
+        [0.0, 0.35],
+        [0.0, -0.35],
+        [0.0, 0.0],
+    ];
+
+    // 1. P0-B Compositional permission monotonicity: base `Perm::Think` blocks regime overlay.
+    let mut ag_p0 = RelationAgent::new(RelationConfig::continuous(4, 0, 5, 4, 8481));
+    let mut st = [0.0f64; 4];
+    let mut pa = None;
+    let mut think_checked = 0usize;
+    for t in 0..2400usize {
+        if t % 40 == 0 {
+            st = [
+                u(&mut env_rng, -2.8, 2.8),
+                u(&mut env_rng, -2.8, 2.8),
+                0.0,
+                0.0,
+            ];
+            pa = None;
+            ag_p0.reset_episode();
+        }
+        let a = (next_u32(&mut pol_rng) % 5) as u16;
+        let flip = if t >= 1800 { -1.0 } else { 1.0 };
+        let th = [
+            flip * thrusts[usize::from(a)][0],
+            flip * thrusts[usize::from(a)][1],
+        ];
+        let mut vx = 0.85 * st[2] + th[0];
+        let mut vy = 0.85 * st[3] + th[1];
+        let mut px = st[0] + vx;
+        let mut py = st[1] + vy;
+        if px > 3.0 {
+            px = 3.0 - (px - 3.0).min(0.5);
+            vx = -0.8 * vx.abs();
+        } else if px < -3.0 {
+            px = -3.0 + (-3.0 - px).min(0.5);
+            vx = 0.8 * vx.abs();
+        }
+        if py > 3.0 {
+            py = 3.0 - (py - 3.0).min(0.5);
+            vy = -0.8 * vy.abs();
+        } else if py < -3.0 {
+            py = -3.0 + (-3.0 - py).min(0.5);
+            vy = 0.8 * vy.abs();
+        }
+        if ag_p0.cont_perm_for(0, Some(a)) == Perm::Think {
+            let qp = ag_p0.query(&st, &[], pa, Some(a));
+            let reg = ag_p0.active_spatial_regime(&st, &[], pa, Some(a));
+            if qp.perm != Perm::Think || reg.is_some() {
+                println!(
+                    "  [FAIL] Stage 11.2 P0-B violated: base Think forged {:?} (reg={reg:?})",
+                    qp.perm
+                );
+                return false;
+            }
+            if t >= 1800 && ag_p0.spatial_regime_count() > 0 {
+                think_checked += 1;
+            }
+        }
+        let nxt = [px, py, vx, vy];
+        let _ = ag_p0.observe(&st, &[], pa, Some(a), Some(&nxt), true);
+        st = nxt;
+        pa = Some(a);
+    }
+    if ag_p0.spatial_regime_count() == 0 || think_checked == 0 {
+        println!(
+            "  [FAIL] Stage 11.2 P0-B check vacuous (regs={}, think_checked={think_checked})",
+            ag_p0.spatial_regime_count()
+        );
+        return false;
+    }
+
+    // 2. RuntimeCursor bit-exact parity + delay=1 rollout parity + model_bytes invariance.
+    let mut ag_cur = RelationAgent::new(RelationConfig::continuous(4, 0, 5, 4, 8482));
+    let (mut cst, mut cpa, mut queued) = ([0.0f64; 4], None, None::<u16>);
+    for t in 0..900usize {
+        if t % 30 == 0 {
+            cst = [
+                u(&mut env_rng, -2.5, 2.5),
+                u(&mut env_rng, -2.5, 2.5),
+                0.0,
+                0.0,
+            ];
+            cpa = None;
+            queued = None;
+            ag_cur.reset_episode();
+        }
+        let a = (next_u32(&mut pol_rng) % 5) as u16;
+        let eff = queued.unwrap_or(4);
+        queued = Some(a);
+        let th = thrusts[usize::from(eff)];
+        let vx = 0.85 * cst[2] + th[0];
+        let vy = 0.85 * cst[3] + th[1];
+        let nxt = [cst[0] + vx, cst[1] + vy, vx, vy];
+        let _ = ag_cur.observe(&cst, &[], cpa, Some(a), Some(&nxt), true);
+        cst = nxt;
+        cpa = Some(a);
+    }
+    let full_cur_before = save_bytes(&ag_cur).unwrap();
+    let model_cur_before = ag_cur.model_bytes().unwrap();
+    for a0 in 0..5u16 {
+        let seq = [a0, (a0 + 1) % 5, 4];
+        let fast = ag_cur.rollout_frozen(&cst, &[], cpa, &seq);
+        let mut slow_ag = ag_cur.clone();
+        let mut slow = Vec::new();
+        let (mut cur_s, mut cur_pa) = (cst.to_vec(), cpa);
+        for &a in &seq {
+            let p = slow_ag.step_frozen(&cur_s, &[], cur_pa, Some(a));
+            cur_s = p.values.clone();
+            cur_pa = Some(a);
+            slow.push(p);
+        }
+        if fast != slow {
+            println!("  [FAIL] Stage 11.2 RuntimeCursor rollout_frozen diverged from clone");
+            return false;
+        }
+    }
+    let snap_rt = ag_cur.snapshot_runtime();
+    let _ = ag_cur.step_frozen(&cst, &[], cpa, Some(0));
+    ag_cur.restore_runtime(&snap_rt);
+    if ag_cur.inferred_action_delay() != 1
+        || save_bytes(&ag_cur).unwrap() != full_cur_before
+        || ag_cur.model_bytes().unwrap() != model_cur_before
+    {
+        println!(
+            "  [FAIL] Stage 11.2 RuntimeCursor restore or delay=1 check failed (del={})",
+            ag_cur.inferred_action_delay()
+        );
+        return false;
+    }
+
+    // 3. PurposeAgent triple contract + checkpoint continuation + learn=false safety.
+    let mut pa_ag = PurposeAgent::new(PurposeConfig::new(4, 0, 5, 8483));
+    let goal = [1.2, -1.1];
+    let (mut pst, mut ppa) = ([0.0f64; 4], None);
+    for t in 0..3400usize {
+        if t % 40 == 0 {
+            pst = [
+                u(&mut env_rng, -2.8, 2.8),
+                u(&mut env_rng, -2.8, 2.8),
+                0.0,
+                0.0,
+            ];
+            ppa = None;
+            pa_ag.reset_episode();
+        }
+        let a = (next_u32(&mut pol_rng) % 5) as u16;
+        let th = thrusts[usize::from(a)];
+        let vx = 0.85 * pst[2] + th[0];
+        let vy = 0.85 * pst[3] + th[1];
+        let nxt = [
+            (pst[0] + vx).clamp(-3.8, 3.8),
+            (pst[1] + vy).clamp(-3.8, 3.8),
+            vx,
+            vy,
+        ];
+        let u_val =
+            f64::from(((nxt[0] - goal[0]).powi(2) + (nxt[1] - goal[1]).powi(2)).sqrt() < 0.85);
+        let _ = pa_ag.observe_step(
+            &pst,
+            &[],
+            ppa,
+            a,
+            Some(&nxt),
+            u_val,
+            f64::from(a != 4),
+            true,
+        );
+        pst = nxt;
+        ppa = Some(a);
+    }
+    let pa_full = pa_ag.save_bytes().unwrap();
+    let pa_model = pa_ag.model_bytes().unwrap();
+    let q_dec = pa_ag.query_action(&pst, &[], ppa);
+    let q_same = pa_ag.save_bytes().unwrap() == pa_full;
+    if pa_ag.active_purposes().is_empty() || q_dec.is_none() || !q_same {
+        println!(
+            "  [FAIL] Stage 11.2 PurposeAgent goal/query failed (act={}, q={}, same={q_same})",
+            pa_ag.active_purposes().len(),
+            q_dec.is_some()
+        );
+        return false;
+    }
+    let mut pa_fz = pa_ag.clone();
+    let f_dec = pa_fz.select_action_frozen(&pst, &[], ppa);
+    let _ = pa_fz.observe_step(&pst, &[], ppa, 0, Some(&pst), 1.0, 1.0, false);
+    if q_dec != f_dec || pa_fz.model_bytes().unwrap() != pa_model {
+        println!("  [FAIL] Stage 11.2 PurposeAgent query != frozen or learn=false mutated model");
+        return false;
+    }
+    let mut pa_copy = PurposeAgent::load_bytes(&pa_full).unwrap();
+    for step in 0..24usize {
+        let a = (step % 5) as u16;
+        let th = thrusts[usize::from(a)];
+        let vx = 0.85 * pst[2] + th[0];
+        let vy = 0.85 * pst[3] + th[1];
+        let nxt = [
+            (pst[0] + vx).clamp(-3.5, 3.5),
+            (pst[1] + vy).clamp(-3.5, 3.5),
+            vx,
+            vy,
+        ];
+        let u_val =
+            f64::from(((nxt[0] - goal[0]).powi(2) + (nxt[1] - goal[1]).powi(2)).sqrt() < 0.85);
+        let p1 = pa_ag.observe_step(
+            &pst,
+            &[],
+            ppa,
+            a,
+            Some(&nxt),
+            u_val,
+            f64::from(a != 4),
+            true,
+        );
+        let p2 = pa_copy.observe_step(
+            &pst,
+            &[],
+            ppa,
+            a,
+            Some(&nxt),
+            u_val,
+            f64::from(a != 4),
+            true,
+        );
+        if p1 != p2
+            || pa_ag.query_action(&nxt, &[], Some(a)) != pa_copy.query_action(&nxt, &[], Some(a))
+        {
+            println!("  [FAIL] Stage 11.2 PurposeAgent checkpoint continuation diverged");
+            return false;
+        }
+        pst = nxt;
+        ppa = Some(a);
+    }
+    if pa_ag.save_bytes().unwrap() != pa_copy.save_bytes().unwrap() {
+        println!("  [FAIL] Stage 11.2 PurposeAgent post-checkpoint bytes diverged");
+        return false;
+    }
+
+    // 4. Uncontrollable danger cue (`t_ramp >= 0.90`) blocked by `K_R` + 5% sparse WN silence.
+    let mut pa_uc = PurposeAgent::new(PurposeConfig::new(2, 0, 3, 8484));
+    let (mut ramp, mut py, mut upa) = (0.0f64, 0.5f64, None);
+    for _ in 0..1600 {
+        let s = [ramp, py];
+        let a = (next_u32(&mut pol_rng) % 3) as u16;
+        let dy = match a {
+            0 => -0.07,
+            1 => 0.0,
+            _ => 0.07,
+        };
+        let n_ramp = ramp + 0.06;
+        let n_py = (py + dy).clamp(0.1, 0.9);
+        if n_ramp >= 0.96 {
+            let _ = pa_uc.observe_step(&s, &[], upa, a, None, -1.0, f64::from(a != 1), true);
+            pa_uc.reset_episode();
+            ramp = u(&mut env_rng, 0.0, 0.3);
+            py = u(&mut env_rng, 0.2, 0.8);
+            upa = None;
+        } else {
+            let nxt = [n_ramp, n_py];
+            let _ = pa_uc.observe_step(&s, &[], upa, a, Some(&nxt), 0.0, f64::from(a != 1), true);
+            ramp = n_ramp;
+            py = n_py;
+            upa = Some(a);
+        }
+    }
+    let uc_danger_active = pa_uc
+        .active_purposes()
+        .iter()
+        .any(|p| p.source == PurposeSource::DangerAvoid);
+    let mut pa_wn = PurposeAgent::new(PurposeConfig::new(4, 0, 5, 8485));
+    let mut wn_pa = None;
+    for _ in 0..1000 {
+        let s = [
+            u(&mut env_rng, -2.0, 2.0),
+            u(&mut env_rng, -2.0, 2.0),
+            u(&mut env_rng, -2.0, 2.0),
+            u(&mut env_rng, -2.0, 2.0),
+        ];
+        let nxt = [
+            u(&mut env_rng, -2.0, 2.0),
+            u(&mut env_rng, -2.0, 2.0),
+            u(&mut env_rng, -2.0, 2.0),
+            u(&mut env_rng, -2.0, 2.0),
+        ];
+        let a = (next_u32(&mut pol_rng) % 5) as u16;
+        let u_val = f64::from((next_u32(&mut env_rng) % 20) == 0);
+        let _ = pa_wn.observe_step(&s, &[], wn_pa, a, Some(&nxt), u_val, 1.0, true);
+        wn_pa = Some(a);
+    }
+    if pa_uc.neg_ctx().active_concept_of_mode(0).is_none()
+        || uc_danger_active
+        || !pa_wn.active_purposes().is_empty()
+        || pa_wn.query_action(&[0.0; 4], &[], wn_pa).is_some()
+    {
+        println!(
+            "  [FAIL] Stage 11.2 uncontrollability or WN silence failed (neg={:?}, uc_act={uc_danger_active}, wn_act={})",
+            pa_uc.neg_ctx().active_concept_of_mode(0),
+            pa_wn.active_purposes().len()
+        );
+        return false;
+    }
+
+    println!(
+        "  [PASS] Stage 11.2 purpose & cursor (P0-B Think monotonicity / RuntimeCursor parity / PurposeAgent triple+ckpt / K_R uncontrollability / 5%-WN silence)"
     );
     true
 }

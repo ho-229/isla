@@ -141,6 +141,8 @@ pub struct RelationConfig {
     pub scalar_surprise_only: bool,
     pub scalar_surprise_zero_center: bool,
     pub isotropic_metric_only: bool,
+    #[serde(default)]
+    pub halfspace_only: bool,
     pub max_states: usize,
     pub seed: u64,
 }
@@ -176,6 +178,7 @@ impl RelationConfig {
             scalar_surprise_only: false,
             scalar_surprise_zero_center: false,
             isotropic_metric_only: false,
+            halfspace_only: false,
             max_states: 6,
             seed,
         }
@@ -205,6 +208,7 @@ impl RelationConfig {
             scalar_surprise_only: false,
             scalar_surprise_zero_center: false,
             isotropic_metric_only: false,
+            halfspace_only: false,
             max_states: 6,
             seed,
         }

@@ -597,6 +597,17 @@ impl ContAffineCell {
         (self.affine.col_weight_norm(col) * sds.get(col).copied().unwrap_or(1.0)) / total
     }
 
+    fn install_clean(&mut self, src: &RlsAffine) {
+        if src.in_dim == self.affine.in_dim
+            && src.out_dim == self.affine.out_dim
+            && src.n >= (src.in_dim as u64 + 3)
+        {
+            self.affine = src.clone();
+            self.perm = Perm::Predict;
+            self.surprise.reset_cusum();
+        }
+    }
+
     fn predict(&self, z: &[f64], allow_affine: bool) -> Vec<f64> {
         if allow_affine && self.perm != Perm::Think {
             self.affine.predict(z)
@@ -1013,18 +1024,15 @@ impl ModeSlot {
         }
     }
 
-    /// Replace free-space continuous cells with clean outside-regime cells learned during
-    /// spatial-regime validation (eliminating pre-split contact pollution).
+    /// Replace free-space continuous cells atomically with validated outside-regime cells.
     pub(crate) fn install_clean_cont_out_cells(&mut self, out_cells: &[RlsAffine]) {
-        for (cell, src) in self.cont_acts.iter_mut().zip(out_cells.iter()) {
-            if src.in_dim == cell.affine.in_dim
-                && src.out_dim == cell.affine.out_dim
-                && src.n >= (src.in_dim as u64 + 3)
-            {
-                cell.affine = src.clone();
-                cell.perm = Perm::Predict;
-                cell.surprise = SurpriseMonitor::new();
-                cell.recent_mse = 0.0;
+        if self.cont_acts.is_empty() {
+            if let Some(src) = out_cells.first() {
+                self.cont_no_act.install_clean(src);
+            }
+        } else {
+            for (cell, src) in self.cont_acts.iter_mut().zip(out_cells.iter()) {
+                cell.install_clean(src);
             }
         }
     }
@@ -1931,63 +1939,4 @@ pub(crate) fn nominate_symmetries_for(
             }
         }
     }
-}
-
-pub(crate) fn update_symmetries_for(
-    slots: &[ModeSlot],
-    symmetries: &mut Vec<SymmetryHyp>,
-    q: u8,
-    cbits: &[(HypId, u8)],
-    act: u16,
-    y: f64,
-    shadow_max_age: u32,
-) {
-    let a = act as usize;
-    for sym in symmetries.iter_mut() {
-        if sym.state_b != q {
-            continue;
-        }
-        let sa = sym.state_a as usize;
-        if sa >= slots.len() || a >= sym.perm.len() {
-            continue;
-        }
-        let mapped = sym.perm[a];
-        let p_sym = slots[sa].predict_bin_raw(cbits, Some(mapped));
-        let p_id = slots[sa].predict_bin_raw(cbits, Some(act));
-        let p_marg = (sym.base_sum + 1.0) / (sym.base_n as f64 + 2.0);
-        let l_sym = (y - p_sym) * (y - p_sym);
-        let l_id = (y - p_id) * (y - p_id);
-        let l_marg = (y - p_marg) * (y - p_marg);
-        sym.vs_marginal.record(l_sym, l_marg);
-        sym.vs_identity.record(l_sym, l_id);
-        sym.recent_adv.update(l_id - l_sym);
-        sym.recent_marg_adv.update(l_marg - l_sym);
-        sym.base_n += 1;
-        sym.base_sum += y;
-        if sym.perm_tier == Perm::Think {
-            if sym.vs_marginal.wins(MIN_PROSP_N, REL_GAIN)
-                && sym.vs_identity.wins(MIN_PROSP_N, REL_GAIN)
-            {
-                sym.perm_tier = Perm::Predict;
-                sym.revoked = false;
-                sym.recent_adv = ActionOutcomeStats::default();
-                sym.recent_marg_adv = ActionOutcomeStats::default();
-            }
-        } else if sym.recent_adv.n_eff >= 12.0
-            && (sym.recent_adv.mean < -0.05 || sym.recent_marg_adv.mean < -0.05)
-        {
-            // Reversible revocation: once sustained fast advantage over identity or marginal turns
-            // negative, revoke `Predict` authority back to `Think` and require fresh prospective proof.
-            sym.perm_tier = Perm::Think;
-            sym.revoked = true;
-            sym.vs_marginal = PrequentialTest::default();
-            sym.vs_identity = PrequentialTest::default();
-            sym.recent_adv = ActionOutcomeStats::default();
-            sym.recent_marg_adv = ActionOutcomeStats::default();
-        }
-    }
-    symmetries.retain(|s| {
-        s.perm_tier != Perm::Think
-            || (s.vs_marginal.n < shadow_max_age && !s.vs_marginal.clearly_loses(80))
-    });
 }

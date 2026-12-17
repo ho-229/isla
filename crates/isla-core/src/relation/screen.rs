@@ -514,12 +514,17 @@ struct RegimeShadow {
     #[serde(default)]
     z_keys: Vec<DimKey>,
     in_cell: RlsAffine,
+    in_live_cell: RlsAffine,
     #[serde(default)]
     in_mean: MeanVecBaseline,
     out_cells: Vec<RlsAffine>,
     in_vs_active: PrequentialTest,
     #[serde(default)]
     in_vs_mean: PrequentialTest,
+    #[serde(default)]
+    in_live_vs_active: PrequentialTest,
+    #[serde(default)]
+    in_live_vs_mean: PrequentialTest,
     out_vs_active: PrequentialTest,
     age: u32,
     in_hits: u32,
@@ -551,12 +556,15 @@ impl RegimeShadow {
             dim_keys,
             z_keys,
             in_cell: RlsAffine::new(fdim, out_dim, REGIME_RIDGE),
+            in_live_cell: RlsAffine::new(fdim, out_dim, REGIME_RIDGE),
             in_mean: MeanVecBaseline::new(out_dim),
             out_cells: (0..act_slots)
                 .map(|_| RlsAffine::new(in_dim, out_dim, RLS_RIDGE))
                 .collect(),
             in_vs_active: PrequentialTest::default(),
             in_vs_mean: PrequentialTest::default(),
+            in_live_vs_active: PrequentialTest::default(),
+            in_live_vs_mean: PrequentialTest::default(),
             out_vs_active: PrequentialTest::default(),
             age: 0,
             in_hits: 0,
@@ -1116,7 +1124,7 @@ impl SpatialRegimePool {
             .map(|(t, p)| t - p)
             .collect();
         let mut evals = 0u64;
-        let mut winner: Option<(usize, f64)> = None;
+        let mut winner: Option<(usize, f64, bool)> = None;
         for (i, sh) in self.shadows.iter_mut().enumerate() {
             if sh.target_mode != q {
                 continue;
@@ -1132,8 +1140,34 @@ impl SpatialRegimePool {
             let sh_d = z_sub.len();
             if bit == 1 {
                 sh.in_hits = sh.in_hits.saturating_add(1);
-                // Train & score residual `delta = tgt - ref_pred` against the clean outside
-                // baseline (`sh.out_cells[a_idx]`) once warmed so `deploy == validate` holds.
+                let mean_loss = vec_mse(&sh.in_mean.predict(), tgt);
+                // Path A (live-base residual): validates against the exact live `active_pred`
+                // so promoting without replacing base cells satisfies strict `deploy == validate`.
+                let live_feat = match sh.space {
+                    RegimeSpace::CurrentState => build_aug_z(&z_sub, act, self.num_actions),
+                    RegimeSpace::PredNext => active_pred.to_vec(),
+                };
+                let lfdim = live_feat.len() as u64;
+                if sh.in_live_cell.n >= lfdim + 2 && sh.in_mean.n >= 4 {
+                    let dp = sh.in_live_cell.predict(&live_feat);
+                    let sp: Vec<f64> = active_pred
+                        .iter()
+                        .zip(dp.iter())
+                        .map(|(b, dv)| b + dv)
+                        .collect();
+                    let sl = vec_mse(&sp, tgt);
+                    sh.in_live_vs_active.record(sl, active_loss);
+                    sh.in_live_vs_mean.record(sl, mean_loss);
+                }
+                let delta_live: Vec<f64> = tgt
+                    .iter()
+                    .zip(active_pred.iter())
+                    .map(|(t, b)| t - b)
+                    .collect();
+                sh.in_live_cell.update(&live_feat, &delta_live);
+
+                // Path B (clean-base joint replacement): validates against `sh.out_cells[a_idx]`
+                // and deploys ONLY together with atomic replacement of all `sh.out_cells`.
                 if sh.out_cells[a_idx].n >= (sh_d as u64 + 6) {
                     let ref_pred = sh.out_cells[a_idx].predict(&z_sub);
                     let feat = match sh.space {
@@ -1141,7 +1175,6 @@ impl SpatialRegimePool {
                         RegimeSpace::PredNext => ref_pred.clone(),
                     };
                     let fdim = feat.len() as u64;
-                    let mean_loss = vec_mse(&sh.in_mean.predict(), tgt);
                     if sh.in_cell.n >= fdim + 2 && sh.in_mean.n >= 4 {
                         let dp = sh.in_cell.predict(&feat);
                         let sp: Vec<f64> = ref_pred
@@ -1153,7 +1186,6 @@ impl SpatialRegimePool {
                         sh.in_vs_active.record(sl, active_loss);
                         sh.in_vs_mean.record(sl, mean_loss);
                     }
-                    sh.in_mean.update(tgt);
                     let delta_ref: Vec<f64> = tgt
                         .iter()
                         .zip(ref_pred.iter())
@@ -1161,6 +1193,7 @@ impl SpatialRegimePool {
                         .collect();
                     sh.in_cell.update(&feat, &delta_ref);
                 }
+                sh.in_mean.update(tgt);
             } else {
                 sh.out_hits = sh.out_hits.saturating_add(1);
                 if sh.out_cells[a_idx].n >= (sh_d as u64 + 8) {
@@ -1169,47 +1202,71 @@ impl SpatialRegimePool {
                 }
                 sh.out_cells[a_idx].update(&z_sub, tgt);
             }
-            let out_ok = sh.out_hits >= 20;
-            let in_base_mean = if sh.in_vs_active.n > 0 {
-                sh.in_vs_active.sum_base / f64::from(sh.in_vs_active.n)
-            } else {
-                0.0
-            };
             let out_base_mean = if sh.out_vs_active.n > 0 {
                 sh.out_vs_active.sum_base / f64::from(sh.out_vs_active.n)
             } else {
                 0.0
             };
-            let spatially_enriched = sh.out_vs_active.n < 12
-                || in_base_mean >= 1.8 * out_base_mean.max(min_base)
+            let non_degenerate = sh.in_hits < sh.age && sh.out_hits >= 20;
+            let clean_base_ready = sh.out_vs_active.n >= 12
+                && sh.out_vs_active.mean_d >= -min_base
+                && sh.out_cells.iter().all(|c| c.n >= (sh_d as u64 + 3));
+            let in_clean_base = if sh.in_vs_active.n > 0 {
+                sh.in_vs_active.sum_base / f64::from(sh.in_vs_active.n)
+            } else {
+                0.0
+            };
+            let clean_enriched = in_clean_base >= 1.8 * out_base_mean.max(min_base)
                 || sh.out_vs_active.rel_reduction() >= 0.15;
-            let non_degenerate = sh.in_hits < sh.age && sh.out_hits > 0;
-            if out_ok
-                && spatially_enriched
-                && non_degenerate
+            let clean_wins = non_degenerate
+                && clean_base_ready
+                && clean_enriched
                 && sh
                     .in_vs_active
                     .wins_z(MIN_REGIME_VAL_N, REGIME_REL_GAIN, Z_CRIT, min_base)
                 && sh
                     .in_vs_mean
+                    .wins_z(MIN_REGIME_VAL_N, REGIME_REL_GAIN, Z_CRIT, min_base);
+
+            let in_live_base = if sh.in_live_vs_active.n > 0 {
+                sh.in_live_vs_active.sum_base / f64::from(sh.in_live_vs_active.n)
+            } else {
+                0.0
+            };
+            let live_enriched = sh.out_vs_active.n < 12
+                || in_live_base >= 1.8 * out_base_mean.max(min_base)
+                || sh.out_vs_active.rel_reduction() >= 0.15;
+            let live_wins = non_degenerate
+                && live_enriched
+                && sh
+                    .in_live_vs_active
                     .wins_z(MIN_REGIME_VAL_N, REGIME_REL_GAIN, Z_CRIT, min_base)
-            {
+                && sh
+                    .in_live_vs_mean
+                    .wins_z(MIN_REGIME_VAL_N, REGIME_REL_GAIN, Z_CRIT, min_base);
+
+            if clean_wins {
                 let rel = sh.in_vs_active.rel_reduction();
-                if winner.is_none_or(|(_, br)| rel > br) {
-                    winner = Some((i, rel));
+                if winner.is_none_or(|(_, br, _)| rel > br) {
+                    winner = Some((i, rel, true));
+                }
+            } else if live_wins {
+                let rel = sh.in_live_vs_active.rel_reduction();
+                if winner.is_none_or(|(_, br, _)| rel > br) {
+                    winner = Some((i, rel, false));
                 }
             }
         }
 
-        if let Some((idx, _)) = winner {
+        if let Some((idx, _, use_clean_out)) = winner {
             let mut chosen = self.shadows.remove(idx);
             chosen.pred.perm = Perm::Predict;
             chosen.pred.locked = true;
-            let use_out = chosen.out_vs_active.n >= 12 && chosen.out_vs_active.mean_d >= -min_base;
-            let out_cells = if use_out {
-                chosen.out_cells
+            // Strict `deploy == validate`: `in_cell` matches whichever base model is deployed.
+            let (in_cell, out_cells) = if use_clean_out {
+                (chosen.in_cell, chosen.out_cells)
             } else {
-                Vec::new()
+                (chosen.in_live_cell, Vec::new())
             };
             let chosen_space = chosen.space;
             let chosen_pred = chosen.pred.clone();
@@ -1220,7 +1277,7 @@ impl SpatialRegimePool {
                 pred: chosen.pred,
                 dim_keys: chosen.dim_keys,
                 z_keys: chosen.z_keys,
-                in_cell: chosen.in_cell,
+                in_cell,
                 surp: SurpriseMonitor::new(),
                 num_actions: self.num_actions,
                 out_dim: self.out_dim,

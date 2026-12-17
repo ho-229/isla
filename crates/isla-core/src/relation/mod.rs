@@ -20,7 +20,7 @@ pub mod telemetry;
 pub mod use_site;
 
 use affine::vec_mse;
-use coalition::CoalitionTable;
+use coalition::{CoalitionTable, update_symmetries_for};
 use concept::{ConceptInfo, ConceptLibrary, ConceptStepOutcome};
 use evidence::{Dep, DimKey, EquivState, HypId, Perm, SymmetryHyp, VectorScale, Z_CRIT};
 use init_cal::{InitModeModel, InitModeRuntime};
@@ -33,9 +33,7 @@ use screen::{ModeScreener, OnlineZNorm, SpatialRegimePool};
 use serde::{Deserialize, Serialize};
 use telemetry::{LearningActionKind, LearningTelemetry};
 pub use telemetry::{RelationConfig, RelationPred, RelationStats};
-use use_site::{
-    ModeSlot, N_COV, classify_pair_slots, nominate_symmetries_for, update_symmetries_for,
-};
+use use_site::{ModeSlot, N_COV, classify_pair_slots, nominate_symmetries_for};
 
 use crate::expr::next_u32;
 
@@ -99,6 +97,11 @@ pub(super) struct RelationRuntime {
     pub(super) obs_shift_ema: f64,
 }
 
+/// Lightweight read-only runtime cursor snapshot for fast multi-step mental rollouts without
+/// cloning model weights, concept libraries, or spatial regime tables.
+#[derive(Clone, Debug)]
+pub struct RuntimeCursor(pub(super) RelationRuntime);
+
 /// Unified Stage 8.0 relational hypothesis agent.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RelationAgent {
@@ -106,7 +109,7 @@ pub struct RelationAgent {
     pub(super) rt: RelationRuntime,
 }
 
-fn build_cont_z(cont: &[f64], cont_dim: usize, latch_vals: &[f64]) -> Vec<f64> {
+pub(super) fn build_cont_z(cont: &[f64], cont_dim: usize, latch_vals: &[f64]) -> Vec<f64> {
     let mut z = Vec::with_capacity(cont_dim + latch_vals.len());
     for i in 0..cont_dim {
         z.push(cont.get(i).copied().unwrap_or(0.0));
@@ -127,8 +130,12 @@ impl RelationAgent {
             Vec::new(),
         );
         next_id += 1;
-        let concepts =
-            ConceptLibrary::new(cfg.cont_dim, cfg.num_actions, cfg.isotropic_metric_only);
+        let concepts = ConceptLibrary::new(
+            cfg.cont_dim,
+            cfg.num_actions,
+            cfg.isotropic_metric_only,
+            cfg.halfspace_only,
+        );
         let znorm = OnlineZNorm::new(cfg.cont_dim);
         let regimes = SpatialRegimePool::new(1, cfg.num_actions, cfg.out_dim);
         let prev_cont = Vec::new();
@@ -192,46 +199,6 @@ impl RelationAgent {
 
     pub fn concept_infos(&self) -> Vec<ConceptInfo> {
         self.model.concepts.infos()
-    }
-
-    /// Read-only query returning which promoted continuous-space regime symbol matches `(cont, disc, prev_act, query_act)`.
-    pub fn active_spatial_regime(
-        &self,
-        cont: &[f64],
-        disc: &[u8],
-        prev_act: Option<u16>,
-        query_act: Option<u16>,
-    ) -> Option<HypId> {
-        let lvals = self.next_latches_ro(cont, disc, prev_act);
-        let z = build_cont_z(cont, self.model.cfg.cont_dim, &lvals);
-        let dim_keys = self.workspace_dim_keys();
-        let (cbits, _) = self.model.concepts.eval_all(&z, &dim_keys);
-        let tin = self.trans_input(disc, prev_act, &cbits);
-        let advance_mode =
-            prev_act.is_some() || self.model.cfg.num_actions == 0 || self.model.cfg.disc_dim > 0;
-        let nq = if advance_mode {
-            self.model.graph.step(self.rt.cur_q, &tin)
-        } else {
-            self.rt.cur_q
-        };
-        let base_vals = self.model.slots[nq as usize].predict_cont(&z, query_act, true);
-        self.model
-            .regimes
-            .match_regime_id(nq as usize, &z, &dim_keys, &base_vals)
-    }
-
-    /// Read-only continuous relational distance `D(z) >= 0` for a learned quadratic concept.
-    pub fn concept_distance(
-        &self,
-        id: HypId,
-        cont: &[f64],
-        disc: &[u8],
-        prev_act: Option<u16>,
-    ) -> Option<f64> {
-        let lvals = self.next_latches_ro(cont, disc, prev_act);
-        let z = build_cont_z(cont, self.model.cfg.cont_dim, &lvals);
-        let dim_keys = self.workspace_dim_keys();
-        self.model.concepts.distance(id, &z, &dim_keys)
     }
 
     /// Fork a local shadow copy of this agent with a candidate `ModeGraph` installed
@@ -403,7 +370,12 @@ impl RelationAgent {
         }
     }
 
-    fn next_latches_ro(&self, cont: &[f64], disc: &[u8], prev_act: Option<u16>) -> Vec<f64> {
+    pub(super) fn next_latches_ro(
+        &self,
+        cont: &[f64],
+        disc: &[u8],
+        prev_act: Option<u16>,
+    ) -> Vec<f64> {
         self.model.latches.next_vals_ro(
             &self.rt.latch_vals,
             cont,
@@ -452,7 +424,7 @@ impl RelationAgent {
             .advance_shadows(cont, &self.rt.prev_cont, disc, prev_act, prev_active);
     }
 
-    fn trans_input<'a>(
+    pub(super) fn trans_input<'a>(
         &self,
         disc: &'a [u8],
         prev_act: Option<u16>,
@@ -487,7 +459,57 @@ impl RelationAgent {
         } else {
             self.rt.cur_q
         };
-        self.predict_at(nq, &z, &dim_keys, &cbits, &cprobs, query_act)
+        self.predict_at(nq, &z, &dim_keys, &cbits, &cprobs, query_act, true)
+    }
+
+    pub(super) fn step_rt(
+        &self,
+        rt: &mut RelationRuntime,
+        cont: &[f64],
+        disc: &[u8],
+        prev_act: Option<u16>,
+        query_act: Option<u16>,
+        include_regimes: bool,
+    ) -> RelationPred {
+        let _ = self.model.latches.advance_vals(
+            &mut rt.latch_vals,
+            cont,
+            &rt.prev_cont,
+            disc,
+            prev_act,
+        );
+        let hit = f64::from(self.model.latches.any_dormant_matches(disc));
+        rt.dormant_trig_ema = 0.92 * rt.dormant_trig_ema + 0.08 * hit;
+        let cd = self.model.cfg.cont_dim.min(cont.len());
+        if cd > 0 {
+            let norm = self.model.znorm.normalize(&cont[..cd]);
+            let mean_abs = norm.iter().map(|v| v.abs()).sum::<f64>() / (cd as f64);
+            rt.obs_shift_ema = 0.92 * rt.obs_shift_ema + 0.08 * (mean_abs / 4.0).clamp(0.0, 1.0);
+        }
+        let z = build_cont_z(cont, self.model.cfg.cont_dim, &rt.latch_vals);
+        let dim_keys = self.workspace_dim_keys();
+        let (cbits, cprobs) = self.model.concepts.eval_all(&z, &dim_keys);
+        let tin = self.trans_input(disc, prev_act, &cbits);
+        if prev_act.is_some() || self.model.cfg.num_actions == 0 || self.model.cfg.disc_dim > 0 {
+            rt.cur_q = self.model.graph.step(rt.cur_q, &tin);
+        }
+        let pred = self.predict_at(
+            rt.cur_q,
+            &z,
+            &dim_keys,
+            &cbits,
+            &cprobs,
+            query_act,
+            include_regimes,
+        );
+        let fcd = self.model.cfg.cont_dim;
+        if rt.prev_cont.len() != fcd {
+            rt.prev_cont.resize(fcd, 0.0);
+        }
+        for i in 0..fcd {
+            rt.prev_cont[i] = cont.get(i).copied().unwrap_or(0.0);
+        }
+        pred
     }
 
     /// Frozen step advancing runtime mode & latch cursors ONLY (`model_bytes()` invariant).
@@ -498,19 +520,9 @@ impl RelationAgent {
         prev_act: Option<u16>,
         query_act: Option<u16>,
     ) -> RelationPred {
-        self.advance_runtime_latches(cont, disc, prev_act);
-        self.update_runtime_self_monitors(cont, disc);
-        let z = build_cont_z(cont, self.model.cfg.cont_dim, &self.rt.latch_vals);
-        let dim_keys = self.workspace_dim_keys();
-        let (cbits, cprobs) = self.model.concepts.eval_all(&z, &dim_keys);
-        let tin = self.trans_input(disc, prev_act, &cbits);
-        let advance_mode =
-            prev_act.is_some() || self.model.cfg.num_actions == 0 || self.model.cfg.disc_dim > 0;
-        if advance_mode {
-            self.rt.cur_q = self.model.graph.step(self.rt.cur_q, &tin);
-        }
-        let pred = self.predict_at(self.rt.cur_q, &z, &dim_keys, &cbits, &cprobs, query_act);
-        self.save_prev_cont(cont);
+        let mut rt = self.rt.clone();
+        let pred = self.step_rt(&mut rt, cont, disc, prev_act, query_act, true);
+        self.rt = rt;
         pred
     }
 
@@ -653,7 +665,8 @@ impl RelationAgent {
         best_plan.map(|(p, g, _)| (p, Some((p, g))))
     }
 
-    fn predict_at(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn predict_at(
         &self,
         q: u8,
         z: &[f64],
@@ -661,6 +674,7 @@ impl RelationAgent {
         cbits: &[(HypId, u8)],
         cprobs: &[(HypId, f64)],
         query_act: Option<u16>,
+        include_regimes: bool,
     ) -> RelationPred {
         let cfg = &self.model.cfg;
         let slot = &self.model.slots[q as usize];
@@ -698,8 +712,13 @@ impl RelationAgent {
                 perm,
             };
         }
+        let base_perm = slot.perm_for(query_act);
         let base_vals = slot.predict_cont(z, query_act, true);
-        if cfg.enable_spatial_regimes
+        // Compositional permission monotonicity: downstream residual regimes cannot overlay
+        // onto an unvalidated `Perm::Think` mean fallback or forge `Perm::Predict`.
+        if include_regimes
+            && base_perm != Perm::Think
+            && cfg.enable_spatial_regimes
             && let Some((_, vals)) = self
                 .model
                 .regimes
@@ -708,13 +727,13 @@ impl RelationAgent {
             return RelationPred {
                 values: vals,
                 mode: q,
-                perm: Perm::Predict,
+                perm: base_perm,
             };
         }
         RelationPred {
             values: base_vals,
             mode: q,
-            perm: slot.perm_for(query_act),
+            perm: base_perm,
         }
     }
 
@@ -757,6 +776,7 @@ impl RelationAgent {
             &cbits,
             &cprobs,
             act_for_target,
+            true,
         );
         if !learn {
             self.save_prev_cont(cont);
@@ -955,8 +975,9 @@ impl RelationAgent {
         let scale_var = self.model.scale.var();
         let min_base = 1e-3 * scale_var.max(1e-24);
         let q = self.rt.cur_q as usize;
+        let base_perm = self.model.slots[q].perm_for(act);
         let base_pred = self.model.slots[q].predict_cont(z, act, true);
-        let matched_reg = if self.model.cfg.enable_spatial_regimes {
+        let matched_reg = if self.model.cfg.enable_spatial_regimes && base_perm != Perm::Think {
             self.model
                 .regimes
                 .match_regime_idx(q, z, dim_keys, &base_pred)
@@ -1079,7 +1100,8 @@ impl RelationAgent {
         if !promoted_this_step
             && !revoked_this_step
             && self.model.cfg.enable_spatial_regimes
-            && self.model.slots[q].any_cont_validated()
+            && base_perm != Perm::Think
+            && self.model.slots[q].perm_for(act) != Perm::Think
         {
             let allow_prop = self.model.struct_cooldown == 0 && self.model.query_ticks >= 60;
             let (revals, promo) = self.model.regimes.step_outside(

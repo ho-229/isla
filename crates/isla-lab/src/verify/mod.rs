@@ -29,6 +29,7 @@ pub fn run_verify() -> bool {
     let c101 = late::check_stage10_1_self_knowledge();
     let c110 = late::check_stage11_0_action_delay_and_scale();
     let c111 = late::check_stage11_1_relations_and_regimes();
+    let c112 = late::check_stage11_2_purpose_and_cursor();
     let all = c1
         && c2
         && c3
@@ -45,9 +46,10 @@ pub fn run_verify() -> bool {
         && c10
         && c101
         && c110
-        && c111;
+        && c111
+        && c112;
     println!(
-        "VERIFY SUMMARY: readonly+checkpoint={} actionless={} noise_immunity={} stage4_p0_p1={} stage5_state={} stage6_unified={} stage7_relation={} stage7_1_lifecycle={} stage8_0_coexistence={} stage8_1_visibility={} stage8_2_reversibility={} stage9_budget_recurrence={} stage9_1_compound_deps={} stage10_metacognition={} stage10_1_self_knowledge={} stage11_0_action_delay={} stage11_1_relations_regimes={} => {}",
+        "VERIFY SUMMARY: readonly+checkpoint={} actionless={} noise_immunity={} stage4_p0_p1={} stage5_state={} stage6_unified={} stage7_relation={} stage7_1_lifecycle={} stage8_0_coexistence={} stage8_1_visibility={} stage8_2_reversibility={} stage9_budget_recurrence={} stage9_1_compound_deps={} stage10_metacognition={} stage10_1_self_knowledge={} stage11_0_action_delay={} stage11_1_relations_regimes={} stage11_2_purpose_cursor={} => {}",
         ok_str(c1),
         ok_str(c2),
         ok_str(c3),
@@ -65,6 +67,7 @@ pub fn run_verify() -> bool {
         ok_str(c101),
         ok_str(c110),
         ok_str(c111),
+        ok_str(c112),
         if all { "PASS" } else { "FAIL" }
     );
     all

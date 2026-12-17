@@ -9,7 +9,10 @@
 
 use super::RelationAgent;
 use super::affine::StateSpec;
-use super::evidence::{EquivState, HypId, Perm, PrequentialTest};
+use super::evidence::{
+    ActionOutcomeStats, EquivState, HypId, MIN_PROSP_N, Perm, PrequentialTest, REL_GAIN,
+    SymmetryHyp,
+};
 use super::latch::{LatchBank, MAX_LATCHES};
 use super::metric::GeoPredKind;
 use super::mode_graph::{ModeGraph, ModeRule};
@@ -560,4 +563,256 @@ impl RelationAgent {
     pub fn spatial_regime_infos(&self) -> Vec<super::screen::SpatialRegimeInfo> {
         self.model.regimes.infos()
     }
+
+    /// Snapshot ONLY the compact runtime cursor (`q`, latch values, `prev_cont`) for fast
+    /// multi-step mental rollouts without cloning model weights or hypothesis libraries.
+    pub fn snapshot_runtime(&self) -> super::RuntimeCursor {
+        super::RuntimeCursor(self.rt.clone())
+    }
+
+    /// Restore a previously captured runtime cursor (`model_bytes()` untouched).
+    pub fn restore_runtime(&mut self, cursor: &super::RuntimeCursor) {
+        self.rt = cursor.0.clone();
+    }
+
+    /// Strictly read-only frozen step advancing ONLY the caller-supplied `RuntimeCursor`
+    /// (bit-exact with `clone().step_frozen(...)` at ~400x lower allocation cost).
+    pub fn step_frozen_with_cursor(
+        &self,
+        cursor: &mut super::RuntimeCursor,
+        cont: &[f64],
+        disc: &[u8],
+        prev_act: Option<u16>,
+        query_act: Option<u16>,
+    ) -> super::RelationPred {
+        self.step_rt(&mut cursor.0, cont, disc, prev_act, query_act, true)
+    }
+
+    /// Strictly read-only free-space base prediction (BEFORE discontinuous spatial-regime contact
+    /// reflections), preserving pre-contact / pre-reset geometry while honoring `Perm::Think`.
+    pub fn query_base(
+        &self,
+        cont: &[f64],
+        disc: &[u8],
+        prev_act: Option<u16>,
+        query_act: Option<u16>,
+    ) -> super::RelationPred {
+        let mut cur = self.snapshot_runtime();
+        self.step_rt(&mut cur.0, cont, disc, prev_act, query_act, false)
+    }
+
+    /// Strictly read-only multi-step continuous mental rollout along an action sequence using
+    /// a local `RuntimeCursor` (`self` is compile-time immutable).
+    pub fn rollout_frozen(
+        &self,
+        cont: &[f64],
+        disc: &[u8],
+        prev_act: Option<u16>,
+        actions: &[u16],
+    ) -> Vec<super::RelationPred> {
+        self.rollout_inner(cont, disc, prev_act, actions, true)
+    }
+
+    /// Strictly read-only multi-step free-space mental rollout (omitting discontinuous contact jumps).
+    pub fn rollout_base_frozen(
+        &self,
+        cont: &[f64],
+        disc: &[u8],
+        prev_act: Option<u16>,
+        actions: &[u16],
+    ) -> Vec<super::RelationPred> {
+        self.rollout_inner(cont, disc, prev_act, actions, false)
+    }
+
+    fn rollout_inner(
+        &self,
+        cont: &[f64],
+        disc: &[u8],
+        prev_act: Option<u16>,
+        actions: &[u16],
+        include_regimes: bool,
+    ) -> Vec<super::RelationPred> {
+        let mut cur = self.snapshot_runtime();
+        let mut state = cont.to_vec();
+        let mut pa = prev_act;
+        let mut out = Vec::with_capacity(actions.len());
+        for &a in actions {
+            let pred = self.step_rt(&mut cur.0, &state, disc, pa, Some(a), include_regimes);
+            if pred.values.len() >= self.model.cfg.cont_dim
+                && pred.values.iter().all(|v| v.is_finite())
+            {
+                state = pred.values[..self.model.cfg.cont_dim].to_vec();
+            }
+            pa = Some(a);
+            out.push(pred);
+        }
+        out
+    }
+
+    /// Read-only query returning which promoted continuous-space regime symbol matches `(cont, disc, prev_act, query_act)`.
+    pub fn active_spatial_regime(
+        &self,
+        cont: &[f64],
+        disc: &[u8],
+        prev_act: Option<u16>,
+        query_act: Option<u16>,
+    ) -> Option<HypId> {
+        let lvals = self.next_latches_ro(cont, disc, prev_act);
+        let z = super::build_cont_z(cont, self.model.cfg.cont_dim, &lvals);
+        let dim_keys = self.workspace_dim_keys();
+        let (cbits, _) = self.model.concepts.eval_all(&z, &dim_keys);
+        let tin = self.trans_input(disc, prev_act, &cbits);
+        let advance_mode =
+            prev_act.is_some() || self.model.cfg.num_actions == 0 || self.model.cfg.disc_dim > 0;
+        let nq = if advance_mode {
+            self.model.graph.step(self.rt.cur_q, &tin)
+        } else {
+            self.rt.cur_q
+        };
+        if self.model.slots[nq as usize].perm_for(query_act) == Perm::Think {
+            return None;
+        }
+        let base_vals = self.model.slots[nq as usize].predict_cont(&z, query_act, true);
+        self.model
+            .regimes
+            .match_regime_id(nq as usize, &z, &dim_keys, &base_vals)
+    }
+
+    /// Read-only continuous relational distance `D(z) >= 0` for a learned quadratic concept.
+    pub fn concept_distance(
+        &self,
+        id: HypId,
+        cont: &[f64],
+        disc: &[u8],
+        prev_act: Option<u16>,
+    ) -> Option<f64> {
+        let lvals = self.next_latches_ro(cont, disc, prev_act);
+        let z = super::build_cont_z(cont, self.model.cfg.cont_dim, &lvals);
+        let dim_keys = self.workspace_dim_keys();
+        self.model.concepts.distance(id, &z, &dim_keys)
+    }
+
+    /// Read-only signed boundary margin (`0.0` inside, positive Euclidean distance outside)
+    /// for any promoted geometric concept (`Halfspace`, `DiagBall`, `IsoBall`, `SubspaceQuad`).
+    pub fn concept_margin(
+        &self,
+        id: HypId,
+        cont: &[f64],
+        disc: &[u8],
+        prev_act: Option<u16>,
+    ) -> Option<f64> {
+        let lvals = self.next_latches_ro(cont, disc, prev_act);
+        let z = super::build_cont_z(cont, self.model.cfg.cont_dim, &lvals);
+        let dim_keys = self.workspace_dim_keys();
+        self.model.concepts.margin(id, &z, &dim_keys)
+    }
+
+    /// Read-only active pure-classification polarity flag (`true` if active concept is inverted).
+    pub fn is_active_cls_inverted(&self, q: usize) -> bool {
+        self.model
+            .slots
+            .get(q)
+            .is_some_and(ModeSlot::is_active_cls_inverted)
+    }
+
+    /// Read-only inferred action-consequence delay depth (`0` if no `PrevAct`, `1` for `PrevAct`,
+    /// `2` for `PrevState(PrevAct)`, etc.) derived directly from active compositional state nodes.
+    pub fn inferred_action_delay(&self) -> usize {
+        let specs = self.active_state_specs();
+        let mut depth_of = std::collections::HashMap::<HypId, usize>::new();
+        let mut max_d = 0usize;
+        for (id, sp) in &specs {
+            if sp.input == super::affine::StateInput::PrevAct {
+                depth_of.insert(*id, 1);
+                max_d = max_d.max(1);
+            }
+        }
+        for _ in 0..specs.len() {
+            let mut changed = false;
+            for (id, sp) in &specs {
+                if let super::affine::StateInput::PrevState(src) = sp.input
+                    && let Some(&sd) = depth_of.get(&src)
+                    && depth_of.get(id).copied().unwrap_or(0) < sd + 1
+                {
+                    depth_of.insert(*id, sd + 1);
+                    max_d = max_d.max(sd + 1);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        max_d
+    }
+
+    /// Read-only continuous prediction permission for `(mode q, query_act)`.
+    pub fn cont_perm_for(&self, q: usize, query_act: Option<u16>) -> Perm {
+        self.model
+            .slots
+            .get(q)
+            .map_or(Perm::Think, |s| s.perm_for(query_act))
+    }
+
+    /// Read-only copy of a promoted concept's frozen `GeoPredicate` definition (for audit & transfer).
+    pub fn concept_predicate(&self, id: HypId) -> Option<super::metric::GeoPredicate> {
+        self.model.concepts.get(id).cloned()
+    }
+}
+
+pub(crate) fn update_symmetries_for(
+    slots: &[ModeSlot],
+    symmetries: &mut Vec<SymmetryHyp>,
+    q: u8,
+    cbits: &[(HypId, u8)],
+    act: u16,
+    y: f64,
+    shadow_max_age: u32,
+) {
+    let a = act as usize;
+    for sym in symmetries.iter_mut() {
+        if sym.state_b != q {
+            continue;
+        }
+        let sa = sym.state_a as usize;
+        if sa >= slots.len() || a >= sym.perm.len() {
+            continue;
+        }
+        let mapped = sym.perm[a];
+        let p_sym = slots[sa].predict_bin_raw(cbits, Some(mapped));
+        let p_id = slots[sa].predict_bin_raw(cbits, Some(act));
+        let p_marg = (sym.base_sum + 1.0) / (sym.base_n as f64 + 2.0);
+        let l_sym = (y - p_sym) * (y - p_sym);
+        let l_id = (y - p_id) * (y - p_id);
+        let l_marg = (y - p_marg) * (y - p_marg);
+        sym.vs_marginal.record(l_sym, l_marg);
+        sym.vs_identity.record(l_sym, l_id);
+        sym.recent_adv.update(l_id - l_sym);
+        sym.recent_marg_adv.update(l_marg - l_sym);
+        sym.base_n += 1;
+        sym.base_sum += y;
+        if sym.perm_tier == Perm::Think {
+            if sym.vs_marginal.wins(MIN_PROSP_N, REL_GAIN)
+                && sym.vs_identity.wins(MIN_PROSP_N, REL_GAIN)
+            {
+                sym.perm_tier = Perm::Predict;
+                sym.revoked = false;
+                sym.recent_adv = ActionOutcomeStats::default();
+                sym.recent_marg_adv = ActionOutcomeStats::default();
+            }
+        } else if sym.recent_adv.n_eff >= 12.0
+            && (sym.recent_adv.mean < -0.05 || sym.recent_marg_adv.mean < -0.05)
+        {
+            sym.perm_tier = Perm::Think;
+            sym.revoked = true;
+            sym.vs_marginal = PrequentialTest::default();
+            sym.vs_identity = PrequentialTest::default();
+            sym.recent_adv = ActionOutcomeStats::default();
+            sym.recent_marg_adv = ActionOutcomeStats::default();
+        }
+    }
+    symmetries.retain(|s| {
+        s.perm_tier != Perm::Think
+            || (s.vs_marginal.n < shadow_max_age && !s.vs_marginal.clearly_loses(80))
+    });
 }

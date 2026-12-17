@@ -179,6 +179,84 @@ impl GeoPredicate {
         self.distance_cols(z, &cols)
     }
 
+    fn margin_cols(&self, z: &[f64], cols: &[usize]) -> f64 {
+        match self.kind {
+            GeoPredKind::Halfspace => {
+                let mut score = self.bias;
+                let mut n2 = 0.0;
+                for (&j, &wj) in cols.iter().zip(self.lin.iter()) {
+                    score += wj * z.get(j).copied().unwrap_or(0.0);
+                    n2 += wj * wj;
+                }
+                (-score / n2.sqrt().max(1e-12)).max(0.0)
+            }
+            GeoPredKind::SubspaceQuad => {
+                let d = self.subspace_dist_cols(z, cols).sqrt();
+                let r = self.bias.max(0.0).sqrt();
+                if self.sign >= 0.0 {
+                    (d - r).max(0.0)
+                } else {
+                    (r - d).max(0.0)
+                }
+            }
+            GeoPredKind::DiagBall => {
+                let mut acc = 0.0;
+                let mut c_off = 0.0;
+                for (k, &j) in cols.iter().enumerate() {
+                    let q = self.quad.get(k).copied().unwrap_or(0.0);
+                    let l = self.lin.get(k).copied().unwrap_or(0.0);
+                    let xj = z.get(j).copied().unwrap_or(0.0);
+                    if q > 1e-12 {
+                        let c = -l / (2.0 * q);
+                        acc += q * (xj - c) * (xj - c);
+                        c_off += l * l / (4.0 * q);
+                    }
+                }
+                let d = acc.max(0.0).sqrt();
+                let r = (self.bias + c_off).max(0.0).sqrt();
+                if self.sign >= 0.0 {
+                    (d - r).max(0.0)
+                } else {
+                    (r - d).max(0.0)
+                }
+            }
+            GeoPredKind::IsoBall => {
+                let q = self.quad.first().copied().unwrap_or(0.0);
+                if q <= 1e-12 {
+                    return 0.0;
+                }
+                let mut acc = 0.0;
+                let mut c_off = 0.0;
+                for (k, &j) in cols.iter().enumerate() {
+                    let l = self.lin.get(k).copied().unwrap_or(0.0);
+                    let xj = z.get(j).copied().unwrap_or(0.0);
+                    let c = -l / (2.0 * q);
+                    acc += q * (xj - c) * (xj - c);
+                    c_off += l * l / (4.0 * q);
+                }
+                let d = acc.max(0.0).sqrt();
+                let r = (self.bias + c_off).max(0.0).sqrt();
+                if self.sign >= 0.0 {
+                    (d - r).max(0.0)
+                } else {
+                    (r - d).max(0.0)
+                }
+            }
+        }
+    }
+
+    /// Semantically keyed signed boundary margin (`0.0` inside positive region, positive linear
+    /// Euclidean distance outside boundary for `Halfspace`, `SubspaceQuad`, `DiagBall`, `IsoBall`).
+    pub fn margin_keyed(
+        &self,
+        z: &[f64],
+        pred_keys: &[DimKey],
+        live_keys: &[DimKey],
+    ) -> Option<f64> {
+        let cols = self.resolve_dims(pred_keys, live_keys, z.len())?;
+        Some(self.margin_cols(z, &cols))
+    }
+
     fn predict_prob_cols(&self, z: &[f64], cols: &[usize]) -> f64 {
         let logit = match self.kind {
             GeoPredKind::Halfspace => {
@@ -733,6 +811,26 @@ impl SampleRing {
                 .collect()
         };
         optimal_threshold(&neg_dots(&self.pos), &neg_dots(&self.neg)).0
+    }
+
+    pub(crate) fn calibrate_halfspace_f1(&self, pred: &mut GeoPredicate, d: usize) {
+        let _ = pred.refine_threshold_f1(&self.pos, &self.neg, d);
+        if let Some((m1, _, _, _, _, _)) = self.class_stats(d) {
+            let mean_pos_score: f64 = pred.bias
+                + pred
+                    .active_dims
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &j)| pred.lin[i] * m1[j])
+                    .sum::<f64>();
+            if mean_pos_score > 1e-6 && mean_pos_score < 2.5 {
+                let sharp = (3.0 / mean_pos_score.max(0.15)).clamp(1.0, 12.0);
+                for w in &mut pred.lin {
+                    *w *= sharp;
+                }
+                pred.bias *= sharp;
+            }
+        }
     }
 
     pub(crate) fn class_covariances(
@@ -1334,7 +1432,7 @@ pub(crate) fn build_subspace_quad(
     if d < 2 || d > 16 {
         return None;
     }
-    let (c1, c0) = ring.class_covariances(m1, m0, d);
+    let (mut c1, mut c0) = ring.class_covariances(m1, m0, d);
     // 50/50 class-balanced total covariance (invariant to 4% vs 50% positive class rate).
     let mut c_bal = vec![0.0; d * d];
     let mut trace = 0.0f64;
@@ -1347,8 +1445,12 @@ pub(crate) fn build_subspace_quad(
         trace += c_bal[i * d + i].max(0.0);
     }
     let reg = (1e-4 * (trace / d as f64)).max(1e-6);
+    // Add identical isotropic regularization to numerator and denominator so constant/uninformative
+    // dimensions sit at generalized eigenvalue `reg / reg = 1.0` instead of spurious `0.0`.
     for i in 0..d {
         c_bal[i * d + i] += reg;
+        c1[i * d + i] += reg;
+        c0[i * d + i] += reg;
     }
     let (bal_vals, bal_vecs) = jacobi_eigen_sym(&c_bal, d);
     // Whitening matrix W = Sigma_bal^{-1/2}
@@ -1407,11 +1509,9 @@ pub(crate) fn build_subspace_quad(
         let vb = c_bal[j * d + j].max(reg);
         min_axis_gamma = min_axis_gamma.min(vt / vb);
     }
-    let mut chosen: Vec<(Vec<f64>, f64, f64)> = Vec::new();
-    let mut has_oblique = false;
+    let mut cands: Vec<(Vec<f64>, f64, f64, usize, f64, f64)> = Vec::new();
     for r in 0..max_rank.min(d) {
-        let thresh = if r == 0 { 0.60 } else { 0.45 };
-        if eig_vals[r] >= thresh {
+        if eig_vals[r] >= 0.60 {
             break;
         }
         // Map whitened eigenvector back to original coordinate space: u = W * v
@@ -1428,10 +1528,15 @@ pub(crate) fn build_subspace_quad(
         for ui in &mut u {
             *ui /= norm;
         }
-        let max_c = u.iter().map(|x| x.abs()).fold(0.0f64, f64::max);
+        let sds: Vec<f64> = (0..d).map(|j| c_bal[j * d + j].max(reg).sqrt()).collect();
+        let max_contrib = u
+            .iter()
+            .zip(sds.iter())
+            .map(|(ui, si)| ui.abs() * si)
+            .fold(0.0f64, f64::max);
         let mut nnz = 0usize;
-        for ui in &mut u {
-            if ui.abs() < 0.14 * max_c {
+        for (ui, si) in u.iter_mut().zip(sds.iter()) {
+            if ui.abs() * si < 0.16 * max_contrib {
                 *ui = 0.0;
             } else {
                 nnz += 1;
@@ -1443,9 +1548,6 @@ pub(crate) fn build_subspace_quad(
         }
         for ui in &mut u {
             *ui /= norm2;
-        }
-        if nnz >= 2 {
-            has_oblique = true;
         }
         let mut var_t = 0.0;
         let mut var_b = 0.0;
@@ -1463,10 +1565,74 @@ pub(crate) fn build_subspace_quad(
         }
         let center: f64 = u.iter().zip(m_tight.iter()).map(|(a, b)| a * b).sum();
         let lam = 1.0 / (var_t.max(0.01 * var_b.max(1e-6)) + 1e-6);
-        chosen.push((u, center, lam));
+        let gamma_u = var_t / var_b.max(reg);
+        cands.push((u, center, lam, nnz, eig_vals[r], gamma_u));
     }
-    if chosen.is_empty() {
+    if cands.is_empty() {
         return None;
+    }
+
+    // Parsimonious greedy rank selection on class-balanced separation accuracy:
+    // pick the best rank-1 eigenvector first, then add extra ranks only if they
+    // genuinely improve balanced accuracy over the lower-rank subspace.
+    let all_dims: Vec<usize> = (0..d).collect();
+    let has_genuinely_oblique = cands
+        .iter()
+        .any(|(_, _, _, nnz, _, gu)| *nnz >= 2 && *gu < 0.85 * min_axis_gamma);
+    if require_oblique && !has_genuinely_oblique && eig_vals[0] >= 0.75 * min_axis_gamma {
+        return None;
+    }
+    let mut best_first: Option<(usize, f64)> = None;
+    for (idx, (u, c, lam, nnz, _, gu)) in cands.iter().enumerate() {
+        if require_oblique && has_genuinely_oblique && (*nnz < 2 || *gu >= 0.85 * min_axis_gamma) {
+            continue;
+        }
+        let single = [(u.clone(), *c, *lam)];
+        let (in_v, out_v) = ring.eval_subspace_dists(d, &all_dims, &single, sign);
+        let ba = optimal_threshold(&in_v, &out_v).1;
+        if best_first.is_none_or(|(_, b)| ba > b + 1e-9) {
+            best_first = Some((idx, ba));
+        }
+    }
+    let (first_idx, mut cur_ba) = best_first?;
+    let mut used = vec![false; cands.len()];
+    used[first_idx] = true;
+    let mut chosen: Vec<(Vec<f64>, f64, f64)> = vec![(
+        cands[first_idx].0.clone(),
+        cands[first_idx].1,
+        cands[first_idx].2,
+    )];
+    let mut has_oblique = cands[first_idx].3 >= 2 && cands[first_idx].5 < 0.85 * min_axis_gamma;
+    loop {
+        let mut best_add: Option<(usize, f64)> = None;
+        for (idx, (u, c, lam, _, ev, _)) in cands.iter().enumerate() {
+            if used[idx] || *ev >= 0.45 {
+                continue;
+            }
+            let mut trial = chosen.clone();
+            trial.push((u.clone(), *c, *lam));
+            let (in_v, out_v) = ring.eval_subspace_dists(d, &all_dims, &trial, sign);
+            let ba = optimal_threshold(&in_v, &out_v).1;
+            if best_add.is_none_or(|(_, b)| ba > b + 1e-9) {
+                best_add = Some((idx, ba));
+            }
+        }
+        let Some((add_idx, trial_ba)) = best_add else {
+            break;
+        };
+        let err_prev = (1.0 - cur_ba).max(0.0);
+        let err_next = (1.0 - trial_ba).max(0.0);
+        let improves = trial_ba >= cur_ba + 0.03
+            || (err_prev > 0.01 && err_next <= 0.55 * err_prev && trial_ba >= cur_ba + 0.015);
+        if !improves {
+            break;
+        }
+        used[add_idx] = true;
+        cur_ba = trial_ba;
+        chosen.push((cands[add_idx].0.clone(), cands[add_idx].1, cands[add_idx].2));
+        if cands[add_idx].3 >= 2 && cands[add_idx].5 < 0.85 * min_axis_gamma {
+            has_oblique = true;
+        }
     }
     if require_oblique && !has_oblique && eig_vals[0] >= 0.75 * min_axis_gamma {
         return None;

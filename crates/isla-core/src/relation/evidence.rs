@@ -253,6 +253,10 @@ impl SurpriseMonitor {
         self.revocations = self.revocations.saturating_add(1);
     }
 
+    pub fn reset_cusum(&mut self) {
+        self.cusum = 0.0;
+    }
+
     /// Scale-normalized contradiction detector (`floor` scales linearly with `scale_var`).
     /// Uses Winsorized warmup plus asymmetric downward healing so early transient learning
     /// spikes cannot permanently blind contradiction detection once the model becomes accurate.

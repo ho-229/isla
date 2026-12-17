@@ -1,5 +1,7 @@
-//! Reversible 2-step subgoal plan gate (`PlanGateTable`) with localized surprise revocation,
-//! passive-evidence re-entry ("experiences voting with their feet"), and bounded active probes.
+//! Reversible 2-step subgoal plan gate (`PlanGateTable`) and Stage 11.2 autonomous
+//! predicted-future purpose discovery, controllability (`K_R`), and lead-time control (`purpose`).
+
+pub mod purpose;
 
 use super::evidence::{ActionOutcomeStats, SurpriseMonitor};
 use serde::{Deserialize, Serialize};

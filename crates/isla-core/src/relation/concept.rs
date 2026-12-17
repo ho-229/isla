@@ -143,6 +143,8 @@ pub(crate) struct ConceptLibrary {
     dim: usize,
     act_slots: usize,
     isotropic_only: bool,
+    #[serde(default)]
+    halfspace_only: bool,
     concepts: Vec<ConceptEntry>,
     shadows: Vec<ConceptShadow>,
     rings: Vec<Vec<SampleRing>>,
@@ -153,12 +155,18 @@ pub(crate) struct ConceptLibrary {
 }
 
 impl ConceptLibrary {
-    pub(crate) fn new(dim: usize, num_actions: usize, isotropic_only: bool) -> Self {
+    pub(crate) fn new(
+        dim: usize,
+        num_actions: usize,
+        isotropic_only: bool,
+        halfspace_only: bool,
+    ) -> Self {
         let act_slots = num_actions.max(1);
         Self {
             dim,
             act_slots,
             isotropic_only,
+            halfspace_only,
             concepts: Vec::new(),
             shadows: Vec::new(),
             rings: vec![(0..act_slots).map(|_| SampleRing::new()).collect()],
@@ -195,6 +203,11 @@ impl ConceptLibrary {
     pub(crate) fn distance(&self, id: HypId, z: &[f64], live_keys: &[DimKey]) -> Option<f64> {
         let entry = self.concepts.iter().find(|c| c.pred.id == id)?;
         entry.pred.distance_keyed(z, &entry.dim_keys, live_keys)
+    }
+
+    pub(crate) fn margin(&self, id: HypId, z: &[f64], live_keys: &[DimKey]) -> Option<f64> {
+        let entry = self.concepts.iter().find(|c| c.pred.id == id)?;
+        entry.pred.margin_keyed(z, &entry.dim_keys, live_keys)
     }
 
     pub(crate) fn touch(&mut self, id: HypId, tick: u64) {
@@ -612,7 +625,11 @@ impl ConceptLibrary {
                 next_id,
             );
             let hs_keys = keys_for_dims(&hs.active_dims, dim_keys);
-            self.rings[q][ring_idx].prefit_child(&mut hs, &hs_keys, dim_keys, 2);
+            if self.halfspace_only {
+                self.rings[q][ring_idx].calibrate_halfspace_f1(&mut hs, d);
+            } else {
+                self.rings[q][ring_idx].prefit_child(&mut hs, &hs_keys, dim_keys, 2);
+            }
             let mut same_as_active = parent_hs_keys
                 .as_ref()
                 .is_some_and(|pkeys| *pkeys == hs_keys);
@@ -664,6 +681,9 @@ impl ConceptLibrary {
                 self.shadows.push(ConceptShadow::new(q, hs, hs_keys));
                 added += 1;
             }
+        }
+        if self.halfspace_only {
+            return added;
         }
 
         if self.shadows.len() < MAX_GEO_SHADOWS

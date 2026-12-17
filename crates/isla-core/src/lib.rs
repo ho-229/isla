@@ -19,13 +19,17 @@ pub use learner::{
     HypothesisLearner, LeafStats, LearnerConfig, MetaPrediction, MetacognitiveLearner,
 };
 pub use relation::{
-    RelationAgent, RelationConfig, RelationPred, RelationStats,
+    RelationAgent, RelationConfig, RelationPred, RelationStats, RuntimeCursor,
     affine::{StateInput, StateMode, StateSpec, StateTrigger},
     budget::MetaRegulator,
     concept::ConceptInfo,
     evidence::{DimKey, EquivState, HypId, Perm, SymmetryHyp},
     metric::{GeoPredKind, GeoPredicate},
     mode_graph::{ModeGraph, ModeRule, TransKey},
+    plan::purpose::{
+        PurposeAgent, PurposeConfig, PurposeDecision, PurposeDir, PurposeInfo, PurposeSource,
+        PurposeStats,
+    },
     screen::{RegimeSpace, SpatialRegimeInfo},
     telemetry::{
         InternalStateFeatures, LearningActionKind, LearningEvent, LearningTelemetry, ThinkPolicy,
