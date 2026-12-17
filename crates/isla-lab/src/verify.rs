@@ -4,9 +4,10 @@ use isla_core::expr::next_u32;
 use isla_core::relation::affine::RlsAffine;
 use isla_core::{
     Abstractor, CausalAgent, EquivState, FeatureConfig, FeaturePool, FrontierTracker, HypId,
-    HypothesisLearner, LearnerConfig, LearningValueProbe, MetacognitiveLearner, ModeGraph,
-    ModeRule, OpLibrary, Perm, RelationAgent, RelationConfig, StateConfig, StateInput,
-    StateMachineLearner, StateMode, TransKey, UnifiedAgent, UnifiedConfig, load_bytes, save_bytes,
+    HypothesisLearner, LearnerConfig, LearningValueProbe, MetaRegulator, MetacognitiveLearner,
+    ModeGraph, ModeRule, OpLibrary, Perm, RelationAgent, RelationConfig, StateConfig, StateInput,
+    StateMachineLearner, StateMode, ThinkPolicy, TransKey, UnifiedAgent, UnifiedConfig, load_bytes,
+    save_bytes,
 };
 
 pub fn run_verify() -> bool {
@@ -24,9 +25,11 @@ pub fn run_verify() -> bool {
     let c82 = check_stage8_2_reversibility();
     let c9 = check_stage9_budget_and_recurrence();
     let c91 = check_stage9_1_compound_and_deps();
-    let all = c1 && c2 && c3 && c4 && c5 && c6 && c7 && c71 && c80 && c81 && c82 && c9 && c91;
+    let c10 = check_stage10_metacognition();
+    let all =
+        c1 && c2 && c3 && c4 && c5 && c6 && c7 && c71 && c80 && c81 && c82 && c9 && c91 && c10;
     println!(
-        "VERIFY SUMMARY: readonly+checkpoint={} actionless={} noise_immunity={} stage4_p0_p1={} stage5_state={} stage6_unified={} stage7_relation={} stage7_1_lifecycle={} stage8_0_coexistence={} stage8_1_visibility={} stage8_2_reversibility={} stage9_budget_recurrence={} stage9_1_compound_deps={} => {}",
+        "VERIFY SUMMARY: readonly+checkpoint={} actionless={} noise_immunity={} stage4_p0_p1={} stage5_state={} stage6_unified={} stage7_relation={} stage7_1_lifecycle={} stage8_0_coexistence={} stage8_1_visibility={} stage8_2_reversibility={} stage9_budget_recurrence={} stage9_1_compound_deps={} stage10_metacognition={} => {}",
         ok_str(c1),
         ok_str(c2),
         ok_str(c3),
@@ -40,6 +43,7 @@ pub fn run_verify() -> bool {
         ok_str(c82),
         ok_str(c9),
         ok_str(c91),
+        ok_str(c10),
         if all { "PASS" } else { "FAIL" }
     );
     all
@@ -1672,6 +1676,239 @@ fn check_stage9_1_compound_and_deps() -> bool {
 
     println!(
         "  [PASS] Stage 9.1 compound Think & hard deps (0 broken PrevState / Think isolation / dormant HypId constructive reactivation / k=0.75 safe)"
+    );
+    true
+}
+
+/// Check #14 (Stage 10): Second-order metacognition hard contracts (strictly on dev seeds `8980..=8989`):
+/// 1. Epistemic boundary: `ThinkPolicy::{ReuseFirst, ExploreFirst}` cannot bypass `PrequentialTest`
+///    or promote first-order latches/concepts on pure white noise.
+/// 2. Triple contract on `MetaRegulator`: read-only `query_policy`, `query_policy == select_policy_frozen`,
+///    `model_bytes()` invariance across frozen calls, and byte-exact `save_bytes`/`load_bytes` continuation.
+/// 3. Unpredictable meta-noise silence: 0 false meta-concepts & 0 flips on 50/50 noise (`> 2*MIN_PROPOSE_BUF`),
+///    and 100% `Unknown` (`None`) on all-fail noise.
+/// 4. Paired-fork tie neutrality & `learn=false` read-only safety.
+/// 5. Internal self-monitor purity: `step_frozen` updates runtime self-monitors with zero `model_bytes()` mutation.
+fn check_stage10_metacognition() -> bool {
+    let mut rng = 8980u64;
+    let unif = |r: &mut u64, lo: f64, hi: f64| -> f64 {
+        lo + (f64::from(next_u32(r)) / f64::from(u32::MAX)) * (hi - lo)
+    };
+
+    // 1. First-order white-noise epistemic boundary under BOTH ThinkPolicy values.
+    for (idx, pol) in [ThinkPolicy::ReuseFirst, ThinkPolicy::ExploreFirst]
+        .into_iter()
+        .enumerate()
+    {
+        let mut ag = RelationAgent::new(RelationConfig {
+            enable_modes: false,
+            think_policy: pol,
+            ..RelationConfig::continuous(4, 2, 0, 1, 8981 + idx as u64)
+        });
+        for _ in 0..320 {
+            ag.reset_episode();
+            let c: Vec<f64> = (0..4).map(|_| unif(&mut rng, -2.0, 2.0)).collect();
+            let _ = ag.observe(&c, &[1, 0], None, None, None, true);
+            let qx: Vec<f64> = (0..4).map(|_| unif(&mut rng, -2.0, 2.0)).collect();
+            let y = unif(&mut rng, -2.0, 2.0);
+            let _ = ag.observe(&qx, &[0, 0], None, None, Some(&[y]), true);
+        }
+        if ag.latched_slots() != 0 || !ag.concept_infos().is_empty() {
+            println!(
+                "  [FAIL] Stage 10 white-noise promotion under {pol:?} (latches={}, concepts={})",
+                ag.latched_slots(),
+                ag.concept_infos().len()
+            );
+            return false;
+        }
+    }
+
+    // 2. MetaRegulator triple contract + checkpoint continuation + learn=false safety.
+    let mut meta = MetaRegulator::new(5, 0, 8983);
+    for t in 0..220usize {
+        let high = (t & 1) == 0;
+        let x = [
+            1.0,
+            1.0,
+            0.0,
+            if high { 0.45 } else { 0.0 },
+            if high { 0.80 } else { 0.20 },
+        ];
+        let pol = ThinkPolicy::from_action(((t / 2) & 1) as u16);
+        let ok =
+            (high && pol == ThinkPolicy::ReuseFirst) || (!high && pol == ThinkPolicy::ExploreFirst);
+        meta.observe_outcome(&x, &[], pol, ok, 1000, true);
+    }
+    let bytes_before = save_bytes(&meta).unwrap();
+    let model_before = meta.model_bytes().unwrap();
+    let q_hi = meta.query_policy(&[1.0, 1.0, 0.0, 0.45, 0.80], &[]);
+    let q_lo = meta.query_policy(&[1.0, 1.0, 0.0, 0.0, 0.20], &[]);
+    if save_bytes(&meta).unwrap() != bytes_before {
+        println!("  [FAIL] Stage 10 MetaRegulator::query_policy mutated state");
+        return false;
+    }
+    let mut meta_f = meta.clone();
+    let sf_hi = meta_f.select_policy_frozen(&[1.0, 1.0, 0.0, 0.45, 0.80], &[]);
+    let sf_lo = meta_f.select_policy_frozen(&[1.0, 1.0, 0.0, 0.0, 0.20], &[]);
+    if q_hi != sf_hi || q_lo != sf_lo || meta_f.model_bytes().unwrap() != model_before {
+        println!("  [FAIL] Stage 10 MetaRegulator frozen selection parity or model_bytes failed");
+        return false;
+    }
+    let mut meta_nl = meta.clone();
+    meta_nl.observe_outcome(
+        &[1.0, 1.0, 0.0, 0.45, 0.80],
+        &[],
+        ThinkPolicy::ExploreFirst,
+        true,
+        500,
+        false,
+    );
+    let _ =
+        meta_nl.observe_paired_fork(&[1.0, 1.0, 0.0, 0.45, 0.80], &[], 0.1, 0.9, 500, 0.2, false);
+    if meta_nl.model_bytes().unwrap() != model_before
+        || meta_nl.decisions() != meta.decisions()
+        || meta_nl.fo_evals() != meta.fo_evals()
+        || meta_nl.fork_evals() != meta.fork_evals()
+    {
+        println!("  [FAIL] Stage 10 MetaRegulator learn=false mutated model or accounting");
+        return false;
+    }
+    let mut meta_copy: MetaRegulator = load_bytes(&bytes_before).unwrap();
+    for t in 0..40usize {
+        let high = (t & 1) == 0;
+        let x = [
+            1.0,
+            1.0,
+            0.0,
+            if high { 0.45 } else { 0.0 },
+            if high { 0.80 } else { 0.20 },
+        ];
+        let pol = ThinkPolicy::from_action(((t / 2) & 1) as u16);
+        let ok =
+            (high && pol == ThinkPolicy::ReuseFirst) || (!high && pol == ThinkPolicy::ExploreFirst);
+        meta.observe_outcome(&x, &[], pol, ok, 500, true);
+        meta_copy.observe_outcome(&x, &[], pol, ok, 500, true);
+        if meta.query_policy(&x, &[]) != meta_copy.query_policy(&x, &[]) {
+            println!("  [FAIL] Stage 10 MetaRegulator checkpoint continuation diverged");
+            return false;
+        }
+    }
+    if save_bytes(&meta).unwrap() != save_bytes(&meta_copy).unwrap() {
+        println!("  [FAIL] Stage 10 MetaRegulator post-checkpoint bytes diverged");
+        return false;
+    }
+
+    // 3. Unpredictable meta-noise silence (50/50 random noise AND all-fail noise).
+    let mut meta_wn = MetaRegulator::new(5, 0, 8984);
+    for t in 0..280usize {
+        let high = (next_u32(&mut rng) & 1) == 0;
+        let x = [
+            1.0,
+            1.0,
+            0.0,
+            if high { 0.45 } else { 0.0 },
+            if high { 0.80 } else { 0.20 },
+        ];
+        let pol = ThinkPolicy::from_action((t & 1) as u16);
+        let ok = (next_u32(&mut rng) & 1) == 0;
+        meta_wn.observe_outcome(&x, &[], pol, ok, 1000, true);
+    }
+    let p_a = meta_wn.query_policy(&[1.0, 1.0, 0.0, 0.45, 0.80], &[]);
+    let p_b = meta_wn.query_policy(&[1.0, 1.0, 0.0, 0.0, 0.20], &[]);
+    if meta_wn.meta_concepts() != 0 || meta_wn.meta_modes() != 1 || p_a != p_b {
+        println!(
+            "  [FAIL] Stage 10 MetaRegulator invented context self-model on 50/50 noise (c={}, m={}, pa={p_a:?}, pb={p_b:?})",
+            meta_wn.meta_concepts(),
+            meta_wn.meta_modes()
+        );
+        return false;
+    }
+    let mut meta_fail = MetaRegulator::new(5, 0, 8985);
+    for t in 0..160usize {
+        let high = (t & 1) == 0;
+        let x = [
+            1.0,
+            1.0,
+            0.0,
+            if high { 0.45 } else { 0.0 },
+            if high { 0.80 } else { 0.20 },
+        ];
+        meta_fail.observe_outcome(
+            &x,
+            &[],
+            ThinkPolicy::from_action((t & 1) as u16),
+            false,
+            500,
+            true,
+        );
+    }
+    if meta_fail
+        .query_policy(&[1.0, 1.0, 0.0, 0.45, 0.80], &[])
+        .is_some()
+        || meta_fail
+            .query_policy(&[1.0, 1.0, 0.0, 0.0, 0.20], &[])
+            .is_some()
+        || meta_fail.meta_concepts() != 0
+    {
+        println!("  [FAIL] Stage 10 MetaRegulator did not stay Unknown on all-fail noise");
+        return false;
+    }
+
+    // 4. Paired-fork tie neutrality & honest fork_evals accounting.
+    let mut meta_tie = MetaRegulator::new(5, 0, 8986);
+    for t in 0..80usize {
+        let x = [1.0, 1.0, 0.0, if (t & 1) == 0 { 0.45 } else { 0.0 }, 0.20];
+        let res = meta_tie.observe_paired_fork(&x, &[], 0.50, 0.54, 120, 0.20, true);
+        if res.is_some() {
+            println!("  [FAIL] Stage 10 observe_paired_fork credited a tie within min_rel_margin");
+            return false;
+        }
+    }
+    if meta_tie.decisions() != 0
+        || meta_tie.fork_evals() != 80 * 120
+        || meta_tie.meta_concepts() != 0
+        || meta_tie
+            .query_policy(&[1.0, 1.0, 0.0, 0.45, 0.20], &[])
+            .is_some()
+    {
+        println!("  [FAIL] Stage 10 paired-fork tie accounting or silence failed");
+        return false;
+    }
+
+    // 5. Internal self-monitor purity: `step_frozen` updates runtime EMAs with invariant `model_bytes()`.
+    let mut ag_m = RelationAgent::new(RelationConfig {
+        enable_modes: false,
+        ..RelationConfig::continuous(4, 2, 0, 1, 8987)
+    });
+    for _ in 0..240 {
+        ag_m.reset_episode();
+        let c: Vec<f64> = (0..4).map(|_| unif(&mut rng, -2.0, 2.0)).collect();
+        let _ = ag_m.observe(&c, &[1, 0], None, None, None, true);
+        let qx: Vec<f64> = (0..4).map(|_| unif(&mut rng, -2.0, 2.0)).collect();
+        let _ = ag_m.observe(&qx, &[0, 0], None, None, Some(&[c[0]]), true);
+    }
+    let m_bytes = ag_m.model_bytes().unwrap();
+    let full_before = save_bytes(&ag_m).unwrap();
+    let _ = ag_m.query(&[10.0; 4], &[1, 0], None, None);
+    if save_bytes(&ag_m).unwrap() != full_before {
+        println!("  [FAIL] Stage 10 RelationAgent::query mutated runtime self-monitors");
+        return false;
+    }
+    ag_m.reset_runtime();
+    for _ in 0..20 {
+        let _ = ag_m.step_frozen(&[12.0; 4], &[1, 0], None, None);
+    }
+    let f_sh = ag_m.internal_state_features();
+    if ag_m.model_bytes().unwrap() != m_bytes || f_sh.obs_shift_norm < 0.50 {
+        println!(
+            "  [FAIL] Stage 10 step_frozen self-monitor purity failed (obs_shift_norm={:.3})",
+            f_sh.obs_shift_norm
+        );
+        return false;
+    }
+
+    println!(
+        "  [PASS] Stage 10 metacognition (FO noise boundary / MetaRegulator triple+ckpt / meta-noise silence / tie neutrality / monitor purity)"
     );
     true
 }

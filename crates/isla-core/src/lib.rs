@@ -21,11 +21,14 @@ pub use learner::{
 pub use relation::{
     RelationAgent, RelationConfig, RelationPred, RelationStats,
     affine::{StateInput, StateMode, StateSpec},
+    budget::MetaRegulator,
     concept::ConceptInfo,
     evidence::{DimKey, EquivState, HypId, Perm, SymmetryHyp},
     metric::{GeoPredKind, GeoPredicate},
     mode_graph::{ModeGraph, ModeRule, TransKey},
-    telemetry::{LearningActionKind, LearningEvent, LearningTelemetry},
+    telemetry::{
+        InternalStateFeatures, LearningActionKind, LearningEvent, LearningTelemetry, ThinkPolicy,
+    },
 };
 pub use state::{StateConfig, StateMachineLearner, StatePred, StateStats};
 pub use transducer::{UnifiedAgent, UnifiedConfig, UnifiedPred, UnifiedStats};

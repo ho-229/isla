@@ -10,6 +10,7 @@
 use super::affine::{RlsAffine, StateInput, StateMode, StateSpec, vec_mse};
 use super::budget::{self, BudgetDecision, CandidateView, MAX_HORIZON};
 use super::evidence::{Dep, DimKey, HypId, MIN_PROSP_N, Perm, PrequentialTest, REL_GAIN, Z_CRIT};
+use super::telemetry::ThinkPolicy;
 use super::use_site::RLS_RIDGE;
 use crate::expr::next_u32;
 use serde::{Deserialize, Serialize};
@@ -186,6 +187,14 @@ impl LatchBank {
         self.dormant.len()
     }
 
+    pub(crate) fn dormant_max_cap() -> usize {
+        MAX_DORMANT_LATCHES
+    }
+
+    pub(crate) fn any_dormant_matches(&self, disc: &[u8]) -> bool {
+        self.dormant.iter().any(|d| d.spec.matches(disc))
+    }
+
     pub(crate) fn shadow_len(&self) -> usize {
         self.shadows.len()
     }
@@ -198,6 +207,11 @@ impl LatchBank {
         self.shadows.clear();
     }
 
+    pub(crate) fn reseed_nom_rng(&mut self, seed: u64) {
+        self.nom_rng = seed ^ 0x51a7_c0de_10u64;
+        self.family_cursor = (seed as usize) % 5;
+    }
+
     pub(crate) fn clear_rejected_cooldowns(&mut self) {
         self.recent_rejected.clear();
     }
@@ -208,6 +222,10 @@ impl LatchBank {
 
     pub(crate) fn active_specs(&self) -> Vec<(HypId, StateSpec)> {
         self.active.iter().map(|l| (l.id, l.spec)).collect()
+    }
+
+    pub(crate) fn dormant_specs(&self) -> Vec<(HypId, StateSpec)> {
+        self.dormant.iter().map(|l| (l.id, l.spec)).collect()
     }
 
     /// Hard invariant: every active `PrevState(src)` node must reference a distinct live active node.
@@ -794,6 +812,7 @@ impl LatchBank {
         enable_prev_state: bool,
         enable_compound_think: bool,
         enable_dormant_constructive: bool,
+        think_policy: ThinkPolicy,
         victim_score: V,
     ) -> u64
     where
@@ -939,7 +958,9 @@ impl LatchBank {
         }
 
         let mut ordered = Vec::with_capacity(avail.saturating_mul(2));
-        ordered.extend(priority_plans);
+        if think_policy == ThinkPolicy::ReuseFirst {
+            ordered.extend(priority_plans.iter().copied());
+        }
         let weights = [2usize, 2, 2, 2, 1];
         let n_q = queues.len();
         let start_q = self.family_cursor % n_q;
@@ -958,6 +979,9 @@ impl LatchBank {
             if !progressed {
                 break;
             }
+        }
+        if think_policy == ThinkPolicy::ExploreFirst {
+            ordered.extend(priority_plans);
         }
 
         let base_in = cont_dim + self.active.len();

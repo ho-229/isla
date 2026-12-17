@@ -4,7 +4,11 @@
 //! via cost-aware UCB priority and pure successive elimination (early-drop when `ucb_rel < REL_GAIN`
 //! or `t < -1.0`, hard ceiling `MAX_HORIZON = 768`) without ever overriding `PrequentialTest`.
 
+use super::RelationAgent;
 use super::evidence::{PrequentialTest, REL_GAIN};
+use super::telemetry::{RelationConfig, ThinkPolicy};
+use crate::expr::next_u32;
+use serde::{Deserialize, Serialize};
 
 pub(crate) const BASE_HORIZON: u32 = 128;
 pub(crate) const MAX_HORIZON: u32 = 768;
@@ -159,4 +163,195 @@ pub(crate) fn decide_lifecycle(
         }
     }
     BudgetDecision::Keep
+}
+
+/// Second-order metacognitive self-model (`MetaRegulator`) implemented using the exact same
+/// first-order `RelationAgent` substrate (`Propose != Validate`, `Perm::{Think, Predict, Act}`,
+/// `SurpriseMonitor`, read-only `query`, byte-exact checkpointing).
+///
+/// Observes strictly legal internal cognitive statistics (`InternalStateFeatures`) and chooses
+/// ONLY a `Think`-budget priority (`ThinkPolicy::{ReuseFirst, ExploreFirst}`): it has zero
+/// authority to bypass `PrequentialTest` or directly grant `Predict`/`Act` to first-order rules.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MetaRegulator {
+    meta: RelationAgent,
+    decisions: u64,
+    fo_evals_accounted: u64,
+    fork_evals_accounted: u64,
+}
+
+impl MetaRegulator {
+    pub fn new(cont_dim: usize, disc_dim: usize, seed: u64) -> Self {
+        let meta = RelationAgent::new(RelationConfig {
+            enable_latch: false,
+            enable_modes: disc_dim > 0,
+            enable_geo_predicates: cont_dim > 0,
+            ..RelationConfig::binary(cont_dim, disc_dim, 2, seed)
+        });
+        Self {
+            meta,
+            decisions: 0,
+            fo_evals_accounted: 0,
+            fork_evals_accounted: 0,
+        }
+    }
+
+    /// Strictly read-only query of the preferred `ThinkPolicy`; returns `None` (`Unknown`)
+    /// whenever the second-order self-model lacks validated `Perm::Act` evidence.
+    pub fn query_policy(&self, cont: &[f64], disc: &[u8]) -> Option<ThinkPolicy> {
+        self.meta
+            .query_action(cont, disc, None)
+            .map(ThinkPolicy::from_action)
+    }
+
+    /// Parameter-invariant frozen selection (bit-exact with `query_policy`).
+    pub fn select_policy_frozen(&mut self, cont: &[f64], disc: &[u8]) -> Option<ThinkPolicy> {
+        self.meta
+            .select_action_frozen(cont, disc, None)
+            .map(ThinkPolicy::from_action)
+    }
+
+    /// Choose a `ThinkPolicy` with independent `eps_pct` exploration; falls back to random
+    /// exploration when `Unknown`. Returns `(policy, used_validated_meta)`.
+    pub fn step_policy(
+        &mut self,
+        cont: &[f64],
+        disc: &[u8],
+        eps_pct: u32,
+        rng: &mut u64,
+    ) -> (ThinkPolicy, bool) {
+        if eps_pct > 0 && (next_u32(rng) % 100) < eps_pct {
+            let pol = ThinkPolicy::from_action((next_u32(rng) & 1) as u16);
+            return (pol, false);
+        }
+        if let Some(pol) = self.query_policy(cont, disc) {
+            return (pol, true);
+        }
+        let pol = ThinkPolicy::from_action((next_u32(rng) & 1) as u16);
+        (pol, false)
+    }
+
+    /// Record a single-trajectory live learning outcome for the actually executed `ThinkPolicy`.
+    pub fn observe_outcome(
+        &mut self,
+        cont: &[f64],
+        disc: &[u8],
+        executed: ThinkPolicy,
+        success: bool,
+        fo_evals: u64,
+        learn: bool,
+    ) {
+        let _ = self.meta.observe(
+            cont,
+            disc,
+            None,
+            Some(executed.to_action()),
+            Some(&[f64::from(success)]),
+            learn,
+        );
+        if learn {
+            self.decisions = self.decisions.saturating_add(1);
+            self.fo_evals_accounted = self.fo_evals_accounted.saturating_add(fo_evals);
+        }
+    }
+
+    /// Record a paired counterfactual fork outcome where BOTH `ReuseFirst` and `ExploreFirst`
+    /// were executed from the exact same cognitive state on identical future samples.
+    /// Ties within `min_rel_margin` produce zero preference credit (`None`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn observe_paired_fork(
+        &mut self,
+        cont: &[f64],
+        disc: &[u8],
+        reuse_loss: f64,
+        explore_loss: f64,
+        fork_evals: u64,
+        min_rel_margin: f64,
+        learn: bool,
+    ) -> Option<ThinkPolicy> {
+        if learn {
+            self.fork_evals_accounted = self.fork_evals_accounted.saturating_add(fork_evals);
+        }
+        let hi = reuse_loss.max(explore_loss);
+        let lo = reuse_loss.min(explore_loss);
+        if !hi.is_finite() || !lo.is_finite() || hi <= 1e-12 || (hi - lo) / hi < min_rel_margin {
+            return None;
+        }
+        let winner = if reuse_loss < explore_loss {
+            ThinkPolicy::ReuseFirst
+        } else {
+            ThinkPolicy::ExploreFirst
+        };
+        let first_reuse = ((self.decisions / 16) & 1) == 0;
+        let pair = if first_reuse {
+            [
+                (
+                    ThinkPolicy::ReuseFirst,
+                    f64::from(winner == ThinkPolicy::ReuseFirst),
+                ),
+                (
+                    ThinkPolicy::ExploreFirst,
+                    f64::from(winner == ThinkPolicy::ExploreFirst),
+                ),
+            ]
+        } else {
+            [
+                (
+                    ThinkPolicy::ExploreFirst,
+                    f64::from(winner == ThinkPolicy::ExploreFirst),
+                ),
+                (
+                    ThinkPolicy::ReuseFirst,
+                    f64::from(winner == ThinkPolicy::ReuseFirst),
+                ),
+            ]
+        };
+        for (pol, y) in pair {
+            let _ = self
+                .meta
+                .observe(cont, disc, None, Some(pol.to_action()), Some(&[y]), learn);
+        }
+        if learn {
+            self.decisions = self.decisions.saturating_add(1);
+        }
+        Some(winner)
+    }
+
+    pub fn meta_evals(&self) -> u64 {
+        self.meta.telemetry().total_candidate_evals()
+    }
+
+    pub fn fo_evals(&self) -> u64 {
+        self.fo_evals_accounted
+    }
+
+    pub fn fork_evals(&self) -> u64 {
+        self.fork_evals_accounted
+    }
+
+    pub fn total_evals(&self) -> u64 {
+        self.fo_evals_accounted
+            .saturating_add(self.fork_evals_accounted)
+            .saturating_add(self.meta_evals())
+    }
+
+    pub fn decisions(&self) -> u64 {
+        self.decisions
+    }
+
+    pub fn meta_revocations(&self) -> u64 {
+        self.meta.model.stats.revocations
+    }
+
+    pub fn meta_concepts(&self) -> usize {
+        self.meta.concept_infos().len()
+    }
+
+    pub fn meta_modes(&self) -> usize {
+        self.meta.n_modes()
+    }
+
+    pub fn model_bytes(&self) -> Result<Vec<u8>, String> {
+        self.meta.model_bytes()
+    }
 }

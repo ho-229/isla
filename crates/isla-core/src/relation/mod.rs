@@ -20,7 +20,7 @@ pub mod telemetry;
 pub mod use_site;
 
 use affine::{StateSpec, vec_mse};
-use coalition::{COALITION_PROBATION_CONT, COALITION_PROBATION_DISCRETE, CoalitionTable};
+use coalition::CoalitionTable;
 use concept::{ConceptInfo, ConceptLibrary, ConceptStepOutcome};
 use evidence::{Dep, DimKey, EquivState, HypId, Perm, ScalarScale, SymmetryHyp, Z_CRIT};
 use init_cal::{InitModeModel, InitModeRuntime};
@@ -31,7 +31,7 @@ use mode_shadow::{MAX_MODE_SHADOWS, ModeShadowPool, WonModeShadow};
 use plan::{PlanEvent, PlanGateTable};
 use screen::{ModeScreener, OnlineZNorm};
 use serde::{Deserialize, Serialize};
-use telemetry::{LearningActionKind, LearningTelemetry};
+use telemetry::{InternalStateFeatures, LearningActionKind, LearningTelemetry, ThinkPolicy};
 pub use telemetry::{RelationConfig, RelationPred, RelationStats};
 use use_site::{
     ModeSlot, N_COV, classify_pair_slots, nominate_symmetries_for, update_symmetries_for,
@@ -73,6 +73,8 @@ struct RelationModel {
     symmetries: Vec<SymmetryHyp>,
     plan_gates: PlanGateTable,
     struct_cooldown: u32,
+    #[serde(default)]
+    last_revoke_tick: Option<u64>,
     stats: RelationStats,
     telemetry: LearningTelemetry,
 }
@@ -87,6 +89,10 @@ struct RelationRuntime {
     prev_prev_act: Option<u16>,
     #[serde(default)]
     prev_prev_q: Option<u8>,
+    #[serde(default)]
+    dormant_trig_ema: f64,
+    #[serde(default)]
+    obs_shift_ema: f64,
 }
 
 /// Unified Stage 8.0 relational hypothesis agent.
@@ -140,6 +146,7 @@ impl RelationAgent {
             symmetries: Vec::new(),
             plan_gates: PlanGateTable::default(),
             struct_cooldown: 0,
+            last_revoke_tick: None,
             stats: RelationStats {
                 n_modes: 1,
                 max_modes_seen: 1,
@@ -155,6 +162,8 @@ impl RelationAgent {
             active_plan: None,
             prev_prev_act: None,
             prev_prev_q: None,
+            dormant_trig_ema: 0.0,
+            obs_shift_ema: 0.0,
         };
         Self { model, rt }
     }
@@ -191,6 +200,10 @@ impl RelationAgent {
 
     pub fn active_state_specs(&self) -> Vec<(HypId, StateSpec)> {
         self.model.latches.active_specs()
+    }
+
+    pub fn dormant_state_specs(&self) -> Vec<(HypId, StateSpec)> {
+        self.model.latches.dormant_specs()
     }
 
     pub fn active_state_deps_valid(&self) -> bool {
@@ -230,6 +243,52 @@ impl RelationAgent {
         self.model.cfg.enable_compound_think = enable_compound_think;
         self.model.cfg.enable_dormant_constructive = enable_dormant_constructive;
         self.model.latches.clear_shadows();
+    }
+
+    pub fn think_policy(&self) -> ThinkPolicy {
+        self.model.cfg.think_policy
+    }
+
+    pub fn set_think_policy(&mut self, policy: ThinkPolicy) {
+        self.model.cfg.think_policy = policy;
+        self.model.latches.clear_shadows();
+    }
+
+    /// Reseed the internal shadow-nomination PRNG (useful when launching independent task forks
+    /// from a shared checkpoint so every fork does not share one frozen nomination shuffle).
+    pub fn reseed_nom_rng(&mut self, seed: u64) {
+        self.model.latches.reseed_nom_rng(seed);
+    }
+
+    pub fn reset_self_monitors(&mut self) {
+        self.rt.dormant_trig_ema = 0.0;
+        self.rt.obs_shift_ema = 0.0;
+    }
+
+    /// Read-only extraction of strictly observable internal cognitive statistics (zero oracle labels).
+    pub fn internal_state_features(&self) -> InternalStateFeatures {
+        let dorm = self.model.latches.dormant_len();
+        let act = self.model.latches.active_len();
+        let q = (self.rt.cur_q as usize).min(self.model.slots.len() - 1);
+        let live_err_norm = if self.model.cfg.binary_target {
+            (self.model.slots[q].active_brier() * 4.0).clamp(0.0, 1.0)
+        } else {
+            let sv = self.model.scale.var().max(1e-24);
+            (self.model.slots[q].recent_cont_mse() / sv).clamp(0.0, 4.0) / 4.0
+        };
+        let recent_revoke = self
+            .model
+            .last_revoke_tick
+            .is_some_and(|t| self.model.tick.saturating_sub(t) <= 64);
+        InternalStateFeatures {
+            dormant_fill: (dorm as f64) / (LatchBank::dormant_max_cap() as f64),
+            active_fill: (act as f64) / (MAX_LATCHES as f64),
+            live_err_norm,
+            dormant_trigger_rate: self.rt.dormant_trig_ema.clamp(0.0, 1.0),
+            obs_shift_norm: self.rt.obs_shift_ema.clamp(0.0, 1.0),
+            has_dormant: u8::from(dorm > 0),
+            recent_revoke: u8::from(recent_revoke),
+        }
     }
 
     pub fn coalition_count(&self) -> usize {
@@ -373,47 +432,6 @@ impl RelationAgent {
         self.rt.active_plan
     }
 
-    pub fn stats(&self) -> RelationStats {
-        let mut s = self.model.stats.clone();
-        s.n_modes = self.model.graph.len();
-        s.latched_slots = self.model.latches.active_len();
-        s.dormant_latches = self.model.latches.dormant_len();
-        s.concepts_stored = self.model.concepts.len();
-        s.promoted_predicates = self.model.concepts.promoted_count;
-        s.concept_evolutions = self.model.telemetry.concept_evolutions;
-        s.library_reactivations = self.model.telemetry.library_reactivations;
-        s.coalition_joins = self.model.telemetry.coalition_joins;
-        s.coalition_exits = self.model.telemetry.coalition_exits;
-        s.plan_reactivations = self.model.telemetry.plan_reactivations;
-        s.budget_extensions = self.model.telemetry.budget_extensions;
-        s.budget_early_drops = self.model.telemetry.budget_early_drops;
-        s.swap_replacements = self.model.telemetry.swap_replacements;
-        s.compound_promotions = self.model.telemetry.compound_promotions;
-        s.dormant_constructive_reactivations =
-            self.model.telemetry.dormant_constructive_reactivations;
-        s.dep_protected_skips = self.model.telemetry.dep_protected_skips;
-        s.validated_symmetries = self
-            .model
-            .symmetries
-            .iter()
-            .filter(|h| h.perm_tier != Perm::Think)
-            .count();
-        let ns = self.model.graph.len();
-        let mut shared = 0usize;
-        for i in 0..ns {
-            for j in (i + 1)..ns {
-                if !self.model.coalitions.in_cooldown(i, j)
-                    && (self.model.coalitions.are_linked(i, j)
-                        || self.classify_pair(i, j) == EquivState::SharedTentative)
-                {
-                    shared += 1;
-                }
-            }
-        }
-        s.shared_pairs = shared;
-        s
-    }
-
     pub fn validated_symmetries(&self) -> Vec<SymmetryHyp> {
         self.model
             .symmetries
@@ -435,6 +453,8 @@ impl RelationAgent {
         self.rt.active_plan = None;
         self.rt.prev_prev_act = None;
         self.rt.prev_prev_q = None;
+        self.rt.dormant_trig_ema = 0.0;
+        self.rt.obs_shift_ema = 0.0;
     }
 
     pub fn reset_episode(&mut self) {
@@ -484,6 +504,18 @@ impl RelationAgent {
         self.model
             .latches
             .advance_vals(&mut self.rt.latch_vals, cont, disc)
+    }
+
+    fn update_runtime_self_monitors(&mut self, cont: &[f64], disc: &[u8]) {
+        let hit = f64::from(self.model.latches.any_dormant_matches(disc));
+        self.rt.dormant_trig_ema = 0.92 * self.rt.dormant_trig_ema + 0.08 * hit;
+        let cd = self.model.cfg.cont_dim.min(cont.len());
+        if cd > 0 {
+            let norm = self.model.znorm.normalize(&cont[..cd]);
+            let mean_abs = norm.iter().map(|v| v.abs()).sum::<f64>() / (cd as f64);
+            let shift = (mean_abs / 4.0).clamp(0.0, 1.0);
+            self.rt.obs_shift_ema = 0.92 * self.rt.obs_shift_ema + 0.08 * shift;
+        }
     }
 
     fn advance_shadow_latches(&mut self, cont: &[f64], disc: &[u8], prev_active: &[f64]) {
@@ -537,6 +569,7 @@ impl RelationAgent {
         query_act: Option<u16>,
     ) -> RelationPred {
         self.advance_runtime_latches(cont, disc);
+        self.update_runtime_self_monitors(cont, disc);
         let z = build_cont_z(cont, self.model.cfg.cont_dim, &self.rt.latch_vals);
         let dim_keys = self.workspace_dim_keys();
         let (cbits, cprobs) = self.model.concepts.eval_all(&z, &dim_keys);
@@ -575,6 +608,7 @@ impl RelationAgent {
         prev_act: Option<u16>,
     ) -> Option<u16> {
         self.advance_runtime_latches(cont, disc);
+        self.update_runtime_self_monitors(cont, disc);
         let z = build_cont_z(cont, self.model.cfg.cont_dim, &self.rt.latch_vals);
         let dim_keys = self.workspace_dim_keys();
         let (cbits, _) = self.model.concepts.eval_all(&z, &dim_keys);
@@ -746,6 +780,7 @@ impl RelationAgent {
         learn: bool,
     ) -> RelationPred {
         let prev_active = self.advance_runtime_latches(cont, disc);
+        self.update_runtime_self_monitors(cont, disc);
         if learn {
             self.advance_shadow_latches(cont, disc, &prev_active);
         }
@@ -853,6 +888,7 @@ impl RelationAgent {
         }
 
         let prev_active = self.advance_runtime_latches(cont, disc);
+        self.update_runtime_self_monitors(cont, disc);
         if learn {
             self.advance_shadow_latches(cont, disc, &prev_active);
         }
@@ -996,6 +1032,7 @@ impl RelationAgent {
             let (revoked, promoted) = self.model.slots[q_now]
                 .observe_continuous_live(z, act, tgt, scale_var, min_base, in_dim, out_dim);
             if revoked {
+                self.model.last_revoke_tick = Some(self.model.tick);
                 self.model.stats.revocations = self.model.stats.revocations.saturating_add(1);
                 self.model.telemetry.local_revocations += 1;
                 self.model.telemetry.record_event(
@@ -1181,7 +1218,7 @@ impl RelationAgent {
                 q,
                 active_cid,
                 active_cls_inv,
-                main_loss,
+                concept_active_loss,
                 active_brier,
                 z,
                 dim_keys,
@@ -1258,6 +1295,7 @@ impl RelationAgent {
                 self.model.slots[q_now].observe_active_concept(cbits, act, y, base_loss)
             };
             if revoked {
+                self.model.last_revoke_tick = Some(self.model.tick);
                 self.model.concepts.clear_mode_rings(q_now);
                 self.model.latches.clear_rejected_cooldowns();
                 self.model.stats.revocations = self.model.stats.revocations.saturating_add(1);
@@ -1619,6 +1657,7 @@ impl RelationAgent {
             self.model.cfg.enable_prev_state,
             self.model.cfg.enable_compound_think,
             self.model.cfg.enable_dormant_constructive,
+            self.model.cfg.think_policy,
             |i, lid| {
                 let used_by_concept = slots_ref.iter().any(|s| {
                     s.active_concept()
@@ -1838,133 +1877,5 @@ impl RelationAgent {
             }
         }
         None
-    }
-
-    fn try_minimize_quotient(&mut self) {
-        let ns = self.model.graph.len();
-        if ns < 2 {
-            return;
-        }
-        // Reconcile existing reversible coalitions against current pairwise evidence.
-        for (a, b) in self.model.coalitions.active_pairs() {
-            if a >= ns || b >= ns {
-                self.model.coalitions.dissolve_silent(a, b);
-                continue;
-            }
-            match self.classify_pair(a, b) {
-                EquivState::Distinguishable { .. } => {
-                    if self.model.coalitions.force_exit(a, b) {
-                        self.model.telemetry.coalition_exits += 1;
-                        self.model.telemetry.record_event(
-                            self.model.tick,
-                            LearningActionKind::CoalitionExit,
-                            0,
-                            0.0,
-                        );
-                    }
-                }
-                EquivState::Unknown { .. } => self.model.coalitions.dissolve_silent(a, b),
-                EquivState::VerifiedEquivalent | EquivState::SharedTentative => {}
-            }
-        }
-
-        let probation_min = if self.model.cfg.cont_dim > 0 {
-            COALITION_PROBATION_CONT
-        } else {
-            COALITION_PROBATION_DISCRETE
-        };
-        let mut any_unknown = false;
-        let mut eq_mat = vec![vec![false; ns]; ns];
-        for (i, row) in eq_mat.iter_mut().enumerate() {
-            row[i] = true;
-            for (j, cell) in row.iter_mut().enumerate().skip(i + 1) {
-                match self.classify_pair(i, j) {
-                    EquivState::VerifiedEquivalent => {
-                        if self.model.cfg.enable_bisim && !self.model.coalitions.in_cooldown(i, j) {
-                            if self
-                                .model
-                                .coalitions
-                                .ready_for_collapse(i, j, probation_min)
-                                && !self.model.concepts.has_promising_shadow(i)
-                                && !self.model.concepts.has_promising_shadow(j)
-                            {
-                                *cell = true;
-                            } else if self.model.coalitions.join(i, j) {
-                                self.model.telemetry.coalition_joins += 1;
-                                self.model.telemetry.record_event(
-                                    self.model.tick,
-                                    LearningActionKind::CoalitionJoin,
-                                    0,
-                                    0.0,
-                                );
-                            }
-                        }
-                    }
-                    EquivState::Unknown { .. } => any_unknown = true,
-                    EquivState::Distinguishable { .. } | EquivState::SharedTentative => {}
-                }
-            }
-        }
-        if any_unknown {
-            self.model.stats.unknown_blocks = self.model.stats.unknown_blocks.saturating_add(1);
-        }
-        let start = if self.model.init_cal.has_episodes() {
-            self.model.init_cal.init_q()
-        } else {
-            self.rt.cur_q
-        };
-        let Some((kept, cls, pruned, merged)) =
-            self.model
-                .graph
-                .minimize_with(start, self.model.cfg.enable_bisim, |i, j| {
-                    let (a, b) = if i < j { (i, j) } else { (j, i) };
-                    eq_mat[a][b]
-                })
-        else {
-            return;
-        };
-        let old_slots = std::mem::take(&mut self.model.slots);
-        let reach = self.model.graph.reachable_from(start);
-        self.model.graph.0 = kept
-            .iter()
-            .map(|&r| self.model.graph.0[r].remap(&cls))
-            .collect();
-        self.model.slots = kept
-            .iter()
-            .enumerate()
-            .map(|(new_c, &rep)| {
-                let mut merged_slot = old_slots[rep].clone();
-                for (old_q, slot) in old_slots.iter().enumerate() {
-                    if old_q != rep && reach[old_q] && cls[old_q] == new_c as u8 {
-                        merged_slot.merge_stats_from(slot);
-                    }
-                }
-                merged_slot
-            })
-            .collect();
-        let new_k = self.model.graph.len();
-        self.model
-            .init_cal
-            .remap_after_quotient(&kept, &cls, new_k, &mut self.rt.init_rt);
-        self.rt.cur_q = cls
-            .get(self.rt.cur_q as usize)
-            .copied()
-            .unwrap_or(self.model.init_cal.init_q())
-            .min((new_k - 1) as u8);
-        self.rt.prev_prev_q = None;
-        self.model.mode_shadows.clear_all();
-        self.model.latches.clear_shadows();
-        self.model.coalitions.clear();
-        self.model.symmetries.clear();
-        self.model.screener.clear();
-        self.model.concepts.resize_modes(new_k);
-        self.model.stats.pruned_unreachable += pruned as u64;
-        self.model.stats.bisim_merged += merged as u64;
-        self.model.telemetry.record_event(
-            self.model.tick,
-            LearningActionKind::QuotientMinimize,
-            0,
-            0.0,
-        );
     }
 }

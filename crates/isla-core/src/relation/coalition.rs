@@ -7,7 +7,9 @@
 //! test (`L_coalition - L_local[q]`) so even a minority origin can unilaterally exit. Hard
 //! quotient collapse requires both members to survive probation with zero exit pressure.
 
-use super::evidence::PrequentialTest;
+use super::RelationAgent;
+use super::evidence::{EquivState, Perm, PrequentialTest};
+use super::telemetry::{LearningActionKind, RelationStats};
 use serde::{Deserialize, Serialize};
 
 pub(crate) const COALITION_PROBATION_DISCRETE: u32 = 24;
@@ -208,4 +210,175 @@ fn has_exit_pressure(test: &PrequentialTest) -> bool {
         && test.mean_d > 0.005
         && test.rel_reduction() >= 0.04
         && test.t_stat() >= 1.5
+}
+
+impl RelationAgent {
+    pub fn stats(&self) -> RelationStats {
+        let mut s = self.model.stats.clone();
+        s.n_modes = self.model.graph.len();
+        s.latched_slots = self.model.latches.active_len();
+        s.dormant_latches = self.model.latches.dormant_len();
+        s.concepts_stored = self.model.concepts.len();
+        s.promoted_predicates = self.model.concepts.promoted_count;
+        s.concept_evolutions = self.model.telemetry.concept_evolutions;
+        s.library_reactivations = self.model.telemetry.library_reactivations;
+        s.coalition_joins = self.model.telemetry.coalition_joins;
+        s.coalition_exits = self.model.telemetry.coalition_exits;
+        s.plan_reactivations = self.model.telemetry.plan_reactivations;
+        s.budget_extensions = self.model.telemetry.budget_extensions;
+        s.budget_early_drops = self.model.telemetry.budget_early_drops;
+        s.swap_replacements = self.model.telemetry.swap_replacements;
+        s.compound_promotions = self.model.telemetry.compound_promotions;
+        s.dormant_constructive_reactivations =
+            self.model.telemetry.dormant_constructive_reactivations;
+        s.dep_protected_skips = self.model.telemetry.dep_protected_skips;
+        s.validated_symmetries = self
+            .model
+            .symmetries
+            .iter()
+            .filter(|h| h.perm_tier != Perm::Think)
+            .count();
+        let ns = self.model.graph.len();
+        let mut shared = 0usize;
+        for i in 0..ns {
+            for j in (i + 1)..ns {
+                if !self.model.coalitions.in_cooldown(i, j)
+                    && (self.model.coalitions.are_linked(i, j)
+                        || self.classify_pair(i, j) == EquivState::SharedTentative)
+                {
+                    shared += 1;
+                }
+            }
+        }
+        s.shared_pairs = shared;
+        s
+    }
+
+    pub(super) fn try_minimize_quotient(&mut self) {
+        let ns = self.model.graph.len();
+        if ns < 2 {
+            return;
+        }
+        // Reconcile existing reversible coalitions against current pairwise evidence.
+        for (a, b) in self.model.coalitions.active_pairs() {
+            if a >= ns || b >= ns {
+                self.model.coalitions.dissolve_silent(a, b);
+                continue;
+            }
+            match self.classify_pair(a, b) {
+                EquivState::Distinguishable { .. } => {
+                    if self.model.coalitions.force_exit(a, b) {
+                        self.model.telemetry.coalition_exits += 1;
+                        self.model.telemetry.record_event(
+                            self.model.tick,
+                            LearningActionKind::CoalitionExit,
+                            0,
+                            0.0,
+                        );
+                    }
+                }
+                EquivState::Unknown { .. } => self.model.coalitions.dissolve_silent(a, b),
+                EquivState::VerifiedEquivalent | EquivState::SharedTentative => {}
+            }
+        }
+
+        let probation_min = if self.model.cfg.cont_dim > 0 {
+            COALITION_PROBATION_CONT
+        } else {
+            COALITION_PROBATION_DISCRETE
+        };
+        let mut any_unknown = false;
+        let mut eq_mat = vec![vec![false; ns]; ns];
+        for (i, row) in eq_mat.iter_mut().enumerate() {
+            row[i] = true;
+            for (j, cell) in row.iter_mut().enumerate().skip(i + 1) {
+                match self.classify_pair(i, j) {
+                    EquivState::VerifiedEquivalent => {
+                        if self.model.cfg.enable_bisim && !self.model.coalitions.in_cooldown(i, j) {
+                            if self
+                                .model
+                                .coalitions
+                                .ready_for_collapse(i, j, probation_min)
+                                && !self.model.concepts.has_promising_shadow(i)
+                                && !self.model.concepts.has_promising_shadow(j)
+                            {
+                                *cell = true;
+                            } else if self.model.coalitions.join(i, j) {
+                                self.model.telemetry.coalition_joins += 1;
+                                self.model.telemetry.record_event(
+                                    self.model.tick,
+                                    LearningActionKind::CoalitionJoin,
+                                    0,
+                                    0.0,
+                                );
+                            }
+                        }
+                    }
+                    EquivState::Unknown { .. } => any_unknown = true,
+                    EquivState::Distinguishable { .. } | EquivState::SharedTentative => {}
+                }
+            }
+        }
+        if any_unknown {
+            self.model.stats.unknown_blocks = self.model.stats.unknown_blocks.saturating_add(1);
+        }
+        let start = if self.model.init_cal.has_episodes() {
+            self.model.init_cal.init_q()
+        } else {
+            self.rt.cur_q
+        };
+        let Some((kept, cls, pruned, merged)) =
+            self.model
+                .graph
+                .minimize_with(start, self.model.cfg.enable_bisim, |i, j| {
+                    let (a, b) = if i < j { (i, j) } else { (j, i) };
+                    eq_mat[a][b]
+                })
+        else {
+            return;
+        };
+        let old_slots = std::mem::take(&mut self.model.slots);
+        let reach = self.model.graph.reachable_from(start);
+        self.model.graph.0 = kept
+            .iter()
+            .map(|&r| self.model.graph.0[r].remap(&cls))
+            .collect();
+        self.model.slots = kept
+            .iter()
+            .enumerate()
+            .map(|(new_c, &rep)| {
+                let mut merged_slot = old_slots[rep].clone();
+                for (old_q, slot) in old_slots.iter().enumerate() {
+                    if old_q != rep && reach[old_q] && cls[old_q] == new_c as u8 {
+                        merged_slot.merge_stats_from(slot);
+                    }
+                }
+                merged_slot
+            })
+            .collect();
+        let new_k = self.model.graph.len();
+        self.model
+            .init_cal
+            .remap_after_quotient(&kept, &cls, new_k, &mut self.rt.init_rt);
+        self.rt.cur_q = cls
+            .get(self.rt.cur_q as usize)
+            .copied()
+            .unwrap_or(self.model.init_cal.init_q())
+            .min((new_k - 1) as u8);
+        self.rt.prev_prev_q = None;
+        self.model.mode_shadows.clear_all();
+        self.model.latches.clear_shadows();
+        self.model.coalitions.clear();
+        self.model.symmetries.clear();
+        self.model.screener.clear();
+        self.model.concepts.resize_modes(new_k);
+        self.model.stats.pruned_unreachable += pruned as u64;
+        self.model.stats.bisim_merged += merged as u64;
+        self.model.telemetry.record_event(
+            self.model.tick,
+            LearningActionKind::QuotientMinimize,
+            0,
+            0.0,
+        );
+    }
 }

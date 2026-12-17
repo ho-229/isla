@@ -15,6 +15,74 @@ fn default_state_eval_budget() -> usize {
     24
 }
 
+/// Second-order `Think`-budget nomination priority.
+///
+/// Controls ONLY shadow-pool ordering in `LatchBank::nominate`; has zero authority to bypass
+/// `PrequentialTest` or grant `Predict`/`Act` permissions to first-order hypotheses.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ThinkPolicy {
+    /// Prioritize `dormant` library hypotheses (direct + constructive) before fresh exploration.
+    #[default]
+    ReuseFirst,
+    /// Prioritize fresh exploratory candidate families before `dormant` library hypotheses.
+    ExploreFirst,
+}
+
+impl ThinkPolicy {
+    pub fn to_action(self) -> u16 {
+        match self {
+            Self::ReuseFirst => 0,
+            Self::ExploreFirst => 1,
+        }
+    }
+
+    pub fn from_action(act: u16) -> Self {
+        if act == 0 {
+            Self::ReuseFirst
+        } else {
+            Self::ExploreFirst
+        }
+    }
+}
+
+/// Strictly observable, task-agnostic internal cognitive features extracted from a
+/// first-order `RelationAgent` for second-order self-monitoring (zero oracle/world labels).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct InternalStateFeatures {
+    /// `dormant_latches / MAX_DORMANT_LATCHES` in `[0, 1]`.
+    pub dormant_fill: f64,
+    /// `active_latches / MAX_LATCHES` in `[0, 1]`.
+    pub active_fill: f64,
+    /// Normalized live continuous error `clamp(recent_mse / scale_var, 0, 4) / 4`.
+    pub live_err_norm: f64,
+    /// Unlabeled EMA fraction of recent steps where at least one `dormant` trigger matched.
+    pub dormant_trigger_rate: f64,
+    /// Unlabeled EMA standardized L2 shift of continuous inputs relative to `OnlineZNorm` in `[0, 1]`.
+    pub obs_shift_norm: f64,
+    /// `1` if `dormant_latches > 0`, else `0`.
+    pub has_dormant: u8,
+    /// `1` if a local revocation occurred within the last 64 ticks, else `0`.
+    pub recent_revoke: u8,
+}
+
+impl InternalStateFeatures {
+    /// Fixed-order continuous internal feature vector (zero oracle/task labels).
+    pub fn as_cont_vec(&self) -> [f64; 5] {
+        [
+            self.dormant_fill,
+            self.active_fill,
+            self.live_err_norm,
+            self.dormant_trigger_rate,
+            self.obs_shift_norm,
+        ]
+    }
+
+    /// Fixed-order discrete internal feature flags (`[has_dormant, recent_revoke]`).
+    pub fn as_disc_vec(&self) -> [u8; 2] {
+        [self.has_dormant, self.recent_revoke]
+    }
+}
+
 /// Configuration for `RelationAgent`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RelationConfig {
@@ -38,6 +106,8 @@ pub struct RelationConfig {
     pub state_eval_budget: usize,
     #[serde(default)]
     pub fixed_verification_horizon: u32,
+    #[serde(default)]
+    pub think_policy: ThinkPolicy,
     pub enable_modes: bool,
     pub enable_bisim: bool,
     pub enable_geo_predicates: bool,
@@ -71,6 +141,7 @@ impl RelationConfig {
             adaptive_verification_budget: true,
             state_eval_budget: default_state_eval_budget(),
             fixed_verification_horizon: 0,
+            think_policy: ThinkPolicy::ReuseFirst,
             enable_modes: disc_dim > 0 || num_actions > 0,
             enable_bisim: true,
             enable_geo_predicates: false,
@@ -98,6 +169,7 @@ impl RelationConfig {
             adaptive_verification_budget: true,
             state_eval_budget: default_state_eval_budget(),
             fixed_verification_horizon: 0,
+            think_policy: ThinkPolicy::ReuseFirst,
             enable_modes: disc_dim > 0 || num_actions > 0,
             enable_bisim: true,
             enable_geo_predicates: cont_dim > 0,

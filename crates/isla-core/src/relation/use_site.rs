@@ -708,6 +708,10 @@ impl ModeSlot {
         self.cont_cell(act).perm()
     }
 
+    pub(crate) fn recent_cont_mse(&self) -> f64 {
+        self.cont_no_act.recent_mse
+    }
+
     pub(crate) fn any_cont_validated(&self) -> bool {
         self.cont_no_act.perm() != Perm::Think
             || self.cont_acts.iter().any(|c| c.perm() != Perm::Think)
