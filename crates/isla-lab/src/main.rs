@@ -1,10 +1,10 @@
-//! ISLA v2 laboratory runner: `verify`, `stage1..stage7`, `stage7_1`, `stage8_0`, `stage8_1`, `stage8_2`, `stage9`, `stage9_1`, `stage10`, `stage10_1`, `stage11_0`, `probes`, `blind`, or `all`.
+//! ISLA v2 laboratory runner: `verify`, `stage1..stage7`, `stage7_1`, `stage8_0`, `stage8_1`, `stage8_2`, `stage9`, `stage9_1`, `stage10`, `stage10_1`, `stage11_0`, `stage11_1`, `probes`, `blind`, or `all`.
 
 mod blind;
 mod probes;
 mod stage10;
 mod stage10_1;
-mod stage11_0;
+mod stage11;
 mod stage7;
 mod stage7_1;
 mod stage8_0;
@@ -15,6 +15,7 @@ mod stage9_1;
 mod symbolic;
 mod verify;
 
+use stage11::{s11_0 as stage11_0, s11_1 as stage11_1};
 use symbolic::{stage1, stage2, stage3, stage4, stage5, stage6};
 
 fn main() {
@@ -37,6 +38,7 @@ fn main() {
         "stage10" => stage10::run_stage10(),
         "stage10_1" => stage10_1::run_stage10_1(),
         "stage11_0" => stage11_0::run_stage11_0(),
+        "stage11_1" => stage11_1::run_stage11_1(),
         "blind" => {
             blind::run_blind();
             true
@@ -64,6 +66,7 @@ fn main() {
             let s10 = stage10::run_stage10();
             let s101 = stage10_1::run_stage10_1();
             let s110 = stage11_0::run_stage11_0();
+            let s111 = stage11_1::run_stage11_1();
             v && s1
                 && s2
                 && s3
@@ -80,10 +83,11 @@ fn main() {
                 && s10
                 && s101
                 && s110
+                && s111
         }
         other => {
             eprintln!(
-                "Usage: isla-lab [verify|stage1|probes|stage2|stage3|stage4|stage5|stage6|stage7|stage7_1|stage8_0|stage8_1|stage8_2|stage9|stage9_1|stage10|stage10_1|stage11_0|blind|all] (got `{other}`)"
+                "Usage: isla-lab [verify|stage1|probes|stage2|stage3|stage4|stage5|stage6|stage7|stage7_1|stage8_0|stage8_1|stage8_2|stage9|stage9_1|stage10|stage10_1|stage11_0|stage11_1|blind|all] (got `{other}`)"
             );
             std::process::exit(2);
         }
