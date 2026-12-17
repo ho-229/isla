@@ -3,6 +3,7 @@
 
 pub mod abstractor;
 pub mod control;
+pub mod dynamics;
 pub mod expr;
 pub mod gate;
 pub mod learner;
@@ -13,6 +14,7 @@ pub mod value_probe;
 
 pub use abstractor::{Abstractor, BinOp, BoolExpr, CmpOp, NumExpr, OpLibrary, ProgramHyp};
 pub use control::{CausalAgent, FrontierTracker};
+pub use dynamics::{DynAgent, DynConfig, DynStats, FeatKey, SignedSrc, Src, UnitInfo};
 pub use expr::{ConceptExpr, ConceptPool, FeatureConfig, FeaturePool};
 pub use gate::{EvidenceGate, brier_loss};
 pub use learner::{
@@ -49,12 +51,6 @@ pub fn load_bytes<T: for<'de> Deserialize<'de>>(b: &[u8]) -> Result<T, String> {
 }
 
 #[cfg(test)]
+mod stage_tests;
+#[cfg(test)]
 mod tests;
-#[cfg(test)]
-mod tests_stage7;
-#[cfg(test)]
-mod tests_stage8;
-#[cfg(test)]
-mod tests_stage8_1;
-#[cfg(test)]
-mod tests_stage8_2;
