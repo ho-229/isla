@@ -1,8 +1,8 @@
-//! Second-order adaptive verification budget controller (`VerificationBudget`).
+//! Second-order verification budget controller (`VerificationBudget`).
 //!
-//! Allocates finite per-step evaluation compute across shadow candidates via UCB priority
-//! and makes sequential early-drop vs evidence-gated horizon-extension decisions without ever
-//! overriding `PrequentialTest` promotion authority.
+//! Allocates finite per-step evaluation compute across single and compound shadow candidates
+//! via cost-aware UCB priority and pure successive elimination (early-drop when `ucb_rel < REL_GAIN`
+//! or `t < -1.0`, hard ceiling `MAX_HORIZON = 768`) without ever overriding `PrequentialTest`.
 
 use super::evidence::{PrequentialTest, REL_GAIN};
 
@@ -17,27 +17,27 @@ pub(crate) struct CandidateView {
     pub(crate) idx: usize,
     pub(crate) n_evals: u32,
     pub(crate) ucb_rel: f64,
+    /// Per-step evaluation cost (`1` for single state node, `2` for compound 2-node chain).
+    pub(crate) cost: usize,
 }
 
 /// Lifecycle decision produced for a candidate shadow after observing a step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BudgetDecision {
     Keep,
-    Extend(u32),
     DropEarly,
     DropHorizon,
 }
 
-/// Scale the base verification horizon gently with `(ns * act_slots)` cells so multi-state
-/// control shadows receive sufficient per-cell observations before horizon checks.
+/// Scale the default fixed-mode horizon gently with `(ns * act_slots)` cells.
 pub(crate) fn base_horizon_for_cells(cells: usize) -> u32 {
     let scaled = ((BASE_HORIZON as usize) * cells.max(1)) / 2;
     scaled.clamp(BASE_HORIZON as usize, 256) as u32
 }
 
-/// Select up to `budget` candidate indices to evaluate this step.
+/// Select candidates to evaluate this step without exceeding `budget` evaluation units.
 ///
-/// - When `adaptive == true`: ensures every fresh candidate gets warmup samples (`n < 16`),
+/// - When `adaptive == true`: ensures every fresh candidate gets warmup samples (`n < 8`),
 ///   then concentrates remaining budget on highest epistemic priority `ucb_rel + exploration_bonus`.
 /// - When `adaptive == false`: uniform round-robin selection over active shadows.
 pub(crate) fn select_eval_indices(
@@ -50,22 +50,34 @@ pub(crate) fn select_eval_indices(
     if n == 0 || budget == 0 {
         return Vec::new();
     }
-    if n <= budget {
+    let total_cost: usize = views.iter().map(|v| v.cost.max(1)).sum();
+    if total_cost <= budget {
         return views.iter().map(|v| v.idx).collect();
     }
     if !adaptive {
-        let mut out = Vec::with_capacity(budget);
+        let mut out = Vec::new();
         let start = *rr_cursor % n;
-        for k in 0..budget {
-            out.push(views[(start + k) % n].idx);
+        let mut spent = 0usize;
+        let mut advanced = 0usize;
+        for k in 0..n {
+            let v = views[(start + k) % n];
+            let c = v.cost.max(1);
+            if spent + c <= budget || (spent == 0 && budget >= 1) {
+                out.push(v.idx);
+                spent += c;
+                advanced = k + 1;
+                if spent >= budget {
+                    break;
+                }
+            }
         }
-        *rr_cursor = (start + budget) % n;
+        *rr_cursor = (start + advanced.max(1)) % n;
         return out;
     }
 
     let total_evals: u64 = views.iter().map(|v| u64::from(v.n_evals)).sum();
     let log_t = ((total_evals as f64) + 2.0).ln();
-    let mut ranked: Vec<(usize, u32, f64)> = views
+    let mut ranked: Vec<(usize, u32, usize, f64)> = views
         .iter()
         .map(|v| {
             let bonus = (0.5 * log_t / (f64::from(v.n_evals) + 1.0)).sqrt();
@@ -74,7 +86,7 @@ pub(crate) fn select_eval_indices(
             } else {
                 2.0
             };
-            (v.idx, v.n_evals, ucb + bonus)
+            (v.idx, v.n_evals, v.cost.max(1), ucb + bonus)
         })
         .collect();
     // Warmup candidates (`n < WARMUP_EVALS`) receive fair initial reads (lowest `n` first);
@@ -86,26 +98,48 @@ pub(crate) fn select_eval_indices(
             (true, false) => std::cmp::Ordering::Less,
             (false, true) => std::cmp::Ordering::Greater,
             (true, true) => a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)),
-            (false, false) => b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0)),
+            (false, false) => b.3.total_cmp(&a.3).then_with(|| a.0.cmp(&b.0)),
         }
     });
-    ranked.into_iter().take(budget).map(|(i, _, _)| i).collect()
+    let mut out = Vec::new();
+    let mut spent = 0usize;
+    for (idx, _, cost, _) in ranked {
+        if spent + cost <= budget || (spent == 0 && budget >= 1) {
+            out.push(idx);
+            spent += cost;
+            if spent >= budget {
+                break;
+            }
+        }
+    }
+    out
 }
 
-/// Decide whether a shadow should be kept, extended to a longer verification horizon, or dropped.
-pub(crate) fn decide_horizon(
+/// Decide whether a shadow should stay alive or be dropped.
+///
+/// - When `adaptive == true`: pure successive elimination up to `MAX_HORIZON`: drop as soon as
+///   `n >= fail_n` and (`t < -1.0` or optimistic `ucb_rel(2.0) < REL_GAIN`), keeping promising
+///   unresolved contenders alive up to `MAX_HORIZON`.
+/// - When `adaptive == false`: fixed horizon (`fixed_horizon` if non-zero, else `base_h`) with
+///   standard `clearly_loses` check.
+pub(crate) fn decide_lifecycle(
     test: &PrequentialTest,
-    cur_horizon: u32,
     cells: usize,
     min_base: f64,
     adaptive: bool,
+    fixed_horizon: u32,
 ) -> BudgetDecision {
     let base_h = base_horizon_for_cells(cells);
     let fail_n =
         ((EARLY_FAIL_MIN as usize * cells.max(1)) / 2).clamp(EARLY_FAIL_MIN as usize, 128) as u32;
 
     if !adaptive {
-        if test.n >= base_h {
+        let cap = if fixed_horizon > 0 {
+            fixed_horizon.min(MAX_HORIZON)
+        } else {
+            base_h
+        };
+        if test.n >= cap {
             return BudgetDecision::DropHorizon;
         }
         if test.clearly_loses(fail_n) {
@@ -114,34 +148,15 @@ pub(crate) fn decide_horizon(
         return BudgetDecision::Keep;
     }
 
-    // 1. Early drop for statistically dominated losers (strictly below `REL_GAIN` even at +2σ,
-    //    or clearly negative `t < -1.0`), freeing slot & compute budget immediately.
+    if test.n >= MAX_HORIZON {
+        return BudgetDecision::DropHorizon;
+    }
     if test.n >= fail_n {
         let ucb = test.ucb_rel(2.0, min_base);
         let t = test.t_stat();
-        if t < -1.0 || (test.mean_d <= 0.0 && ucb < REL_GAIN) {
+        if t < -1.0 || ucb < REL_GAIN {
             return BudgetDecision::DropEarly;
         }
-    }
-
-    // 2. Horizon checkpoint: drop flat/weak contenders; extend unresolved positive-UCB contenders
-    //    up to `MAX_HORIZON`.
-    if test.n >= cur_horizon {
-        if cur_horizon >= MAX_HORIZON {
-            return BudgetDecision::DropHorizon;
-        }
-        let ucb = test.ucb_rel(2.0, min_base);
-        let t = test.t_stat();
-        let min_t = if cur_horizon >= base_h.saturating_mul(2) {
-            1.25
-        } else {
-            0.75
-        };
-        if test.mean_d > 0.0 && t >= min_t && ucb >= REL_GAIN {
-            let next_h = cur_horizon.saturating_add(base_h).min(MAX_HORIZON);
-            return BudgetDecision::Extend(next_h);
-        }
-        return BudgetDecision::DropHorizon;
     }
     BudgetDecision::Keep
 }

@@ -1,8 +1,8 @@
-//! Stage 9: Unified revocable relational hypotheses (`RelationAgent`) uniting Stage 8.2's
-//! `H = (D, B, E, R)` reversible lifecycle with exact capacity-replacement validation
-//! (`deploy == validate`), second-order adaptive verification budget allocation
-//! (`VerificationBudget`), per-action binary & continuous `ContAffineCell` isolation,
-//! and compositional gated linear recurrent state nodes (`StateSpec`).
+//! Stage 9.1: Unified revocable relational hypotheses (`RelationAgent`) uniting Stage 8.2's
+//! `H = (D, B, E, R)` reversible lifecycle, Stage 9's exact capacity-replacement validation
+//! (`deploy == validate`), compositional recurrent state nodes (`StateSpec`), and Stage 9.1's
+//! hard dependency-closure replacement, bounded cooperative `Perm::Think` 2-node compound chains,
+//! constructive `dormant` reachability, and simplified UCB + successive-elimination budget.
 
 pub mod affine;
 pub mod budget;
@@ -24,7 +24,7 @@ use coalition::{COALITION_PROBATION_CONT, COALITION_PROBATION_DISCRETE, Coalitio
 use concept::{ConceptInfo, ConceptLibrary, ConceptStepOutcome};
 use evidence::{Dep, DimKey, EquivState, HypId, Perm, ScalarScale, SymmetryHyp, Z_CRIT};
 use init_cal::{InitModeModel, InitModeRuntime};
-use latch::{LatchBank, MAX_LATCH_SHADOWS, MAX_LATCHES};
+use latch::{LatchBank, MAX_LATCH_SHADOWS, MAX_LATCHES, ShadowSnapshot};
 use metric::{GeoPredKind, GeoPredicate};
 use mode_graph::{ModeGraph, ModeRule, TransInput, TransKey};
 use mode_shadow::{MAX_MODE_SHADOWS, ModeShadowPool, WonModeShadow};
@@ -49,7 +49,7 @@ struct PrevCtrl {
     dim_keys: Vec<DimKey>,
     concept_bits: Vec<(HypId, u8)>,
     concept_probs: Vec<(HypId, f64)>,
-    shadow_vals: Vec<(StateSpec, f64)>,
+    shadow_vals: Vec<ShadowSnapshot>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -130,7 +130,7 @@ impl RelationAgent {
             graph: ModeGraph::single(),
             slots: vec![slot0],
             init_cal: InitModeModel::new(),
-            latches: LatchBank::default(),
+            latches: LatchBank::new(seed),
             concepts,
             znorm,
             screener: ModeScreener::default(),
@@ -193,6 +193,10 @@ impl RelationAgent {
         self.model.latches.active_specs()
     }
 
+    pub fn active_state_deps_valid(&self) -> bool {
+        self.model.latches.deps_valid()
+    }
+
     pub fn mode_bin_cont_perm(&self, q: usize, act: Option<u16>) -> Perm {
         self.model
             .slots
@@ -203,6 +207,29 @@ impl RelationAgent {
     pub fn set_verification_budget(&mut self, eval_budget: usize, adaptive: bool) {
         self.model.cfg.state_eval_budget = eval_budget;
         self.model.cfg.adaptive_verification_budget = adaptive;
+    }
+
+    pub fn set_verification_budget_horizon(
+        &mut self,
+        eval_budget: usize,
+        adaptive: bool,
+        fixed_horizon: u32,
+    ) {
+        self.model.cfg.state_eval_budget = eval_budget;
+        self.model.cfg.adaptive_verification_budget = adaptive;
+        self.model.cfg.fixed_verification_horizon = fixed_horizon;
+    }
+
+    pub fn set_state_features(
+        &mut self,
+        enable_prev_state: bool,
+        enable_compound_think: bool,
+        enable_dormant_constructive: bool,
+    ) {
+        self.model.cfg.enable_prev_state = enable_prev_state;
+        self.model.cfg.enable_compound_think = enable_compound_think;
+        self.model.cfg.enable_dormant_constructive = enable_dormant_constructive;
+        self.model.latches.clear_shadows();
     }
 
     pub fn coalition_count(&self) -> usize {
@@ -361,6 +388,10 @@ impl RelationAgent {
         s.budget_extensions = self.model.telemetry.budget_extensions;
         s.budget_early_drops = self.model.telemetry.budget_early_drops;
         s.swap_replacements = self.model.telemetry.swap_replacements;
+        s.compound_promotions = self.model.telemetry.compound_promotions;
+        s.dormant_constructive_reactivations =
+            self.model.telemetry.dormant_constructive_reactivations;
+        s.dep_protected_skips = self.model.telemetry.dep_protected_skips;
         s.validated_symmetries = self
             .model
             .symmetries
@@ -1014,7 +1045,7 @@ impl RelationAgent {
         dim_keys: &[DimKey],
         cbits: &[(HypId, u8)],
         cprobs: &[(HypId, f64)],
-        shadow_vals: &[(StateSpec, f64)],
+        shadow_vals: &[ShadowSnapshot],
         act: Option<u16>,
         y: f64,
     ) {
@@ -1419,7 +1450,7 @@ impl RelationAgent {
         &mut self,
         z: &[f64],
         q: usize,
-        shadow_vals: &[(StateSpec, f64)],
+        shadow_vals: &[ShadowSnapshot],
         act: Option<u16>,
         tgt: &[f64],
         main_loss: f64,
@@ -1428,10 +1459,6 @@ impl RelationAgent {
         let cd = self.model.cfg.cont_dim;
         let ns = self.model.slots.len();
         let binary = self.model.cfg.binary_target;
-        let in_dim = cd + self.model.latches.active_len();
-        let sds: Vec<f64> = (0..in_dim).map(|j| self.model.znorm.sd(j)).collect();
-        let slots_ref = &self.model.slots;
-        let concepts_ref = &self.model.concepts;
         let outcome = self.model.latches.step_shadows(
             z,
             q,
@@ -1446,21 +1473,10 @@ impl RelationAgent {
             self.model.tick,
             self.model.cfg.state_eval_budget,
             self.model.cfg.adaptive_verification_budget,
+            self.model.cfg.fixed_verification_horizon,
             &mut self.model.next_id,
-            |i, lid| {
-                let used_by_concept = slots_ref.iter().any(|s| {
-                    s.active_concept()
-                        .is_some_and(|cid| concepts_ref.concept_uses_latch(cid, lid))
-                });
-                let imp = slots_ref
-                    .iter()
-                    .map(|s| s.col_importance(cd + i, &sds, binary))
-                    .fold(0.0f64, f64::max);
-                (used_by_concept, imp)
-            },
         );
         self.model.telemetry.shadow_evals_latch += outcome.evals;
-        self.model.telemetry.budget_extensions += outcome.extensions;
         self.model.telemetry.budget_early_drops += outcome.early_drops;
         let Some(promo) = outcome.promotion else {
             return false;
@@ -1469,10 +1485,17 @@ impl RelationAgent {
         if promo.is_swap {
             self.model.telemetry.swap_replacements += 1;
         }
+        if promo.is_compound {
+            self.model.telemetry.compound_promotions += 1;
+        }
+        if promo.is_dormant_constructive {
+            self.model.telemetry.dormant_constructive_reactivations += 1;
+        }
 
         let out_dim = self.model.cfg.out_dim;
         let na = self.model.cfg.num_actions;
-        let replaced_col = if let Some((victim_idx, vid)) = promo.evicted {
+        let mut drop_cols = Vec::with_capacity(promo.evicted.len());
+        for &(victim_idx, vid) in promo.evicted.iter().rev() {
             if victim_idx < self.rt.latch_vals.len() {
                 self.rt.latch_vals.remove(victim_idx);
             }
@@ -1490,24 +1513,25 @@ impl RelationAgent {
                 0,
                 main_loss,
             );
-            Some(cd + victim_idx)
-        } else {
-            None
-        };
+            drop_cols.push(cd + victim_idx);
+        }
+        drop_cols.sort_unstable();
 
-        self.rt.latch_vals.push(promo.initial_val);
+        self.rt.latch_vals.extend_from_slice(&promo.initial_vals);
         let new_in = cd + self.model.latches.active_len();
         let ldeps = self.model.latches.deps();
-        if let Some(drop_col) = replaced_col {
+        if !drop_cols.is_empty() {
             self.model.concepts.reset_workspace_dim(new_in);
-            self.model.znorm.drop_and_append_col(drop_col);
+            self.model
+                .znorm
+                .drop_cols_and_append(&drop_cols, promo.initial_vals.len());
             if !binary {
                 for (q_i, s) in self.model.slots.iter_mut().enumerate() {
                     s.install_affine_after_latch_replace(
                         new_in,
                         out_dim,
                         na,
-                        drop_col,
+                        &drop_cols,
                         ldeps.clone(),
                         promo.cand.get(q_i * promo.act_slots),
                     );
@@ -1517,7 +1541,7 @@ impl RelationAgent {
                     s.install_bin_affine_after_latch_replace(
                         new_in,
                         na,
-                        drop_col,
+                        &drop_cols,
                         ldeps.clone(),
                         &promo.cand,
                         q_i,
@@ -1584,7 +1608,7 @@ impl RelationAgent {
         let sds: Vec<f64> = (0..in_dim).map(|j| self.model.znorm.sd(j)).collect();
         let slots_ref = &self.model.slots;
         let concepts_ref = &self.model.concepts;
-        self.model.latches.nominate(
+        let skips = self.model.latches.nominate(
             cd,
             self.model.cfg.disc_dim,
             self.model.cfg.out_dim,
@@ -1592,7 +1616,9 @@ impl RelationAgent {
             act_slots,
             &deps,
             self.model.cfg.enable_recurrent_states,
-            &mut self.model.rng,
+            self.model.cfg.enable_prev_state,
+            self.model.cfg.enable_compound_think,
+            self.model.cfg.enable_dormant_constructive,
             |i, lid| {
                 let used_by_concept = slots_ref.iter().any(|s| {
                     s.active_concept()
@@ -1605,6 +1631,7 @@ impl RelationAgent {
                 (used_by_concept, imp)
             },
         );
+        self.model.telemetry.dep_protected_skips += skips;
     }
 
     fn update_mode_shadows_cont(

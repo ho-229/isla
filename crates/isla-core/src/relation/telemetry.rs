@@ -27,9 +27,17 @@ pub struct RelationConfig {
     #[serde(default = "default_true")]
     pub enable_recurrent_states: bool,
     #[serde(default = "default_true")]
+    pub enable_prev_state: bool,
+    #[serde(default = "default_true")]
+    pub enable_compound_think: bool,
+    #[serde(default = "default_true")]
+    pub enable_dormant_constructive: bool,
+    #[serde(default = "default_true")]
     pub adaptive_verification_budget: bool,
     #[serde(default = "default_state_eval_budget")]
     pub state_eval_budget: usize,
+    #[serde(default)]
+    pub fixed_verification_horizon: u32,
     pub enable_modes: bool,
     pub enable_bisim: bool,
     pub enable_geo_predicates: bool,
@@ -57,8 +65,12 @@ impl RelationConfig {
             binary_target: false,
             enable_latch: cont_dim > 0 && disc_dim > 0,
             enable_recurrent_states: true,
+            enable_prev_state: true,
+            enable_compound_think: true,
+            enable_dormant_constructive: true,
             adaptive_verification_budget: true,
             state_eval_budget: default_state_eval_budget(),
+            fixed_verification_horizon: 0,
             enable_modes: disc_dim > 0 || num_actions > 0,
             enable_bisim: true,
             enable_geo_predicates: false,
@@ -80,8 +92,12 @@ impl RelationConfig {
             binary_target: true,
             enable_latch: cont_dim > 0 && disc_dim > 0,
             enable_recurrent_states: true,
+            enable_prev_state: true,
+            enable_compound_think: true,
+            enable_dormant_constructive: true,
             adaptive_verification_budget: true,
             state_eval_budget: default_state_eval_budget(),
+            fixed_verification_horizon: 0,
             enable_modes: disc_dim > 0 || num_actions > 0,
             enable_bisim: true,
             enable_geo_predicates: cont_dim > 0,
@@ -130,6 +146,12 @@ pub struct RelationStats {
     pub budget_early_drops: u64,
     #[serde(default)]
     pub swap_replacements: u64,
+    #[serde(default)]
+    pub compound_promotions: u64,
+    #[serde(default)]
+    pub dormant_constructive_reactivations: u64,
+    #[serde(default)]
+    pub dep_protected_skips: u64,
 }
 
 /// Multi-horizon post-action evaluation windows (in learning ticks).
@@ -191,6 +213,12 @@ pub struct LearningTelemetry {
     pub budget_early_drops: u64,
     #[serde(default)]
     pub swap_replacements: u64,
+    #[serde(default)]
+    pub compound_promotions: u64,
+    #[serde(default)]
+    pub dormant_constructive_reactivations: u64,
+    #[serde(default)]
+    pub dep_protected_skips: u64,
     pub events: Vec<LearningEvent>,
 }
 

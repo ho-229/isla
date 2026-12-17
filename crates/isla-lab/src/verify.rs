@@ -3,10 +3,10 @@
 use isla_core::expr::next_u32;
 use isla_core::relation::affine::RlsAffine;
 use isla_core::{
-    Abstractor, CausalAgent, EquivState, FeatureConfig, FeaturePool, FrontierTracker,
+    Abstractor, CausalAgent, EquivState, FeatureConfig, FeaturePool, FrontierTracker, HypId,
     HypothesisLearner, LearnerConfig, LearningValueProbe, MetacognitiveLearner, ModeGraph,
-    ModeRule, OpLibrary, Perm, RelationAgent, RelationConfig, StateConfig, StateMachineLearner,
-    TransKey, UnifiedAgent, UnifiedConfig, load_bytes, save_bytes,
+    ModeRule, OpLibrary, Perm, RelationAgent, RelationConfig, StateConfig, StateInput,
+    StateMachineLearner, StateMode, TransKey, UnifiedAgent, UnifiedConfig, load_bytes, save_bytes,
 };
 
 pub fn run_verify() -> bool {
@@ -23,9 +23,10 @@ pub fn run_verify() -> bool {
     let c81 = check_stage8_1_visibility_and_cont_equiv();
     let c82 = check_stage8_2_reversibility();
     let c9 = check_stage9_budget_and_recurrence();
-    let all = c1 && c2 && c3 && c4 && c5 && c6 && c7 && c71 && c80 && c81 && c82 && c9;
+    let c91 = check_stage9_1_compound_and_deps();
+    let all = c1 && c2 && c3 && c4 && c5 && c6 && c7 && c71 && c80 && c81 && c82 && c9 && c91;
     println!(
-        "VERIFY SUMMARY: readonly+checkpoint={} actionless={} noise_immunity={} stage4_p0_p1={} stage5_state={} stage6_unified={} stage7_relation={} stage7_1_lifecycle={} stage8_0_coexistence={} stage8_1_visibility={} stage8_2_reversibility={} stage9_budget_recurrence={} => {}",
+        "VERIFY SUMMARY: readonly+checkpoint={} actionless={} noise_immunity={} stage4_p0_p1={} stage5_state={} stage6_unified={} stage7_relation={} stage7_1_lifecycle={} stage8_0_coexistence={} stage8_1_visibility={} stage8_2_reversibility={} stage9_budget_recurrence={} stage9_1_compound_deps={} => {}",
         ok_str(c1),
         ok_str(c2),
         ok_str(c3),
@@ -38,6 +39,7 @@ pub fn run_verify() -> bool {
         ok_str(c81),
         ok_str(c82),
         ok_str(c9),
+        ok_str(c91),
         if all { "PASS" } else { "FAIL" }
     );
     all
@@ -1399,6 +1401,277 @@ fn check_stage9_budget_and_recurrence() -> bool {
 
     println!(
         "  [PASS] Stage 9 budget & recurrence (binary per-action isolation / exact k=0.75 vs 2.0 swap / compositional query==frozen parity)"
+    );
+    true
+}
+
+/// Stage 9.1 hard invariants (disjoint dev seeds `9080..=9089`):
+/// 1. Hard `PrevState` dependency closure under full-capacity replacement across all 4 channels;
+/// 2. Compound `Perm::Think` shadow isolation (zero premature authority before promotion) +
+///    bit-exact `query == step_frozen` / `model_bytes()` parity across depth-2 compound promotion;
+/// 3. Dormant constructive reactivation preserving exact original `HypId` + checkpoint parity;
+/// 4. Exact `k = 0.75` zero false swap with compound `Think` enabled.
+fn check_stage9_1_compound_and_deps() -> bool {
+    let mut rng = 9080u64;
+    let unif = |r: &mut u64, lo: f64, hi: f64| -> f64 {
+        lo + (f64::from(next_u32(r)) / f64::from(u32::MAX)) * (hi - lo)
+    };
+
+    // 1. Full-capacity 4-slot base -> PrevState swap on all 4 channels with zero dependency breakage.
+    let mut base = RelationAgent::new(RelationConfig {
+        enable_modes: false,
+        ..RelationConfig::continuous(5, 1, 0, 1, 9081)
+    });
+    for _ in 0..1000 {
+        base.reset_episode();
+        let c: Vec<f64> = (0..5).map(|_| unif(&mut rng, -1.0, 1.0)).collect();
+        let _ = base.observe(&c, &[1], None, None, None, true);
+        let n1: Vec<f64> = (0..5).map(|_| unif(&mut rng, -1.0, 1.0)).collect();
+        let _ = base.observe(&n1, &[0], None, None, None, true);
+        let qx: Vec<f64> = (0..5).map(|_| unif(&mut rng, -1.0, 1.0)).collect();
+        let _ = base.observe(
+            &qx,
+            &[0],
+            None,
+            None,
+            Some(&[c[0] + c[1] + c[2] + c[3]]),
+            true,
+        );
+    }
+    if base.latched_slots() != 4 || !base.active_state_deps_valid() {
+        println!(
+            "  [FAIL] Stage 9.1 base failed to fill 4 valid slots (slots={})",
+            base.latched_slots()
+        );
+        return false;
+    }
+    for ch in 0..4usize {
+        let mut ag = base.clone();
+        let mut r = 9082u64 ^ ((ch as u64 + 1) * 19);
+        let mut saw_prev = false;
+        for _ in 0..400 {
+            ag.reset_episode();
+            let n = 2 + (next_u32(&mut r) as usize % 4);
+            let mut vals = Vec::with_capacity(n);
+            for _ in 0..n {
+                let c: Vec<f64> = (0..5).map(|_| unif(&mut r, -4.0, 4.0)).collect();
+                vals.push(c[ch]);
+                let _ = ag.observe(&c, &[1], None, None, None, true);
+                let no: Vec<f64> = (0..5).map(|_| unif(&mut r, -4.0, 4.0)).collect();
+                let _ = ag.observe(&no, &[0], None, None, None, true);
+            }
+            let qx: Vec<f64> = (0..5).map(|_| unif(&mut r, -4.0, 4.0)).collect();
+            let _ = ag.observe(
+                &qx,
+                &[0],
+                None,
+                None,
+                Some(&[vals[n - 2] - vals[n - 1]]),
+                true,
+            );
+            if !ag.active_state_deps_valid() {
+                println!("  [FAIL] Stage 9.1 PrevState dependency broken on ch={ch}");
+                return false;
+            }
+            if !saw_prev
+                && ag
+                    .active_state_specs()
+                    .iter()
+                    .any(|(_, s)| matches!(s.input, StateInput::PrevState(_)))
+            {
+                saw_prev = true;
+                let mut f = ag.clone();
+                f.reset_runtime();
+                let mut c1 = [0.0; 5];
+                let mut c2 = [0.0; 5];
+                c1[ch] = 3.0;
+                c2[ch] = -1.5;
+                let _ = f.step_frozen(&c1, &[1], None, None);
+                let _ = f.step_frozen(&[0.0; 5], &[0], None, None);
+                let _ = f.step_frozen(&c2, &[1], None, None);
+                let pred = f.step_frozen(&[0.0; 5], &[0], None, None).values[0];
+                if (pred - 4.5).abs() > 0.1 {
+                    println!(
+                        "  [FAIL] Stage 9.1 immediate post-PrevState prediction damaged on ch={ch} (pred={pred:.4}, expected=4.5)"
+                    );
+                    return false;
+                }
+            }
+        }
+        if !saw_prev {
+            println!("  [FAIL] Stage 9.1 ch={ch} did not promote PrevState within 400 eps");
+            return false;
+        }
+    }
+
+    // 2. Compound `Perm::Think` shadow isolation before promotion + bit-exact parity after promotion.
+    let mut ag_comp = RelationAgent::new(RelationConfig {
+        enable_modes: false,
+        ..RelationConfig::continuous(2, 2, 0, 1, 9085)
+    });
+    for ep in 0..1400usize {
+        ag_comp.reset_episode();
+        let n = 3 + (next_u32(&mut rng) as usize % 4);
+        let mut vals = Vec::with_capacity(n);
+        for _ in 0..n {
+            let x = unif(&mut rng, -4.0, 4.0);
+            vals.push(x);
+            let _ = ag_comp.observe(
+                &[x, unif(&mut rng, -4.0, 4.0)],
+                &[1, 0],
+                None,
+                None,
+                None,
+                true,
+            );
+            let _ = ag_comp.observe(&[0.0, 0.0], &[0, 1], None, None, None, true);
+        }
+        let _ = ag_comp.observe(
+            &[0.0, 0.0],
+            &[0, 0],
+            None,
+            None,
+            Some(&[vals[n - 2] - vals[n - 3]]),
+            true,
+        );
+        if ep == 20 {
+            // While shadows are strictly unvalidated (`Perm::Think`), read-only query stays `Think`
+            // and never leaks unvalidated compound weights.
+            let m_mid = ag_comp.model_bytes().unwrap();
+            let q_mid = ag_comp.query(&[1.0, 0.0], &[0, 0], None, None);
+            if q_mid.perm != Perm::Think || ag_comp.model_bytes().unwrap() != m_mid {
+                println!(
+                    "  [FAIL] Stage 9.1 compound Think shadow leaked premature authority ({:?})",
+                    q_mid.perm
+                );
+                return false;
+            }
+        }
+        if !ag_comp.active_state_deps_valid() {
+            println!("  [FAIL] Stage 9.1 compound run broke dependency invariant");
+            return false;
+        }
+    }
+    let m_comp = ag_comp.model_bytes().unwrap();
+    let mut fc = ag_comp.clone();
+    fc.reset_runtime();
+    for &x in &[1.0, 2.0, -1.0, 3.0, 0.5] {
+        let _ = fc.step_frozen(&[x, 0.0], &[1, 0], None, None);
+        let _ = fc.step_frozen(&[0.0, 0.0], &[0, 0], None, None);
+    }
+    // vals[n-2] - vals[n-3] = 3.0 - (-1.0) = 4.0
+    let qp = fc.query(&[0.0, 0.0], &[0, 0], None, None);
+    let fp = fc.clone().step_frozen(&[0.0, 0.0], &[0, 0], None, None);
+    if ag_comp.stats().compound_promotions == 0
+        || qp != fp
+        || (qp.values[0] - 4.0).abs() > 0.05
+        || ag_comp.model_bytes().unwrap() != m_comp
+        || fc.model_bytes().unwrap() != m_comp
+    {
+        println!(
+            "  [FAIL] Stage 9.1 compound promotion or read-only parity failed (comp={}, pred={:.4})",
+            ag_comp.stats().compound_promotions,
+            qp.values[0]
+        );
+        return false;
+    }
+
+    // 3. Constructive dormant reactivation preserves exact original `HypId` + checkpoint parity.
+    let mut ag_d = RelationAgent::new(RelationConfig {
+        enable_modes: false,
+        ..RelationConfig::continuous(5, 1, 0, 1, 9087)
+    });
+    for _ in 0..400 {
+        ag_d.reset_episode();
+        let c: Vec<f64> = (0..5).map(|_| unif(&mut rng, -4.0, 4.0)).collect();
+        let _ = ag_d.observe(&c, &[1], None, None, None, true);
+        let _ = ag_d.observe(&[0.0; 5], &[0], None, None, Some(&[c[0]]), true);
+    }
+    let orig_id: Option<HypId> = ag_d
+        .active_state_specs()
+        .into_iter()
+        .find(|(_, s)| s.mode == StateMode::Assign && s.input == StateInput::Raw(0))
+        .map(|(id, _)| id);
+    for _ in 0..1000 {
+        ag_d.reset_episode();
+        let c: Vec<f64> = (0..5).map(|_| unif(&mut rng, -4.0, 4.0)).collect();
+        let _ = ag_d.observe(&c, &[1], None, None, None, true);
+        let _ = ag_d.observe(
+            &[0.0; 5],
+            &[0],
+            None,
+            None,
+            Some(&[c[1] + c[2] + c[3] + c[4]]),
+            true,
+        );
+    }
+    let was_dormant = orig_id.is_some()
+        && ag_d.dormant_latches() >= 1
+        && !ag_d
+            .active_state_specs()
+            .iter()
+            .any(|(_, s)| s.input == StateInput::Raw(0));
+    for _ in 0..1400 {
+        ag_d.reset_episode();
+        let n = 3 + (next_u32(&mut rng) as usize % 4);
+        let mut vals = Vec::with_capacity(n);
+        for _ in 0..n {
+            let c: Vec<f64> = (0..5).map(|_| unif(&mut rng, -4.0, 4.0)).collect();
+            vals.push(c[0]);
+            let _ = ag_d.observe(&c, &[1], None, None, None, true);
+            let _ = ag_d.observe(&[0.0; 5], &[0], None, None, None, true);
+        }
+        let _ = ag_d.observe(
+            &[0.0; 5],
+            &[0],
+            None,
+            None,
+            Some(&[vals[n - 2] - vals[n - 3]]),
+            true,
+        );
+        if !ag_d.active_state_deps_valid() {
+            println!("  [FAIL] Stage 9.1 dormant constructive run broke dependency invariant");
+            return false;
+        }
+    }
+    let ckpt = save_bytes(&ag_d).unwrap();
+    let ag_d2: RelationAgent = load_bytes(&ckpt).unwrap();
+    if !was_dormant
+        || !orig_id.is_some_and(|oid| ag_d.active_latch_ids().contains(&oid))
+        || ag_d.stats().dormant_constructive_reactivations == 0
+        || save_bytes(&ag_d2).unwrap() != ckpt
+    {
+        println!(
+            "  [FAIL] Stage 9.1 dormant constructive reactivation or checkpoint failed (was_dorm={was_dormant}, react={})",
+            ag_d.stats().dormant_constructive_reactivations
+        );
+        return false;
+    }
+
+    // 4. Exact k = 0.75 zero false swap holds with compound Think active.
+    let pre_ids = base.active_latch_ids();
+    let mut b075 = base.clone();
+    for _ in 0..600 {
+        b075.reset_episode();
+        let c: Vec<f64> = (0..5).map(|_| unif(&mut rng, -1.0, 1.0)).collect();
+        let _ = b075.observe(&c, &[1], None, None, None, true);
+        let _ = b075.observe(&[0.0; 5], &[0], None, None, None, true);
+        let _ = b075.observe(
+            &[0.0; 5],
+            &[0],
+            None,
+            None,
+            Some(&[c[0] + c[1] + c[2] + c[3] + 0.75 * c[4]]),
+            true,
+        );
+    }
+    if b075.active_latch_ids() != pre_ids || !b075.active_state_deps_valid() {
+        println!("  [FAIL] Stage 9.1 k=0.75 false swap under compound Think");
+        return false;
+    }
+
+    println!(
+        "  [PASS] Stage 9.1 compound Think & hard deps (0 broken PrevState / Think isolation / dormant HypId constructive reactivation / k=0.75 safe)"
     );
     true
 }

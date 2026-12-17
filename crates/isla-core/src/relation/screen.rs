@@ -47,17 +47,24 @@ impl OnlineZNorm {
         (self.m2[j] / denom_n).max(0.0).sqrt().max(1e-3)
     }
 
-    /// Remove a hibernated latch column `drop_j` and append a fresh zero-initialized slot
-    /// for a newly promoted latch, preserving all raw and surviving latch normalizers.
-    pub(crate) fn drop_and_append_col(&mut self, drop_j: usize) {
-        if drop_j < self.mean.len() {
-            self.counts.remove(drop_j);
-            self.mean.remove(drop_j);
-            self.m2.remove(drop_j);
+    /// Remove any number of hibernated latch columns (in arbitrary order, handled descending)
+    /// and append `append_n` fresh zero-initialized normalizer slots.
+    pub(crate) fn drop_cols_and_append(&mut self, drop_cols: &[usize], append_n: usize) {
+        let mut cols: Vec<usize> = drop_cols.to_vec();
+        cols.sort_unstable();
+        cols.dedup();
+        for &col in cols.iter().rev() {
+            if col < self.mean.len() {
+                self.counts.remove(col);
+                self.mean.remove(col);
+                self.m2.remove(col);
+            }
         }
-        self.counts.push(0);
-        self.mean.push(0.0);
-        self.m2.push(0.0);
+        for _ in 0..append_n {
+            self.counts.push(0);
+            self.mean.push(0.0);
+            self.m2.push(0.0);
+        }
     }
 
     /// Standardize without mutating statistics (safe for read-only queries & prequential steps).

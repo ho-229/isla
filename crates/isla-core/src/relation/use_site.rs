@@ -410,7 +410,7 @@ impl ContAffineCell {
     fn from_replaced(
         new_in: usize,
         out_dim: usize,
-        drop_col: usize,
+        drop_cols: &[usize],
         af: Option<&RlsAffine>,
         perm: Perm,
     ) -> Self {
@@ -418,8 +418,18 @@ impl ContAffineCell {
         if let Some(src) = af {
             if src.in_dim == new_in {
                 cell.affine = src.clone();
-            } else if drop_col < src.in_dim && src.in_dim == new_in + 1 {
-                cell.affine = src.drop_col(drop_col);
+            } else if src.in_dim == new_in + drop_cols.len() {
+                let mut cur = src.clone();
+                let mut sorted = drop_cols.to_vec();
+                sorted.sort_unstable();
+                for &col in sorted.iter().rev() {
+                    if col < cur.in_dim {
+                        cur = cur.drop_col(col);
+                    }
+                }
+                if cur.in_dim == new_in {
+                    cell.affine = cur;
+                }
             }
         }
         cell.perm = perm;
@@ -427,13 +437,23 @@ impl ContAffineCell {
         cell
     }
 
-    fn from_replaced_bin(new_in: usize, drop_col: usize, af: Option<&RlsAffine>) -> Self {
+    fn from_replaced_bin(new_in: usize, drop_cols: &[usize], af: Option<&RlsAffine>) -> Self {
         let mut cell = Self::new(new_in, 1);
         if let Some(src) = af {
             if src.in_dim == new_in {
                 cell.affine = src.clone();
-            } else if drop_col < src.in_dim && src.in_dim == new_in + 1 {
-                cell.affine = src.drop_col(drop_col);
+            } else if src.in_dim == new_in + drop_cols.len() {
+                let mut cur = src.clone();
+                let mut sorted = drop_cols.to_vec();
+                sorted.sort_unstable();
+                for &col in sorted.iter().rev() {
+                    if col < cur.in_dim {
+                        cur = cur.drop_col(col);
+                    }
+                }
+                if cur.in_dim == new_in {
+                    cell.affine = cur;
+                }
             }
             if cell.affine.n >= (new_in as u64 + 2) {
                 cell.perm = Perm::Predict;
@@ -806,21 +826,21 @@ impl ModeSlot {
             .collect();
     }
 
-    /// Replace a hibernated latch column (`drop_col`) with a newly promoted latch via exact
-    /// Schur-complement projection on `af` (preserving exact OLS weights for surviving dims).
+    /// Replace hibernated latch columns (`drop_cols`) with newly promoted state node(s),
+    /// installing `af` directly when `af.in_dim == new_in` (`deploy == validate`).
     pub(crate) fn install_affine_after_latch_replace(
         &mut self,
         new_in: usize,
         out_dim: usize,
         num_actions: usize,
-        drop_col: usize,
+        drop_cols: &[usize],
         deps: Vec<Dep>,
         af: Option<&RlsAffine>,
     ) {
         self.version = self.version.saturating_add(1);
         self.deps = deps;
         self.cont_no_act =
-            ContAffineCell::from_replaced(new_in, out_dim, drop_col, af, Perm::Predict);
+            ContAffineCell::from_replaced(new_in, out_dim, drop_cols, af, Perm::Predict);
         self.cont_acts = (0..num_actions)
             .map(|_| ContAffineCell::new(new_in, out_dim))
             .collect();
@@ -857,13 +877,13 @@ impl ModeSlot {
         }
     }
 
-    /// Replace a hibernated state column (`drop_col`) in binary-mode linear readouts & `cont_resp`.
+    /// Replace hibernated state columns (`drop_cols`) in binary-mode linear readouts & `cont_resp`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn install_bin_affine_after_latch_replace(
         &mut self,
         new_in: usize,
         num_actions: usize,
-        drop_col: usize,
+        drop_cols: &[usize],
         deps: Vec<Dep>,
         cands: &[RlsAffine],
         q_idx: usize,
@@ -871,7 +891,7 @@ impl ModeSlot {
     ) {
         self.deps = deps;
         self.cont_no_act = if num_actions == 0 {
-            ContAffineCell::from_replaced_bin(new_in, drop_col, cands.get(q_idx * act_slots))
+            ContAffineCell::from_replaced_bin(new_in, drop_cols, cands.get(q_idx * act_slots))
         } else {
             ContAffineCell::new(new_in, 1)
         };
@@ -879,14 +899,18 @@ impl ModeSlot {
             .map(|a| {
                 ContAffineCell::from_replaced_bin(
                     new_in,
-                    drop_col,
+                    drop_cols,
                     cands.get(q_idx * act_slots + a.min(act_slots - 1)),
                 )
             })
             .collect();
+        let mut sorted = drop_cols.to_vec();
+        sorted.sort_unstable();
         for row in &mut self.cont_resp {
-            if drop_col < row.len() {
-                row.remove(drop_col);
+            for &col in sorted.iter().rev() {
+                if col < row.len() {
+                    row.remove(col);
+                }
             }
             if row.len() < new_in {
                 row.resize(new_in, ActionOutcomeStats::default());
