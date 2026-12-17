@@ -31,6 +31,11 @@ pub enum GeoPredKind {
     Halfspace,
     DiagBall,
     IsoBall,
+    /// Unified low-rank quadratic continuous relation `D(z) = sum_i lambda_i (w_i^T z - c_i)^2 <= r`
+    /// covering relational bands (`k = 1`), rotated ellipsoids, and multi-condition contact manifolds
+    /// (`k <= 3`). Parameters are packed cleanly into `quad` (`lambda_i`, len `k`) and `lin`
+    /// (`[w_i (len m), c_i]` repeated `k` times).
+    SubspaceQuad,
 }
 
 /// Private convex-reparameterized continuous geometric predicate hypothesis.
@@ -83,6 +88,97 @@ impl GeoPredicate {
         Some(cols)
     }
 
+    /// Number of quadratic subspace axes (`k`) for `SubspaceQuad` (0 for other kinds).
+    pub fn subspace_rank(&self) -> usize {
+        if self.kind == GeoPredKind::SubspaceQuad {
+            self.quad.len()
+        } else {
+            0
+        }
+    }
+
+    /// Inspect row `i` (`(&w_i, c_i, lambda_i)`) of a `SubspaceQuad` relation.
+    pub fn subspace_row(&self, i: usize) -> Option<(&[f64], f64, f64)> {
+        if self.kind != GeoPredKind::SubspaceQuad || i >= self.quad.len() {
+            return None;
+        }
+        let m = self.active_dims.len();
+        let stride = m + 1;
+        let off = i * stride;
+        if off + stride > self.lin.len() {
+            return None;
+        }
+        Some((&self.lin[off..off + m], self.lin[off + m], self.quad[i]))
+    }
+
+    fn subspace_dist_cols(&self, z: &[f64], cols: &[usize]) -> f64 {
+        let m = cols.len();
+        let stride = m + 1;
+        let mut d_val = 0.0;
+        for (r, &lam) in self.quad.iter().enumerate() {
+            let off = r * stride;
+            if off + stride > self.lin.len() {
+                break;
+            }
+            let mut proj = -self.lin[off + m];
+            for (j, &col) in cols.iter().enumerate() {
+                proj += self.lin[off + j] * z.get(col).copied().unwrap_or(0.0);
+            }
+            d_val += lam * proj * proj;
+        }
+        d_val.max(0.0)
+    }
+
+    fn distance_cols(&self, z: &[f64], cols: &[usize]) -> Option<f64> {
+        match self.kind {
+            GeoPredKind::Halfspace => None,
+            GeoPredKind::SubspaceQuad => Some(self.subspace_dist_cols(z, cols)),
+            GeoPredKind::DiagBall => {
+                let mut acc = 0.0;
+                for (k, &j) in cols.iter().enumerate() {
+                    let q = self.quad.get(k).copied().unwrap_or(0.0);
+                    let l = self.lin.get(k).copied().unwrap_or(0.0);
+                    let xj = z.get(j).copied().unwrap_or(0.0);
+                    if q > 1e-12 {
+                        let c = -l / (2.0 * q);
+                        acc += q * (xj - c) * (xj - c);
+                    }
+                }
+                Some(acc.max(0.0))
+            }
+            GeoPredKind::IsoBall => {
+                let q = self.quad.first().copied().unwrap_or(0.0);
+                if q <= 1e-12 {
+                    return Some(0.0);
+                }
+                let mut acc = 0.0;
+                for (k, &j) in cols.iter().enumerate() {
+                    let l = self.lin.get(k).copied().unwrap_or(0.0);
+                    let xj = z.get(j).copied().unwrap_or(0.0);
+                    let c = -l / (2.0 * q);
+                    acc += q * (xj - c) * (xj - c);
+                }
+                Some(acc.max(0.0))
+            }
+        }
+    }
+
+    /// Continuous relational distance `D(z) >= 0` for quadratic predicates (`None` for `Halfspace`).
+    pub fn distance(&self, z: &[f64]) -> Option<f64> {
+        self.distance_cols(z, &self.active_dims)
+    }
+
+    /// Semantically keyed continuous relational distance `D(z) >= 0`.
+    pub fn distance_keyed(
+        &self,
+        z: &[f64],
+        pred_keys: &[DimKey],
+        live_keys: &[DimKey],
+    ) -> Option<f64> {
+        let cols = self.resolve_dims(pred_keys, live_keys, z.len())?;
+        self.distance_cols(z, &cols)
+    }
+
     fn predict_prob_cols(&self, z: &[f64], cols: &[usize]) -> f64 {
         let logit = match self.kind {
             GeoPredKind::Halfspace => {
@@ -109,6 +205,10 @@ impl GeoPredicate {
                 }
                 self.sign * (self.bias - qsum)
             }
+            GeoPredKind::SubspaceQuad => {
+                let d_val = self.subspace_dist_cols(z, cols);
+                self.sign * (self.bias - d_val)
+            }
         };
         sigmoid(logit)
     }
@@ -125,6 +225,77 @@ impl GeoPredicate {
     ) -> Option<f64> {
         let cols = self.resolve_dims(pred_keys, live_keys, z.len())?;
         Some(self.predict_prob_cols(z, &cols))
+    }
+
+    /// Calibrate `bias` on an empirical `(pos, neg)` sample pair (preserving real class ratio)
+    /// to maximize F1 score for rare localized regimes; returns the achieved F1 score.
+    pub(crate) fn refine_threshold_f1(
+        &mut self,
+        pos: &[Vec<f64>],
+        neg: &[Vec<f64>],
+        d: usize,
+    ) -> f64 {
+        match self.kind {
+            GeoPredKind::Halfspace => {
+                let eval = |xs: &[Vec<f64>]| -> Vec<f64> {
+                    xs.iter()
+                        .filter(|x| x.len() >= d)
+                        .map(|x| {
+                            -self
+                                .active_dims
+                                .iter()
+                                .enumerate()
+                                .map(|(i, &j)| self.lin[i] * x[j])
+                                .sum::<f64>()
+                        })
+                        .collect()
+                };
+                let (tau, f1) = optimal_f1_threshold(&eval(pos), &eval(neg));
+                self.bias = tau;
+                f1
+            }
+            GeoPredKind::SubspaceQuad => {
+                let eval = |xs: &[Vec<f64>]| -> Vec<f64> {
+                    xs.iter()
+                        .filter(|x| x.len() >= d)
+                        .map(|x| self.subspace_dist_cols(x, &self.active_dims))
+                        .collect()
+                };
+                if self.sign >= 0.0 {
+                    let (tau, f1) = optimal_f1_threshold(&eval(pos), &eval(neg));
+                    self.bias = tau;
+                    f1
+                } else {
+                    let eval_neg = |xs: &[Vec<f64>]| -> Vec<f64> {
+                        xs.iter()
+                            .filter(|x| x.len() >= d)
+                            .map(|x| -self.subspace_dist_cols(x, &self.active_dims))
+                            .collect()
+                    };
+                    let (tau, f1) = optimal_f1_threshold(&eval_neg(pos), &eval_neg(neg));
+                    self.bias = -tau;
+                    f1
+                }
+            }
+            GeoPredKind::DiagBall => {
+                let eval = |xs: &[Vec<f64>]| -> Vec<f64> {
+                    xs.iter()
+                        .filter(|x| x.len() >= d)
+                        .map(|x| {
+                            let mut qsum = 0.0;
+                            for (k, &j) in self.active_dims.iter().enumerate() {
+                                qsum += self.quad[k] * x[j] * x[j] + self.lin[k] * x[j];
+                            }
+                            if self.sign >= 0.0 { qsum } else { -qsum }
+                        })
+                        .collect()
+                };
+                let (tau, f1) = optimal_f1_threshold(&eval(pos), &eval(neg));
+                self.bias = if self.sign >= 0.0 { tau } else { -tau };
+                f1
+            }
+            GeoPredKind::IsoBall => 0.5,
+        }
     }
 
     pub fn predict_bit(&self, z: &[f64]) -> u8 {
@@ -158,7 +329,7 @@ impl GeoPredicate {
                     }
                     child.bias = -child.bias;
                 }
-                GeoPredKind::DiagBall | GeoPredKind::IsoBall => {
+                GeoPredKind::DiagBall | GeoPredKind::IsoBall | GeoPredKind::SubspaceQuad => {
                     child.sign = -child.sign;
                 }
             }
@@ -248,6 +419,31 @@ impl GeoPredicate {
                 self.g2_bias += g * g;
                 self.bias += ADAGRAD_LR * g / (self.g2_bias + 1.0).sqrt();
             }
+            GeoPredKind::SubspaceQuad => {
+                let g = self.sign * err;
+                let lr = 0.5 * ADAGRAD_LR;
+                let m = cols.len();
+                let stride = m + 1;
+                for r in 0..self.quad.len() {
+                    let off = r * stride;
+                    if off + stride > self.lin.len() {
+                        break;
+                    }
+                    let mut u = -self.lin[off + m];
+                    for (j, &col) in cols.iter().enumerate() {
+                        u += self.lin[off + j] * z.get(col).copied().unwrap_or(0.0);
+                    }
+                    let lam = self.quad[r];
+                    let gq = -g * u * u - L2_REG * lam;
+                    let gc = 2.0 * g * lam * u;
+                    self.g2_quad[r] += gq * gq;
+                    self.g2_lin[r] += gc * gc;
+                    self.quad[r] = (lam + lr * gq / (self.g2_quad[r] + 1.0).sqrt()).max(0.0);
+                    self.lin[off + m] += lr * gc / (self.g2_lin[r] + 1.0).sqrt();
+                }
+                self.g2_bias += g * g;
+                self.bias += lr * g / (self.g2_bias + 1.0).sqrt();
+            }
         }
         self.update_count = self.update_count.saturating_add(1);
         if self.perm != Perm::Think {
@@ -281,6 +477,16 @@ impl SampleRing {
             pos: Vec::new(),
             pos_idx: 0,
             neg: Vec::new(),
+            neg_idx: 0,
+            brier_ema: 0.25,
+        }
+    }
+
+    pub(crate) fn from_labeled(pos: Vec<Vec<f64>>, neg: Vec<Vec<f64>>) -> Self {
+        Self {
+            pos,
+            pos_idx: 0,
+            neg,
             neg_idx: 0,
             brier_ema: 0.25,
         }
@@ -359,43 +565,39 @@ impl SampleRing {
         passes: usize,
     ) {
         let saved_updates = child.update_count;
+        let recenter_hs = |pred: &mut GeoPredicate, scale: f64| {
+            let eval_neg_dots = |xs: &[Vec<f64>]| -> Vec<f64> {
+                xs.iter()
+                    .filter_map(|x| {
+                        let cols = pred.resolve_dims(child_keys, live_keys, x.len())?;
+                        let dot: f64 = cols
+                            .iter()
+                            .zip(pred.lin.iter())
+                            .map(|(&j, &wj)| wj * x.get(j).copied().unwrap_or(0.0))
+                            .sum();
+                        Some(-dot)
+                    })
+                    .collect()
+            };
+            let p_dots = eval_neg_dots(&self.pos);
+            let n_dots = eval_neg_dots(&self.neg);
+            if p_dots.len() >= 4 && n_dots.len() >= 4 {
+                pred.bias = optimal_threshold(&p_dots, &n_dots).0;
+                if scale != 1.0 {
+                    for w in &mut pred.lin {
+                        *w *= scale;
+                    }
+                    pred.bias *= scale;
+                }
+            }
+        };
         if child.kind == GeoPredKind::Halfspace && !child.lin.is_empty() {
             let norm = child.lin.iter().map(|w| w * w).sum::<f64>().sqrt();
             if norm > 1e-6 {
                 for w in &mut child.lin {
                     *w /= norm;
                 }
-                let (mut s1, mut n1, mut s0, mut n0) = (0.0, 0.0, 0.0, 0.0);
-                for x in &self.pos {
-                    if let Some(cols) = child.resolve_dims(child_keys, live_keys, x.len()) {
-                        let dot: f64 = cols
-                            .iter()
-                            .zip(child.lin.iter())
-                            .map(|(&j, &wj)| wj * x.get(j).copied().unwrap_or(0.0))
-                            .sum();
-                        s1 += dot;
-                        n1 += 1.0;
-                    }
-                }
-                for x in &self.neg {
-                    if let Some(cols) = child.resolve_dims(child_keys, live_keys, x.len()) {
-                        let dot: f64 = cols
-                            .iter()
-                            .zip(child.lin.iter())
-                            .map(|(&j, &wj)| wj * x.get(j).copied().unwrap_or(0.0))
-                            .sum();
-                        s0 += dot;
-                        n0 += 1.0;
-                    }
-                }
-                if n1 >= 4.0 && n0 >= 4.0 {
-                    let mid = 0.5 * (s1 / n1 + s0 / n0);
-                    child.bias = -mid;
-                    for w in &mut child.lin {
-                        *w *= 2.0;
-                    }
-                    child.bias *= 2.0;
-                }
+                recenter_hs(child, 2.0);
             }
         }
         for _ in 0..passes {
@@ -408,6 +610,9 @@ impl SampleRing {
                     child.update_keyed(xn, child_keys, live_keys, 0.0, false);
                 }
             }
+        }
+        if child.kind == GeoPredKind::Halfspace && !child.lin.is_empty() {
+            recenter_hs(child, 1.0);
         }
         child.update_count = saved_updates;
         child.post_promote_updates = 0;
@@ -454,6 +659,14 @@ impl SampleRing {
         &self,
         d: usize,
     ) -> Option<(Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, f64, f64)> {
+        self.class_stats_min(d, MIN_CLASS_BUF)
+    }
+
+    pub(crate) fn class_stats_min(
+        &self,
+        d: usize,
+        min_n: f64,
+    ) -> Option<(Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, f64, f64)> {
         let (mut m1, mut m0, mut n1, mut n0) = (vec![0.0; d], vec![0.0; d], 0.0, 0.0);
         for x in &self.pos {
             if x.len() < d {
@@ -473,7 +686,7 @@ impl SampleRing {
                 m0[j] += x[j];
             }
         }
-        if n1 < MIN_CLASS_BUF || n0 < MIN_CLASS_BUF {
+        if n1 < min_n || n0 < min_n {
             return None;
         }
         for j in 0..d {
@@ -506,6 +719,63 @@ impl SampleRing {
         Some((m1, m0, v1, v0, n1, n0))
     }
 
+    pub(crate) fn optimal_halfspace_bias(&self, d: usize, active: &[usize], lin: &[f64]) -> f64 {
+        let neg_dots = |xs: &[Vec<f64>]| -> Vec<f64> {
+            xs.iter()
+                .filter(|x| x.len() >= d)
+                .map(|x| {
+                    -active
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &j)| lin[i] * x[j])
+                        .sum::<f64>()
+                })
+                .collect()
+        };
+        optimal_threshold(&neg_dots(&self.pos), &neg_dots(&self.neg)).0
+    }
+
+    pub(crate) fn class_covariances(
+        &self,
+        m1: &[f64],
+        m0: &[f64],
+        d: usize,
+    ) -> (Vec<f64>, Vec<f64>) {
+        (class_cov(&self.pos, m1, d), class_cov(&self.neg, m0, d))
+    }
+
+    pub(crate) fn eval_subspace_dists(
+        &self,
+        d: usize,
+        active: &[usize],
+        chosen: &[(Vec<f64>, f64, f64)],
+        sign: f64,
+    ) -> (Vec<f64>, Vec<f64>) {
+        let eval_dist = |xs: &[Vec<f64>]| -> Vec<f64> {
+            let mut out = Vec::with_capacity(xs.len());
+            for x in xs {
+                if x.len() < d {
+                    continue;
+                }
+                let mut acc = 0.0;
+                for (u, c, lam) in chosen {
+                    let mut proj = -*c;
+                    for &j in active {
+                        proj += u[j] * x[j];
+                    }
+                    acc += *lam * proj * proj;
+                }
+                out.push(acc);
+            }
+            out
+        };
+        if sign > 0.0 {
+            (eval_dist(&self.pos), eval_dist(&self.neg))
+        } else {
+            (eval_dist(&self.neg), eval_dist(&self.pos))
+        }
+    }
+
     pub(crate) fn midpoint_quad_bias(
         &self,
         d: usize,
@@ -514,32 +784,55 @@ impl SampleRing {
         lin: &[f64],
         iso: bool,
     ) -> f64 {
-        let (mut s1, mut n1, mut s0, mut n0) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
-        for x in &self.pos {
-            if x.len() < d {
-                continue;
+        let eval = |xs: &[Vec<f64>]| -> f64 {
+            let (mut s, mut n) = (0.0, 0.0);
+            for x in xs {
+                if x.len() < d {
+                    continue;
+                }
+                let mut val = 0.0;
+                for (i, &j) in active.iter().enumerate() {
+                    let q = if iso { quad[0] } else { quad[i] };
+                    val += q * x[j] * x[j] + lin[i] * x[j];
+                }
+                s += val;
+                n += 1.0;
             }
-            let mut val = 0.0;
-            for (i, &j) in active.iter().enumerate() {
-                let q = if iso { quad[0] } else { quad[i] };
-                val += q * x[j] * x[j] + lin[i] * x[j];
+            if n > 0.0 { s / n } else { 0.0 }
+        };
+        0.5 * (eval(&self.pos) + eval(&self.neg))
+    }
+
+    pub(crate) fn optimal_quad_bias(
+        &self,
+        d: usize,
+        active: &[usize],
+        quad: &[f64],
+        lin: &[f64],
+        iso: bool,
+        sign: f64,
+    ) -> f64 {
+        let eval = |xs: &[Vec<f64>]| -> Vec<f64> {
+            let mut out = Vec::with_capacity(xs.len());
+            for x in xs {
+                if x.len() < d {
+                    continue;
+                }
+                let mut val = 0.0;
+                for (i, &j) in active.iter().enumerate() {
+                    let q = if iso { quad[0] } else { quad[i] };
+                    val += q * x[j] * x[j] + lin[i] * x[j];
+                }
+                out.push(val);
             }
-            s1 += val;
-            n1 += 1.0;
-        }
-        for x in &self.neg {
-            if x.len() < d {
-                continue;
-            }
-            let mut val = 0.0;
-            for (i, &j) in active.iter().enumerate() {
-                let q = if iso { quad[0] } else { quad[i] };
-                val += q * x[j] * x[j] + lin[i] * x[j];
-            }
-            s0 += val;
-            n0 += 1.0;
-        }
-        0.5 * (s1 / n1.max(1.0) + s0 / n0.max(1.0))
+            out
+        };
+        let (in_vals, out_vals) = if sign >= 0.0 {
+            (eval(&self.pos), eval(&self.neg))
+        } else {
+            (eval(&self.neg), eval(&self.pos))
+        };
+        optimal_threshold(&in_vals, &out_vals).0
     }
 
     pub(crate) fn fit_ridge_linear(&self, d: usize, ridge: f64) -> RlsAffine {
@@ -666,19 +959,14 @@ pub(crate) fn build_halfspace(
     let k = active.len();
     let (lin, bias) = if let Some(ref rls) = rls_fit {
         let lin: Vec<f64> = active.iter().map(|&j| 4.0 * rls.w[j]).collect();
-        let bias = 4.0 * (rls.w[d] - 0.5);
+        let bias = ring.optimal_halfspace_bias(d, &active, &lin);
         (lin, bias)
     } else {
         let lin: Vec<f64> = active
             .iter()
-            .map(|&j| (m1[j] - m0[j]) / (0.5 * (v1[j] + v0[j]) + 0.1))
+            .map(|&j| (m1[j] - m0[j]) / (0.5 * (v1[j] + v0[j]) + 1e-4))
             .collect();
-        let bias: f64 = -0.5
-            * active
-                .iter()
-                .enumerate()
-                .map(|(i, &j)| lin[i] * (m1[j] + m0[j]))
-                .sum::<f64>();
+        let bias = ring.optimal_halfspace_bias(d, &active, &lin);
         (lin, bias)
     };
     *next_id += 1;
@@ -734,16 +1022,46 @@ pub(crate) fn build_diag_ball(
         active.sort_unstable();
     }
     let k = active.len();
-    let quad: Vec<f64> = active
-        .iter()
-        .map(|&j| 1.0 / (2.0 * v_in[j] + 0.2))
-        .collect();
-    let lin: Vec<f64> = active
-        .iter()
-        .enumerate()
-        .map(|(i, &j)| -2.0 * quad[i] * m_in[j])
-        .collect();
-    let bias = ring.midpoint_quad_bias(d, &active, &quad, &lin, false);
+    let (quad, lin, bias) = if k >= 2 {
+        // In >= 2D, outer-shell squared distance grows superlinearly with radius, so sparse
+        // interiors require class-balanced `optimal_quad_bias` rather than arithmetic midpoint.
+        let mut quad: Vec<f64> = active
+            .iter()
+            .map(|&j| 1.0 / (2.0 * v_in[j] + 0.05 * (v0[j] + v1[j]) + 1e-6))
+            .collect();
+        let mut lin: Vec<f64> = active
+            .iter()
+            .enumerate()
+            .map(|(i, &j)| -2.0 * quad[i] * m_in[j])
+            .collect();
+        let mut bias = ring.optimal_quad_bias(d, &active, &quad, &lin, false, sign);
+        let mut c_off = 0.0;
+        for (i, &j) in active.iter().enumerate() {
+            c_off += quad[i] * m_in[j] * m_in[j];
+        }
+        let radius = (bias + c_off).max(0.20);
+        let sharp = (3.0 / radius).clamp(0.8, 4.0);
+        for q in &mut quad {
+            *q *= sharp;
+        }
+        for l in &mut lin {
+            *l *= sharp;
+        }
+        bias *= sharp;
+        (quad, lin, bias)
+    } else {
+        let quad: Vec<f64> = active
+            .iter()
+            .map(|&j| 1.0 / (2.0 * v_in[j] + 0.2))
+            .collect();
+        let lin: Vec<f64> = active
+            .iter()
+            .enumerate()
+            .map(|(i, &j)| -2.0 * quad[i] * m_in[j])
+            .collect();
+        let bias = ring.midpoint_quad_bias(d, &active, &quad, &lin, false);
+        (quad, lin, bias)
+    };
     *next_id += 1;
     let id = HypId(*next_id);
     GeoPredicate {
@@ -790,7 +1108,7 @@ pub(crate) fn build_iso_ball(
     let active: Vec<usize> = (0..d).collect();
     let q = 1.0 / (2.0 * v_mean + 0.2);
     let lin: Vec<f64> = (0..d).map(|j| -2.0 * q * m_in[j]).collect();
-    let bias = ring.midpoint_quad_bias(d, &active, &[q], &lin, true);
+    let bias = ring.optimal_quad_bias(d, &active, &[q], &lin, true, sign);
     *next_id += 1;
     let id = HypId(*next_id);
     GeoPredicate {
@@ -814,4 +1132,398 @@ pub(crate) fn build_iso_ball(
         brier_ema: 0.25,
         locked: false,
     }
+}
+
+/// Find the threshold `tau` maximizing class-balanced accuracy (`in_vals <= tau` vs `out_vals > tau`)
+/// with a slight specificity tie-breaker so sparse interior regions avoid loose false-positive shells.
+/// Returns `(tau, best_balanced_accuracy)`.
+pub(crate) fn optimal_threshold(in_vals: &[f64], out_vals: &[f64]) -> (f64, f64) {
+    if in_vals.is_empty() || out_vals.is_empty() {
+        return (0.0, 0.5);
+    }
+    let mut ins = in_vals.to_vec();
+    let mut outs = out_vals.to_vec();
+    ins.sort_by(f64::total_cmp);
+    outs.sort_by(f64::total_cmp);
+    let mut all = Vec::with_capacity(ins.len() + outs.len());
+    all.extend_from_slice(&ins);
+    all.extend_from_slice(&outs);
+    all.sort_by(f64::total_cmp);
+
+    let ni = ins.len() as f64;
+    let no = outs.len() as f64;
+    let mut best_tau = 0.5 * (ins[ins.len() / 2] + outs[outs.len() / 2]);
+    let mut best_score = -1.0f64;
+    let mut best_ba = 0.5f64;
+    let mut prev = all[0];
+    for &cur in all.iter().skip(1) {
+        if (cur - prev).abs() <= 1e-12 {
+            prev = cur;
+            continue;
+        }
+        let tau = 0.5 * (prev + cur);
+        let tp = ins.partition_point(|&v| v <= tau) as f64;
+        let fp = outs.partition_point(|&v| v <= tau) as f64;
+        let tpr = tp / ni;
+        let tnr = 1.0 - fp / no;
+        let ba = 0.5 * (tpr + tnr);
+        let score = ba + 0.02 * tnr;
+        if score > best_score {
+            best_score = score;
+            best_ba = ba;
+            best_tau = tau;
+        }
+        prev = cur;
+    }
+    (best_tau, best_ba)
+}
+
+/// Find the threshold `tau` maximizing empirical F1 score (`in_vals <= tau` vs `out_vals > tau`)
+/// on the actual imbalanced class counts, with a slight precision tie-breaker so rare spatial
+/// contact regimes stay pure instead of admitting wide free-space shells.
+pub(crate) fn optimal_f1_threshold(in_vals: &[f64], out_vals: &[f64]) -> (f64, f64) {
+    if in_vals.is_empty() || out_vals.is_empty() {
+        return (0.0, 0.0);
+    }
+    let mut ins = in_vals.to_vec();
+    let mut outs = out_vals.to_vec();
+    ins.sort_by(f64::total_cmp);
+    outs.sort_by(f64::total_cmp);
+    let mut all = Vec::with_capacity(ins.len() + outs.len());
+    all.extend_from_slice(&ins);
+    all.extend_from_slice(&outs);
+    all.sort_by(f64::total_cmp);
+
+    let ni = ins.len() as f64;
+    let mut best_tau = ins[ins.len() / 2];
+    let mut best_score = -1.0f64;
+    let mut best_f1 = 0.0f64;
+    let mut prev = all[0];
+    for &cur in all.iter().skip(1) {
+        if (cur - prev).abs() <= 1e-12 {
+            prev = cur;
+            continue;
+        }
+        let tau = 0.5 * (prev + cur);
+        let tp = ins.partition_point(|&v| v <= tau) as f64;
+        if tp < 2.0 {
+            prev = cur;
+            continue;
+        }
+        let fp = outs.partition_point(|&v| v <= tau) as f64;
+        let denom = 2.0 * tp + fp + (ni - tp);
+        let f1 = if denom > 0.0 { 2.0 * tp / denom } else { 0.0 };
+        let prec = tp / (tp + fp).max(1.0);
+        let score = f1 + 0.03 * prec;
+        if score > best_score {
+            best_score = score;
+            best_f1 = f1;
+            best_tau = tau;
+        }
+        prev = cur;
+    }
+    (best_tau, best_f1)
+}
+
+/// Deterministic cyclic Jacobi eigendecomposition of an `n x n` real symmetric matrix.
+/// Returns `(eigenvalues, eigenvectors_as_columns)` sorted ascending by eigenvalue.
+fn jacobi_eigen_sym(mat: &[f64], n: usize) -> (Vec<f64>, Vec<Vec<f64>>) {
+    let mut a = mat.to_vec();
+    let mut v = vec![0.0; n * n];
+    for i in 0..n {
+        v[i * n + i] = 1.0;
+    }
+    for _ in 0..24 {
+        let mut max_off = 0.0f64;
+        for p in 0..n {
+            for q in (p + 1)..n {
+                let apq = a[p * n + q];
+                max_off = max_off.max(apq.abs());
+                if apq.abs() <= 1e-12 {
+                    continue;
+                }
+                let app = a[p * n + p];
+                let aqq = a[q * n + q];
+                let tau = (aqq - app) / (2.0 * apq);
+                let t = if tau >= 0.0 {
+                    1.0 / (tau + (1.0 + tau * tau).sqrt())
+                } else {
+                    -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+                };
+                let c = 1.0 / (1.0 + t * t).sqrt();
+                let s = t * c;
+                a[p * n + p] = app - t * apq;
+                a[q * n + q] = aqq + t * apq;
+                a[p * n + q] = 0.0;
+                a[q * n + p] = 0.0;
+                for r in 0..n {
+                    if r != p && r != q {
+                        let arp = a[r * n + p];
+                        let arq = a[r * n + q];
+                        a[r * n + p] = c * arp - s * arq;
+                        a[p * n + r] = a[r * n + p];
+                        a[r * n + q] = s * arp + c * arq;
+                        a[q * n + r] = a[r * n + q];
+                    }
+                    let vrp = v[r * n + p];
+                    let vrq = v[r * n + q];
+                    v[r * n + p] = c * vrp - s * vrq;
+                    v[r * n + q] = s * vrp + c * vrq;
+                }
+            }
+        }
+        if max_off <= 1e-11 {
+            break;
+        }
+    }
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&i, &j| a[i * n + i].total_cmp(&a[j * n + j]));
+    let vals: Vec<f64> = order.iter().map(|&i| a[i * n + i]).collect();
+    let vecs: Vec<Vec<f64>> = order
+        .iter()
+        .map(|&col| (0..n).map(|row| v[row * n + col]).collect())
+        .collect();
+    (vals, vecs)
+}
+
+fn class_cov(xs: &[Vec<f64>], mean: &[f64], d: usize) -> Vec<f64> {
+    let mut cov = vec![0.0; d * d];
+    let mut cnt = 0.0f64;
+    for x in xs {
+        if x.len() < d {
+            continue;
+        }
+        cnt += 1.0;
+        for i in 0..d {
+            let di = x[i] - mean[i];
+            for j in i..d {
+                cov[i * d + j] += di * (x[j] - mean[j]);
+            }
+        }
+    }
+    let denom = (cnt - 1.0).max(1.0);
+    for i in 0..d {
+        for j in i..d {
+            let v = cov[i * d + j] / denom;
+            cov[i * d + j] = v;
+            cov[j * d + i] = v;
+        }
+    }
+    cov
+}
+
+/// Propose a unified low-rank quadratic continuous relation `SubspaceQuad`
+/// (`D(z) = sum_i lambda_i (w_i^T z - c_i)^2 <= r`) via generalized min-variance subspace
+/// extraction on class-balanced covariance (`min_w (w^T Sigma_tight w) / (w^T Sigma_bal w)`).
+///
+/// When `require_oblique` is true (used in binary `ConceptLibrary` alongside `DiagBall`), only
+/// proposes if an oblique/coupled direction genuinely improves tightness over axis-aligned dims.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_subspace_quad(
+    ring: &SampleRing,
+    d: usize,
+    source_action: Option<u16>,
+    m1: &[f64],
+    m0: &[f64],
+    v1: &[f64],
+    v0: &[f64],
+    require_oblique: bool,
+    max_rank: usize,
+    next_id: &mut u32,
+) -> Option<GeoPredicate> {
+    if d < 2 || d > 16 {
+        return None;
+    }
+    let (c1, c0) = ring.class_covariances(m1, m0, d);
+    // 50/50 class-balanced total covariance (invariant to 4% vs 50% positive class rate).
+    let mut c_bal = vec![0.0; d * d];
+    let mut trace = 0.0f64;
+    for i in 0..d {
+        let dm_i = m1[i] - m0[i];
+        for j in 0..d {
+            let dm_j = m1[j] - m0[j];
+            c_bal[i * d + j] = 0.5 * (c1[i * d + j] + c0[i * d + j]) + 0.25 * dm_i * dm_j;
+        }
+        trace += c_bal[i * d + i].max(0.0);
+    }
+    let reg = (1e-4 * (trace / d as f64)).max(1e-6);
+    for i in 0..d {
+        c_bal[i * d + i] += reg;
+    }
+    let (bal_vals, bal_vecs) = jacobi_eigen_sym(&c_bal, d);
+    // Whitening matrix W = Sigma_bal^{-1/2}
+    let mut whiten = vec![0.0; d * d];
+    for r in 0..d {
+        let inv_s = 1.0 / bal_vals[r].max(reg).sqrt();
+        for i in 0..d {
+            for j in 0..d {
+                whiten[i * d + j] += inv_s * bal_vecs[r][i] * bal_vecs[r][j];
+            }
+        }
+    }
+
+    let solve_for = |cov_t: &[f64]| -> (Vec<f64>, Vec<Vec<f64>>) {
+        let mut tmp = vec![0.0; d * d];
+        for i in 0..d {
+            for k in 0..d {
+                let wik = whiten[i * d + k];
+                if wik.abs() <= 1e-15 {
+                    continue;
+                }
+                for j in 0..d {
+                    tmp[i * d + j] += wik * cov_t[k * d + j];
+                }
+            }
+        }
+        let mut m = vec![0.0; d * d];
+        for i in 0..d {
+            for j in i..d {
+                let mut acc = 0.0;
+                for k in 0..d {
+                    acc += tmp[i * d + k] * whiten[k * d + j];
+                }
+                m[i * d + j] = acc;
+                m[j * d + i] = acc;
+            }
+        }
+        jacobi_eigen_sym(&m, d)
+    };
+
+    let (ev1, evec1) = solve_for(&c1);
+    let (ev0, evec0) = solve_for(&c0);
+    let (sign, eig_vals, eig_vecs, m_tight, cov_tight) = if ev1[0] <= ev0[0] {
+        (1.0, ev1, evec1, m1, &c1)
+    } else {
+        (-1.0, ev0, evec0, m0, &c0)
+    };
+    if eig_vals[0] >= 0.65 {
+        return None;
+    }
+
+    // Check whether an oblique/coupled direction genuinely beats single-axis tightening.
+    let mut min_axis_gamma = f64::INFINITY;
+    for j in 0..d {
+        let vt = if sign > 0.0 { v1[j] } else { v0[j] };
+        let vb = c_bal[j * d + j].max(reg);
+        min_axis_gamma = min_axis_gamma.min(vt / vb);
+    }
+    let mut chosen: Vec<(Vec<f64>, f64, f64)> = Vec::new();
+    let mut has_oblique = false;
+    for r in 0..max_rank.min(d) {
+        let thresh = if r == 0 { 0.60 } else { 0.45 };
+        if eig_vals[r] >= thresh {
+            break;
+        }
+        // Map whitened eigenvector back to original coordinate space: u = W * v
+        let mut u = vec![0.0; d];
+        for i in 0..d {
+            for j in 0..d {
+                u[i] += whiten[i * d + j] * eig_vecs[r][j];
+            }
+        }
+        let norm = u.iter().map(|x| x * x).sum::<f64>().sqrt();
+        if norm <= 1e-12 {
+            continue;
+        }
+        for ui in &mut u {
+            *ui /= norm;
+        }
+        let max_c = u.iter().map(|x| x.abs()).fold(0.0f64, f64::max);
+        let mut nnz = 0usize;
+        for ui in &mut u {
+            if ui.abs() < 0.14 * max_c {
+                *ui = 0.0;
+            } else {
+                nnz += 1;
+            }
+        }
+        let norm2 = u.iter().map(|x| x * x).sum::<f64>().sqrt();
+        if norm2 <= 1e-12 {
+            continue;
+        }
+        for ui in &mut u {
+            *ui /= norm2;
+        }
+        if nnz >= 2 {
+            has_oblique = true;
+        }
+        let mut var_t = 0.0;
+        let mut var_b = 0.0;
+        for i in 0..d {
+            if u[i] == 0.0 {
+                continue;
+            }
+            for j in 0..d {
+                if u[j] == 0.0 {
+                    continue;
+                }
+                var_t += u[i] * cov_tight[i * d + j] * u[j];
+                var_b += u[i] * c_bal[i * d + j] * u[j];
+            }
+        }
+        let center: f64 = u.iter().zip(m_tight.iter()).map(|(a, b)| a * b).sum();
+        let lam = 1.0 / (var_t.max(0.01 * var_b.max(1e-6)) + 1e-6);
+        chosen.push((u, center, lam));
+    }
+    if chosen.is_empty() {
+        return None;
+    }
+    if require_oblique && !has_oblique && eig_vals[0] >= 0.75 * min_axis_gamma {
+        return None;
+    }
+
+    // Keep only coordinate dimensions actually referenced by at least one subspace vector.
+    let active: Vec<usize> = (0..d)
+        .filter(|&j| chosen.iter().any(|(u, _, _)| u[j] != 0.0))
+        .collect();
+    if active.is_empty() {
+        return None;
+    }
+    let m = active.len();
+    let (in_vals, out_vals) = ring.eval_subspace_dists(d, &active, &chosen, sign);
+    let (tau, bal_acc) = optimal_threshold(&in_vals, &out_vals);
+    if bal_acc < 0.62 {
+        return None;
+    }
+    let mut in_sorted = in_vals;
+    in_sorted.sort_by(f64::total_cmp);
+    let p50_in = in_sorted[in_sorted.len() / 2];
+    let margin = (tau - p50_in).max(0.20 * tau.max(0.15));
+    let sharp = (2.8 / margin).clamp(0.35, 8.0);
+
+    let k = chosen.len();
+    let mut lin = Vec::with_capacity(k * (m + 1));
+    let mut quad = Vec::with_capacity(k);
+    for (u, c, lam) in chosen {
+        for &j in &active {
+            lin.push(u[j]);
+        }
+        lin.push(c);
+        quad.push(lam * sharp);
+    }
+    let bias = tau * sharp;
+
+    *next_id += 1;
+    let id = HypId(*next_id);
+    Some(GeoPredicate {
+        id,
+        family_id: id,
+        version: 1,
+        parent: None,
+        kind: GeoPredKind::SubspaceQuad,
+        perm: Perm::Think,
+        source_action,
+        active_dims: active,
+        sign,
+        lin,
+        quad,
+        bias,
+        g2_lin: vec![0.0; k],
+        g2_quad: vec![0.0; k],
+        g2_bias: 0.0,
+        update_count: 0,
+        post_promote_updates: 0,
+        brier_ema: 0.25,
+        locked: false,
+    })
 }

@@ -1,10 +1,11 @@
-//! Late-stage hard architectural invariant checks (Stages 8.2–10.1).
+//! Late-stage hard architectural invariant checks (Stages 8.2–11.1).
 
 use isla_core::expr::next_u32;
 use isla_core::relation::affine::RlsAffine;
 use isla_core::{
-    HypId, LearningValueProbe, MetaRegulator, ModeGraph, ModeRule, Perm, RelationAgent,
-    RelationConfig, StateInput, StateMode, ThinkPolicy, TransKey, load_bytes, save_bytes,
+    GeoPredKind, HypId, LearningValueProbe, MetaRegulator, ModeGraph, ModeRule, Perm,
+    RelationAgent, RelationConfig, StateInput, StateMode, ThinkPolicy, TransKey, load_bytes,
+    save_bytes,
 };
 
 pub(super) fn check_stage8_2_reversibility() -> bool {
@@ -1276,6 +1277,304 @@ pub(super) fn check_stage11_0_action_delay_and_scale() -> bool {
 
     println!(
         "  [PASS] Stage 11.0 action delay & scale (2-step chain triple+ckpt / VectorScale recent_var / actionless / 4D 5-act WN)"
+    );
+    true
+}
+
+/// Check #17 (Stage 11.1): `PrevRaw` + `PrevAct` triple contract & episode-start translation
+/// invariance, `SubspaceQuad` continuous `distance()` & sparse-noise purity, and
+/// `SpatialRegimePool` (`CurrentState + PredNext`) triple contract & WN/15%-failure immunity (`8580..=8599`).
+pub(super) fn check_stage11_1_relations_and_regimes() -> bool {
+    let mut env_rng = 8580u64;
+    let mut pol_rng = 8590u64;
+    let u = |r: &mut u64, lo: f64, hi: f64| {
+        lo + (f64::from(next_u32(r)) / f64::from(u32::MAX)) * (hi - lo)
+    };
+    let thrusts = [
+        [0.35, 0.0],
+        [0.0, 0.35],
+        [-0.35, 0.0],
+        [0.0, -0.35],
+        [0.0, 0.0],
+    ];
+
+    // 1. Position-only [px, py] + delay=1: PrevRaw(0), PrevRaw(1), PrevAct triple contract,
+    //    episode-start translation invariance, and byte-exact checkpoint continuation.
+    let mut ag_pr = RelationAgent::new(RelationConfig::continuous(2, 0, 5, 2, 8581));
+    let (mut st, mut q1, mut pa): ([f64; 4], Option<u16>, Option<u16>) = ([0.0; 4], None, None);
+    for t in 0..1000usize {
+        if t % 40 == 0 {
+            st = [
+                u(&mut env_rng, -3.0, 3.0),
+                u(&mut env_rng, -3.0, 3.0),
+                0.0,
+                0.0,
+            ];
+            (q1, pa) = (None, None);
+            ag_pr.reset_episode();
+        }
+        let a = (next_u32(&mut pol_rng) % 5) as u16;
+        let th = q1.map_or([0.0, 0.0], |k| thrusts[usize::from(k)]);
+        q1 = Some(a);
+        let vx = 0.85 * st[2] + th[0];
+        let vy = 0.85 * st[3] + th[1];
+        let nxt = [st[0] + vx, st[1] + vy, vx, vy];
+        let _ = ag_pr.observe(
+            &[st[0], st[1]],
+            &[],
+            pa,
+            Some(a),
+            Some(&[nxt[0], nxt[1]]),
+            true,
+        );
+        st = nxt;
+        pa = Some(a);
+    }
+    let sp = ag_pr.active_state_specs();
+    let has_pr0 = sp.iter().any(|(_, s)| s.input == StateInput::PrevRaw(0));
+    let has_pr1 = sp.iter().any(|(_, s)| s.input == StateInput::PrevRaw(1));
+    let has_pa = sp.iter().any(|(_, s)| s.input == StateInput::PrevAct);
+    if !has_pr0 || !has_pr1 || !has_pa || !ag_pr.active_state_deps_valid() || ag_pr.n_modes() != 1 {
+        println!(
+            "  [FAIL] Stage 11.1 PrevRaw+PrevAct discovery failed (pr0={has_pr0} pr1={has_pr1} pa={has_pa} modes={})",
+            ag_pr.n_modes()
+        );
+        return false;
+    }
+    let snap_pr = save_bytes(&ag_pr).unwrap();
+    let mod_pr = ag_pr.model_bytes().unwrap();
+    let qp_pr = ag_pr.query(&[st[0], st[1]], &[], pa, Some(0));
+    if save_bytes(&ag_pr).unwrap() != snap_pr {
+        println!("  [FAIL] Stage 11.1 PrevRaw query mutated state");
+        return false;
+    }
+    let mut fz_pr = ag_pr.clone();
+    let fp_pr = fz_pr.step_frozen(&[st[0], st[1]], &[], pa, Some(0));
+    let _ = fz_pr.step_frozen(&fp_pr.values, &[], Some(0), Some(1));
+    if qp_pr != fp_pr || fz_pr.model_bytes().unwrap() != mod_pr {
+        println!("  [FAIL] Stage 11.1 PrevRaw query != step_frozen or model_bytes mutated");
+        return false;
+    }
+    // Episode-start translation invariance (no artificial PrevRaw = 0.0 spike at t = 0).
+    let mut t0 = ag_pr.clone();
+    t0.reset_runtime();
+    let p_org = t0.query(&[0.0, 0.0], &[], None, Some(0)).values;
+    let p_sh = t0.query(&[5.0, -3.0], &[], None, Some(0)).values;
+    let disp_err = ((p_sh[0] - 5.0) - p_org[0]).abs() + ((p_sh[1] + 3.0) - p_org[1]).abs();
+    if disp_err > 2e-2 {
+        println!(
+            "  [FAIL] Stage 11.1 PrevRaw broke episode-start translation invariance ({disp_err:.4})"
+        );
+        return false;
+    }
+    let mut ag_pr_copy: RelationAgent = load_bytes(&snap_pr).unwrap();
+    for step in 0..16usize {
+        let a = (step % 5) as u16;
+        let x = [0.2 * step as f64, -0.1 * step as f64];
+        let p1 = ag_pr.observe(&x, &[], pa, Some(a), Some(&x), true);
+        let p2 = ag_pr_copy.observe(&x, &[], pa, Some(a), Some(&x), true);
+        if p1 != p2 {
+            println!("  [FAIL] Stage 11.1 PrevRaw checkpoint continuation diverged");
+            return false;
+        }
+        pa = Some(a);
+    }
+    if save_bytes(&ag_pr).unwrap() != save_bytes(&ag_pr_copy).unwrap() {
+        println!("  [FAIL] Stage 11.1 PrevRaw post-checkpoint bytes diverged");
+        return false;
+    }
+
+    // 2. SubspaceQuad continuous distance(), triple contract on |by - py| <= 0.14, & 5% sparse noise.
+    let mut ag_sq = RelationAgent::new(RelationConfig::binary(2, 0, 0, 8582));
+    for _ in 0..1000 {
+        let py = u(&mut env_rng, 0.12, 0.88);
+        let want = (next_u32(&mut env_rng) & 1) == 0;
+        let by = if want {
+            (py + u(&mut env_rng, -0.14, 0.14)).clamp(0.0, 1.0)
+        } else {
+            let mut v = u(&mut env_rng, 0.0, 1.0);
+            while (v - py).abs() <= 0.14 {
+                v = u(&mut env_rng, 0.0, 1.0);
+            }
+            v
+        };
+        let _ = ag_sq.observe(&[by, py], &[], None, None, Some(&[f64::from(want)]), true);
+    }
+    let cid_opt = ag_sq.active_concept_of_mode(0);
+    let snap_sq = save_bytes(&ag_sq).unwrap();
+    let d_in = cid_opt.and_then(|c| ag_sq.concept_distance(c, &[0.5, 0.5], &[], None));
+    let d_out = cid_opt.and_then(|c| ag_sq.concept_distance(c, &[0.1, 0.9], &[], None));
+    let qp_sq = ag_sq.query(&[0.5, 0.52], &[], None, None);
+    let fp_sq = ag_sq.clone().step_frozen(&[0.5, 0.52], &[], None, None);
+    if ag_sq.active_geo_kind() != Some(GeoPredKind::SubspaceQuad)
+        || d_in.zip(d_out).is_none_or(|(di, do_)| !(di < do_))
+        || save_bytes(&ag_sq).unwrap() != snap_sq
+        || qp_sq != fp_sq
+    {
+        println!(
+            "  [FAIL] Stage 11.1 SubspaceQuad contract failed (kind={:?} d_in={d_in:?} d_out={d_out:?})",
+            ag_sq.active_geo_kind()
+        );
+        return false;
+    }
+    let mut ag_sn = RelationAgent::new(RelationConfig::binary(4, 0, 0, 8583));
+    for _ in 0..1000 {
+        let x = [
+            u(&mut env_rng, -2.0, 2.0),
+            u(&mut env_rng, -2.0, 2.0),
+            u(&mut env_rng, -2.0, 2.0),
+            u(&mut env_rng, -2.0, 2.0),
+        ];
+        let y = f64::from((next_u32(&mut env_rng) % 20) == 0);
+        let _ = ag_sn.observe(&x, &[], None, None, Some(&[y]), true);
+    }
+    if !ag_sn.concept_infos().is_empty() || ag_sn.active_concept_of_mode(0).is_some() {
+        println!("  [FAIL] Stage 11.1 5% sparse unsolvable noise promoted a concept");
+        return false;
+    }
+
+    // 3. SpatialRegimePool triple contract on BoxWalls + 4D5A WN & 15% failure immunity.
+    let mut ag_reg = RelationAgent::new(RelationConfig::continuous(4, 0, 5, 4, 8584));
+    let mut wst = [0.0f64; 4];
+    let mut wpa = None;
+    for t in 0..2400usize {
+        if t % 40 == 0 {
+            wst = [
+                u(&mut env_rng, -2.8, 2.8),
+                u(&mut env_rng, -2.8, 2.8),
+                0.0,
+                0.0,
+            ];
+            wpa = None;
+            ag_reg.reset_episode();
+        }
+        let a = (next_u32(&mut pol_rng) % 5) as u16;
+        let th = thrusts[usize::from(a)];
+        let mut vx = 0.85 * wst[2] + th[0];
+        let mut vy = 0.85 * wst[3] + th[1];
+        let mut px = wst[0] + vx;
+        let mut py = wst[1] + vy;
+        if px > 3.0 {
+            px = 3.0 - (px - 3.0).min(0.5);
+            vx = -0.8 * vx.abs();
+        } else if px < -3.0 {
+            px = -3.0 + (-3.0 - px).min(0.5);
+            vx = 0.8 * vx.abs();
+        }
+        if py > 3.0 {
+            py = 3.0 - (py - 3.0).min(0.5);
+            vy = -0.8 * vy.abs();
+        } else if py < -3.0 {
+            py = -3.0 + (-3.0 - py).min(0.5);
+            vy = 0.8 * vy.abs();
+        }
+        let nxt = [px, py, vx, vy];
+        let _ = ag_reg.observe(&wst, &[], wpa, Some(a), Some(&nxt), true);
+        wst = nxt;
+        wpa = Some(a);
+    }
+    let snap_reg = save_bytes(&ag_reg).unwrap();
+    let mod_reg = ag_reg.model_bytes().unwrap();
+    let _ = ag_reg.active_spatial_regime(&[2.9, 0.0, 0.8, 0.0], &[], wpa, Some(0));
+    let qp_reg = ag_reg.query(&[2.9, 0.0, 0.8, 0.0], &[], wpa, Some(0));
+    if ag_reg.spatial_regime_count() == 0 || save_bytes(&ag_reg).unwrap() != snap_reg {
+        println!(
+            "  [FAIL] Stage 11.1 SpatialRegimePool failed discovery or mutated on read-only query (regs={})",
+            ag_reg.spatial_regime_count()
+        );
+        return false;
+    }
+    let mut fz_reg = ag_reg.clone();
+    let fp_reg = fz_reg.step_frozen(&[2.9, 0.0, 0.8, 0.0], &[], wpa, Some(0));
+    let _ = fz_reg.step_frozen(&fp_reg.values, &[], Some(0), Some(1));
+    if qp_reg != fp_reg || fz_reg.model_bytes().unwrap() != mod_reg {
+        println!(
+            "  [FAIL] Stage 11.1 SpatialRegimePool query != step_frozen or model_bytes mutated"
+        );
+        return false;
+    }
+    let mut ag_reg_copy: RelationAgent = load_bytes(&snap_reg).unwrap();
+    for step in 0..16usize {
+        let a = (step % 5) as u16;
+        let x = [2.8, 0.1 * step as f64, 0.6, 0.0];
+        let p1 = ag_reg.observe(&x, &[], wpa, Some(a), Some(&x), true);
+        let p2 = ag_reg_copy.observe(&x, &[], wpa, Some(a), Some(&x), true);
+        if p1 != p2 {
+            println!("  [FAIL] Stage 11.1 SpatialRegimePool checkpoint continuation diverged");
+            return false;
+        }
+        wpa = Some(a);
+    }
+    if save_bytes(&ag_reg).unwrap() != save_bytes(&ag_reg_copy).unwrap() {
+        println!("  [FAIL] Stage 11.1 SpatialRegimePool post-checkpoint bytes diverged");
+        return false;
+    }
+
+    // 4. 4D 5-action continuous white noise & 15% stochastic action failure immunity.
+    let mut ag_wn = RelationAgent::new(RelationConfig::continuous(4, 0, 5, 4, 8585));
+    let mut wn_pa = None;
+    for _ in 0..600 {
+        let x = [
+            u(&mut env_rng, -2.0, 2.0),
+            u(&mut env_rng, -2.0, 2.0),
+            u(&mut env_rng, -2.0, 2.0),
+            u(&mut env_rng, -2.0, 2.0),
+        ];
+        let y = [
+            u(&mut env_rng, -2.0, 2.0),
+            u(&mut env_rng, -2.0, 2.0),
+            u(&mut env_rng, -2.0, 2.0),
+            u(&mut env_rng, -2.0, 2.0),
+        ];
+        let a = (next_u32(&mut pol_rng) % 5) as u16;
+        let _ = ag_wn.observe(&x, &[], wn_pa, Some(a), Some(&y), true);
+        wn_pa = Some(a);
+    }
+    let mut ag_f = RelationAgent::new(RelationConfig::continuous(4, 0, 5, 4, 8586));
+    let (mut fst, mut fpa) = ([0.0f64; 4], None);
+    for t in 0..600usize {
+        if t % 40 == 0 {
+            fst = [
+                u(&mut env_rng, -3.0, 3.0),
+                u(&mut env_rng, -3.0, 3.0),
+                0.0,
+                0.0,
+            ];
+            fpa = None;
+            ag_f.reset_episode();
+        }
+        let a = (next_u32(&mut pol_rng) % 5) as u16;
+        let failed = (next_u32(&mut env_rng) % 100) < 15;
+        let th = if failed {
+            [0.0, 0.0]
+        } else {
+            thrusts[usize::from(a)]
+        };
+        let vx = 0.85 * fst[2] + th[0];
+        let vy = 0.85 * fst[3] + th[1];
+        let nxt = [fst[0] + vx, fst[1] + vy, vx, vy];
+        let _ = ag_f.observe(&fst, &[], fpa, Some(a), Some(&nxt), true);
+        fst = nxt;
+        fpa = Some(a);
+    }
+    if ag_wn.spatial_regime_count() != 0
+        || ag_wn.latched_slots() != 0
+        || ag_wn.n_modes() != 1
+        || ag_f.spatial_regime_count() != 0
+        || ag_f.stats().revocations > 1
+    {
+        println!(
+            "  [FAIL] Stage 11.1 WN/15%-failure immunity failed (wn_reg={} wn_lat={} f_reg={} f_rev={})",
+            ag_wn.spatial_regime_count(),
+            ag_wn.latched_slots(),
+            ag_f.spatial_regime_count(),
+            ag_f.stats().revocations,
+        );
+        return false;
+    }
+
+    println!(
+        "  [PASS] Stage 11.1 relations & regimes (PrevRaw+PrevAct triple+invariance / SubspaceQuad distance+sparse-noise / SpatialRegime triple+WN+15%-fail)"
     );
     true
 }

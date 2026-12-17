@@ -211,7 +211,7 @@ impl LatchBank {
                 .iter()
                 .find(|l| l.id == src)
                 .map_or(1, |l| l.width.max(1)),
-            StateInput::Raw(_) | StateInput::Unit => 1,
+            StateInput::Raw(_) | StateInput::PrevRaw(_) | StateInput::Unit => 1,
         }
     }
 
@@ -370,6 +370,7 @@ impl LatchBank {
         &self,
         cur: &[f64],
         cont: &[f64],
+        prev_cont: &[f64],
         disc: &[u8],
         prev_act: Option<u16>,
     ) -> Vec<f64> {
@@ -382,6 +383,7 @@ impl LatchBank {
                 let next = lh.spec.eval_step_vec(
                     &cur[r.clone()],
                     cont,
+                    prev_cont,
                     disc,
                     prev_act,
                     &ids,
@@ -400,6 +402,7 @@ impl LatchBank {
         &self,
         cur: &mut [f64],
         cont: &[f64],
+        prev_cont: &[f64],
         disc: &[u8],
         prev_act: Option<u16>,
     ) -> Vec<f64> {
@@ -412,6 +415,7 @@ impl LatchBank {
                 let next = lh.spec.eval_step_vec(
                     &prev[r.clone()],
                     cont,
+                    prev_cont,
                     disc,
                     prev_act,
                     &ids,
@@ -427,6 +431,7 @@ impl LatchBank {
     pub(crate) fn advance_shadows(
         &mut self,
         cont: &[f64],
+        prev_cont: &[f64],
         disc: &[u8],
         prev_act: Option<u16>,
         prev_active: &[f64],
@@ -445,6 +450,7 @@ impl LatchBank {
                     ls.val1 = spec.eval_step_vec(
                         &ls.val1,
                         cont,
+                        prev_cont,
                         disc,
                         prev_act,
                         &ids,
@@ -468,6 +474,7 @@ impl LatchBank {
                     ls.val1 = first.eval_step_vec(
                         &prev_v1,
                         cont,
+                        prev_cont,
                         disc,
                         prev_act,
                         &ids,
@@ -649,10 +656,15 @@ impl LatchBank {
                 let better = match winner {
                     None => true,
                     Some((_, br, bc, bd, brank)) => {
-                        if (rel - br).abs() > 1e-3 {
+                        if is_comp != bc {
+                            // A 2-node Compound must beat a simultaneously winning Single by >=2%.
+                            if is_comp {
+                                rel > br + 0.02
+                            } else {
+                                rel + 0.02 >= br
+                            }
+                        } else if (rel - br).abs() > 1e-3 {
                             rel > br
-                        } else if is_comp != bc {
-                            !is_comp
                         } else if is_dorm != bd {
                             is_dorm
                         } else {
@@ -1016,7 +1028,10 @@ impl LatchBank {
             let sp = dl.spec;
             let allowed_single = (enable_recurrent
                 || (sp.mode == StateMode::Assign
-                    && matches!(sp.input, StateInput::Raw(_) | StateInput::PrevAct)))
+                    && matches!(
+                        sp.input,
+                        StateInput::Raw(_) | StateInput::PrevRaw(_) | StateInput::PrevAct
+                    )))
                 && (enable_prev_state || !matches!(sp.input, StateInput::PrevState(_)));
             if allowed_single {
                 let p = ShadowPlan::Single(sp);
@@ -1073,14 +1088,28 @@ impl LatchBank {
                 }
             }
             for c in 0..cont_dim {
+                // On `EveryStep`, `Assign(Raw(c))` would duplicate live `cont[c]` already in `z_t`;
+                // use 1-slot `PrevRaw(c)` (`x_{t-1}`) instead, while keeping `Disc` latches on `Raw(c)`.
+                // When explicit discrete triggers exist (`disc_dim > 0`), queue `EveryStep + PrevRaw`
+                // behind discrete-cue triggers so episodic cue-latches are not crowded out.
+                let is_every = trig == StateTrigger::EveryStep;
+                let assign_input = if is_every {
+                    StateInput::PrevRaw(c)
+                } else {
+                    StateInput::Raw(c)
+                };
                 let s_asgn = StateSpec {
                     trigger: trig,
-                    input: StateInput::Raw(c),
+                    input: assign_input,
                     mode: StateMode::Assign,
                 };
                 let p_asgn = ShadowPlan::Single(s_asgn);
                 if self.plan_available(p_asgn) && !contains_plan(&priority_plans, p_asgn) {
-                    q_assign_raw.push(p_asgn);
+                    if is_every && disc_dim > 0 {
+                        q_prev_state.push(p_asgn);
+                    } else {
+                        q_assign_raw.push(p_asgn);
+                    }
                 }
                 if enable_recurrent {
                     let s_acc = StateSpec {

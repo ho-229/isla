@@ -12,14 +12,14 @@
 use super::evidence::{ActionOutcomeStats, DimKey, HypId, Perm, PrequentialTest, REL_GAIN};
 use super::metric::{
     GeoPredKind, GeoPredicate, MIN_PROPOSE_BUF, SampleRing, brier, build_diag_ball,
-    build_halfspace, build_iso_ball,
+    build_halfspace, build_iso_ball, build_subspace_quad,
 };
 use serde::{Deserialize, Serialize};
 
 pub const MAX_CONCEPTS: usize = 16;
 const MAX_GEO_SHADOWS: usize = 8;
 const GEO_MIN_N: u32 = 40;
-const GEO_MAX_AGE: u32 = 320;
+const GEO_MAX_AGE: u32 = 480;
 const DEDUP_AGREE_HI: f64 = 0.92;
 const DEDUP_AGREE_LO: f64 = 0.08;
 
@@ -190,6 +190,11 @@ impl ConceptLibrary {
             .iter()
             .find(|c| c.pred.id == id)
             .map(|c| &c.pred)
+    }
+
+    pub(crate) fn distance(&self, id: HypId, z: &[f64], live_keys: &[DimKey]) -> Option<f64> {
+        let entry = self.concepts.iter().find(|c| c.pred.id == id)?;
+        entry.pred.distance_keyed(z, &entry.dim_keys, live_keys)
     }
 
     pub(crate) fn touch(&mut self, id: HypId, tick: u64) {
@@ -365,9 +370,9 @@ impl ConceptLibrary {
                 let beats = if winner.is_none() {
                     true
                 } else if is_child && !best_is_child {
-                    g + 0.015 >= best_gain
+                    g + 0.04 >= best_gain
                 } else if !is_child && best_is_child {
-                    g > best_gain + 0.015
+                    g > best_gain + 0.04
                 } else {
                     g > best_gain
                 };
@@ -454,12 +459,23 @@ impl ConceptLibrary {
 
         self.base_n += 1;
         self.base_sum += y;
+        let base_p = if self.base_n > 0 {
+            self.base_sum / (self.base_n as f64)
+        } else {
+            0.5
+        };
+        let base_brier = base_p * (1.0 - base_p);
+        let brier_thresh = if self.base_n >= 40 {
+            0.08f64.min((0.45 * base_brier).max(0.01))
+        } else {
+            0.08
+        };
         let active_frozen = active_cid
             .and_then(|id| self.get(id))
             .is_some_and(|p| p.locked);
         let need_new = active_cid.is_none()
-            || active_brier > 0.08
-            || (!active_frozen && self.rings[q][ring_idx].brier_ema > 0.08);
+            || active_brier > brier_thresh
+            || (!active_frozen && self.rings[q][ring_idx].brier_ema > brier_thresh);
         if need_new {
             self.rings[q][ring_idx].push(z, self.dim, y, active_loss);
         }
@@ -670,6 +686,30 @@ impl ConceptLibrary {
             );
             let dk = keys_for_dims(&db.active_dims, dim_keys);
             self.shadows.push(ConceptShadow::new(q, db, dk));
+            added += 1;
+        }
+        if self.shadows.len() < MAX_GEO_SHADOWS
+            && !self.shadows.iter().any(|s| {
+                s.target_mode == q
+                    && s.pred.kind == GeoPredKind::SubspaceQuad
+                    && s.pred.source_action == source_action
+                    && s.pred.parent.is_none()
+            })
+            && let Some(sq) = build_subspace_quad(
+                &self.rings[q][ring_idx],
+                d,
+                source_action,
+                &m1,
+                &m0,
+                &v1,
+                &v0,
+                true,
+                3,
+                next_id,
+            )
+        {
+            let sk = keys_for_dims(&sq.active_dims, dim_keys);
+            self.shadows.push(ConceptShadow::new(q, sq, sk));
             added += 1;
         }
         added

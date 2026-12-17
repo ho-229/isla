@@ -57,11 +57,15 @@ pub(crate) struct ConceptBinding {
     #[serde(default)]
     reverify_cls_pos_brier: f64,
     #[serde(default)]
+    reverify_cls_pos_tp: u32,
+    #[serde(default)]
     reverify_cls_neg_base: PrequentialTest,
     #[serde(default)]
     reverify_cls_neg_act: PrequentialTest,
     #[serde(default)]
     reverify_cls_neg_brier: f64,
+    #[serde(default)]
+    reverify_cls_neg_tp: u32,
     surprise: SurpriseMonitor,
     #[serde(default)]
     active_adv: ActionOutcomeStats,
@@ -90,9 +94,11 @@ impl ConceptBinding {
             reverify_cls_pos_base: PrequentialTest::default(),
             reverify_cls_pos_act: PrequentialTest::default(),
             reverify_cls_pos_brier: 0.25,
+            reverify_cls_pos_tp: 0,
             reverify_cls_neg_base: PrequentialTest::default(),
             reverify_cls_neg_act: PrequentialTest::default(),
             reverify_cls_neg_brier: 0.25,
+            reverify_cls_neg_tp: 0,
             surprise: SurpriseMonitor::new(),
             active_adv: ActionOutcomeStats::default(),
             recent_brier: 0.25,
@@ -134,9 +140,11 @@ impl ConceptBinding {
         self.reverify_cls_pos_base = PrequentialTest::default();
         self.reverify_cls_pos_act = PrequentialTest::default();
         self.reverify_cls_pos_brier = 0.25;
+        self.reverify_cls_pos_tp = 0;
         self.reverify_cls_neg_base = PrequentialTest::default();
         self.reverify_cls_neg_act = PrequentialTest::default();
         self.reverify_cls_neg_brier = 0.25;
+        self.reverify_cls_neg_tp = 0;
     }
 
     /// Dual-polarity prospective re-verification for smooth pure classification (`p` vs `1 - p`).
@@ -156,16 +164,24 @@ impl ConceptBinding {
         self.reverify_cls_pos_act.record(lp, active_loss);
         self.reverify_cls_neg_base.record(ln, base_loss);
         self.reverify_cls_neg_act.record(ln, active_loss);
+        if y >= 0.5 && raw_p >= 0.5 {
+            self.reverify_cls_pos_tp = self.reverify_cls_pos_tp.saturating_add(1);
+        }
+        if y >= 0.5 && raw_p < 0.5 {
+            self.reverify_cls_neg_tp = self.reverify_cls_neg_tp.saturating_add(1);
+        }
 
-        let pos_ok = self
-            .reverify_cls_pos_base
-            .wins_z(MIN_PROSP_N, REL_GAIN, z_crit, 1e-4)
+        let pos_ok = self.reverify_cls_pos_tp >= 2
+            && self
+                .reverify_cls_pos_base
+                .wins_z(MIN_PROSP_N, REL_GAIN, z_crit, 1e-4)
             && self
                 .reverify_cls_pos_act
                 .wins_z(MIN_PROSP_N, REL_GAIN, z_crit, 1e-4);
-        let neg_ok = self
-            .reverify_cls_neg_base
-            .wins_z(MIN_PROSP_N, REL_GAIN, z_crit, 1e-4)
+        let neg_ok = self.reverify_cls_neg_tp >= 2
+            && self
+                .reverify_cls_neg_base
+                .wins_z(MIN_PROSP_N, REL_GAIN, z_crit, 1e-4)
             && self
                 .reverify_cls_neg_act
                 .wins_z(MIN_PROSP_N, REL_GAIN, z_crit, 1e-4);
@@ -196,6 +212,11 @@ impl ConceptBinding {
     }
 
     fn activate_from_reverify_cls(&mut self, inverted: bool, perm: Perm) {
+        for row in &mut self.outcomes {
+            for st in row {
+                *st = ActionOutcomeStats::default();
+            }
+        }
         self.cls_inverted = inverted;
         self.recent_brier = if inverted {
             self.reverify_cls_neg_brier
@@ -221,12 +242,24 @@ impl ConceptBinding {
         let err_sq = (y - pred_c) * (y - pred_c);
         self.recent_brier = 0.97 * self.recent_brier + 0.03 * err_sq;
         self.active_adv.update(base_loss - err_sq);
-        // Correctly classified smooth-margin points (`err_sq <= 0.25`) are not contradictions.
-        let surp_err = if err_sq <= 0.25 { 0.0 } else { err_sq };
-        let chronic_useless = self.recent_brier >= 0.21
-            && self.active_adv.n_eff >= 24.0
-            && self.active_adv.mean <= 0.01;
-        if self.surprise.observe_binary(surp_err) || chronic_useless {
+        // Only strong contradictions (`err_sq > 0.72`, i.e. |y - p| > 0.85) count as hard regime
+        // errors on smooth geometric boundaries; capping per-step increment at `2.0` requires ~6
+        // hard contradictions rather than 3 rim grazes while revoking cleanly on goal relocation.
+        let surp_err = if err_sq <= 0.72 { 0.0 } else { err_sq };
+        let pos_bit = usize::from(!self.cls_inverted);
+        let pos_collapsed =
+            self.outcomes[pos_bit][0].n_eff >= 6.0 && self.outcomes[pos_bit][0].mean < 0.25;
+        let neg_adv = self.active_adv.n_eff >= 24.0
+            && self.active_adv.mean <= -0.002
+            && self.active_adv.mean < -1.5 * self.active_adv.se();
+        let chronic_useless = pos_collapsed
+            || neg_adv
+            || (self.recent_brier >= 0.21
+                && self.active_adv.n_eff >= 24.0
+                && self.active_adv.mean <= 0.01);
+        let active_evidence = pred_c >= 0.5 || y >= 0.5;
+        let surp_rev = active_evidence && self.surprise.observe_binary_capped(surp_err, 2.0);
+        if surp_rev || chronic_useless {
             self.perm = Perm::Think;
             self.revoked = true;
             self.surprise.reset_after_revoke();
@@ -300,9 +333,13 @@ impl ConceptBinding {
         let err_sq = (y - pred_c) * (y - pred_c);
         self.recent_brier = 0.97 * self.recent_brier + 0.03 * err_sq;
         self.active_adv.update(base_loss - err_sq);
-        let chronic_useless = self.recent_brier >= 0.21
-            && self.active_adv.n_eff >= 24.0
-            && self.active_adv.mean <= 0.01;
+        let neg_adv = self.active_adv.n_eff >= 24.0
+            && self.active_adv.mean <= -0.002
+            && self.active_adv.mean < -1.5 * self.active_adv.se();
+        let chronic_useless = neg_adv
+            || (self.recent_brier >= 0.21
+                && self.active_adv.n_eff >= 24.0
+                && self.active_adv.mean <= 0.01);
         if self.surprise.observe_binary(err_sq) || chronic_useless {
             self.perm = Perm::Think;
             self.revoked = true;
@@ -407,6 +444,28 @@ impl ContAffineCell {
         cell
     }
 
+    fn project_replaced_affine(
+        new_in: usize,
+        drop_cols: &[usize],
+        src: &RlsAffine,
+    ) -> Option<RlsAffine> {
+        if src.in_dim == new_in {
+            return Some(src.clone());
+        }
+        if src.in_dim != new_in + drop_cols.len() {
+            return None;
+        }
+        let mut cur = src.clone();
+        let mut sorted = drop_cols.to_vec();
+        sorted.sort_unstable();
+        for &col in sorted.iter().rev() {
+            if col < cur.in_dim {
+                cur = cur.drop_col(col);
+            }
+        }
+        (cur.in_dim == new_in).then_some(cur)
+    }
+
     fn from_replaced(
         new_in: usize,
         out_dim: usize,
@@ -415,22 +474,8 @@ impl ContAffineCell {
         perm: Perm,
     ) -> Self {
         let mut cell = Self::new(new_in, out_dim);
-        if let Some(src) = af {
-            if src.in_dim == new_in {
-                cell.affine = src.clone();
-            } else if src.in_dim == new_in + drop_cols.len() {
-                let mut cur = src.clone();
-                let mut sorted = drop_cols.to_vec();
-                sorted.sort_unstable();
-                for &col in sorted.iter().rev() {
-                    if col < cur.in_dim {
-                        cur = cur.drop_col(col);
-                    }
-                }
-                if cur.in_dim == new_in {
-                    cell.affine = cur;
-                }
-            }
+        if let Some(proj) = af.and_then(|s| Self::project_replaced_affine(new_in, drop_cols, s)) {
+            cell.affine = proj;
         }
         cell.perm = perm;
         cell.recent_mse = 0.0;
@@ -440,20 +485,8 @@ impl ContAffineCell {
     fn from_replaced_bin(new_in: usize, drop_cols: &[usize], af: Option<&RlsAffine>) -> Self {
         let mut cell = Self::new(new_in, 1);
         if let Some(src) = af {
-            if src.in_dim == new_in {
-                cell.affine = src.clone();
-            } else if src.in_dim == new_in + drop_cols.len() {
-                let mut cur = src.clone();
-                let mut sorted = drop_cols.to_vec();
-                sorted.sort_unstable();
-                for &col in sorted.iter().rev() {
-                    if col < cur.in_dim {
-                        cur = cur.drop_col(col);
-                    }
-                }
-                if cur.in_dim == new_in {
-                    cell.affine = cur;
-                }
+            if let Some(proj) = Self::project_replaced_affine(new_in, drop_cols, src) {
+                cell.affine = proj;
             }
             if cell.affine.n >= (new_in as u64 + 2) {
                 cell.perm = Perm::Predict;
@@ -581,6 +614,7 @@ impl ContAffineCell {
         in_dim: usize,
         out_dim: usize,
     ) -> (bool, bool) {
+        let warm = self.affine.n >= (self.affine.in_dim as u64 + 3);
         let revoked = if self.perm != Perm::Think {
             let pre = self.predict(z, true);
             let mse = vec_mse(&pre, tgt);
@@ -589,7 +623,7 @@ impl ContAffineCell {
             } else {
                 0.90 * self.recent_mse + 0.10 * mse
             };
-            self.surprise.observe(mse, scale_var)
+            warm && self.surprise.observe(mse, scale_var)
         } else {
             false
         };
@@ -979,6 +1013,22 @@ impl ModeSlot {
         }
     }
 
+    /// Replace free-space continuous cells with clean outside-regime cells learned during
+    /// spatial-regime validation (eliminating pre-split contact pollution).
+    pub(crate) fn install_clean_cont_out_cells(&mut self, out_cells: &[RlsAffine]) {
+        for (cell, src) in self.cont_acts.iter_mut().zip(out_cells.iter()) {
+            if src.in_dim == cell.affine.in_dim
+                && src.out_dim == cell.affine.out_dim
+                && src.n >= (src.in_dim as u64 + 3)
+            {
+                cell.affine = src.clone();
+                cell.perm = Perm::Predict;
+                cell.surprise = SurpriseMonitor::new();
+                cell.recent_mse = 0.0;
+            }
+        }
+    }
+
     /// Strict `Think` gate: `Perm::Think` never exposes unvalidated affine weights externally.
     pub(crate) fn predict_cont(&self, z: &[f64], act: Option<u16>, allow_affine: bool) -> Vec<f64> {
         self.cont_cell(act).predict(z, allow_affine)
@@ -1187,6 +1237,43 @@ impl ModeSlot {
         (fallback_p, Perm::Think)
     }
 
+    fn finish_reverify_switch(
+        &mut self,
+        active_cid: Option<HypId>,
+        win_cid: HypId,
+        cls_inv: Option<bool>,
+        promote_perm: Perm,
+    ) {
+        if let Some(old_cid) = active_cid
+            && old_cid != win_cid
+            && let Some(ob) = self.binding_mut(old_cid)
+        {
+            ob.demote_revoked(false);
+        }
+        if let Some(wb) = self.binding_mut(win_cid) {
+            if let Some(inv) = cls_inv {
+                wb.activate_from_reverify_cls(inv, promote_perm);
+            } else {
+                wb.activate_from_reverify(promote_perm);
+            }
+        }
+        self.active_concept = Some(win_cid);
+        for b in &mut self.bindings {
+            if b.concept_id != win_cid {
+                b.reset_reverify();
+            }
+        }
+    }
+
+    fn finish_active_revoke(&mut self, did_revoke: bool) -> bool {
+        if did_revoke {
+            self.active_concept = None;
+            self.reset_all_reverify();
+            self.reset_slow_tracks();
+        }
+        did_revoke
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn step_dormant_reverify_cls(
         &mut self,
@@ -1215,21 +1302,7 @@ impl ModeSlot {
             }
         }
         if let Some((win_cid, inv, _)) = winner {
-            if let Some(old_cid) = active_cid
-                && old_cid != win_cid
-                && let Some(ob) = self.binding_mut(old_cid)
-            {
-                ob.demote_revoked(false);
-            }
-            if let Some(wb) = self.binding_mut(win_cid) {
-                wb.activate_from_reverify_cls(inv, promote_perm);
-            }
-            self.active_concept = Some(win_cid);
-            for b in &mut self.bindings {
-                if b.concept_id != win_cid {
-                    b.reset_reverify();
-                }
-            }
+            self.finish_reverify_switch(active_cid, win_cid, Some(inv), promote_perm);
             return (Some(win_cid), evals);
         }
         (None, evals)
@@ -1245,22 +1318,13 @@ impl ModeSlot {
             return false;
         };
         let Some(raw_p) = lookup_prob_opt(cprobs, cid) else {
-            // Active concept depends on a dormant latch -> release binding cleanly without deleting D.
-            if let Some(b) = self.binding_mut(cid) {
-                b.demote_revoked(true);
-            }
-            self.active_concept = None;
+            self.demote_active_if_cid(cid);
             return true;
         };
-        let did_revoke = self
+        let rev = self
             .binding_mut(cid)
             .is_some_and(|b| b.observe_active_step_cls(raw_p, y, base_loss));
-        if did_revoke {
-            self.active_concept = None;
-            self.reset_all_reverify();
-            self.reset_slow_tracks();
-        }
-        did_revoke
+        self.finish_active_revoke(rev)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1292,21 +1356,7 @@ impl ModeSlot {
             }
         }
         if let Some((win_cid, _)) = winner {
-            if let Some(old_cid) = active_cid
-                && old_cid != win_cid
-                && let Some(ob) = self.binding_mut(old_cid)
-            {
-                ob.demote_revoked(false);
-            }
-            if let Some(wb) = self.binding_mut(win_cid) {
-                wb.activate_from_reverify(promote_perm);
-            }
-            self.active_concept = Some(win_cid);
-            for b in &mut self.bindings {
-                if b.concept_id != win_cid {
-                    b.reset_reverify();
-                }
-            }
+            self.finish_reverify_switch(active_cid, win_cid, None, promote_perm);
             return (Some(win_cid), evals);
         }
         (None, evals)
@@ -1369,21 +1419,13 @@ impl ModeSlot {
             return false;
         };
         let Some(bit) = lookup_bit_opt(cbits, cid) else {
-            if let Some(b) = self.binding_mut(cid) {
-                b.demote_revoked(true);
-            }
-            self.active_concept = None;
+            self.demote_active_if_cid(cid);
             return true;
         };
-        let did_revoke = self
+        let rev = self
             .binding_mut(cid)
             .is_some_and(|b| b.observe_active_step(bit, act, y, base_loss));
-        if did_revoke {
-            self.active_concept = None;
-            self.reset_all_reverify();
-            self.reset_slow_tracks();
-        }
-        did_revoke
+        self.finish_active_revoke(rev)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1602,6 +1644,70 @@ impl BinShadowSlot {
     }
 }
 
+/// Compare one paired statistic `(si, sj)` under early-gap, 3-SE fast/long distinguishability,
+/// and TOST equivalence; returns `Some(EquivState::Distinguishable)` on immediate separation.
+#[allow(clippy::too_many_arguments)]
+fn check_stats_pair(
+    si: &ActionOutcomeStats,
+    sj: &ActionOutcomeStats,
+    q_i: usize,
+    q_j: usize,
+    a: usize,
+    early_n: u64,
+    early_gap: f64,
+    dist_margin: f64,
+    tost_tol: f64,
+    uncovered: &mut Option<(u8, u16)>,
+    all_tost_ok: &mut bool,
+) -> Option<EquivState> {
+    let ci = si.n_eff >= N_COV;
+    let cj = sj.n_eff >= N_COV;
+    if si.n_total >= early_n && sj.n_total >= early_n {
+        let early_diff = (si.mean - sj.mean).abs();
+        if early_diff >= early_gap && (!ci || !cj) {
+            return Some(EquivState::Distinguishable {
+                action: a as u16,
+                gap: early_diff,
+            });
+        }
+    }
+    if !ci || !cj {
+        if uncovered.is_none() {
+            let target_q = if si.n_eff <= sj.n_eff {
+                q_i as u8
+            } else {
+                q_j as u8
+            };
+            *uncovered = Some((target_q, a as u16));
+        }
+        return None;
+    }
+    let diff_f = (si.mean - sj.mean).abs();
+    let se_f = (si.se().powi(2) + sj.se().powi(2)).sqrt();
+    if diff_f - 3.0 * se_f >= dist_margin {
+        return Some(EquivState::Distinguishable {
+            action: a as u16,
+            gap: diff_f,
+        });
+    }
+    if si.n_long >= 16 && sj.n_long >= 16 {
+        let diff_l = (si.mean_long - sj.mean_long).abs();
+        let se_l = (si.se_long().powi(2) + sj.se_long().powi(2)).sqrt();
+        if diff_l - 3.0 * se_l >= dist_margin {
+            return Some(EquivState::Distinguishable {
+                action: a as u16,
+                gap: diff_l,
+            });
+        }
+        if diff_l + 3.0 * se_l > tost_tol || diff_f > 0.25 {
+            *all_tost_ok = false;
+        }
+    } else {
+        *all_tost_ok = false;
+    }
+    None
+}
+
 /// Concept- and continuous-response-aware four-state interventional equivalence classifier.
 pub(crate) fn classify_pair_slots(
     slots: &[ModeSlot],
@@ -1652,54 +1758,20 @@ pub(crate) fn classify_pair_slots(
             } else {
                 (&si_slot.base_outcomes[a], &sj_slot.base_outcomes[a])
             };
-            let ci = si.n_eff >= N_COV;
-            let cj = sj.n_eff >= N_COV;
-
-            if si.n_total >= 4 && sj.n_total >= 4 {
-                let early_diff = (si.mean - sj.mean).abs();
-                if early_diff >= 0.60 && (!ci || !cj) {
-                    return EquivState::Distinguishable {
-                        action: a as u16,
-                        gap: early_diff,
-                    };
-                }
-            }
-
-            if !ci || !cj {
-                if uncovered.is_none() {
-                    let target_q = if si.n_eff <= sj.n_eff {
-                        q_i as u8
-                    } else {
-                        q_j as u8
-                    };
-                    uncovered = Some((target_q, a as u16));
-                }
-                continue;
-            }
-
-            let diff_f = (si.mean - sj.mean).abs();
-            let se_f = (si.se().powi(2) + sj.se().powi(2)).sqrt();
-            if diff_f - 3.0 * se_f >= DIST_MARGIN {
-                return EquivState::Distinguishable {
-                    action: a as u16,
-                    gap: diff_f,
-                };
-            }
-            if si.n_long >= 16 && sj.n_long >= 16 {
-                let diff_l = (si.mean_long - sj.mean_long).abs();
-                let se_l = (si.se_long().powi(2) + sj.se_long().powi(2)).sqrt();
-                if diff_l - 3.0 * se_l >= DIST_MARGIN {
-                    return EquivState::Distinguishable {
-                        action: a as u16,
-                        gap: diff_l,
-                    };
-                }
-                let tost_ub = diff_l + 3.0 * se_l;
-                if tost_ub > EQ_TOST_TOL || diff_f > 0.25 {
-                    all_tost_ok = false;
-                }
-            } else {
-                all_tost_ok = false;
+            if let Some(d) = check_stats_pair(
+                si,
+                sj,
+                q_i,
+                q_j,
+                a,
+                4,
+                0.60,
+                DIST_MARGIN,
+                EQ_TOST_TOL,
+                &mut uncovered,
+                &mut all_tost_ok,
+            ) {
+                return d;
             }
         }
     }
@@ -1712,53 +1784,20 @@ pub(crate) fn classify_pair_slots(
             let rj = &sj_slot.cont_resp[a];
             let d = cont_dim.min(ri.len()).min(rj.len());
             for j in 0..d {
-                let si = &ri[j];
-                let sj = &rj[j];
-                let ci = si.n_eff >= N_COV;
-                let cj = sj.n_eff >= N_COV;
-                if si.n_total >= 8 && sj.n_total >= 8 {
-                    let early_diff = (si.mean - sj.mean).abs();
-                    if early_diff >= 0.45 && (!ci || !cj) {
-                        return EquivState::Distinguishable {
-                            action: a as u16,
-                            gap: early_diff,
-                        };
-                    }
-                }
-                if !ci || !cj {
-                    if uncovered.is_none() {
-                        let target_q = if si.n_eff <= sj.n_eff {
-                            q_i as u8
-                        } else {
-                            q_j as u8
-                        };
-                        uncovered = Some((target_q, a as u16));
-                    }
-                    continue;
-                }
-                let diff_f = (si.mean - sj.mean).abs();
-                let se_f = (si.se().powi(2) + sj.se().powi(2)).sqrt();
-                if diff_f - 3.0 * se_f >= CONT_DIST_MARGIN {
-                    return EquivState::Distinguishable {
-                        action: a as u16,
-                        gap: diff_f,
-                    };
-                }
-                if si.n_long >= 16 && sj.n_long >= 16 {
-                    let diff_l = (si.mean_long - sj.mean_long).abs();
-                    let se_l = (si.se_long().powi(2) + sj.se_long().powi(2)).sqrt();
-                    if diff_l - 3.0 * se_l >= CONT_DIST_MARGIN {
-                        return EquivState::Distinguishable {
-                            action: a as u16,
-                            gap: diff_l,
-                        };
-                    }
-                    let tost_ub = diff_l + 3.0 * se_l;
-                    if tost_ub > CONT_EQ_TOST_TOL || diff_f > 0.25 {
-                        all_tost_ok = false;
-                    }
-                } else {
-                    all_tost_ok = false;
+                if let Some(dist) = check_stats_pair(
+                    &ri[j],
+                    &rj[j],
+                    q_i,
+                    q_j,
+                    a,
+                    8,
+                    0.45,
+                    CONT_DIST_MARGIN,
+                    CONT_EQ_TOST_TOL,
+                    &mut uncovered,
+                    &mut all_tost_ok,
+                ) {
+                    return dist;
                 }
             }
         }

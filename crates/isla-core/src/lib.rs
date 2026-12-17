@@ -26,6 +26,7 @@ pub use relation::{
     evidence::{DimKey, EquivState, HypId, Perm, SymmetryHyp},
     metric::{GeoPredKind, GeoPredicate},
     mode_graph::{ModeGraph, ModeRule, TransKey},
+    screen::{RegimeSpace, SpatialRegimeInfo},
     telemetry::{
         InternalStateFeatures, LearningActionKind, LearningEvent, LearningTelemetry, ThinkPolicy,
     },

@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 pub enum StateInput {
     /// Raw continuous observation channel `cont_obs[idx]`.
     Raw(usize),
+    /// Previous-tick raw continuous observation channel `prev_cont[idx]` (`0.0` at episode start).
+    PrevRaw(usize),
     /// Previous-tick value of an existing active state node (stable `HypId`, compositional).
     PrevState(HypId),
     /// Constant unit impulse `1.0` (enables trigger counting / elapsed-event tracking).
@@ -82,12 +84,14 @@ impl StateSpec {
     }
 
     /// Synchronous state transition writing into `out` (length == node column width), reading
-    /// `cur_val`, raw `cont`, `prev_act`, and pre-tick active values `(prev_ids, prev_ranges, prev_vals)`.
+    /// `cur_val`, raw `cont`, `prev_cont`, `disc`, `prev_act`, and pre-tick active values
+    /// `(prev_ids, prev_ranges, prev_vals)`.
     #[allow(clippy::too_many_arguments)]
     pub fn eval_step_vec(
         &self,
         cur_val: &[f64],
         cont: &[f64],
+        prev_cont: &[f64],
         disc: &[u8],
         prev_act: Option<u16>,
         prev_ids: &[HypId],
@@ -100,6 +104,12 @@ impl StateSpec {
         }
         let u: Vec<f64> = match self.input {
             StateInput::Raw(j) => vec![cont.get(j).copied().unwrap_or(0.0)],
+            StateInput::PrevRaw(j) => vec![
+                prev_cont
+                    .get(j)
+                    .copied()
+                    .unwrap_or_else(|| cont.get(j).copied().unwrap_or(0.0)),
+            ],
             StateInput::PrevState(src_id) => prev_ids
                 .iter()
                 .position(|&id| id == src_id)
@@ -131,9 +141,9 @@ impl StateSpec {
     /// Canonical simplicity rank for tie-breaking equally accurate candidates (lower is simpler).
     pub fn mdl_rank(&self) -> u8 {
         match (self.mode, self.input) {
-            (StateMode::Assign, StateInput::Raw(_)) => 0,
+            (StateMode::Assign, StateInput::Raw(_) | StateInput::PrevRaw(_)) => 0,
             (StateMode::Assign, StateInput::PrevAct) => 0,
-            (StateMode::Accumulate, StateInput::Raw(_)) => 1,
+            (StateMode::Accumulate, StateInput::Raw(_) | StateInput::PrevRaw(_)) => 1,
             (StateMode::Accumulate, StateInput::Unit) => 2,
             (StateMode::Assign, StateInput::PrevState(_)) => 3,
             (StateMode::Accumulate, StateInput::PrevState(_)) => 4,
@@ -318,7 +328,7 @@ impl RlsAffine {
 }
 
 /// Simple constant running-mean continuous vector baseline (matched-age reference).
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct MeanVecBaseline {
     pub n: u64,
     pub sum: Vec<f64>,

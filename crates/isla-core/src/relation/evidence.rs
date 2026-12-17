@@ -254,6 +254,8 @@ impl SurpriseMonitor {
     }
 
     /// Scale-normalized contradiction detector (`floor` scales linearly with `scale_var`).
+    /// Uses Winsorized warmup plus asymmetric downward healing so early transient learning
+    /// spikes cannot permanently blind contradiction detection once the model becomes accurate.
     pub fn observe(&mut self, err_sq: f64, scale_var: f64) -> bool {
         let floor = 1e-4 * scale_var.max(1e-24);
         if self.n_healthy < 20 {
@@ -273,16 +275,22 @@ impl SurpriseMonitor {
             let excess = ((err_sq / ref_mse) - 3.0).clamp(1.0, 4.0);
             self.cusum = (self.cusum + excess).min(40.0);
         } else {
-            self.healthy_mse = 0.96 * self.healthy_mse + 0.04 * err_sq;
+            if err_sq < self.healthy_mse {
+                // Gentle asymmetric downward healing: forget obsolete high early errors while
+                // keeping stationary stochastic noise baselines stable.
+                self.healthy_mse = 0.94 * self.healthy_mse + 0.06 * err_sq;
+            } else {
+                self.healthy_mse = 0.96 * self.healthy_mse + 0.04 * err_sq;
+            }
             self.cusum = (self.cusum - 2.5).max(0.0);
         }
         self.cusum >= 16.0
     }
 
     /// Bounded-increment localized contradiction detector for binary `[0, 1]` Brier loss:
-    /// resists isolated boundary noise points (per-step increment capped at `4.0`) while
-    /// revoking fast on action swaps (~3 steps) and channel shifts (~10 steps).
-    pub fn observe_binary(&mut self, err_sq: f64) -> bool {
+    /// resists isolated boundary noise points (per-step increment capped at `max_inc`) while
+    /// revoking fast on action swaps and regime relocations.
+    pub fn observe_binary_capped(&mut self, err_sq: f64, max_inc: f64) -> bool {
         if self.n_healthy < 20 {
             self.n_healthy += 1;
             let a = 1.0 / f64::from(self.n_healthy);
@@ -291,13 +299,17 @@ impl SurpriseMonitor {
         }
         let ref_mse = self.healthy_mse.max(0.01);
         if err_sq > 6.0 * ref_mse {
-            let excess = ((err_sq / ref_mse) - 3.0).clamp(1.0, 4.0);
+            let excess = ((err_sq / ref_mse) - 3.0).clamp(1.0, max_inc);
             self.cusum = (self.cusum + excess).min(40.0);
         } else {
             self.healthy_mse = 0.96 * self.healthy_mse + 0.04 * err_sq;
             self.cusum = (self.cusum - 1.5).max(0.0);
         }
         self.cusum >= 12.0
+    }
+
+    pub fn observe_binary(&mut self, err_sq: f64) -> bool {
+        self.observe_binary_capped(err_sq, 4.0)
     }
 }
 

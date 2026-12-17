@@ -8,8 +8,13 @@
 //! quotient collapse requires both members to survive probation with zero exit pressure.
 
 use super::RelationAgent;
-use super::evidence::{EquivState, Perm, PrequentialTest};
-use super::telemetry::{LearningActionKind, RelationStats};
+use super::affine::StateSpec;
+use super::evidence::{EquivState, HypId, Perm, PrequentialTest};
+use super::latch::{LatchBank, MAX_LATCHES};
+use super::metric::GeoPredKind;
+use super::mode_graph::{ModeGraph, ModeRule};
+use super::telemetry::{InternalStateFeatures, LearningActionKind, RelationStats, ThinkPolicy};
+use super::use_site::ModeSlot;
 use serde::{Deserialize, Serialize};
 
 pub(crate) const COALITION_PROBATION_DISCRETE: u32 = 24;
@@ -372,6 +377,7 @@ impl RelationAgent {
         self.model.symmetries.clear();
         self.model.screener.clear();
         self.model.concepts.resize_modes(new_k);
+        self.model.regimes.resize_modes(new_k);
         self.model.stats.pruned_unreachable += pruned as u64;
         self.model.stats.bisim_merged += merged as u64;
         self.model.telemetry.record_event(
@@ -380,5 +386,178 @@ impl RelationAgent {
             0,
             0.0,
         );
+    }
+
+    pub fn init_mode(&self) -> u8 {
+        self.model.init_cal.init_q()
+    }
+
+    pub fn latched_slots(&self) -> usize {
+        self.model.latches.active_len()
+    }
+
+    pub fn dormant_latches(&self) -> usize {
+        self.model.latches.dormant_len()
+    }
+
+    pub fn active_latch_ids(&self) -> Vec<HypId> {
+        self.model.latches.active_ids()
+    }
+
+    pub fn active_state_specs(&self) -> Vec<(HypId, StateSpec)> {
+        self.model.latches.active_specs()
+    }
+
+    pub fn dormant_state_specs(&self) -> Vec<(HypId, StateSpec)> {
+        self.model.latches.dormant_specs()
+    }
+
+    pub fn active_state_deps_valid(&self) -> bool {
+        self.model.latches.deps_valid()
+    }
+
+    pub fn spatial_regime_count(&self) -> usize {
+        self.model.regimes.total_regimes()
+    }
+
+    pub fn mode_bin_cont_perm(&self, q: usize, act: Option<u16>) -> Perm {
+        self.model
+            .slots
+            .get(q)
+            .map_or(Perm::Think, |s| s.perm_for(act))
+    }
+
+    pub fn set_verification_budget(&mut self, eval_budget: usize, adaptive: bool) {
+        self.model.cfg.state_eval_budget = eval_budget;
+        self.model.cfg.adaptive_verification_budget = adaptive;
+    }
+
+    pub fn set_verification_budget_horizon(
+        &mut self,
+        eval_budget: usize,
+        adaptive: bool,
+        fixed_horizon: u32,
+    ) {
+        self.model.cfg.state_eval_budget = eval_budget;
+        self.model.cfg.adaptive_verification_budget = adaptive;
+        self.model.cfg.fixed_verification_horizon = fixed_horizon;
+    }
+
+    pub fn set_state_features(
+        &mut self,
+        enable_prev_state: bool,
+        enable_compound_think: bool,
+        enable_dormant_constructive: bool,
+    ) {
+        self.model.cfg.enable_prev_state = enable_prev_state;
+        self.model.cfg.enable_compound_think = enable_compound_think;
+        self.model.cfg.enable_dormant_constructive = enable_dormant_constructive;
+        self.model.latches.clear_shadows();
+    }
+
+    pub fn think_policy(&self) -> ThinkPolicy {
+        self.model.cfg.think_policy
+    }
+
+    /// Update `Think`-budget nomination priority strictly non-destructively (zero shadow loss
+    /// on repeated calls or policy alternation; governs all future shadow nominations/refills).
+    pub fn set_think_policy(&mut self, policy: ThinkPolicy) {
+        self.model.cfg.think_policy = policy;
+    }
+
+    /// Explicitly commit a `ThinkPolicy` pivot: sets `think_policy` and blindly releases only
+    /// off-policy shadows (`is_dormant != wants_dormant`, zero `t_stat` filtering), keeping
+    /// all on-policy shadows intact (strict no-op when the pool already matches `policy`).
+    pub fn commit_think_policy(&mut self, policy: ThinkPolicy) {
+        self.model.cfg.think_policy = policy;
+        self.model.latches.drop_off_policy_shadows(policy);
+    }
+
+    /// Reseed the internal shadow-nomination PRNG (useful when launching independent task forks
+    /// from a shared checkpoint so every fork does not share one frozen nomination shuffle).
+    pub fn reseed_nom_rng(&mut self, seed: u64) {
+        self.model.latches.reseed_nom_rng(seed);
+    }
+
+    pub fn reset_self_monitors(&mut self) {
+        self.rt.dormant_trig_ema = 0.0;
+        self.rt.obs_shift_ema = 0.0;
+    }
+
+    /// Read-only extraction of strictly observable internal cognitive statistics (zero oracle labels).
+    pub fn internal_state_features(&self) -> InternalStateFeatures {
+        let dorm = self.model.latches.dormant_len();
+        let act = self.model.latches.active_len();
+        let q = (self.rt.cur_q as usize).min(self.model.slots.len() - 1);
+        let live_err_norm = if self.model.cfg.binary_target {
+            (self.model.slots[q].active_brier() * 4.0).clamp(0.0, 1.0)
+        } else {
+            let sv = self.model.scale.recent_var().max(1e-24);
+            let mse = self.model.slots[q].recent_cont_mse(self.model.cfg.num_actions, sv);
+            (mse / sv).clamp(0.0, 4.0) / 4.0
+        };
+        let recent_revoke = self
+            .model
+            .last_revoke_tick
+            .is_some_and(|t| self.model.tick.saturating_sub(t) <= 64);
+        let (dormant_probe_traction, fresh_probe_traction) = self.model.latches.probe_traction();
+        InternalStateFeatures {
+            dormant_fill: (dorm as f64) / (LatchBank::dormant_max_cap() as f64),
+            active_fill: (act as f64) / (MAX_LATCHES as f64),
+            live_err_norm,
+            dormant_trigger_rate: self.rt.dormant_trig_ema.clamp(0.0, 1.0),
+            obs_shift_norm: self.rt.obs_shift_ema.clamp(0.0, 1.0),
+            has_dormant: u8::from(dorm > 0),
+            recent_revoke: u8::from(recent_revoke),
+            dormant_probe_traction,
+            fresh_probe_traction,
+        }
+    }
+
+    pub fn coalition_count(&self) -> usize {
+        self.model.coalitions.len()
+    }
+
+    pub fn effective_modes(&self) -> usize {
+        self.model
+            .coalitions
+            .effective_modes(self.model.graph.len())
+    }
+
+    pub fn active_geo_kind(&self) -> Option<GeoPredKind> {
+        let q = (self.rt.cur_q as usize).min(self.model.slots.len() - 1);
+        let cid = self.model.slots[q]
+            .active_concept()
+            .or_else(|| self.model.slots.iter().find_map(ModeSlot::active_concept));
+        cid.and_then(|id| self.model.concepts.get(id).map(|p| p.kind))
+    }
+
+    pub fn active_geo_update_count(&self) -> u64 {
+        let q = (self.rt.cur_q as usize).min(self.model.slots.len() - 1);
+        let cid = self.model.slots[q]
+            .active_concept()
+            .or_else(|| self.model.slots.iter().find_map(ModeSlot::active_concept));
+        cid.and_then(|id| self.model.concepts.get(id).map(|p| p.update_count))
+            .unwrap_or(0)
+    }
+
+    pub fn active_concept_of_mode(&self, q: usize) -> Option<HypId> {
+        self.model.slots.get(q).and_then(ModeSlot::active_concept)
+    }
+
+    pub fn binding_perm(&self, q: usize, cid: HypId) -> Option<Perm> {
+        self.model.slots.get(q).and_then(|s| s.binding_perm(cid))
+    }
+
+    pub fn mode_rules(&self) -> &[ModeRule] {
+        self.model.graph.rules()
+    }
+
+    pub fn mode_graph(&self) -> &ModeGraph {
+        &self.model.graph
+    }
+
+    pub fn spatial_regime_infos(&self) -> Vec<super::screen::SpatialRegimeInfo> {
+        self.model.regimes.infos()
     }
 }
