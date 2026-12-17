@@ -1,20 +1,16 @@
-//! ISLA v2 laboratory runner: `verify`, `stage1..stage7`, `stage7_1`, `stage8_0`, `stage8_1`, `stage8_2`, `stage9`, `stage9_1`, `stage10`, `stage10_1`, `stage11_0`, `stage11_1`, `stage11_2`, `probes`, `blind`, or `all`.
+//! ISLA v2 laboratory runner: `verify`, `stage1..stage7`, `stage7_1`, `stage8_0`, `stage8_1`, `stage8_2`, `stage9`, `stage9_1`, `stage10`, `stage10_1`, `stage11_0`, `stage11_1`, `stage11_2`, `stage12`, `probes`, `blind`, or `all`.
 
 mod blind;
+mod dynamics;
 mod probes;
-mod stage10;
-mod stage10_1;
+mod relation_stages;
 mod stage11;
-mod stage7;
-mod stage7_1;
-mod stage8_0;
-mod stage8_1;
-mod stage8_2;
-mod stage9;
-mod stage9_1;
 mod symbolic;
 mod verify;
 
+use relation_stages::{
+    stage7, stage7_1, stage8_0, stage8_1, stage8_2, stage9, stage9_1, stage10, stage10_1,
+};
 use stage11::{s11_0 as stage11_0, s11_1 as stage11_1, s11_2 as stage11_2};
 use symbolic::{stage1, stage2, stage3, stage4, stage5, stage6};
 
@@ -40,6 +36,7 @@ fn main() {
         "stage11_0" => stage11_0::run_stage11_0(),
         "stage11_1" => stage11_1::run_stage11_1(),
         "stage11_2" => stage11_2::run_stage11_2(),
+        "stage12" => dynamics::run_stage12(),
         "blind" => {
             blind::run_blind();
             true
@@ -69,6 +66,7 @@ fn main() {
             let s110 = stage11_0::run_stage11_0();
             let s111 = stage11_1::run_stage11_1();
             let s112 = stage11_2::run_stage11_2();
+            let s12 = dynamics::run_stage12();
             v && s1
                 && s2
                 && s3
@@ -87,10 +85,11 @@ fn main() {
                 && s110
                 && s111
                 && s112
+                && s12
         }
         other => {
             eprintln!(
-                "Usage: isla-lab [verify|stage1|probes|stage2|stage3|stage4|stage5|stage6|stage7|stage7_1|stage8_0|stage8_1|stage8_2|stage9|stage9_1|stage10|stage10_1|stage11_0|stage11_1|stage11_2|blind|all] (got `{other}`)"
+                "Usage: isla-lab [verify|stage1|probes|stage2|stage3|stage4|stage5|stage6|stage7|stage7_1|stage8_0|stage8_1|stage8_2|stage9|stage9_1|stage10|stage10_1|stage11_0|stage11_1|stage11_2|stage12|blind|all] (got `{other}`)"
             );
             std::process::exit(2);
         }
