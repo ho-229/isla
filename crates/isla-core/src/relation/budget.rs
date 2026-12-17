@@ -274,7 +274,13 @@ impl MetaRegulator {
         }
         let hi = reuse_loss.max(explore_loss);
         let lo = reuse_loss.min(explore_loss);
-        if !hi.is_finite() || !lo.is_finite() || hi <= 1e-12 || (hi - lo) / hi < min_rel_margin {
+        let margin = min_rel_margin.max(0.0);
+        if !hi.is_finite()
+            || !lo.is_finite()
+            || hi <= 1e-12
+            || (hi - lo) <= 1e-12
+            || (hi - lo) / hi < margin
+        {
             return None;
         }
         let winner = if reuse_loss < explore_loss {

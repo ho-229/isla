@@ -249,9 +249,18 @@ impl RelationAgent {
         self.model.cfg.think_policy
     }
 
+    /// Update `Think`-budget nomination priority strictly non-destructively (zero shadow loss
+    /// on repeated calls or policy alternation; governs all future shadow nominations/refills).
     pub fn set_think_policy(&mut self, policy: ThinkPolicy) {
         self.model.cfg.think_policy = policy;
-        self.model.latches.clear_shadows();
+    }
+
+    /// Explicitly commit a `ThinkPolicy` pivot: sets `think_policy` and blindly releases only
+    /// off-policy shadows (`is_dormant != wants_dormant`, zero `t_stat` filtering), keeping
+    /// all on-policy shadows intact (strict no-op when the pool already matches `policy`).
+    pub fn commit_think_policy(&mut self, policy: ThinkPolicy) {
+        self.model.cfg.think_policy = policy;
+        self.model.latches.drop_off_policy_shadows(policy);
     }
 
     /// Reseed the internal shadow-nomination PRNG (useful when launching independent task forks
@@ -274,12 +283,14 @@ impl RelationAgent {
             (self.model.slots[q].active_brier() * 4.0).clamp(0.0, 1.0)
         } else {
             let sv = self.model.scale.var().max(1e-24);
-            (self.model.slots[q].recent_cont_mse() / sv).clamp(0.0, 4.0) / 4.0
+            let mse = self.model.slots[q].recent_cont_mse(self.model.cfg.num_actions, sv);
+            (mse / sv).clamp(0.0, 4.0) / 4.0
         };
         let recent_revoke = self
             .model
             .last_revoke_tick
             .is_some_and(|t| self.model.tick.saturating_sub(t) <= 64);
+        let (dormant_probe_traction, fresh_probe_traction) = self.model.latches.probe_traction();
         InternalStateFeatures {
             dormant_fill: (dorm as f64) / (LatchBank::dormant_max_cap() as f64),
             active_fill: (act as f64) / (MAX_LATCHES as f64),
@@ -288,6 +299,8 @@ impl RelationAgent {
             obs_shift_norm: self.rt.obs_shift_ema.clamp(0.0, 1.0),
             has_dormant: u8::from(dorm > 0),
             recent_revoke: u8::from(recent_revoke),
+            dormant_probe_traction,
+            fresh_probe_traction,
         }
     }
 
@@ -1042,6 +1055,7 @@ impl RelationAgent {
                     main_loss,
                 );
                 self.purge_stale_shadows();
+                self.model.latches.clear_shadows();
                 self.model.latches.clear_rejected_cooldowns();
                 self.model.mode_shadows.clear_shadows();
                 self.model.struct_cooldown = 40;

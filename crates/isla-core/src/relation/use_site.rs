@@ -708,8 +708,23 @@ impl ModeSlot {
         self.cont_cell(act).perm()
     }
 
-    pub(crate) fn recent_cont_mse(&self) -> f64 {
-        self.cont_no_act.recent_mse
+    pub(crate) fn recent_cont_mse(&self, num_actions: usize, fallback_var: f64) -> f64 {
+        if num_actions == 0 {
+            return self.cont_no_act.recent_mse;
+        }
+        let mut sum = 0.0;
+        let mut cnt = 0usize;
+        for cell in &self.cont_acts {
+            if cell.updates() > 0 {
+                sum += cell.recent_mse;
+                cnt += 1;
+            }
+        }
+        if cnt > 0 {
+            sum / (cnt as f64)
+        } else {
+            fallback_var
+        }
     }
 
     pub(crate) fn any_cont_validated(&self) -> bool {

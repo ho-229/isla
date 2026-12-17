@@ -207,6 +207,63 @@ impl LatchBank {
         self.shadows.clear();
     }
 
+    fn is_dormant_plan(&self, plan: ShadowPlan) -> bool {
+        match plan {
+            ShadowPlan::Single(sp) => self.dormant.iter().any(|d| d.spec == sp),
+            ShadowPlan::Compound {
+                first,
+                dormant_first_id,
+                ..
+            } => dormant_first_id.is_some() || self.dormant.iter().any(|d| d.spec == first),
+        }
+    }
+
+    /// Strictly blind, zero-threshold off-policy shadow release: when an agent explicitly
+    /// commits a `ThinkPolicy`, drop all shadows belonging to the opposite family without
+    /// inspecting their `t_stat`, so wrong pivots pay the full real compute/accuracy cost
+    /// (zero hidden metacognitive filtering inside `LatchBank`; no-op when the pool already
+    /// matches `new_policy`).
+    pub(crate) fn drop_off_policy_shadows(&mut self, new_policy: ThinkPolicy) {
+        let wants_dormant = new_policy == ThinkPolicy::ReuseFirst;
+        let dormant = &self.dormant;
+        self.shadows.retain(|ls| {
+            let is_dorm = match ls.plan {
+                ShadowPlan::Single(sp) => dormant.iter().any(|d| d.spec == sp),
+                ShadowPlan::Compound {
+                    first,
+                    dormant_first_id,
+                    ..
+                } => dormant_first_id.is_some() || dormant.iter().any(|d| d.spec == first),
+            };
+            is_dorm == wants_dormant
+        });
+    }
+
+    /// Read-only summary of live prequential traction in the active `Think` shadow pool:
+    /// returns `(dormant_probe_traction, fresh_probe_traction)` in `[0, 1]` from already-billed
+    /// prospective evaluations (`n >= 4`), using confidence-shrunk relative MSE reduction
+    /// `clamp(rel_reduction, 0, 1) * (t / (t + 2))` to avoid small-sample Student-t tail noise.
+    pub(crate) fn probe_traction(&self) -> (f64, f64) {
+        let (mut dorm_best, mut fresh_best) = (0.0f64, 0.0f64);
+        for ls in &self.shadows {
+            if ls.vs_base.n < 4 {
+                continue;
+            }
+            let t = ls.vs_base.t_stat();
+            if !t.is_finite() || t <= 0.0 {
+                continue;
+            }
+            let rel = ls.vs_base.rel_reduction().clamp(0.0, 1.0);
+            let score = (rel * (t / (t + 2.0))).clamp(0.0, 1.0);
+            if self.is_dormant_plan(ls.plan) {
+                dorm_best = dorm_best.max(score);
+            } else {
+                fresh_best = fresh_best.max(score);
+            }
+        }
+        (dorm_best, fresh_best)
+    }
+
     pub(crate) fn reseed_nom_rng(&mut self, seed: u64) {
         self.nom_rng = seed ^ 0x51a7_c0de_10u64;
         self.family_cursor = (seed as usize) % 5;
@@ -680,16 +737,21 @@ impl LatchBank {
     fn archive_victim(&mut self, victim_idx: usize) -> (usize, HypId) {
         let victim = self.active.remove(victim_idx);
         let vid = victim.id;
-        if self.dormant.len() >= MAX_DORMANT_LATCHES
-            && let Some((ev_pos, _)) = self
-                .dormant
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, d)| d.last_useful_tick)
-        {
-            self.dormant.remove(ev_pos);
+        // Dormant library referential-integrity invariant: only self-contained state
+        // definitions (`Raw`/`Unit`, zero dangling `PrevState(HypId)` pointers) may occupy
+        // finite `dormant` capacity, preventing orphaned zombie clogging over lifelong streams.
+        if !matches!(victim.spec.input, StateInput::PrevState(_)) {
+            if self.dormant.len() >= MAX_DORMANT_LATCHES
+                && let Some((ev_pos, _)) = self
+                    .dormant
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, d)| d.last_useful_tick)
+            {
+                self.dormant.remove(ev_pos);
+            }
+            self.dormant.push(victim);
         }
-        self.dormant.push(victim);
         (victim_idx, vid)
     }
 

@@ -1,0 +1,988 @@
+//! Section 2 hard architectural invariant checks (`isla-lab verify`).
+
+mod late;
+
+use isla_core::expr::next_u32;
+use isla_core::{
+    Abstractor, CausalAgent, EquivState, FeatureConfig, FeaturePool, FrontierTracker,
+    HypothesisLearner, LearnerConfig, LearningValueProbe, MetacognitiveLearner, ModeGraph,
+    ModeRule, OpLibrary, Perm, RelationAgent, RelationConfig, StateConfig, StateMachineLearner,
+    TransKey, UnifiedAgent, UnifiedConfig, load_bytes, save_bytes,
+};
+
+pub fn run_verify() -> bool {
+    println!("=== ISLA v2 Hard Architectural Invariant Verification ===");
+    let c1 = check_readonly_and_checkpoint();
+    let c2 = check_actionless_credit_boundary();
+    let c3 = check_white_noise_and_noisy_tv();
+    let c4 = check_stage4_p0_p1_invariants();
+    let c5 = check_stage5_recursive_state_contracts();
+    let c6 = check_stage6_unified_transducer_contracts();
+    let c7 = check_stage7_relation_contracts();
+    let c71 = check_stage7_1_lifecycle_contracts();
+    let c80 = check_stage8_0_identity_and_coexistence();
+    let c81 = check_stage8_1_visibility_and_cont_equiv();
+    let c82 = late::check_stage8_2_reversibility();
+    let c9 = late::check_stage9_budget_and_recurrence();
+    let c91 = late::check_stage9_1_compound_and_deps();
+    let c10 = late::check_stage10_metacognition();
+    let c101 = late::check_stage10_1_self_knowledge();
+    let all = c1
+        && c2
+        && c3
+        && c4
+        && c5
+        && c6
+        && c7
+        && c71
+        && c80
+        && c81
+        && c82
+        && c9
+        && c91
+        && c10
+        && c101;
+    println!(
+        "VERIFY SUMMARY: readonly+checkpoint={} actionless={} noise_immunity={} stage4_p0_p1={} stage5_state={} stage6_unified={} stage7_relation={} stage7_1_lifecycle={} stage8_0_coexistence={} stage8_1_visibility={} stage8_2_reversibility={} stage9_budget_recurrence={} stage9_1_compound_deps={} stage10_metacognition={} stage10_1_self_knowledge={} => {}",
+        ok_str(c1),
+        ok_str(c2),
+        ok_str(c3),
+        ok_str(c4),
+        ok_str(c5),
+        ok_str(c6),
+        ok_str(c7),
+        ok_str(c71),
+        ok_str(c80),
+        ok_str(c81),
+        ok_str(c82),
+        ok_str(c9),
+        ok_str(c91),
+        ok_str(c10),
+        ok_str(c101),
+        if all { "PASS" } else { "FAIL" }
+    );
+    all
+}
+
+fn ok_str(b: bool) -> &'static str {
+    if b { "PASS" } else { "FAIL" }
+}
+
+fn check_readonly_and_checkpoint() -> bool {
+    let mut ml = MetacognitiveLearner::new(LearnerConfig::new(9950));
+    let mut rng = 9951u64;
+    for _ in 0..150 {
+        let x: Vec<u8> = (0..6).map(|_| (next_u32(&mut rng) & 1) as u8).collect();
+        let _ = ml.observe(&x, f32::from(x[0] ^ x[1]), true);
+    }
+    let before = save_bytes(&ml).unwrap();
+    let _ = ml.predict(&[1, 0, 1, 0, 1, 0]);
+    let _ = ml.frontier_predictions(&[1, 0, 1, 0, 1, 0], 6);
+    if before != save_bytes(&ml).unwrap() {
+        println!("  [FAIL] MetacognitiveLearner read-only query mutated state");
+        return false;
+    }
+    let mut ml_copy: MetacognitiveLearner = load_bytes(&before).unwrap();
+    for _ in 0..100 {
+        let x: Vec<u8> = (0..6).map(|_| (next_u32(&mut rng) & 1) as u8).collect();
+        let y = f32::from(x[0] ^ x[1]);
+        if ml.observe(&x, y, true) != ml_copy.observe(&x, y, true) {
+            println!("  [FAIL] MetacognitiveLearner checkpoint continuation diverged");
+            return false;
+        }
+    }
+    if save_bytes(&ml).unwrap() != save_bytes(&ml_copy).unwrap() {
+        println!("  [FAIL] MetacognitiveLearner post-checkpoint state bytes diverged");
+        return false;
+    }
+
+    let mut ag = CausalAgent::new(3, 4, 9952);
+    for t in 0..60u64 {
+        let s = [(t & 1) as u8, ((t >> 1) & 1) as u8, ((t >> 2) & 1) as u8];
+        let a = ag.step(&s, Some((t % 4) as u16), f32::from(s[0]), 25, true);
+        let _ = a;
+    }
+    let ag_bytes = save_bytes(&ag).unwrap();
+    let _ = ag.query_action(&[0, 1, 0]);
+    let _ = ag.query_epistemic_action(&[1, 1, 0]);
+    if ag_bytes != save_bytes(&ag).unwrap() {
+        println!("  [FAIL] CausalAgent read-only query mutated state");
+        return false;
+    }
+    let mut ag_copy: CausalAgent = load_bytes(&ag_bytes).unwrap();
+    for t in 60..110u64 {
+        let s = [(t & 1) as u8, ((t >> 1) & 1) as u8, ((t >> 2) & 1) as u8];
+        let a1 = ag.step(&s, Some((t % 4) as u16), f32::from(s[0]), 15, true);
+        let a2 = ag_copy.step(&s, Some((t % 4) as u16), f32::from(s[0]), 15, true);
+        if a1 != a2 {
+            println!("  [FAIL] CausalAgent checkpoint continuation diverged");
+            return false;
+        }
+    }
+    if save_bytes(&ag).unwrap() != save_bytes(&ag_copy).unwrap() {
+        println!("  [FAIL] CausalAgent post-checkpoint state bytes diverged");
+        return false;
+    }
+
+    let mut lib = OpLibrary::new();
+    let mut abs = Abstractor::new(2);
+    for t in 0..70u32 {
+        let b = 2 + (t % 7);
+        let a = if t % 2 == 0 { b * 3 } else { b * 3 + 1 };
+        let _ = abs.observe(&[a, b], a.is_multiple_of(b), &mut lib, true);
+    }
+    let abs_snap = save_bytes(&abs).unwrap();
+    let _ = abs.predict(&[15, 5], &lib);
+    let _ = abs.select_query(&[None, Some(vec![15, 5])], &lib);
+    if abs_snap != save_bytes(&abs).unwrap() {
+        println!("  [FAIL] Abstractor read-only query mutated state");
+        return false;
+    }
+    let mut abs_copy: Abstractor = load_bytes(&abs_snap).unwrap();
+    let mut lib_copy: OpLibrary = load_bytes(&save_bytes(&lib).unwrap()).unwrap();
+    for t in 70..100u32 {
+        let b = 2 + (t % 7);
+        let a = if t % 2 == 0 { b * 4 } else { b * 4 + 1 };
+        if abs.observe(&[a, b], a.is_multiple_of(b), &mut lib, true)
+            != abs_copy.observe(&[a, b], a.is_multiple_of(b), &mut lib_copy, true)
+        {
+            println!("  [FAIL] Abstractor checkpoint continuation diverged");
+            return false;
+        }
+    }
+    if save_bytes(&abs).unwrap() != save_bytes(&abs_copy).unwrap() {
+        println!("  [FAIL] Abstractor post-checkpoint state bytes diverged");
+        return false;
+    }
+
+    // Stage 3 CausalAgent with concepts & OpLibrary read-only + checkpoint byte parity.
+    let mut s3 = CausalAgent::with_concepts(2, 2, 2, 6, 9955);
+    for t in 0..50u32 {
+        let s = [(t & 1) as u8, ((t >> 1) & 1) as u8];
+        let _ = s3.step_num(&s, &[12 + t, 3], &lib, Some((t % 2) as u16), 1.0, 20, true);
+    }
+    let s3_snap = save_bytes(&s3).unwrap();
+    let _ = s3.query_action_num(&[1, 0], &[18, 3], &lib);
+    if s3_snap != save_bytes(&s3).unwrap() {
+        println!("  [FAIL] Stage 3 CausalAgent read-only query mutated state");
+        return false;
+    }
+    let mut s3_copy: CausalAgent = load_bytes(&s3_snap).unwrap();
+    for t in 50..80u32 {
+        let s = [(t & 1) as u8, ((t >> 1) & 1) as u8];
+        let a1 = s3.step_num(&s, &[12 + t, 3], &lib, Some((t % 2) as u16), 1.0, 10, true);
+        let a2 = s3_copy.step_num(&s, &[12 + t, 3], &lib, Some((t % 2) as u16), 1.0, 10, true);
+        if a1 != a2 {
+            println!("  [FAIL] Stage 3 CausalAgent checkpoint continuation diverged");
+            return false;
+        }
+    }
+    if save_bytes(&s3).unwrap() != save_bytes(&s3_copy).unwrap() {
+        println!("  [FAIL] Stage 3 CausalAgent post-checkpoint state bytes diverged");
+        return false;
+    }
+    println!(
+        "  [PASS] Read-only queries and mid-run checkpoints are byte-exact (Stage 1 + Stage 2 + Stage 3)"
+    );
+    true
+}
+
+fn check_actionless_credit_boundary() -> bool {
+    let mut pool = FeaturePool::new(FeatureConfig {
+        raw_dim: 4,
+        num_actions: 4,
+        lag_steps: 3,
+        max_concepts: 0,
+        seed: 9953,
+    });
+    pool.advance(None);
+    let enc = pool.encode(&[1, 0, 1, 0], None);
+    if !enc[4..].iter().all(|&b| b == 0) {
+        println!("  [FAIL] FeaturePool wrote nonzero action bits for None");
+        return false;
+    }
+    let mut ag = CausalAgent::new(3, 4, 9954);
+    for t in 0..80 {
+        let s = [(t & 1) as u8, 1, 0];
+        let _ = ag.step(&s, None, 1.0, 0, true);
+    }
+    let (splits, _, _, proms) = ag.reward_diagnostics();
+    if splits != 0 || proms != 0 {
+        println!("  [FAIL] CausalAgent learned from prev_action = None");
+        return false;
+    }
+    println!("  [PASS] Zero action credit without executed action");
+    true
+}
+
+fn check_white_noise_and_noisy_tv() -> bool {
+    for seed in 9960..9966u64 {
+        let mut hl = HypothesisLearner::new(LearnerConfig::new(seed));
+        let mut rng = seed ^ 0xbeef_1234;
+        for _ in 0..400 {
+            let x: Vec<u8> = (0..16).map(|_| (next_u32(&mut rng) & 1) as u8).collect();
+            let y = f32::from((next_u32(&mut rng) & 1) as u8);
+            let _ = hl.observe(&x, y, true);
+        }
+        if hl.active_splits() != 0 {
+            println!(
+                "  [FAIL] White noise created {} splits on seed {seed}",
+                hl.active_splits()
+            );
+            return false;
+        }
+    }
+    let ft = FrontierTracker::new(3);
+    if ft.disagreement(&[0.5, 0.5, 0.5]) != 0.0 {
+        println!("  [FAIL] Noisy-TV had nonzero frontier disagreement");
+        return false;
+    }
+    println!("  [PASS] White-noise splits == 0 across 6 seeds & Noisy-TV disagreement == 0.0");
+    true
+}
+
+fn check_stage4_p0_p1_invariants() -> bool {
+    // 1. P0 transitive invalidation & shadow purge.
+    let mut pool = FeaturePool::new(FeatureConfig {
+        raw_dim: 1,
+        num_actions: 0,
+        lag_steps: 0,
+        max_concepts: 4,
+        seed: 9970,
+    });
+    let ars = [2usize, 2, 2, 2];
+    for t in 0..4u64 {
+        let _ = pool.sync_concepts_ops(t, &[], 2, &ars, true);
+    }
+    let mut transitive_ok = false;
+    for t in 90..150u64 {
+        if pool.sync_concepts_ops(t, &[], 2, &ars, true).len() >= 2 {
+            transitive_ok = true;
+            break;
+        }
+    }
+    if !transitive_ok {
+        println!("  [FAIL] P0 transitive invalidation did not report dependent slots");
+        return false;
+    }
+
+    // 2. P1 active-prior read-only predict & mid-run checkpoint byte parity.
+    let mut ml = MetacognitiveLearner::new(LearnerConfig::new(9971));
+    let mut rng = 9972u64;
+    for _ in 0..200 {
+        let s = (next_u32(&mut rng) & 1) as u8;
+        let c = (next_u32(&mut rng) & 1) as u8;
+        let _ = ml.observe(&[s, c, 0], f32::from(s), true);
+    }
+    for _ in 0..45 {
+        let s = (next_u32(&mut rng) & 1) as u8;
+        let c = (next_u32(&mut rng) & 1) as u8;
+        let _ = ml.observe(&[s, c, 0], f32::from(s ^ c), true);
+    }
+    if !ml.has_prior() {
+        println!("  [FAIL] P1 PriorSnapshot did not activate under partial reversal");
+        return false;
+    }
+    let snap = save_bytes(&ml).unwrap();
+    let _ = ml.predict(&[1, 0, 0]);
+    let _ = ml.predict(&[1, 1, 0]);
+    let _ = ml.frontier_predictions(&[1, 0, 0], 3);
+    if snap != save_bytes(&ml).unwrap() {
+        println!("  [FAIL] P1 active-prior read-only predict mutated state");
+        return false;
+    }
+    let mut ml_copy: MetacognitiveLearner = load_bytes(&snap).unwrap();
+    for _ in 0..80 {
+        let s = (next_u32(&mut rng) & 1) as u8;
+        let c = (next_u32(&mut rng) & 1) as u8;
+        let y = f32::from(s ^ c);
+        if ml.observe(&[s, c, 0], y, true) != ml_copy.observe(&[s, c, 0], y, true) {
+            println!("  [FAIL] P1 active-prior checkpoint continuation diverged");
+            return false;
+        }
+    }
+    if save_bytes(&ml).unwrap() != save_bytes(&ml_copy).unwrap() {
+        println!("  [FAIL] P1 active-prior post-checkpoint state bytes diverged");
+        return false;
+    }
+    println!(
+        "  [PASS] Stage 4 P0 transitive invalidation & P1 active-prior read-only/checkpoint parity"
+    );
+    true
+}
+
+fn check_stage5_recursive_state_contracts() -> bool {
+    let mut sm = StateMachineLearner::new(StateConfig::new(1, 0, 9975));
+    for t in 0..400usize {
+        let _ = sm.observe(&[u8::from(t % 3 == 0)], None, f32::from((t + 1) % 3 == 0));
+    }
+    if sm.n_states() < 2 {
+        println!("  [FAIL] StateMachineLearner did not learn states in verify");
+        return false;
+    }
+    // 1. Read-only query must mutate neither model nor runtime state AND match step_frozen(obs, act).
+    let full = save_bytes(&sm).unwrap();
+    for o in [0u8, 1u8] {
+        let qp = sm.query(&[o], None);
+        let mut probe = sm.clone();
+        let fp = probe.step_frozen(&[o], None);
+        if qp != fp {
+            println!(
+                "  [FAIL] StateMachineLearner::query disagreed with step_frozen on o={o}: {qp:?} vs {fp:?}"
+            );
+            return false;
+        }
+    }
+    if full != save_bytes(&sm).unwrap() {
+        println!("  [FAIL] StateMachineLearner::query mutated state");
+        return false;
+    }
+    // 2. step_frozen must advance running state while keeping model_bytes() byte-exact.
+    let m_snap = sm.model_bytes().unwrap();
+    let mut saw_change = false;
+    let init_q = sm.current_state();
+    for t in 0..12usize {
+        let _ = sm.step_frozen(&[u8::from(t % 3 == 0)], None);
+        if sm.current_state() != init_q {
+            saw_change = true;
+        }
+    }
+    if !saw_change || m_snap != sm.model_bytes().unwrap() {
+        println!("  [FAIL] StateMachineLearner::step_frozen violated parameter invariance");
+        return false;
+    }
+    // 3. Mid-run checkpoint byte-exact continuation.
+    let mut sm_a: StateMachineLearner = load_bytes(&full).unwrap();
+    let mut sm_b: StateMachineLearner = load_bytes(&full).unwrap();
+    for t in 400..480usize {
+        let o = [u8::from(t % 3 == 0)];
+        let y = f32::from((t + 1) % 3 == 0);
+        if sm_a.observe(&o, None, y) != sm_b.observe(&o, None, y) {
+            println!("  [FAIL] StateMachineLearner checkpoint continuation diverged");
+            return false;
+        }
+    }
+    if save_bytes(&sm_a).unwrap() != save_bytes(&sm_b).unwrap() {
+        println!("  [FAIL] StateMachineLearner post-checkpoint bytes diverged");
+        return false;
+    }
+    // 4. Zero action credit when prev_act = None in step_control.
+    let mut ctrl = StateMachineLearner::new(StateConfig::new(2, 2, 9976));
+    for t in 0..80usize {
+        let _ = ctrl.step_control(&[(t & 1) as u8, 1], None, 1.0, 0, true);
+    }
+    if ctrl.n_states() != 1 || ctrl.stats().promotions != 0 || ctrl.stats().bisim_merged != 0 {
+        println!("  [FAIL] StateMachineLearner::step_control learned with prev_act = None");
+        return false;
+    }
+    println!(
+        "  [PASS] Stage 5 StateMachineLearner triple contract (query / step_frozen / checkpoint / actionless)"
+    );
+    true
+}
+
+fn check_stage6_unified_transducer_contracts() -> bool {
+    let empty = OpLibrary::new();
+    let mut ag = UnifiedAgent::new(UnifiedConfig::new(1, 0, 9977));
+    for t in 0..400usize {
+        let _ = ag.observe_pred(
+            &[u8::from(t % 3 == 0)],
+            &[],
+            &empty,
+            f32::from((t + 1) % 3 == 0),
+        );
+    }
+    if ag.n_states() < 2 {
+        println!("  [FAIL] UnifiedAgent did not learn states in verify");
+        return false;
+    }
+    // 1. Read-only query_pred must equal clone().step_pred_frozen() AND mutate zero bytes.
+    let full = save_bytes(&ag).unwrap();
+    for o in [0u8, 1u8] {
+        let qp = ag.query_pred(&[o], &[], &empty);
+        let fp = ag.clone().step_pred_frozen(&[o], &[], &empty);
+        if qp != fp {
+            println!("  [FAIL] UnifiedAgent::query_pred disagreed with step_pred_frozen on o={o}");
+            return false;
+        }
+    }
+    if full != save_bytes(&ag).unwrap() {
+        println!("  [FAIL] UnifiedAgent::query_pred mutated state");
+        return false;
+    }
+    // 2. step_pred_frozen advances cur_q while keeping model_bytes() byte-exact.
+    let m_snap = ag.model_bytes().unwrap();
+    let init_q = ag.current_state();
+    let mut saw_change = false;
+    for t in 0..12usize {
+        let _ = ag.step_pred_frozen(&[u8::from(t % 3 == 0)], &[], &empty);
+        if ag.current_state() != init_q {
+            saw_change = true;
+        }
+    }
+    if !saw_change || m_snap != ag.model_bytes().unwrap() {
+        println!("  [FAIL] UnifiedAgent::step_pred_frozen violated parameter invariance");
+        return false;
+    }
+    // 3. Mid-run checkpoint byte-exact continuation.
+    let mut ag_a: UnifiedAgent = load_bytes(&full).unwrap();
+    let mut ag_b: UnifiedAgent = load_bytes(&full).unwrap();
+    for t in 400..480usize {
+        let o = [u8::from(t % 3 == 0)];
+        let y = f32::from((t + 1) % 3 == 0);
+        if ag_a.observe_pred(&o, &[], &empty, y) != ag_b.observe_pred(&o, &[], &empty, y) {
+            println!("  [FAIL] UnifiedAgent checkpoint continuation diverged");
+            return false;
+        }
+    }
+    if save_bytes(&ag_a).unwrap() != save_bytes(&ag_b).unwrap() {
+        println!("  [FAIL] UnifiedAgent post-checkpoint bytes diverged");
+        return false;
+    }
+    // 4. Zero action/state credit when prev_act = None in step_num & query_action_num == select_action_frozen.
+    let mut ctrl = UnifiedAgent::new(UnifiedConfig::new(2, 3, 9978));
+    for t in 0..80usize {
+        let o = [(t & 1) as u8, 1];
+        let qa = ctrl.query_action_num(&o, &[], &empty, None).map(|(a, _)| a);
+        let fa = ctrl.clone().select_action_frozen(&o, &[], &empty, None);
+        if qa != fa {
+            println!("  [FAIL] UnifiedAgent::query_action_num disagreed with select_action_frozen");
+            return false;
+        }
+        let _ = ctrl.step_num(&o, &[], &empty, None, 1.0, 0, true);
+    }
+    if ctrl.n_states() != 1
+        || ctrl.stats().promotions != 0
+        || ctrl.stats().bisim_merged != 0
+        || ctrl.reward_diagnostics().0 != 0
+    {
+        println!("  [FAIL] UnifiedAgent::step_num learned with prev_act = None");
+        return false;
+    }
+    println!(
+        "  [PASS] Stage 6 UnifiedAgent triple contract (query==frozen / model_bytes / checkpoint / actionless)"
+    );
+    true
+}
+
+fn check_stage7_relation_contracts() -> bool {
+    let mut ag = RelationAgent::new(RelationConfig::binary(0, 1, 0, 9690));
+    for t in 0..450usize {
+        let o = [u8::from(t % 3 == 0)];
+        let y = [f64::from(u8::from((t + 1) % 3 == 0))];
+        let _ = ag.observe(&[], &o, None, None, Some(&y), true);
+    }
+    if ag.n_modes() < 2 {
+        println!("  [FAIL] RelationAgent did not learn modes in verify");
+        return false;
+    }
+    let full = save_bytes(&ag).unwrap();
+    for o in [0u8, 1u8] {
+        let qp = ag.query(&[], &[o], None, None);
+        let fp = ag.clone().step_frozen(&[], &[o], None, None);
+        if qp != fp {
+            println!("  [FAIL] RelationAgent::query disagreed with step_frozen on o={o}");
+            return false;
+        }
+    }
+    if full != save_bytes(&ag).unwrap() {
+        println!("  [FAIL] RelationAgent::query mutated state");
+        return false;
+    }
+    let m_snap = ag.model_bytes().unwrap();
+    let mut saw_mode_change = false;
+    let first_m = ag.query(&[], &[0], None, None).mode;
+    for t in 0..12usize {
+        let p = ag.step_frozen(&[], &[u8::from(t % 3 == 0)], None, None);
+        if p.mode != first_m {
+            saw_mode_change = true;
+        }
+    }
+    if !saw_mode_change || m_snap != ag.model_bytes().unwrap() {
+        println!("  [FAIL] RelationAgent::step_frozen violated model_bytes invariance");
+        return false;
+    }
+    let mut ag_a: RelationAgent = load_bytes(&full).unwrap();
+    let mut ag_b: RelationAgent = load_bytes(&full).unwrap();
+    for t in 450..530usize {
+        let o = [u8::from(t % 3 == 0)];
+        let y = [f64::from(u8::from((t + 1) % 3 == 0))];
+        if ag_a.observe(&[], &o, None, None, Some(&y), true)
+            != ag_b.observe(&[], &o, None, None, Some(&y), true)
+        {
+            println!("  [FAIL] RelationAgent checkpoint continuation diverged");
+            return false;
+        }
+    }
+    if save_bytes(&ag_a).unwrap() != save_bytes(&ag_b).unwrap() {
+        println!("  [FAIL] RelationAgent post-checkpoint bytes diverged");
+        return false;
+    }
+    let mut ctrl = RelationAgent::new(RelationConfig::binary(0, 2, 2, 9691));
+    for t in 0..80usize {
+        let o = [(t & 1) as u8, 1];
+        let qa = ctrl.query_action(&[], &o, None);
+        let fa = ctrl.clone().select_action_frozen(&[], &o, None);
+        if qa != fa {
+            println!("  [FAIL] RelationAgent::query_action != select_action_frozen");
+            return false;
+        }
+        let _ = ctrl.step_control(&[], &o, None, 1.0, 0, true);
+    }
+    let st = ctrl.stats();
+    if st.n_modes != 1 || st.promoted_relations != 0 || st.bisim_merged != 0 {
+        println!("  [FAIL] RelationAgent::step_control learned with prev_act = None");
+        return false;
+    }
+    println!(
+        "  [PASS] Stage 7 RelationAgent triple contract (query==frozen / model_bytes / checkpoint / actionless)"
+    );
+    true
+}
+
+fn check_stage7_1_lifecycle_contracts() -> bool {
+    let mut rng = 9590u64;
+    let gauss = |r: &mut u64| -> f64 {
+        let u1 = (f64::from(next_u32(r)) + 1.0) / (f64::from(u32::MAX) + 2.0);
+        let u2 = (f64::from(next_u32(r)) + 1.0) / (f64::from(u32::MAX) + 2.0);
+        (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
+    };
+
+    // 1. Single-update-per-sample on GeoPredicate promotion + zero Think leakage before promotion.
+    let mut ag_g = RelationAgent::new(RelationConfig::binary(3, 0, 0, 9591));
+    let mut saw_geo_promo = false;
+    for t in 0..500u64 {
+        let x = [gauss(&mut rng), gauss(&mut rng), gauss(&mut rng)];
+        let y = [f64::from(u8::from(x[0] > 0.0))];
+        let pre_prom = ag_g.stats().promoted_predicates;
+        if pre_prom == 0 {
+            let p_pos = ag_g.query(&[3.0, 0.0, 0.0], &[], None, None).values[0];
+            let p_neg = ag_g.query(&[-3.0, 0.0, 0.0], &[], None, None).values[0];
+            if (p_pos - p_neg).abs() > 1e-12 {
+                println!(
+                    "  [FAIL] Stage 7.1 Think GeoPredicate leaked into output before promotion"
+                );
+                return false;
+            }
+        }
+        let _ = ag_g.observe(&x, &[], None, None, Some(&y), true);
+        if ag_g.stats().promoted_predicates > pre_prom {
+            let cnt = ag_g.active_geo_update_count();
+            if cnt > t + 1 {
+                println!("  [FAIL] Stage 7.1 GeoPredicate double-updated on promotion tick");
+                return false;
+            }
+            // Next single step must increment update_count by at most 1.
+            let x2 = [gauss(&mut rng), gauss(&mut rng), gauss(&mut rng)];
+            let y2 = [f64::from(u8::from(x2[0] > 0.0))];
+            let _ = ag_g.observe(&x2, &[], None, None, Some(&y2), true);
+            if ag_g.active_geo_update_count() != cnt + 1 {
+                println!("  [FAIL] Stage 7.1 post-promotion update count diverged");
+                return false;
+            }
+            saw_geo_promo = true;
+            break;
+        }
+    }
+    if !saw_geo_promo {
+        println!("  [FAIL] Stage 7.1 GeoPredicate failed to promote in verify");
+        return false;
+    }
+
+    // 2. Scale invariance (1e-3x and 1e+3x) on continuous 2D hidden dynamics discovery.
+    for scale in [1e-3f64, 1e3f64] {
+        let mut ag_s = RelationAgent::new(RelationConfig::continuous(2, 3, 2, 2, 9592));
+        let (mut q, mut pa) = (0u8, None);
+        for _ in 0..900 {
+            let p = (next_u32(&mut rng) & 1) as u8;
+            q ^= p;
+            let disc = [
+                p,
+                (next_u32(&mut rng) & 1) as u8,
+                (next_u32(&mut rng) & 1) as u8,
+            ];
+            let a = (next_u32(&mut rng) & 1) as u16;
+            let s = (if q == 0 { 1.0 } else { -1.0 }) * (if a == 1 { 1.0 } else { -1.0 });
+            let dx = [scale * s, scale * 0.5 * s];
+            let _ = ag_s.observe(&[0.0, 0.0], &disc, pa, Some(a), Some(&dx), true);
+            pa = Some(a);
+        }
+        if ag_s.n_modes() != 2 {
+            println!(
+                "  [FAIL] Stage 7.1 scale={scale} failed mode discovery (modes={})",
+                ag_s.n_modes()
+            );
+            return false;
+        }
+    }
+
+    // 3. Verified 2-step PlanGate counterfactual: plan `prep -> goal`, execute WRONG action `2 -> goal`
+    //    => PlanGate(prep, goal) MUST receive zero credit!
+    let mut ag_p = RelationAgent::new(RelationConfig::binary(0, 1, 3, 9593));
+    for _ in 0..300 {
+        ag_p.reset_episode();
+        let (mut h, mut pa, mut rew) = (0u8, None, 0.0);
+        for step in 0..4usize {
+            let a = ag_p.step_control(&[], &[0], pa, rew, 100, true);
+            pa = Some(a);
+            rew = 0.0;
+            if a == 0 {
+                h = 1;
+            } else if a == 1 && h == 1 {
+                rew = 1.0;
+                let _ = ag_p.step_control(&[], &[0], pa, rew, 0, true);
+                break;
+            }
+            if step == 3 {
+                let _ = ag_p.step_control(&[], &[0], pa, rew, 0, true);
+            }
+        }
+    }
+    ag_p.reset_runtime();
+    let _ = ag_p.step_control(&[], &[0], None, 0.0, 0, true);
+    if let Some((prep, goal, false)) = ag_p.active_plan() {
+        let before = ag_p.plan_gate_count(prep, goal);
+        let wrong = (0..3u16).find(|&x| x != prep && x != goal).unwrap();
+        // Inject wrong executed preparation action `wrong` instead of `prep`, then `goal` with reward 1.0!
+        let _ = ag_p.step_control(&[], &[0], Some(wrong), 0.0, 0, true);
+        let _ = ag_p.step_control(&[], &[0], Some(goal), 1.0, 0, true);
+        if ag_p.plan_gate_count(prep, goal) != before {
+            println!("  [FAIL] Stage 7.1 PlanGate credited mismatched preparation action!");
+            return false;
+        }
+    }
+
+    // 4. Continuous query_action == select_action_frozen & model_bytes invariance.
+    let mut ag_c = RelationAgent::new(RelationConfig::binary(3, 0, 2, 9594));
+    let (mut pac, mut rwc) = (None, 0.0);
+    for _ in 0..600 {
+        let x = [gauss(&mut rng), gauss(&mut rng), gauss(&mut rng)];
+        let a = ag_c.step_control(&x, &[], pac, rwc, 100, true);
+        pac = Some(a);
+        rwc = f64::from(u8::from(a == u16::from(x[0] > 0.0)));
+    }
+    let m_snap = ag_c.model_bytes().unwrap();
+    for v in [-2.5f64, 2.5f64] {
+        let qa = ag_c.query_action(&[v, 0.0, 0.0], &[], pac);
+        let fa = ag_c.clone().select_action_frozen(&[v, 0.0, 0.0], &[], pac);
+        if qa != fa {
+            println!("  [FAIL] Stage 7.1 continuous query_action != select_action_frozen");
+            return false;
+        }
+    }
+    if m_snap != ag_c.model_bytes().unwrap() {
+        println!("  [FAIL] Stage 7.1 continuous query_action mutated model_bytes");
+        return false;
+    }
+    println!(
+        "  [PASS] Stage 7.1 lifecycle (single-update / 1e-3..1e3 scale / Think gate / PlanGate / cont-act)"
+    );
+    true
+}
+
+fn check_stage8_0_identity_and_coexistence() -> bool {
+    let mut rng = 9480u64;
+    let unif = |r: &mut u64, lo: f64, hi: f64| -> f64 {
+        let u = f64::from(next_u32(r)) / f64::from(u32::MAX);
+        lo + u * (hi - lo)
+    };
+
+    // 1. Structural-change consistency: graph shrink must flush stale init_probes & latch_shadows
+    //    (regression guard for seed 27604 out-of-bounds panic).
+    let mut ag = RelationAgent::new(RelationConfig::binary(2, 2, 2, 9481));
+    for ep in 0..220usize {
+        ag.reset_episode();
+        let (mut q, mut pa) = (0u8, None);
+        for _ in 0..4 {
+            let p = (next_u32(&mut rng) & 1) as u8;
+            q ^= p;
+            let d = [p, (next_u32(&mut rng) & 1) as u8];
+            let x = [unif(&mut rng, -2.0, 2.0), unif(&mut rng, -2.0, 2.0)];
+            let a = ag.step_control(&x, &d, pa, 0.0, 40, true);
+            let r = if ep < 120 {
+                f64::from(a == u16::from(q))
+            } else {
+                f64::from(next_u32(&mut rng) & 1)
+            };
+            pa = Some(a);
+            let _ = ag.observe(&x, &d, pa, Some(a), Some(&[r]), true);
+        }
+    }
+    let mut pa = None;
+    for _ in 0..1400 {
+        let prev_n = ag.n_modes();
+        let d = [
+            (next_u32(&mut rng) & 1) as u8,
+            (next_u32(&mut rng) & 1) as u8,
+        ];
+        let x = [unif(&mut rng, -2.0, 2.0), unif(&mut rng, -2.0, 2.0)];
+        let r = f64::from(next_u32(&mut rng) & 1);
+        let a = ag.step_control(&x, &d, pa, r, 50, true);
+        pa = Some(a);
+        if ag.n_modes() < prev_n && (ag.init_probe_count() != 0 || ag.latch_shadow_count() != 0) {
+            println!("  [FAIL] Stage 8.0 shrink left stale init_probes or latch_shadows");
+            return false;
+        }
+    }
+
+    // 2. TransKey stability & imported concept zero pre-bound authority (`Perm::Think`).
+    let mut donor = RelationAgent::new(RelationConfig::binary(4, 0, 2, 9482));
+    let (mut pad, mut prd) = (None, 0.0);
+    for _ in 0..700 {
+        let x = [
+            unif(&mut rng, -5.0, 5.0),
+            unif(&mut rng, -5.0, 5.0),
+            unif(&mut rng, -5.0, 5.0),
+            unif(&mut rng, -5.0, 5.0),
+        ];
+        let a = donor.step_control(&x, &[], pad, prd, 15, true);
+        prd = f64::from(a == u16::from(x[0] > 0.0));
+        pad = Some(a);
+    }
+    let exported = donor.export_concepts();
+    if exported.is_empty() {
+        println!("  [FAIL] Stage 8.0 donor failed to learn exportable concept");
+        return false;
+    }
+
+    let mut host = RelationAgent::new(RelationConfig::binary(4, 2, 2, 9483));
+    let (mut qh, mut pah) = (0u8, None);
+    for _ in 0..500 {
+        let p = (next_u32(&mut rng) & 1) as u8;
+        qh ^= p;
+        let d = [p, (next_u32(&mut rng) & 1) as u8];
+        let r = pah.map_or(0.0, |a: u16| f64::from(a == u16::from(qh)));
+        let a = host.step_control(&[0.0; 4], &d, pah, r, 35, true);
+        pah = Some(a);
+    }
+    let rules_before = host.mode_rules().to_vec();
+    let imported = host.import_concepts(&exported);
+    if imported.len() != exported.len() {
+        println!("  [FAIL] Stage 8.0 import_concepts count mismatch");
+        return false;
+    }
+    if host.mode_rules() != rules_before.as_slice() {
+        println!("  [FAIL] Stage 8.0 concept import shifted existing ModeRule TransKeys");
+        return false;
+    }
+    if host
+        .mode_rules()
+        .iter()
+        .any(|r| matches!(r.key, TransKey::Concept(_)))
+    {
+        println!("  [FAIL] Stage 8.0 non-concept rules corrupted into Concept keys");
+        return false;
+    }
+    for &cid in &imported {
+        if host.binding_perm(0, cid) != Some(Perm::Think) {
+            println!("  [FAIL] Stage 8.0 imported concept bypassed Perm::Think boundary");
+            return false;
+        }
+    }
+
+    // 3. Version-immutable concept coexistence & frozen query / model_bytes parity.
+    let mut coex = RelationAgent::new(RelationConfig::binary(4, 0, 2, 9484));
+    let (mut pac, mut prc) = (None, 0.0);
+    for t in 0..1800usize {
+        let x = [
+            unif(&mut rng, -5.0, 5.0),
+            unif(&mut rng, -5.0, 5.0),
+            unif(&mut rng, -5.0, 5.0),
+            unif(&mut rng, -5.0, 5.0),
+        ];
+        let a = coex.step_control(&x, &[], pac, prc, 15, true);
+        let a_star = if t < 700 {
+            u16::from(x[0] > 0.0)
+        } else {
+            u16::from(x[1] > 0.0)
+        };
+        prc = f64::from(a == a_star);
+        pac = Some(a);
+    }
+    if coex.concept_infos().len() < 2 {
+        println!("  [FAIL] Stage 8.0 failed to retain coexisting concepts across channel shift");
+        return false;
+    }
+    let m_snap = coex.model_bytes().unwrap();
+    let x_probe = [3.0, -3.0, 0.0, 0.0];
+    let qa = coex.query_action(&x_probe, &[], None);
+    let fa = coex.clone().select_action_frozen(&x_probe, &[], None);
+    if qa != fa || m_snap != coex.model_bytes().unwrap() {
+        println!("  [FAIL] Stage 8.0 coexisting query_action violated frozen/byte invariance");
+        return false;
+    }
+    println!(
+        "  [PASS] Stage 8.0 coexistence (shrink-flush / TransKey stability / Think import / multi-concept parity)"
+    );
+    true
+}
+
+fn check_stage8_1_visibility_and_cont_equiv() -> bool {
+    let mut rng = 9380u64;
+    let unif = |r: &mut u64, lo: f64, hi: f64| -> f64 {
+        let u = f64::from(next_u32(r)) / f64::from(u32::MAX);
+        lo + u * (hi - lo)
+    };
+
+    // 1. Continuous-response equivalence guard: opposite slopes with identical 0.50 marginal
+    //    reward must classify `Distinguishable` with zero false merges, then collapse `2 -> 1`
+    //    when switched to fair-coin noise (`bisim_on` only).
+    let mut ag = RelationAgent::new(RelationConfig::binary(2, 2, 2, 9381));
+    let mut ag_off = RelationAgent::new(RelationConfig {
+        enable_bisim: false,
+        ..RelationConfig::binary(2, 2, 2, 9381)
+    });
+    let (mut q, mut pa, mut pr, mut pao, mut pro) = (0u8, None, 0.0, None, 0.0);
+    for _ in 0..1400 {
+        let tog = (next_u32(&mut rng) & 1) as u8;
+        q ^= tog;
+        let x0 = unif(&mut rng, -5.0, 5.0);
+        let x = [x0, unif(&mut rng, -5.0, 5.0)];
+        let d = [tog, (next_u32(&mut rng) & 1) as u8];
+        let a = ag.step_control(&x, &d, pa, pr, 15, true);
+        let ao = ag_off.step_control(&x, &d, pao, pro, 15, true);
+        let a_star = u16::from((x0 > 0.0) ^ (q == 1));
+        pr = f64::from(a == a_star);
+        pro = f64::from(ao == a_star);
+        pa = Some(a);
+        pao = Some(ao);
+    }
+    if ag.n_modes() != 2
+        || ag.stats().bisim_merged != 0
+        || !matches!(ag.classify_pair(0, 1), EquivState::Distinguishable { .. })
+    {
+        println!(
+            "  [FAIL] Stage 8.1 opposite-slope equivalence guard failed (modes={} merged={} state={:?})",
+            ag.n_modes(),
+            ag.stats().bisim_merged,
+            ag.classify_pair(0, 1)
+        );
+        return false;
+    }
+    let mut ag_on = ag.clone();
+    let (mut pa1, mut pr1, mut pa2, mut pr2) = (None, 0.0, None, 0.0);
+    for _ in 0..1600 {
+        let d = [
+            (next_u32(&mut rng) & 1) as u8,
+            (next_u32(&mut rng) & 1) as u8,
+        ];
+        let x = [unif(&mut rng, -5.0, 5.0), unif(&mut rng, -5.0, 5.0)];
+        let r = f64::from(next_u32(&mut rng) & 1);
+        let a1 = ag_on.step_control(&x, &d, pa1, pr1, 40, true);
+        let a2 = ag_off.step_control(&x, &d, pa2, pr2, 40, true);
+        pa1 = Some(a1);
+        pr1 = r;
+        pa2 = Some(a2);
+        pr2 = r;
+    }
+    if ag_on.n_modes() != 1 || ag_off.n_modes() != 2 {
+        println!(
+            "  [FAIL] Stage 8.1 continuous fair-coin collapse failed (on={} off={})",
+            ag_on.n_modes(),
+            ag_off.n_modes()
+        );
+        return false;
+    }
+
+    // 2. ModeScreener + continuous readout white-noise silence (600 steps -> 0 promotions).
+    let mut ag_n = RelationAgent::new(RelationConfig::binary(3, 3, 2, 9382));
+    let (mut pan, mut prn) = (None, 0.0);
+    for _ in 0..600 {
+        let x = [
+            unif(&mut rng, -5.0, 5.0),
+            unif(&mut rng, -5.0, 5.0),
+            unif(&mut rng, -5.0, 5.0),
+        ];
+        let d = [
+            (next_u32(&mut rng) & 1) as u8,
+            (next_u32(&mut rng) & 1) as u8,
+            (next_u32(&mut rng) & 1) as u8,
+        ];
+        let a = ag_n.step_control(&x, &d, pan, prn, 20, true);
+        prn = f64::from(next_u32(&mut rng) & 1);
+        pan = Some(a);
+    }
+    if ag_n.n_modes() != 1 || ag_n.latched_slots() != 0 || !ag_n.concept_infos().is_empty() {
+        println!("  [FAIL] Stage 8.1 ModeScreener promoted on continuous white noise");
+        return false;
+    }
+
+    // 3. `bin_cont` stays strictly `Perm::Predict` (never bypasses concept-gated `Perm::Act`),
+    //    and obeys read-only `query == step_frozen` & `model_bytes()` invariance.
+    let mut ag_bc = RelationAgent::new(RelationConfig {
+        enable_geo_predicates: false,
+        enable_modes: false,
+        ..RelationConfig::binary(2, 0, 2, 9383)
+    });
+    let (mut pab, mut prb) = (None, 0.0);
+    for _ in 0..240 {
+        let x = [unif(&mut rng, -5.0, 5.0), unif(&mut rng, -5.0, 5.0)];
+        let a = ag_bc.step_control(&x, &[], pab, prb, 50, true);
+        prb = f64::from(a == u16::from(x[0] > 0.0));
+        pab = Some(a);
+    }
+    let m_snap = ag_bc.model_bytes().unwrap();
+    let qp_pos = ag_bc.query(&[3.0, 0.0], &[], None, Some(1));
+    let qp_neg = ag_bc.query(&[-3.0, 0.0], &[], None, Some(1));
+    let fp_pos = ag_bc.clone().step_frozen(&[3.0, 0.0], &[], None, Some(1));
+    let qa_pos = ag_bc.query_action(&[3.0, 0.0], &[], None);
+    let qa_neg = ag_bc.query_action(&[-3.0, 0.0], &[], None);
+    if qp_pos != fp_pos
+        || qp_pos.perm != Perm::Predict
+        || qp_pos.values[0] <= 0.70
+        || qp_neg.values[0] >= 0.30
+        || qa_pos != qa_neg
+        || m_snap != ag_bc.model_bytes().unwrap()
+    {
+        println!(
+            "  [FAIL] Stage 8.1 bin_cont Predict-tier / read-only boundary violated (perm={:?} pos={:.3} neg={:.3} qa={qa_pos:?}/{qa_neg:?})",
+            qp_pos.perm, qp_pos.values[0], qp_neg.values[0]
+        );
+        return false;
+    }
+
+    // 4. LearningValueProbe fork isolation + incomplete-horizon `None` (`Unknown`) contract.
+    let src = RelationAgent::new(RelationConfig {
+        enable_modes: false,
+        ..RelationConfig::binary(2, 2, 2, 9384)
+    });
+    let src_bytes = src.model_bytes().unwrap();
+    let g_tog = ModeGraph(vec![
+        ModeRule {
+            key: TransKey::Disc(0),
+            next0: 0,
+            next1: 1,
+        },
+        ModeRule {
+            key: TransKey::Disc(0),
+            next0: 1,
+            next1: 0,
+        },
+    ]);
+    let mut probe = LearningValueProbe::new(src.fork_with_mode_graph(g_tog), src.clone());
+    for _ in 0..48 {
+        let x = [unif(&mut rng, -5.0, 5.0), unif(&mut rng, -5.0, 5.0)];
+        let d = [
+            (next_u32(&mut rng) & 1) as u8,
+            (next_u32(&mut rng) & 1) as u8,
+        ];
+        probe.observe_reward(&x, &d, None, Some(1), f64::from(x[0] > 0.0));
+    }
+    let s = probe.summary();
+    if src_bytes != src.model_bytes().unwrap()
+        || s.n_steps != 48
+        || s.horizon_gain[0].is_none()
+        || s.horizon_gain[1].is_some()
+        || s.horizon_gain[2].is_some()
+        || s.horizon_gain[3].is_some()
+    {
+        println!(
+            "  [FAIL] Stage 8.1 LearningValueProbe isolation / Unknown horizon contract violated"
+        );
+        return false;
+    }
+    println!(
+        "  [PASS] Stage 8.1 visibility & equivalence (cont-equiv / screener silence / bin_cont Predict-only / V_learning Unknown)"
+    );
+    true
+}

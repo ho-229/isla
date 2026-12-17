@@ -63,10 +63,20 @@ pub struct InternalStateFeatures {
     pub has_dormant: u8,
     /// `1` if a local revocation occurred within the last 64 ticks, else `0`.
     pub recent_revoke: u8,
+    /// Best live confidence-shrunk relative MSE reduction (`clamp(rel_reduction, 0, 1) * t / (t + 2)`,
+    /// `n >= 4`) among dormant-origin shadows currently in `LatchBank`'s `Think` pool
+    /// (zero extra compute; strictly from already-billed prospective evaluations).
+    #[serde(default)]
+    pub dormant_probe_traction: f64,
+    /// Best live confidence-shrunk relative MSE reduction (`clamp(rel_reduction, 0, 1) * t / (t + 2)`,
+    /// `n >= 4`) among fresh-origin shadows currently in `LatchBank`'s `Think` pool
+    /// (zero extra compute; strictly from already-billed prospective evaluations).
+    #[serde(default)]
+    pub fresh_probe_traction: f64,
 }
 
 impl InternalStateFeatures {
-    /// Fixed-order continuous internal feature vector (zero oracle/task labels).
+    /// Fixed-order 5D continuous internal feature vector (Stage 10 backward-compatible).
     pub fn as_cont_vec(&self) -> [f64; 5] {
         [
             self.dormant_fill,
@@ -74,6 +84,20 @@ impl InternalStateFeatures {
             self.live_err_norm,
             self.dormant_trigger_rate,
             self.obs_shift_norm,
+        ]
+    }
+
+    /// Extended 7D continuous internal feature vector appending already-paid `Think`-pool
+    /// diagnostic traction (`[dormant_probe_traction, fresh_probe_traction]`).
+    pub fn as_extended_cont_vec(&self) -> [f64; 7] {
+        [
+            self.dormant_fill,
+            self.active_fill,
+            self.live_err_norm,
+            self.dormant_trigger_rate,
+            self.obs_shift_norm,
+            self.dormant_probe_traction,
+            self.fresh_probe_traction,
         ]
     }
 
