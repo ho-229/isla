@@ -829,24 +829,47 @@ impl ModeSlot {
         }
     }
 
+    pub(crate) fn shadow_cont_updates(&self, act: Option<u16>) -> u64 {
+        self.cont_cell(act).updates()
+    }
+
     pub(crate) fn install_affine_after_latch(
         &mut self,
         in_dim: usize,
         out_dim: usize,
         num_actions: usize,
         deps: Vec<Dep>,
-        af: Option<&RlsAffine>,
+        cands: &[RlsAffine],
+        q_idx: usize,
+        act_slots: usize,
     ) {
         self.version = self.version.saturating_add(1);
         self.deps = deps;
-        self.cont_no_act = ContAffineCell::from_promoted(in_dim, out_dim, af, Perm::Predict);
+        self.cont_no_act = if num_actions == 0 {
+            ContAffineCell::from_promoted(
+                in_dim,
+                out_dim,
+                cands.get(q_idx * act_slots),
+                Perm::Predict,
+            )
+        } else {
+            ContAffineCell::new(in_dim, out_dim)
+        };
         self.cont_acts = (0..num_actions)
-            .map(|_| ContAffineCell::new(in_dim, out_dim))
+            .map(|a| {
+                ContAffineCell::from_promoted(
+                    in_dim,
+                    out_dim,
+                    cands.get(q_idx * act_slots + a.min(act_slots.saturating_sub(1))),
+                    Perm::Predict,
+                )
+            })
             .collect();
     }
 
     /// Replace hibernated latch columns (`drop_cols`) with newly promoted state node(s),
-    /// installing `af` directly when `af.in_dim == new_in` (`deploy == validate`).
+    /// installing promoted per-action affine cells directly (`deploy == validate`).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn install_affine_after_latch_replace(
         &mut self,
         new_in: usize,
@@ -854,14 +877,33 @@ impl ModeSlot {
         num_actions: usize,
         drop_cols: &[usize],
         deps: Vec<Dep>,
-        af: Option<&RlsAffine>,
+        cands: &[RlsAffine],
+        q_idx: usize,
+        act_slots: usize,
     ) {
         self.version = self.version.saturating_add(1);
         self.deps = deps;
-        self.cont_no_act =
-            ContAffineCell::from_replaced(new_in, out_dim, drop_cols, af, Perm::Predict);
+        self.cont_no_act = if num_actions == 0 {
+            ContAffineCell::from_replaced(
+                new_in,
+                out_dim,
+                drop_cols,
+                cands.get(q_idx * act_slots),
+                Perm::Predict,
+            )
+        } else {
+            ContAffineCell::new(new_in, out_dim)
+        };
         self.cont_acts = (0..num_actions)
-            .map(|_| ContAffineCell::new(new_in, out_dim))
+            .map(|a| {
+                ContAffineCell::from_replaced(
+                    new_in,
+                    out_dim,
+                    drop_cols,
+                    cands.get(q_idx * act_slots + a.min(act_slots.saturating_sub(1))),
+                    Perm::Predict,
+                )
+            })
             .collect();
     }
 

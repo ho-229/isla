@@ -7,13 +7,14 @@
 //!   promotions, guaranteeing zero dangling `PrevState(HypId)` pointers);
 //! - Cost-aware UCB + successive-elimination `VerificationBudget`.
 
-use super::affine::{RlsAffine, StateInput, StateMode, StateSpec, vec_mse};
+use super::affine::{RlsAffine, StateInput, StateMode, StateSpec, StateTrigger, vec_mse};
 use super::budget::{self, BudgetDecision, CandidateView, MAX_HORIZON};
 use super::evidence::{Dep, DimKey, HypId, MIN_PROSP_N, Perm, PrequentialTest, REL_GAIN, Z_CRIT};
 use super::telemetry::ThinkPolicy;
 use super::use_site::RLS_RIDGE;
 use crate::expr::next_u32;
 use serde::{Deserialize, Serialize};
+use std::ops::Range;
 
 pub(crate) const MAX_LATCHES: usize = 4;
 const MAX_DORMANT_LATCHES: usize = 12;
@@ -22,11 +23,17 @@ const REJECT_COOLDOWN_TICKS: u32 = 240;
 /// Modest complexity/multiplicity z-margin for 2-node cooperative compound shadows.
 const Z_COMPOUND: f64 = Z_CRIT + 0.25;
 
+fn default_one() -> usize {
+    1
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct LatchHyp {
     id: HypId,
     version: u32,
     spec: StateSpec,
+    #[serde(default = "default_one")]
+    width: usize,
     perm: Perm,
     #[serde(default)]
     last_useful_tick: u64,
@@ -42,8 +49,7 @@ pub(crate) enum ShadowPlan {
     Compound {
         first: StateSpec,
         dormant_first_id: Option<HypId>,
-        second_disc: usize,
-        second_pol: u8,
+        second_trigger: StateTrigger,
     },
 }
 
@@ -72,17 +78,15 @@ impl ShadowPlan {
             (
                 Self::Compound {
                     first: f1,
-                    second_disc: d1,
-                    second_pol: p1,
+                    second_trigger: t1,
                     ..
                 },
                 Self::Compound {
                     first: f2,
-                    second_disc: d2,
-                    second_pol: p2,
+                    second_trigger: t2,
                     ..
                 },
-            ) => f1 == f2 && d1 == d2 && p1 == p2,
+            ) => f1 == f2 && t1 == t2,
             _ => false,
         }
     }
@@ -103,11 +107,11 @@ impl ShadowPlan {
 }
 
 /// Pre-action snapshot of one shadow candidate's runtime values (for delayed-reward control).
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct ShadowSnapshot {
     pub(crate) plan: ShadowPlan,
-    pub(crate) val1: f64,
-    pub(crate) val2: f64,
+    pub(crate) val1: Vec<f64>,
+    pub(crate) val2: Vec<f64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -124,9 +128,9 @@ struct StateShadow {
     vs_main: PrequentialTest,
     #[serde(default)]
     age: u32,
-    val1: f64,
+    val1: Vec<f64>,
     #[serde(default)]
-    val2: f64,
+    val2: Vec<f64>,
     has_val1: bool,
     #[serde(default)]
     saw_multi_trigger: bool,
@@ -141,8 +145,8 @@ pub(crate) struct LatchPromotion {
     pub(crate) is_compound: bool,
     pub(crate) is_dormant_constructive: bool,
     pub(crate) is_swap: bool,
-    /// Archived `(active_idx, hyp_id)` pairs in ascending original-index order.
-    pub(crate) evicted: Vec<(usize, HypId)>,
+    /// Archived `(latch_col_range, hyp_id)` pairs in ascending original-index order.
+    pub(crate) evicted: Vec<(Range<usize>, HypId)>,
     pub(crate) initial_vals: Vec<f64>,
     pub(crate) cand: Vec<RlsAffine>,
     pub(crate) act_slots: usize,
@@ -181,6 +185,44 @@ impl LatchBank {
     }
     pub(crate) fn active_len(&self) -> usize {
         self.active.len()
+    }
+
+    /// Total workspace columns occupied by active state nodes (scalar = 1, `PrevAct` = `num_actions`).
+    pub(crate) fn active_col_count(&self) -> usize {
+        self.active.iter().map(|l| l.width.max(1)).sum()
+    }
+
+    pub(crate) fn active_col_ranges(&self) -> Vec<Range<usize>> {
+        let mut ranges = Vec::with_capacity(self.active.len());
+        let mut off = 0usize;
+        for l in &self.active {
+            let w = l.width.max(1);
+            ranges.push(off..(off + w));
+            off += w;
+        }
+        ranges
+    }
+
+    fn spec_width(&self, spec: StateSpec, num_actions: usize) -> usize {
+        match spec.input {
+            StateInput::PrevAct => num_actions.max(1),
+            StateInput::PrevState(src) => self
+                .active
+                .iter()
+                .find(|l| l.id == src)
+                .map_or(1, |l| l.width.max(1)),
+            StateInput::Raw(_) | StateInput::Unit => 1,
+        }
+    }
+
+    fn plan_node_widths(&self, plan: ShadowPlan, num_actions: usize) -> (usize, usize) {
+        match plan {
+            ShadowPlan::Single(sp) => (self.spec_width(sp, num_actions), 0),
+            ShadowPlan::Compound { first, .. } => {
+                let w = self.spec_width(first, num_actions);
+                (w, w)
+            }
+        }
     }
 
     pub(crate) fn dormant_len(&self) -> usize {
@@ -306,23 +348,47 @@ impl LatchBank {
     }
 
     pub(crate) fn workspace_dim_keys(&self, cont_dim: usize) -> Vec<DimKey> {
-        let mut keys = Vec::with_capacity(cont_dim + self.active.len());
+        let mut keys = Vec::with_capacity(cont_dim + self.active_col_count());
         for j in 0..cont_dim {
             keys.push(DimKey::Raw(j));
         }
         for l in &self.active {
-            keys.push(DimKey::Latch(l.id));
+            let w = l.width.max(1);
+            if w == 1 {
+                keys.push(DimKey::Latch(l.id));
+            } else {
+                for k in 0..w {
+                    keys.push(DimKey::LatchCol(l.id, k as u16));
+                }
+            }
         }
         keys
     }
 
     /// Read-only synchronous state transition (bit-exact with `advance_vals`).
-    pub(crate) fn next_vals_ro(&self, cur: &[f64], cont: &[f64], disc: &[u8]) -> Vec<f64> {
+    pub(crate) fn next_vals_ro(
+        &self,
+        cur: &[f64],
+        cont: &[f64],
+        disc: &[u8],
+        prev_act: Option<u16>,
+    ) -> Vec<f64> {
         let ids = self.active_ids();
+        let ranges = self.active_col_ranges();
         let mut out = cur.to_vec();
         for (i, lh) in self.active.iter().enumerate() {
-            if i < out.len() {
-                out[i] = lh.spec.eval_step(cur[i], cont, disc, &ids, cur);
+            let r = ranges[i].clone();
+            if r.end <= out.len() {
+                let next = lh.spec.eval_step_vec(
+                    &cur[r.clone()],
+                    cont,
+                    disc,
+                    prev_act,
+                    &ids,
+                    &ranges,
+                    cur,
+                );
+                out[r].copy_from_slice(&next);
             }
         }
         out
@@ -330,19 +396,43 @@ impl LatchBank {
 
     /// Synchronous state transition updating `cur` in place and returning the pre-tick snapshot
     /// so shadows reading `PrevState(HypId)` see the exact same pre-tick state as active nodes.
-    pub(crate) fn advance_vals(&self, cur: &mut [f64], cont: &[f64], disc: &[u8]) -> Vec<f64> {
+    pub(crate) fn advance_vals(
+        &self,
+        cur: &mut [f64],
+        cont: &[f64],
+        disc: &[u8],
+        prev_act: Option<u16>,
+    ) -> Vec<f64> {
         let prev = cur.to_vec();
         let ids = self.active_ids();
+        let ranges = self.active_col_ranges();
         for (i, lh) in self.active.iter().enumerate() {
-            if i < cur.len() {
-                cur[i] = lh.spec.eval_step(prev[i], cont, disc, &ids, &prev);
+            let r = ranges[i].clone();
+            if r.end <= cur.len() {
+                let next = lh.spec.eval_step_vec(
+                    &prev[r.clone()],
+                    cont,
+                    disc,
+                    prev_act,
+                    &ids,
+                    &ranges,
+                    &prev,
+                );
+                cur[r].copy_from_slice(&next);
             }
         }
         prev
     }
 
-    pub(crate) fn advance_shadows(&mut self, cont: &[f64], disc: &[u8], prev_active: &[f64]) {
+    pub(crate) fn advance_shadows(
+        &mut self,
+        cont: &[f64],
+        disc: &[u8],
+        prev_act: Option<u16>,
+        prev_active: &[f64],
+    ) {
         let ids = self.active_ids();
+        let ranges = self.active_col_ranges();
         for ls in &mut self.shadows {
             match ls.plan {
                 ShadowPlan::Single(spec) => {
@@ -352,15 +442,22 @@ impl LatchBank {
                         }
                         ls.has_val1 = true;
                     }
-                    ls.val1 = spec.eval_step(ls.val1, cont, disc, &ids, prev_active);
+                    ls.val1 = spec.eval_step_vec(
+                        &ls.val1,
+                        cont,
+                        disc,
+                        prev_act,
+                        &ids,
+                        &ranges,
+                        prev_active,
+                    );
                 }
                 ShadowPlan::Compound {
                     first,
-                    second_disc,
-                    second_pol,
+                    second_trigger,
                     ..
                 } => {
-                    let prev_v1 = ls.val1;
+                    let prev_v1 = ls.val1.clone();
                     let prev_had_val1 = ls.has_val1;
                     if first.matches(disc) {
                         if ls.has_val1 {
@@ -368,8 +465,16 @@ impl LatchBank {
                         }
                         ls.has_val1 = true;
                     }
-                    ls.val1 = first.eval_step(prev_v1, cont, disc, &ids, prev_active);
-                    if disc.get(second_disc).copied().unwrap_or(0) == second_pol {
+                    ls.val1 = first.eval_step_vec(
+                        &prev_v1,
+                        cont,
+                        disc,
+                        prev_act,
+                        &ids,
+                        &ranges,
+                        prev_active,
+                    );
+                    if second_trigger.matches(disc) {
                         ls.val2 = prev_v1;
                         if prev_had_val1 {
                             ls.saw_second_fired = true;
@@ -382,8 +487,8 @@ impl LatchBank {
 
     pub(crate) fn reset_shadow_vals(&mut self) {
         for ls in &mut self.shadows {
-            ls.val1 = 0.0;
-            ls.val2 = 0.0;
+            ls.val1.fill(0.0);
+            ls.val2.fill(0.0);
             ls.has_val1 = false;
         }
     }
@@ -393,8 +498,8 @@ impl LatchBank {
             .iter()
             .map(|ls| ShadowSnapshot {
                 plan: ls.plan,
-                val1: ls.val1,
-                val2: ls.val2,
+                val1: ls.val1.clone(),
+                val2: ls.val2.clone(),
             })
             .collect()
     }
@@ -458,7 +563,7 @@ impl LatchBank {
             }
         });
 
-        let expected_in = cont_dim + self.active.len();
+        let expected_in = cont_dim + self.active_col_count();
         if z.len() != expected_in || self.shadows.is_empty() {
             return StepShadowOutcome {
                 evals: 0,
@@ -466,6 +571,7 @@ impl LatchBank {
                 promotion: None,
             };
         }
+        let active_ranges = self.active_col_ranges();
 
         let mut views = Vec::with_capacity(self.shadows.len());
         for (i, ls) in self.shadows.iter().enumerate() {
@@ -497,8 +603,10 @@ impl LatchBank {
             let (v1, v2) = shadow_vals
                 .iter()
                 .find(|s| s.plan.same_structure(ls.plan))
-                .map_or((ls.val1, ls.val2), |s| (s.val1, s.val2));
-            let z_cand = build_cand_z(z, cont_dim, &ls.victims, ls.plan, v1, v2);
+                .map_or((ls.val1.as_slice(), ls.val2.as_slice()), |s| {
+                    (s.val1.as_slice(), s.val2.as_slice())
+                });
+            let z_cand = build_cand_z(z, cont_dim, &active_ranges, &ls.victims, ls.plan, v1, v2);
             let cp = ls.cand[slot_idx].predict(&z_cand);
             let bp = ls.base[slot_idx].predict(z);
             let (cl, bl) = if binary {
@@ -627,16 +735,20 @@ impl LatchBank {
         tick: u64,
         next_id: &mut u32,
     ) -> LatchPromotion {
+        let ranges = self.active_col_ranges();
         let mut sorted_victims = chosen.victims.clone();
         sorted_victims.sort_unstable();
         let mut evicted_desc = Vec::with_capacity(sorted_victims.len());
         for &v in sorted_victims.iter().rev() {
             if v < self.active.len() {
-                evicted_desc.push(self.archive_victim(v));
+                let (_, vid) = self.archive_victim(v);
+                evicted_desc.push((ranges[v].clone(), vid));
             }
         }
         evicted_desc.reverse();
         let is_swap = !evicted_desc.is_empty();
+        let w1 = chosen.val1.len().max(1);
+        let w2 = chosen.val2.len().max(1);
 
         let (is_reactivated, is_compound, is_dormant_constructive, initial_vals) = match chosen.plan
         {
@@ -649,15 +761,14 @@ impl LatchBank {
                 {
                     spec.mode = StateMode::Assign;
                 }
-                let (node, react) = self.activate_or_create(spec, None, tick, next_id);
+                let (node, react) = self.activate_or_create(spec, w1, None, tick, next_id);
                 self.active.push(node);
-                (react, false, false, vec![chosen.val1])
+                (react, false, false, chosen.val1)
             }
             ShadowPlan::Compound {
                 mut first,
                 dormant_first_id,
-                second_disc,
-                second_pol,
+                second_trigger,
             } => {
                 if first.mode == StateMode::Accumulate
                     && matches!(first.input, StateInput::Raw(_))
@@ -666,24 +777,26 @@ impl LatchBank {
                     first.mode = StateMode::Assign;
                 }
                 let (first_node, react) =
-                    self.activate_or_create(first, dormant_first_id, tick, next_id);
+                    self.activate_or_create(first, w1, dormant_first_id, tick, next_id);
                 let first_id = first_node.id;
                 *next_id += 1;
                 let second_node = LatchHyp {
                     id: HypId(*next_id),
                     version: 1,
                     spec: StateSpec {
-                        disc_idx: second_disc,
-                        polarity: second_pol,
+                        trigger: second_trigger,
                         input: StateInput::PrevState(first_id),
                         mode: StateMode::Assign,
                     },
+                    width: w2,
                     perm: Perm::Predict,
                     last_useful_tick: tick,
                 };
                 self.active.push(first_node);
                 self.active.push(second_node);
-                (react, true, react, vec![chosen.val1, chosen.val2])
+                let mut init = chosen.val1;
+                init.extend_from_slice(&chosen.val2);
+                (react, true, react, init)
             }
         };
 
@@ -706,6 +819,7 @@ impl LatchBank {
     fn activate_or_create(
         &mut self,
         spec: StateSpec,
+        width: usize,
         prefer_id: Option<HypId>,
         tick: u64,
         next_id: &mut u32,
@@ -716,6 +830,7 @@ impl LatchBank {
         if let Some(p) = pos {
             let mut old = self.dormant.remove(p);
             old.version = old.version.saturating_add(1);
+            old.width = width.max(1);
             old.perm = Perm::Predict;
             old.last_useful_tick = tick;
             (old, true)
@@ -726,6 +841,7 @@ impl LatchBank {
                     id: HypId(*next_id),
                     version: 1,
                     spec,
+                    width: width.max(1),
                     perm: Perm::Predict,
                     last_useful_tick: tick,
                 },
@@ -868,7 +984,9 @@ impl LatchBank {
         disc_dim: usize,
         out_dim: usize,
         ns: usize,
+        num_actions: usize,
         act_slots: usize,
+        binary: bool,
         deps: &[Dep],
         enable_recurrent: bool,
         enable_prev_state: bool,
@@ -897,7 +1015,8 @@ impl LatchBank {
         for dl in &self.dormant {
             let sp = dl.spec;
             let allowed_single = (enable_recurrent
-                || (sp.mode == StateMode::Assign && matches!(sp.input, StateInput::Raw(_))))
+                || (sp.mode == StateMode::Assign
+                    && matches!(sp.input, StateInput::Raw(_) | StateInput::PrevAct)))
                 && (enable_prev_state || !matches!(sp.input, StateInput::PrevState(_)));
             if allowed_single {
                 let p = ShadowPlan::Single(sp);
@@ -909,8 +1028,7 @@ impl LatchBank {
                 let p = ShadowPlan::Compound {
                     first: sp,
                     dormant_first_id: Some(dl.id),
-                    second_disc: sp.disc_idx,
-                    second_pol: sp.polarity,
+                    second_trigger: sp.trigger,
                 };
                 if self.plan_available(p) && !contains_plan(&priority_plans, p) {
                     priority_plans.push(p);
@@ -918,86 +1036,111 @@ impl LatchBank {
             }
         }
 
+        let mut triggers: Vec<StateTrigger> = Vec::with_capacity(disc_dim * 2 + 1);
+        for d in 0..disc_dim {
+            for pol in 0..=1u8 {
+                triggers.push(StateTrigger::Disc {
+                    idx: d,
+                    polarity: pol,
+                });
+            }
+        }
+        if disc_dim == 0 || (num_actions > 0 && !binary) {
+            triggers.push(StateTrigger::EveryStep);
+        }
+
         let mut q_assign_raw = Vec::new();
         let mut q_accum_raw = Vec::new();
         let mut q_accum_unit = Vec::new();
         let mut q_prev_state = Vec::new();
         let mut q_compound = Vec::new();
-        for d in 0..disc_dim {
-            for pol in 0..=1u8 {
-                for c in 0..cont_dim {
-                    let s_asgn = StateSpec::latch(d, pol, c);
-                    let p_asgn = ShadowPlan::Single(s_asgn);
-                    if self.plan_available(p_asgn) && !contains_plan(&priority_plans, p_asgn) {
-                        q_assign_raw.push(p_asgn);
+        for &trig in &triggers {
+            if trig == StateTrigger::EveryStep && num_actions > 0 {
+                let s_pa = StateSpec::every_step(StateInput::PrevAct, StateMode::Assign);
+                let p_pa = ShadowPlan::Single(s_pa);
+                if self.plan_available(p_pa) && !contains_plan(&priority_plans, p_pa) {
+                    q_assign_raw.push(p_pa);
+                }
+                if allow_comp && !self.dormant.iter().any(|dl| dl.spec == s_pa) {
+                    let p_comp = ShadowPlan::Compound {
+                        first: s_pa,
+                        dormant_first_id: None,
+                        second_trigger: StateTrigger::EveryStep,
+                    };
+                    if self.plan_available(p_comp) && !contains_plan(&priority_plans, p_comp) {
+                        q_compound.push(p_comp);
                     }
-                    if enable_recurrent {
-                        let s_acc = StateSpec {
-                            disc_idx: d,
-                            polarity: pol,
-                            input: StateInput::Raw(c),
-                            mode: StateMode::Accumulate,
+                }
+            }
+            for c in 0..cont_dim {
+                let s_asgn = StateSpec {
+                    trigger: trig,
+                    input: StateInput::Raw(c),
+                    mode: StateMode::Assign,
+                };
+                let p_asgn = ShadowPlan::Single(s_asgn);
+                if self.plan_available(p_asgn) && !contains_plan(&priority_plans, p_asgn) {
+                    q_assign_raw.push(p_asgn);
+                }
+                if enable_recurrent {
+                    let s_acc = StateSpec {
+                        trigger: trig,
+                        input: StateInput::Raw(c),
+                        mode: StateMode::Accumulate,
+                    };
+                    let p_acc = ShadowPlan::Single(s_acc);
+                    if self.plan_available(p_acc) && !contains_plan(&priority_plans, p_acc) {
+                        q_accum_raw.push(p_acc);
+                    }
+                }
+                if allow_comp {
+                    let is_dorm = self.dormant.iter().any(|dl| dl.spec == s_asgn);
+                    if !is_dorm {
+                        let p_comp = ShadowPlan::Compound {
+                            first: s_asgn,
+                            dormant_first_id: None,
+                            second_trigger: trig,
                         };
-                        let p_acc = ShadowPlan::Single(s_acc);
-                        if self.plan_available(p_acc) && !contains_plan(&priority_plans, p_acc) {
-                            q_accum_raw.push(p_acc);
+                        if self.plan_available(p_comp) && !contains_plan(&priority_plans, p_comp) {
+                            q_compound.push(p_comp);
                         }
                     }
+                }
+            }
+            if enable_recurrent {
+                let s_unit = StateSpec {
+                    trigger: trig,
+                    input: StateInput::Unit,
+                    mode: StateMode::Accumulate,
+                };
+                let p_unit = ShadowPlan::Single(s_unit);
+                if self.plan_available(p_unit) && !contains_plan(&priority_plans, p_unit) {
+                    q_accum_unit.push(p_unit);
+                }
+            }
+            if allow_prev {
+                for lh in &self.active {
+                    let s_prev = StateSpec {
+                        trigger: trig,
+                        input: StateInput::PrevState(lh.id),
+                        mode: StateMode::Assign,
+                    };
+                    let p_prev = ShadowPlan::Single(s_prev);
+                    if self.plan_available(p_prev) && !contains_plan(&priority_plans, p_prev) {
+                        q_prev_state.push(p_prev);
+                    }
                     if allow_comp {
-                        let is_dorm = self.dormant.iter().any(|dl| dl.spec == s_asgn);
+                        let is_dorm = self.dormant.iter().any(|dl| dl.spec == s_prev);
                         if !is_dorm {
                             let p_comp = ShadowPlan::Compound {
-                                first: s_asgn,
+                                first: s_prev,
                                 dormant_first_id: None,
-                                second_disc: d,
-                                second_pol: pol,
+                                second_trigger: trig,
                             };
                             if self.plan_available(p_comp)
                                 && !contains_plan(&priority_plans, p_comp)
                             {
                                 q_compound.push(p_comp);
-                            }
-                        }
-                    }
-                }
-                if enable_recurrent {
-                    let s_unit = StateSpec {
-                        disc_idx: d,
-                        polarity: pol,
-                        input: StateInput::Unit,
-                        mode: StateMode::Accumulate,
-                    };
-                    let p_unit = ShadowPlan::Single(s_unit);
-                    if self.plan_available(p_unit) && !contains_plan(&priority_plans, p_unit) {
-                        q_accum_unit.push(p_unit);
-                    }
-                }
-                if allow_prev {
-                    for lh in &self.active {
-                        let s_prev = StateSpec {
-                            disc_idx: d,
-                            polarity: pol,
-                            input: StateInput::PrevState(lh.id),
-                            mode: StateMode::Assign,
-                        };
-                        let p_prev = ShadowPlan::Single(s_prev);
-                        if self.plan_available(p_prev) && !contains_plan(&priority_plans, p_prev) {
-                            q_prev_state.push(p_prev);
-                        }
-                        if allow_comp {
-                            let is_dorm = self.dormant.iter().any(|dl| dl.spec == s_prev);
-                            if !is_dorm {
-                                let p_comp = ShadowPlan::Compound {
-                                    first: s_prev,
-                                    dormant_first_id: None,
-                                    second_disc: d,
-                                    second_pol: pol,
-                                };
-                                if self.plan_available(p_comp)
-                                    && !contains_plan(&priority_plans, p_comp)
-                                {
-                                    q_compound.push(p_comp);
-                                }
                             }
                         }
                     }
@@ -1046,7 +1189,7 @@ impl LatchBank {
             ordered.extend(priority_plans);
         }
 
-        let base_in = cont_dim + self.active.len();
+        let base_in = cont_dim + self.active_col_count();
         let cells = ns * act_slots;
         let mut added = 0usize;
         let mut dep_skips = 0u64;
@@ -1059,7 +1202,9 @@ impl LatchBank {
                 dep_skips += 1;
                 continue;
             };
-            let cand_in = base_in - victims.len() + plan.node_count();
+            let victim_cols: usize = victims.iter().map(|&v| self.active[v].width.max(1)).sum();
+            let (w1, w2) = self.plan_node_widths(plan, num_actions);
+            let cand_in = base_in - victim_cols + w1 + w2;
             self.shadows.push(StateShadow {
                 plan,
                 victims,
@@ -1074,8 +1219,8 @@ impl LatchBank {
                 vs_base: PrequentialTest::default(),
                 vs_main: PrequentialTest::default(),
                 age: 0,
-                val1: 0.0,
-                val2: 0.0,
+                val1: vec![0.0; w1],
+                val2: vec![0.0; w2],
                 has_val1: false,
                 saw_multi_trigger: false,
                 saw_second_fired: false,
@@ -1112,26 +1257,31 @@ fn victims_valid_for(active: &[LatchHyp], victims: &[usize], plan: ShadowPlan) -
 }
 
 /// Build the exact candidate workspace `z_cand` matching the deployed column layout after
-/// removing `victims` and appending the candidate's 1 or 2 new state values.
+/// removing `victims` and appending the candidate's 1 or 2 new state value vectors.
 fn build_cand_z(
     z: &[f64],
     cont_dim: usize,
+    active_ranges: &[Range<usize>],
     victims: &[usize],
     plan: ShadowPlan,
-    val1: f64,
-    val2: f64,
+    val1: &[f64],
+    val2: &[f64],
 ) -> Vec<f64> {
-    let mut out = Vec::with_capacity(z.len() - victims.len() + plan.node_count());
     let raw_n = cont_dim.min(z.len());
+    let mut out = Vec::with_capacity(z.len() + val1.len() + val2.len());
     out.extend_from_slice(&z[..raw_n]);
-    for (i, &val) in z[raw_n..].iter().enumerate() {
+    for (i, r) in active_ranges.iter().enumerate() {
         if !victims.contains(&i) {
-            out.push(val);
+            let start = raw_n + r.start;
+            let end = (raw_n + r.end).min(z.len());
+            if start < end {
+                out.extend_from_slice(&z[start..end]);
+            }
         }
     }
-    out.push(val1);
+    out.extend_from_slice(val1);
     if plan.is_compound() {
-        out.push(val2);
+        out.extend_from_slice(val2);
     }
     out
 }

@@ -93,6 +93,10 @@ impl InitModeModel {
         self.init_q
     }
 
+    pub(crate) fn is_first_probe_episode(&self, rt: &InitModeRuntime) -> bool {
+        !self.init_locked && self.init_cal_eps == 0 && rt.probe_valid
+    }
+
     pub(crate) fn has_episodes(&self) -> bool {
         self.has_episodes
     }
@@ -189,12 +193,20 @@ impl InitModeModel {
                 self.init_cal_eps = self.init_cal_eps.saturating_add(1);
                 let mut order: Vec<usize> = (0..self.init_loss.len()).collect();
                 order.sort_by(|&a, &b| self.init_loss[a].total_cmp(&self.init_loss[b]));
-                let min_switch_eps = if self.init_recalibrating { 4 } else { 8 };
+                let min_switch_eps = if !binary {
+                    1
+                } else if self.init_recalibrating {
+                    4
+                } else {
+                    8
+                };
                 if self.init_cal_eps >= min_switch_eps {
                     let cur_i = (self.init_q as usize).min(self.init_loss.len() - 1);
                     let best_i = order[0];
                     let allow_switch = if best_i == cur_i {
                         false
+                    } else if !binary && self.init_cal_eps < 4 {
+                        self.init_loss[best_i] < 0.25 * self.init_loss[cur_i]
                     } else if self.init_recalibrating {
                         all_validated && self.init_loss[best_i] < 0.35 * self.init_loss[cur_i]
                     } else {

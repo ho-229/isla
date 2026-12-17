@@ -20,7 +20,7 @@ pub use learner::{
 };
 pub use relation::{
     RelationAgent, RelationConfig, RelationPred, RelationStats,
-    affine::{StateInput, StateMode, StateSpec},
+    affine::{StateInput, StateMode, StateSpec, StateTrigger},
     budget::MetaRegulator,
     concept::ConceptInfo,
     evidence::{DimKey, EquivState, HypId, Perm, SymmetryHyp},

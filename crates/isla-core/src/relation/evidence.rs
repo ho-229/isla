@@ -21,6 +21,8 @@ pub struct HypId(pub u32);
 pub enum DimKey {
     Raw(usize),
     Latch(HypId),
+    /// Column `k` of a multi-column state node (e.g. categorical `PrevAct` efference copy).
+    LatchCol(HypId, u16),
 }
 
 /// Explicit dependency on a specific version of another hypothesis.
@@ -131,20 +133,39 @@ impl PrequentialTest {
     }
 }
 
-/// Running scalar target variance tracker (for scale normalization; `1e-30` floor).
+/// Running scalar target variance tracker with both cumulative Welford variance (scale
+/// stabilization) and discounted recent variance (`GAMMA = 0.95`) so scale shifts do not create
+/// stale-variance `live_err_norm` illusions.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ScalarScale {
     pub n: u64,
     pub mean: f64,
     pub m2: f64,
+    #[serde(default)]
+    pub recent_n_eff: f64,
+    #[serde(default)]
+    pub recent_mean: f64,
+    #[serde(default)]
+    pub recent_var: f64,
 }
 
 impl ScalarScale {
+    const RECENT_GAMMA: f64 = 0.95;
+
     pub fn update(&mut self, y: f64) {
         self.n = self.n.saturating_add(1);
         let d = y - self.mean;
         self.mean += d / (self.n as f64);
         self.m2 += d * (y - self.mean);
+
+        let np = self.recent_n_eff * Self::RECENT_GAMMA;
+        let nn = np + 1.0;
+        let dr = y - self.recent_mean;
+        let mean_new = self.recent_mean + dr / nn;
+        let dr2 = y - mean_new;
+        self.recent_var = ((self.recent_var * np + dr * dr2) / nn).max(0.0);
+        self.recent_mean = mean_new;
+        self.recent_n_eff = nn;
     }
 
     pub fn var(&self) -> f64 {
@@ -152,6 +173,50 @@ impl ScalarScale {
             1.0
         } else {
             (self.m2 / ((self.n - 1) as f64)).max(1e-30)
+        }
+    }
+
+    pub fn recent_var(&self) -> f64 {
+        if self.recent_n_eff < 2.0 {
+            self.var()
+        } else {
+            self.recent_var.max(1e-30)
+        }
+    }
+}
+
+/// Multi-output target variance tracker matching `vec_mse` (mean variance across output dims).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct VectorScale {
+    #[serde(default)]
+    dims: Vec<ScalarScale>,
+}
+
+impl VectorScale {
+    pub fn update_vec(&mut self, tgt: &[f64]) {
+        if self.dims.len() < tgt.len() {
+            self.dims.resize(tgt.len(), ScalarScale::default());
+        }
+        for (sc, &y) in self.dims.iter_mut().zip(tgt.iter()) {
+            sc.update(y);
+        }
+    }
+
+    pub fn var(&self) -> f64 {
+        if self.dims.is_empty() {
+            1.0
+        } else {
+            let sum: f64 = self.dims.iter().map(ScalarScale::var).sum();
+            (sum / (self.dims.len() as f64)).max(1e-30)
+        }
+    }
+
+    pub fn recent_var(&self) -> f64 {
+        if self.dims.is_empty() {
+            1.0
+        } else {
+            let sum: f64 = self.dims.iter().map(ScalarScale::recent_var).sum();
+            (sum / (self.dims.len() as f64)).max(1e-30)
         }
     }
 }
@@ -190,7 +255,7 @@ impl SurpriseMonitor {
 
     /// Scale-normalized contradiction detector (`floor` scales linearly with `scale_var`).
     pub fn observe(&mut self, err_sq: f64, scale_var: f64) -> bool {
-        let floor = 0.01 * scale_var.max(1e-24);
+        let floor = 1e-4 * scale_var.max(1e-24);
         if self.n_healthy < 20 {
             self.n_healthy += 1;
             let a = 1.0 / f64::from(self.n_healthy);
@@ -199,13 +264,19 @@ impl SurpriseMonitor {
         }
         let ref_mse = self.healthy_mse.max(floor);
         if err_sq > 6.0 * ref_mse {
-            let excess = (err_sq / ref_mse).min(20.0) - 3.0;
-            self.cusum = (self.cusum + excess.max(1.0)).min(100.0);
+            if self.cusum == 0.0 {
+                // Winsorized tail update on isolated spikes (`cusum == 0`): learns stationary
+                // heavy-tail noise (e.g. 15% action failures) without ever blinding `ref_mse`
+                // on sudden regime shifts (`12 * ref_mse` cap).
+                self.healthy_mse = 0.96 * self.healthy_mse + 0.04 * err_sq.min(12.0 * ref_mse);
+            }
+            let excess = ((err_sq / ref_mse) - 3.0).clamp(1.0, 4.0);
+            self.cusum = (self.cusum + excess).min(40.0);
         } else {
             self.healthy_mse = 0.96 * self.healthy_mse + 0.04 * err_sq;
-            self.cusum = (self.cusum - 1.5).max(0.0);
+            self.cusum = (self.cusum - 2.5).max(0.0);
         }
-        self.cusum >= 12.0
+        self.cusum >= 16.0
     }
 
     /// Bounded-increment localized contradiction detector for binary `[0, 1]` Brier loss:

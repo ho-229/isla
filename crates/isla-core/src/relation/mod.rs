@@ -22,7 +22,7 @@ pub mod use_site;
 use affine::{StateSpec, vec_mse};
 use coalition::CoalitionTable;
 use concept::{ConceptInfo, ConceptLibrary, ConceptStepOutcome};
-use evidence::{Dep, DimKey, EquivState, HypId, Perm, ScalarScale, SymmetryHyp, Z_CRIT};
+use evidence::{Dep, DimKey, EquivState, HypId, Perm, SymmetryHyp, VectorScale, Z_CRIT};
 use init_cal::{InitModeModel, InitModeRuntime};
 use latch::{LatchBank, MAX_LATCH_SHADOWS, MAX_LATCHES, ShadowSnapshot};
 use metric::{GeoPredKind, GeoPredicate};
@@ -66,7 +66,7 @@ struct RelationModel {
     concepts: ConceptLibrary,
     znorm: OnlineZNorm,
     screener: ModeScreener,
-    scale: ScalarScale,
+    scale: VectorScale,
     mode_shadows: ModeShadowPool,
     #[serde(default)]
     coalitions: CoalitionTable,
@@ -140,7 +140,7 @@ impl RelationAgent {
             concepts,
             znorm,
             screener: ModeScreener::default(),
-            scale: ScalarScale::default(),
+            scale: VectorScale::default(),
             mode_shadows: ModeShadowPool::default(),
             coalitions: CoalitionTable::default(),
             symmetries: Vec::new(),
@@ -282,7 +282,7 @@ impl RelationAgent {
         let live_err_norm = if self.model.cfg.binary_target {
             (self.model.slots[q].active_brier() * 4.0).clamp(0.0, 1.0)
         } else {
-            let sv = self.model.scale.var().max(1e-24);
+            let sv = self.model.scale.recent_var().max(1e-24);
             let mse = self.model.slots[q].recent_cont_mse(self.model.cfg.num_actions, sv);
             (mse / sv).clamp(0.0, 4.0) / 4.0
         };
@@ -356,7 +356,7 @@ impl RelationAgent {
     pub fn fork_with_mode_graph(&self, graph: ModeGraph) -> Self {
         let mut copy = self.clone();
         let ns = graph.len().max(1);
-        let in_dim = copy.model.cfg.cont_dim + copy.model.latches.active_len();
+        let in_dim = copy.model.cfg.cont_dim + copy.model.latches.active_col_count();
         let out_dim = copy.model.cfg.out_dim;
         let na = copy.model.cfg.num_actions;
         let cids = copy.model.concepts.ids();
@@ -460,7 +460,7 @@ impl RelationAgent {
             .init_cal
             .init_q()
             .min((self.model.graph.len() - 1) as u8);
-        self.rt.latch_vals = vec![0.0; self.model.latches.active_len()];
+        self.rt.latch_vals = vec![0.0; self.model.latches.active_col_count()];
         self.rt.init_rt.clear();
         self.rt.prev_ctrl = None;
         self.rt.active_plan = None;
@@ -497,7 +497,7 @@ impl RelationAgent {
             self.model.scale.var(),
         );
         let init_q = self.model.init_cal.init_q();
-        self.rt.latch_vals = vec![0.0; self.model.latches.active_len()];
+        self.rt.latch_vals = vec![0.0; self.model.latches.active_col_count()];
         self.model.latches.reset_shadow_vals();
         self.model.mode_shadows.reset_cursors(init_q, self.rt.cur_q);
         self.model.screener.reset_cursors(init_q);
@@ -507,16 +507,21 @@ impl RelationAgent {
         self.rt.prev_prev_q = None;
     }
 
-    fn next_latches_ro(&self, cont: &[f64], disc: &[u8]) -> Vec<f64> {
+    fn next_latches_ro(&self, cont: &[f64], disc: &[u8], prev_act: Option<u16>) -> Vec<f64> {
         self.model
             .latches
-            .next_vals_ro(&self.rt.latch_vals, cont, disc)
+            .next_vals_ro(&self.rt.latch_vals, cont, disc, prev_act)
     }
 
-    fn advance_runtime_latches(&mut self, cont: &[f64], disc: &[u8]) -> Vec<f64> {
+    fn advance_runtime_latches(
+        &mut self,
+        cont: &[f64],
+        disc: &[u8],
+        prev_act: Option<u16>,
+    ) -> Vec<f64> {
         self.model
             .latches
-            .advance_vals(&mut self.rt.latch_vals, cont, disc)
+            .advance_vals(&mut self.rt.latch_vals, cont, disc, prev_act)
     }
 
     fn update_runtime_self_monitors(&mut self, cont: &[f64], disc: &[u8]) {
@@ -531,8 +536,16 @@ impl RelationAgent {
         }
     }
 
-    fn advance_shadow_latches(&mut self, cont: &[f64], disc: &[u8], prev_active: &[f64]) {
-        self.model.latches.advance_shadows(cont, disc, prev_active);
+    fn advance_shadow_latches(
+        &mut self,
+        cont: &[f64],
+        disc: &[u8],
+        prev_act: Option<u16>,
+        prev_active: &[f64],
+    ) {
+        self.model
+            .latches
+            .advance_shadows(cont, disc, prev_act, prev_active);
     }
 
     fn trans_input<'a>(
@@ -558,7 +571,7 @@ impl RelationAgent {
         prev_act: Option<u16>,
         query_act: Option<u16>,
     ) -> RelationPred {
-        let lvals = self.next_latches_ro(cont, disc);
+        let lvals = self.next_latches_ro(cont, disc, prev_act);
         let z = build_cont_z(cont, self.model.cfg.cont_dim, &lvals);
         let dim_keys = self.workspace_dim_keys();
         let (cbits, cprobs) = self.model.concepts.eval_all(&z, &dim_keys);
@@ -581,7 +594,7 @@ impl RelationAgent {
         prev_act: Option<u16>,
         query_act: Option<u16>,
     ) -> RelationPred {
-        self.advance_runtime_latches(cont, disc);
+        self.advance_runtime_latches(cont, disc, prev_act);
         self.update_runtime_self_monitors(cont, disc);
         let z = build_cont_z(cont, self.model.cfg.cont_dim, &self.rt.latch_vals);
         let dim_keys = self.workspace_dim_keys();
@@ -597,7 +610,7 @@ impl RelationAgent {
 
     /// Strictly read-only greedy/planned action query (`== clone().select_action_frozen(...)`).
     pub fn query_action(&self, cont: &[f64], disc: &[u8], prev_act: Option<u16>) -> Option<u16> {
-        let lvals = self.next_latches_ro(cont, disc);
+        let lvals = self.next_latches_ro(cont, disc, prev_act);
         let z = build_cont_z(cont, self.model.cfg.cont_dim, &lvals);
         let dim_keys = self.workspace_dim_keys();
         let (cbits, _) = self.model.concepts.eval_all(&z, &dim_keys);
@@ -620,7 +633,7 @@ impl RelationAgent {
         disc: &[u8],
         prev_act: Option<u16>,
     ) -> Option<u16> {
-        self.advance_runtime_latches(cont, disc);
+        self.advance_runtime_latches(cont, disc, prev_act);
         self.update_runtime_self_monitors(cont, disc);
         let z = build_cont_z(cont, self.model.cfg.cont_dim, &self.rt.latch_vals);
         let dim_keys = self.workspace_dim_keys();
@@ -792,10 +805,10 @@ impl RelationAgent {
         target: Option<&[f64]>,
         learn: bool,
     ) -> RelationPred {
-        let prev_active = self.advance_runtime_latches(cont, disc);
+        let prev_active = self.advance_runtime_latches(cont, disc, prev_act);
         self.update_runtime_self_monitors(cont, disc);
         if learn {
-            self.advance_shadow_latches(cont, disc, &prev_active);
+            self.advance_shadow_latches(cont, disc, prev_act, &prev_active);
         }
         let z = build_cont_z(cont, self.model.cfg.cont_dim, &self.rt.latch_vals);
         let dim_keys = self.workspace_dim_keys();
@@ -900,10 +913,10 @@ impl RelationAgent {
             self.rt.prev_prev_q = None;
         }
 
-        let prev_active = self.advance_runtime_latches(cont, disc);
+        let prev_active = self.advance_runtime_latches(cont, disc, prev_act);
         self.update_runtime_self_monitors(cont, disc);
         if learn {
-            self.advance_shadow_latches(cont, disc, &prev_active);
+            self.advance_shadow_latches(cont, disc, prev_act, &prev_active);
         }
         let z = build_cont_z(cont, self.model.cfg.cont_dim, &self.rt.latch_vals);
         let dim_keys = self.workspace_dim_keys();
@@ -995,11 +1008,9 @@ impl RelationAgent {
     }
 
     fn learn_continuous_step(&mut self, z: &[f64], act: Option<u16>, tgt: &[f64]) {
-        if let Some(&y0) = tgt.first() {
-            self.model.scale.update(y0);
-        }
+        self.model.scale.update_vec(tgt);
         let scale_var = self.model.scale.var();
-        let min_base = 0.005 * scale_var.max(1e-24);
+        let min_base = 1e-3 * scale_var.max(1e-24);
         let q = self.rt.cur_q as usize;
         let main_pred = self.model.slots[q].predict_cont(z, act, true);
         let main_loss = vec_mse(&main_pred, tgt);
@@ -1017,30 +1028,45 @@ impl RelationAgent {
             let p = slots_ref[pq as usize].predict_cont(z, act, true);
             vec_mse(&p, tgt)
         });
-
-        let mut promoted_this_step = false;
-        if self.model.cfg.enable_latch
-            && self.model.cfg.cont_dim > 0
-            && self.model.cfg.disc_dim > 0
-            && act.is_none()
+        // Hold live affine/structural updates for the single initial `init_q` probe episode
+        // immediately after a multi-mode split so an inverted starting mode cannot poison freshly
+        // promoted unweighted RLS weights before `init_q` aligns.
+        if self.model.slots.len() >= 2
+            && self.model.init_cal.is_first_probe_episode(&self.rt.init_rt)
+            && self.model.slots.iter().any(ModeSlot::any_cont_validated)
         {
+            return;
+        }
+
+        let can_latch = self.model.cfg.enable_latch
+            && (self.model.cfg.cont_dim > 0 || self.model.cfg.num_actions > 0)
+            && (self.model.cfg.disc_dim > 0
+                || self.model.cfg.num_actions > 0
+                || self.model.cfg.enable_recurrent_states);
+        let mut promoted_this_step = false;
+        if can_latch {
             let svals = self.model.latches.snapshot_shadow_vals();
-            if self.update_latch_shadows(z, q, &svals, None, tgt, main_loss, min_base) {
+            if self.update_latch_shadows(z, q, &svals, act, tgt, main_loss, min_base) {
                 promoted_this_step = true;
             }
         }
 
-        if !promoted_this_step
-            && self.model.cfg.enable_modes
-            && self.model.struct_cooldown == 0
-            && self.update_mode_shadows_cont(z, act, tgt, main_loss, scalar_surp, min_base)
-        {
-            promoted_this_step = true;
+        if !promoted_this_step && self.model.cfg.enable_modes && self.model.struct_cooldown == 0 {
+            let mode_main_loss = if self.model.cfg.scalar_surprise_only
+                || self.model.cfg.scalar_surprise_zero_center
+            {
+                main_loss
+            } else {
+                vec_mse(&self.model.slots[q].predict_shadow_cont(z, act), tgt)
+            };
+            if self.update_mode_shadows_cont(z, act, tgt, mode_main_loss, scalar_surp, min_base) {
+                promoted_this_step = true;
+            }
         }
 
         if !promoted_this_step {
             let q_now = self.rt.cur_q as usize;
-            let in_dim = self.model.cfg.cont_dim + self.model.latches.active_len();
+            let in_dim = self.model.cfg.cont_dim + self.model.latches.active_col_count();
             let out_dim = self.model.cfg.out_dim;
             let (revoked, promoted) = self.model.slots[q_now]
                 .observe_continuous_live(z, act, tgt, scale_var, min_base, in_dim, out_dim);
@@ -1069,10 +1095,7 @@ impl RelationAgent {
         }
         self.update_latch_usefulness();
 
-        if self.model.cfg.enable_latch
-            && self.model.cfg.cont_dim > 0
-            && self.model.cfg.disc_dim > 0
-            && act.is_none()
+        if can_latch
             && self.needs_latch_search()
             && self.model.latches.shadow_len() < MAX_LATCH_SHADOWS
             && (self.model.latches.shadows_empty() || self.model.query_ticks.is_multiple_of(8))
@@ -1222,7 +1245,7 @@ impl RelationAgent {
             && !binding_activated
             && self.model.cfg.cont_dim > 0
             && self.model.cfg.enable_geo_predicates
-            && z.len() == self.model.cfg.cont_dim + self.model.latches.active_len()
+            && z.len() == self.model.cfg.cont_dim + self.model.latches.active_col_count()
         {
             let active_cid = self.model.slots[q].active_concept();
             let active_cls_inv = pure_cls && self.model.slots[q].is_active_cls_inverted();
@@ -1356,7 +1379,7 @@ impl RelationAgent {
                 &self.model.slots,
                 self.model.cfg.num_actions,
                 if self.model.cfg.binary_target {
-                    self.model.cfg.cont_dim + self.model.latches.active_len()
+                    self.model.cfg.cont_dim + self.model.latches.active_col_count()
                 } else {
                     0
                 },
@@ -1376,7 +1399,7 @@ impl RelationAgent {
                 .iter()
                 .any(|s| s.active_concept().is_none() || s.active_brier() > 0.08)
         } else {
-            let sv = self.model.scale.var();
+            let sv = self.model.scale.recent_var();
             self.model
                 .slots
                 .iter()
@@ -1389,27 +1412,30 @@ impl RelationAgent {
             return;
         }
         let cd = self.model.cfg.cont_dim;
-        let in_dim = cd + self.model.latches.active_len();
+        let in_dim = cd + self.model.latches.active_col_count();
         let sds: Vec<f64> = (0..in_dim).map(|j| self.model.znorm.sd(j)).collect();
+        let ranges = self.model.latches.active_col_ranges();
         let binary = self.model.cfg.binary_target;
         let tick = self.model.tick;
         let slots = &self.model.slots;
         let concepts = &self.model.concepts;
         self.model.latches.refresh_usefulness(tick, |i, lid| {
-            let col = cd + i;
+            let r = &ranges[i];
             let by_concept = slots.iter().any(|s| {
                 s.active_concept()
                     .is_some_and(|cid| concepts.concept_uses_latch(cid, lid))
             });
-            let by_affine = slots
-                .iter()
-                .any(|s| s.col_importance(col, &sds, binary) >= 0.08);
+            let by_affine = (r.start..r.end).any(|off| {
+                slots
+                    .iter()
+                    .any(|s| s.col_importance(cd + off, &sds, binary) >= 0.08)
+            });
             by_concept || by_affine
         });
     }
 
     fn ensure_screener_ready(&mut self) {
-        let in_dim = self.model.cfg.cont_dim + self.model.latches.active_len();
+        let in_dim = self.model.cfg.cont_dim + self.model.latches.active_col_count();
         if in_dim == 0 || self.model.graph.len() >= self.model.cfg.max_states {
             return;
         }
@@ -1546,14 +1572,14 @@ impl RelationAgent {
 
         let out_dim = self.model.cfg.out_dim;
         let na = self.model.cfg.num_actions;
-        let mut drop_cols = Vec::with_capacity(promo.evicted.len());
-        for &(victim_idx, vid) in promo.evicted.iter().rev() {
-            if victim_idx < self.rt.latch_vals.len() {
-                self.rt.latch_vals.remove(victim_idx);
+        let mut drop_cols = Vec::new();
+        for (col_range, vid) in promo.evicted.iter().rev() {
+            if col_range.end <= self.rt.latch_vals.len() {
+                self.rt.latch_vals.drain(col_range.clone());
             }
             for s in &mut self.model.slots {
                 if let Some(cid) = s.active_concept()
-                    && self.model.concepts.concept_uses_latch(cid, vid)
+                    && self.model.concepts.concept_uses_latch(cid, *vid)
                 {
                     s.demote_active_if_cid(cid);
                 }
@@ -1565,12 +1591,14 @@ impl RelationAgent {
                 0,
                 main_loss,
             );
-            drop_cols.push(cd + victim_idx);
+            for off in col_range.clone() {
+                drop_cols.push(cd + off);
+            }
         }
         drop_cols.sort_unstable();
 
         self.rt.latch_vals.extend_from_slice(&promo.initial_vals);
-        let new_in = cd + self.model.latches.active_len();
+        let new_in = cd + self.model.latches.active_col_count();
         let ldeps = self.model.latches.deps();
         if !drop_cols.is_empty() {
             self.model.concepts.reset_workspace_dim(new_in);
@@ -1585,7 +1613,9 @@ impl RelationAgent {
                         na,
                         &drop_cols,
                         ldeps.clone(),
-                        promo.cand.get(q_i * promo.act_slots),
+                        &promo.cand,
+                        q_i,
+                        promo.act_slots,
                     );
                 }
             } else {
@@ -1611,7 +1641,9 @@ impl RelationAgent {
                         out_dim,
                         na,
                         ldeps.clone(),
-                        promo.cand.get(q_i * promo.act_slots),
+                        &promo.cand,
+                        q_i,
+                        promo.act_slots,
                     );
                 }
             } else {
@@ -1650,14 +1682,12 @@ impl RelationAgent {
         let cd = self.model.cfg.cont_dim;
         let ns = self.model.slots.len();
         let binary = self.model.cfg.binary_target;
-        let act_slots = if binary {
-            self.model.cfg.num_actions.max(1)
-        } else {
-            1
-        };
+        let na = self.model.cfg.num_actions;
+        let act_slots = na.max(1);
         let deps = self.current_deps();
-        let in_dim = cd + self.model.latches.active_len();
+        let in_dim = cd + self.model.latches.active_col_count();
         let sds: Vec<f64> = (0..in_dim).map(|j| self.model.znorm.sd(j)).collect();
+        let ranges = self.model.latches.active_col_ranges();
         let slots_ref = &self.model.slots;
         let concepts_ref = &self.model.concepts;
         let skips = self.model.latches.nominate(
@@ -1665,7 +1695,9 @@ impl RelationAgent {
             self.model.cfg.disc_dim,
             self.model.cfg.out_dim,
             ns,
+            na,
             act_slots,
+            binary,
             &deps,
             self.model.cfg.enable_recurrent_states,
             self.model.cfg.enable_prev_state,
@@ -1673,14 +1705,17 @@ impl RelationAgent {
             self.model.cfg.enable_dormant_constructive,
             self.model.cfg.think_policy,
             |i, lid| {
+                let r = &ranges[i];
                 let used_by_concept = slots_ref.iter().any(|s| {
                     s.active_concept()
                         .is_some_and(|cid| concepts_ref.concept_uses_latch(cid, lid))
                 });
-                let imp = slots_ref
-                    .iter()
-                    .map(|s| s.col_importance(cd + i, &sds, binary))
-                    .fold(0.0f64, f64::max);
+                let mut imp = 0.0f64;
+                for off in r.start..r.end {
+                    for s in slots_ref {
+                        imp = imp.max(s.col_importance(cd + off, &sds, binary));
+                    }
+                }
                 (used_by_concept, imp)
             },
         );
@@ -1701,6 +1736,7 @@ impl RelationAgent {
         let (evals, winner) = self.model.mode_shadows.step_cont(
             z,
             act,
+            self.model.cfg.num_actions,
             tgt,
             main_loss,
             scalar_surp,
@@ -1745,7 +1781,7 @@ impl RelationAgent {
     ) {
         let new_ns = chosen.graph.len();
         self.model.graph = chosen.graph;
-        let in_dim = self.model.cfg.cont_dim + self.model.latches.active_len();
+        let in_dim = self.model.cfg.cont_dim + self.model.latches.active_col_count();
         let out_dim = self.model.cfg.out_dim;
         let na = self.model.cfg.num_actions;
         let cids = self.model.concepts.ids();
@@ -1802,6 +1838,9 @@ impl RelationAgent {
         self.model.coalitions.clear();
         self.model.symmetries.clear();
         self.model.screener.clear();
+        if !self.model.cfg.binary_target {
+            self.model.struct_cooldown = self.model.struct_cooldown.max(40);
+        }
         self.model.stats.max_modes_seen = self.model.stats.max_modes_seen.max(new_ns);
         self.model.stats.promoted_relations += 1;
         self.model.telemetry.record_event(
@@ -1833,7 +1872,7 @@ impl RelationAgent {
         if keys.is_empty() {
             return;
         }
-        let in_dim = self.model.cfg.cont_dim + self.model.latches.active_len();
+        let in_dim = self.model.cfg.cont_dim + self.model.latches.active_col_count();
         let scalar_only =
             self.model.cfg.scalar_surprise_only || self.model.cfg.scalar_surprise_zero_center;
         let out_dim = if scalar_only {
@@ -1864,7 +1903,7 @@ impl RelationAgent {
 
     pub fn classify_pair(&self, q_i: usize, q_j: usize) -> EquivState {
         let cont_dim = if self.model.cfg.binary_target {
-            self.model.cfg.cont_dim + self.model.latches.active_len()
+            self.model.cfg.cont_dim + self.model.latches.active_col_count()
         } else {
             0
         };

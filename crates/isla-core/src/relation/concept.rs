@@ -218,7 +218,11 @@ impl ConceptLibrary {
         self.concepts
             .iter()
             .find(|c| c.pred.id == cid)
-            .is_some_and(|c| c.dim_keys.contains(&DimKey::Latch(lid)))
+            .is_some_and(|c| {
+                c.dim_keys
+                    .iter()
+                    .any(|k| matches!(k, DimKey::Latch(id) | DimKey::LatchCol(id, _) if *id == lid))
+            })
     }
 
     pub(crate) fn has_promising_shadow(&self, q: usize) -> bool {

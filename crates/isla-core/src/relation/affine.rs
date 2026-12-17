@@ -16,6 +16,27 @@ pub enum StateInput {
     PrevState(HypId),
     /// Constant unit impulse `1.0` (enables trigger counting / elapsed-event tracking).
     Unit,
+    /// Categorical efference copy of the previous executed action (`one_hot(prev_act)` of width
+    /// `num_actions`, all zeros when `prev_act.is_none()`).
+    PrevAct,
+}
+
+/// Update trigger gating when a recurrent state node writes its value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum StateTrigger {
+    /// Update when discrete observation channel `disc[idx] == polarity`.
+    Disc { idx: usize, polarity: u8 },
+    /// Unconditional every-step update (shift register / temporal lag / step integration).
+    EveryStep,
+}
+
+impl StateTrigger {
+    pub fn matches(self, disc: &[u8]) -> bool {
+        match self {
+            Self::Disc { idx, polarity } => disc.get(idx).copied().unwrap_or(0) == polarity,
+            Self::EveryStep => true,
+        }
+    }
 }
 
 /// Update operator executed when the state node's trigger condition holds.
@@ -27,11 +48,11 @@ pub enum StateMode {
     Accumulate,
 }
 
-/// Unified gated linear recurrent state node specification (subsumes overwrite latches).
+/// Unified gated linear recurrent state node specification (subsumes overwrite latches and
+/// multi-column categorical efference-copy shift registers).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct StateSpec {
-    pub disc_idx: usize,
-    pub polarity: u8,
+    pub trigger: StateTrigger,
     pub input: StateInput,
     pub mode: StateMode,
 }
@@ -39,41 +60,71 @@ pub struct StateSpec {
 impl StateSpec {
     pub fn latch(disc_idx: usize, polarity: u8, cont_idx: usize) -> Self {
         Self {
-            disc_idx,
-            polarity,
+            trigger: StateTrigger::Disc {
+                idx: disc_idx,
+                polarity,
+            },
             input: StateInput::Raw(cont_idx),
             mode: StateMode::Assign,
         }
     }
 
-    pub fn matches(&self, disc: &[u8]) -> bool {
-        disc.get(self.disc_idx).copied().unwrap_or(0) == self.polarity
+    pub fn every_step(input: StateInput, mode: StateMode) -> Self {
+        Self {
+            trigger: StateTrigger::EveryStep,
+            input,
+            mode,
+        }
     }
 
-    /// Synchronous state transition reading raw `cont` and pre-tick active values `(prev_ids, prev_vals)`.
-    pub fn eval_step(
+    pub fn matches(&self, disc: &[u8]) -> bool {
+        self.trigger.matches(disc)
+    }
+
+    /// Synchronous state transition writing into `out` (length == node column width), reading
+    /// `cur_val`, raw `cont`, `prev_act`, and pre-tick active values `(prev_ids, prev_ranges, prev_vals)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn eval_step_vec(
         &self,
-        cur_val: f64,
+        cur_val: &[f64],
         cont: &[f64],
         disc: &[u8],
+        prev_act: Option<u16>,
         prev_ids: &[HypId],
+        prev_ranges: &[std::ops::Range<usize>],
         prev_vals: &[f64],
-    ) -> f64 {
+    ) -> Vec<f64> {
+        let w = cur_val.len().max(1);
         if !self.matches(disc) {
-            return cur_val;
+            return cur_val.to_vec();
         }
-        let u = match self.input {
-            StateInput::Raw(j) => cont.get(j).copied().unwrap_or(0.0),
+        let u: Vec<f64> = match self.input {
+            StateInput::Raw(j) => vec![cont.get(j).copied().unwrap_or(0.0)],
             StateInput::PrevState(src_id) => prev_ids
                 .iter()
                 .position(|&id| id == src_id)
-                .and_then(|idx| prev_vals.get(idx).copied())
-                .unwrap_or(0.0),
-            StateInput::Unit => 1.0,
+                .and_then(|idx| prev_ranges.get(idx))
+                .and_then(|r| prev_vals.get(r.clone()))
+                .map_or_else(|| vec![0.0; w], <[f64]>::to_vec),
+            StateInput::Unit => vec![1.0],
+            StateInput::PrevAct => {
+                let mut v = vec![0.0; w];
+                if let Some(a) = prev_act {
+                    let ai = usize::from(a);
+                    if ai < w {
+                        v[ai] = 1.0;
+                    }
+                }
+                v
+            }
         };
         match self.mode {
             StateMode::Assign => u,
-            StateMode::Accumulate => (cur_val + u).clamp(-1e6, 1e6),
+            StateMode::Accumulate => cur_val
+                .iter()
+                .zip(u.iter())
+                .map(|(&c, &du)| (c + du).clamp(-1e6, 1e6))
+                .collect(),
         }
     }
 
@@ -81,10 +132,12 @@ impl StateSpec {
     pub fn mdl_rank(&self) -> u8 {
         match (self.mode, self.input) {
             (StateMode::Assign, StateInput::Raw(_)) => 0,
+            (StateMode::Assign, StateInput::PrevAct) => 0,
             (StateMode::Accumulate, StateInput::Raw(_)) => 1,
             (StateMode::Accumulate, StateInput::Unit) => 2,
             (StateMode::Assign, StateInput::PrevState(_)) => 3,
             (StateMode::Accumulate, StateInput::PrevState(_)) => 4,
+            (StateMode::Accumulate, StateInput::PrevAct) => 4,
             (StateMode::Assign, StateInput::Unit) => 5,
         }
     }

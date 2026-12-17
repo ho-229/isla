@@ -157,7 +157,7 @@ impl RelationConfig {
             num_actions,
             out_dim: out_dim.max(1),
             binary_target: false,
-            enable_latch: cont_dim > 0 && disc_dim > 0,
+            enable_latch: cont_dim > 0 || num_actions > 0,
             enable_recurrent_states: true,
             enable_prev_state: true,
             enable_compound_think: true,

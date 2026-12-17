@@ -83,6 +83,7 @@ impl ModeShadowPool {
         &mut self,
         z: &[f64],
         act: Option<u16>,
+        na: usize,
         tgt: &[f64],
         main_loss: f64,
         scalar_surp: f64,
@@ -93,6 +94,7 @@ impl ModeShadowPool {
         let mut winner: Option<usize> = None;
         let mut best_rel = 0.0;
         let mut evals = 0u64;
+        let min_warm = (z.len() as u64) + 3;
 
         for (i, sh) in self.shadows.iter_mut().enumerate() {
             evals += 1;
@@ -112,8 +114,10 @@ impl ModeShadowPool {
                 let bp = sh.base_slots[bq].predict_shadow_cont(z, act);
                 let cl = vec_mse(&cp, tgt);
                 let bl = vec_mse(&bp, tgt);
-                sh.vs_base.record(cl, bl);
-                sh.vs_main.record(cl, main_loss);
+                if sh.slots[cq].shadow_cont_updates(act) >= min_warm {
+                    sh.vs_base.record(cl, bl);
+                    sh.vs_main.record(cl, main_loss);
+                }
                 sh.slots[cq].update_shadow_cont(z, act, tgt);
                 sh.base_slots[bq].update_shadow_cont(z, act, tgt);
             }
@@ -128,7 +132,7 @@ impl ModeShadowPool {
                 }
             }
         }
-        (evals, self.extract_or_prune(winner, false))
+        (evals, self.extract_or_prune(winner, false, na))
     }
 
     /// Evaluate and advance binary-target mode shadows; returns `(evals_spent, winner)`.
@@ -168,10 +172,15 @@ impl ModeShadowPool {
                 }
             }
         }
-        (evals, self.extract_or_prune(winner, true))
+        (evals, self.extract_or_prune(winner, true, 1))
     }
 
-    fn extract_or_prune(&mut self, winner: Option<usize>, binary: bool) -> Option<WonModeShadow> {
+    fn extract_or_prune(
+        &mut self,
+        winner: Option<usize>,
+        binary: bool,
+        na: usize,
+    ) -> Option<WonModeShadow> {
         if let Some(idx) = winner {
             let chosen = self.shadows.remove(idx);
             self.clear_all();
@@ -182,14 +191,21 @@ impl ModeShadowPool {
                 cur_q: chosen.cur_q,
             });
         }
-        let fail_age = if binary {
-            BIN_MODE_FAIL_AGE
+        let na_scale = na.max(1) as u32;
+        let max_age = if binary {
+            SHADOW_MAX_AGE
         } else {
-            SHADOW_FAIL_AGE
+            (SHADOW_MAX_AGE.saturating_mul(na_scale) / 2).clamp(SHADOW_MAX_AGE, 1200)
         };
         let mut rejected = Vec::new();
         self.shadows.retain(|sh| {
-            let drop = sh.age >= SHADOW_MAX_AGE
+            let fail_age = if binary {
+                BIN_MODE_FAIL_AGE
+            } else {
+                let cells = (sh.graph.len() as u32).saturating_mul(na_scale);
+                (SHADOW_FAIL_AGE.saturating_mul(cells) / 2).clamp(SHADOW_FAIL_AGE, 192)
+            };
+            let drop = sh.age >= max_age
                 || sh.vs_base.clearly_loses(fail_age)
                 || sh.vs_main.clearly_loses(fail_age);
             if drop {

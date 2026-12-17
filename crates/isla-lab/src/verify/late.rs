@@ -1119,3 +1119,163 @@ pub(super) fn check_stage10_1_self_knowledge() -> bool {
     );
     true
 }
+
+/// Check #16 (Stage 11.0): Action-delay multi-column state contracts, `VectorScale` recent variance,
+/// actionless boundary, white-noise purity, and mid-stream `PrevAct` `HypId` preservation (`8780..=8799`).
+pub(super) fn check_stage11_0_action_delay_and_scale() -> bool {
+    let mut env_rng = 8780u64;
+    let mut pol_rng = 8790u64;
+    let u = |r: &mut u64, lo: f64, hi: f64| {
+        lo + (f64::from(next_u32(r)) / f64::from(u32::MAX)) * (hi - lo)
+    };
+    let thrusts = [
+        [0.35, 0.0],
+        [0.0, 0.35],
+        [-0.35, 0.0],
+        [0.0, -0.35],
+        [0.0, 0.0],
+    ];
+
+    // 1. 2-step hidden action delay: multi-col PrevAct -> PrevState chain, query == step_frozen,
+    //    model_bytes() invariance across rollouts, and byte-exact checkpoint continuation.
+    let mut ag = RelationAgent::new(RelationConfig::continuous(4, 0, 5, 4, 8781));
+    let (mut st, mut q1, mut q2, mut pa): ([f64; 4], Option<u16>, Option<u16>, Option<u16>) =
+        ([0.0; 4], None, None, None);
+    for t in 0..960usize {
+        if t % 40 == 0 {
+            st = [
+                u(&mut env_rng, -3.0, 3.0),
+                u(&mut env_rng, -3.0, 3.0),
+                0.0,
+                0.0,
+            ];
+            (q1, q2, pa) = (None, None, None);
+            ag.reset_episode();
+        }
+        let a = (next_u32(&mut pol_rng) % 5) as u16;
+        let eff = q2;
+        q2 = q1;
+        q1 = Some(a);
+        let th = eff.map_or([0.0, 0.0], |k| thrusts[usize::from(k)]);
+        let nxt = [
+            st[0] + 0.85 * st[2] + th[0],
+            st[1] + 0.85 * st[3] + th[1],
+            0.85 * st[2] + th[0],
+            0.85 * st[3] + th[1],
+        ];
+        let _ = ag.observe(&st, &[], pa, Some(a), Some(&nxt), true);
+        st = nxt;
+        pa = Some(a);
+    }
+    let specs = ag.active_state_specs();
+    let has_chain = specs.iter().any(|(_, sp)| {
+        matches!(sp.input, StateInput::PrevState(pid) if specs.iter().any(|(id, psp)| *id == pid && psp.input == StateInput::PrevAct))
+    });
+    if !has_chain || !ag.active_state_deps_valid() || ag.n_modes() != 1 {
+        println!(
+            "  [FAIL] Stage 11.0 2-step delay chain or deps invalid (chain={has_chain}, modes={})",
+            ag.n_modes()
+        );
+        return false;
+    }
+    let full_snap = save_bytes(&ag).unwrap();
+    let model_snap = ag.model_bytes().unwrap();
+    let qp = ag.query(&st, &[], pa, Some(0));
+    if save_bytes(&ag).unwrap() != full_snap {
+        println!("  [FAIL] Stage 11.0 query mutated multi-col PrevAct state");
+        return false;
+    }
+    let mut fz = ag.clone();
+    let fp = fz.step_frozen(&st, &[], pa, Some(0));
+    let _ = fz.step_frozen(&fp.values, &[], Some(0), Some(1));
+    if qp != fp || fz.model_bytes().unwrap() != model_snap {
+        println!("  [FAIL] Stage 11.0 query != step_frozen or model_bytes mutated across rollout");
+        return false;
+    }
+    let mut ag_copy: RelationAgent = load_bytes(&full_snap).unwrap();
+    for step in 0..20usize {
+        let a = (step % 5) as u16;
+        let p1 = ag.observe(&st, &[], pa, Some(a), Some(&st), true);
+        let p2 = ag_copy.observe(&st, &[], pa, Some(a), Some(&st), true);
+        if p1 != p2 {
+            println!("  [FAIL] Stage 11.0 checkpoint continuation diverged");
+            return false;
+        }
+        pa = Some(a);
+    }
+    if save_bytes(&ag).unwrap() != save_bytes(&ag_copy).unwrap() {
+        println!("  [FAIL] Stage 11.0 post-checkpoint bytes diverged");
+        return false;
+    }
+
+    // 2. Scale-shift live_err_norm fix: [-8, 8] -> unsolved [-2, 2] must NOT report < 0.04.
+    let mut ag_sc = RelationAgent::new(RelationConfig {
+        enable_modes: false,
+        enable_latch: false,
+        ..RelationConfig::continuous(2, 0, 0, 1, 8782)
+    });
+    for _ in 0..240 {
+        let x = [u(&mut env_rng, -8.0, 8.0), u(&mut env_rng, -8.0, 8.0)];
+        let _ = ag_sc.observe(&x, &[], None, None, Some(&[x[0]]), true);
+    }
+    for t in 0..100usize {
+        let x = [u(&mut env_rng, -2.0, 2.0), u(&mut env_rng, -2.0, 2.0)];
+        let y = u(&mut env_rng, -2.0, 2.0);
+        let _ = ag_sc.observe(&x, &[], None, None, Some(&[y]), true);
+        if t >= 60 && ag_sc.internal_state_features().live_err_norm < 0.04 {
+            println!("  [FAIL] Stage 11.0 VectorScale recent_var failed scale-shift live_err_norm");
+            return false;
+        }
+    }
+
+    // 3. Actionless credit boundary & 4D 5-action continuous white-noise purity (default config).
+    let mut ag_actless = RelationAgent::new(RelationConfig::continuous(4, 0, 5, 4, 8783));
+    for _ in 0..160 {
+        let x = [
+            u(&mut env_rng, -2.0, 2.0),
+            u(&mut env_rng, -2.0, 2.0),
+            u(&mut env_rng, -2.0, 2.0),
+            u(&mut env_rng, -2.0, 2.0),
+        ];
+        let _ = ag_actless.observe(&x, &[], None, None, Some(&x), true);
+    }
+    if ag_actless.latched_slots() != 0
+        || ag_actless.n_modes() != 1
+        || ag_actless.stats().promoted_relations != 0
+    {
+        println!("  [FAIL] Stage 11.0 actionless continuous observe promoted structure");
+        return false;
+    }
+    let mut ag_wn = RelationAgent::new(RelationConfig::continuous(4, 0, 5, 4, 8784));
+    let mut paw = None;
+    for _ in 0..600 {
+        let x = [
+            u(&mut env_rng, -2.0, 2.0),
+            u(&mut env_rng, -2.0, 2.0),
+            u(&mut env_rng, -2.0, 2.0),
+            u(&mut env_rng, -2.0, 2.0),
+        ];
+        let y = [
+            u(&mut env_rng, -2.0, 2.0),
+            u(&mut env_rng, -2.0, 2.0),
+            u(&mut env_rng, -2.0, 2.0),
+            u(&mut env_rng, -2.0, 2.0),
+        ];
+        let a = (next_u32(&mut pol_rng) % 5) as u16;
+        let _ = ag_wn.observe(&x, &[], paw, Some(a), Some(&y), true);
+        paw = Some(a);
+    }
+    if ag_wn.latched_slots() != 0 || ag_wn.n_modes() != 1 {
+        println!(
+            "  [FAIL] Stage 11.0 4D 5-action white noise promoted structure (lat={}, modes={})",
+            ag_wn.latched_slots(),
+            ag_wn.n_modes()
+        );
+        return false;
+    }
+
+    println!(
+        "  [PASS] Stage 11.0 action delay & scale (2-step chain triple+ckpt / VectorScale recent_var / actionless / 4D 5-act WN)"
+    );
+    true
+}
