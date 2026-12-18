@@ -944,3 +944,352 @@ pub(super) fn check_stage12_4_selection_pressure() -> bool {
     );
     true
 }
+
+pub(super) fn check_stage12_5_coverage_and_fixes() -> bool {
+    let sign = |r: &mut u64| if (next_u32(r) & 1) == 0 { 1.0 } else { -1.0 };
+    let u01 = |r: &mut u64| (next_u32(r) as f64) / ((u32::MAX as f64) + 1.0);
+    let sample_p = |ps: &[f64], r: &mut u64| -> usize {
+        let u = u01(r);
+        let mut acc = 0.0;
+        for (i, &p) in ps.iter().enumerate() {
+            acc += p;
+            if u < acc {
+                return i;
+            }
+        }
+        ps.len().saturating_sub(1)
+    };
+
+    // 1. Non-vacuous Harvest/Famine with NON-FIXED incumbent + orthogonal candidate (seed 8690):
+    //    true policy probs -> 0 swaps & min_blocks >= 8; corrupted [0.5, 0.5] -> nonzero false gain!
+    {
+        let mut true_swaps = 0u64;
+        let mut min_blk = u64::MAX;
+        let mut corrupt_gain = 0.0f64;
+        for (arm, corrupt, bg_on) in [(0, false, true), (1, false, false), (2, true, false)] {
+            let mut cfg = UnifiedDynConfig::new(3, 2, 8690);
+            cfg.max_active_units = 1;
+            cfg.enable_evolution = false;
+            cfg.enable_predictive_baseline = bg_on;
+            let mut ag = UnifiedDynAgent::new(cfg);
+            let u_inc = ag.add_unit(
+                SignedSrc::new(Src::Obs(1), false),
+                SignedSrc::ONE,
+                SignedSrc::ONE,
+                1.0,
+                false,
+            );
+            let u_cand = ag.add_unit(
+                SignedSrc::new(Src::Obs(2), false),
+                SignedSrc::ONE,
+                SignedSrc::ONE,
+                1.0,
+                false,
+            );
+            let mut er = 8691u64;
+            let mut pr = 8692u64;
+            let mut x = [sign(&mut er), sign(&mut er), sign(&mut er)];
+            ag.step_observe(&x, None);
+            for _ in 0..1_500 {
+                let probs = [0.5, 0.5];
+                let a = sample_p(&probs, &mut pr);
+                let a_sign = if a == 1 { 1.0 } else { -1.0 };
+                let r = 0.5 + 0.25 * a_sign * x[1];
+                x = [sign(&mut er), sign(&mut er), sign(&mut er)];
+                ag.step_transition_with_policy(a, Some(&probs), r, &x, false, true);
+            }
+            if !ag.units().iter().any(|u| u.id == u_inc && u.c > 0.0) {
+                println!("  [FAIL] Stage 12.5 Harvest/Famine non-fixed incumbent did not activate");
+                return false;
+            }
+            let sw0 = ag.stats().swaps_total;
+            let mut harvest = (next_u32(&mut er) & 1) == 0;
+            let mut z = sign(&mut er);
+            let mut w = sign(&mut er);
+            ag.step_observe(&[if harvest { 1.0 } else { -1.0 }, z, w], None);
+            for step in 0..5_000 {
+                let cand_a = usize::from(w > 0.0);
+                let p_cand = if harvest { 0.9 } else { 0.1 };
+                let true_probs = if cand_a == 0 {
+                    [p_cand, 1.0 - p_cand]
+                } else {
+                    [1.0 - p_cand, p_cand]
+                };
+                let a = sample_p(&true_probs, &mut pr);
+                let reported = if corrupt { [0.5, 0.5] } else { true_probs };
+                let r = if harvest { 0.80 } else { 0.20 } + 0.15 * z;
+                harvest = (next_u32(&mut er) & 1) == 0;
+                z = sign(&mut er);
+                w = sign(&mut er);
+                ag.step_transition_with_policy(
+                    a,
+                    Some(&reported),
+                    r,
+                    &[if harvest { 1.0 } else { -1.0 }, z, w],
+                    false,
+                    true,
+                );
+                if !ag.active_set_consistent() {
+                    println!("  [FAIL] Stage 12.5 HF active_set_consistent at step={step}");
+                    return false;
+                }
+            }
+            if ag.conservation_error() >= 1e-12 {
+                println!(
+                    "  [FAIL] Stage 12.5 HF Kahan cons={:e}",
+                    ag.conservation_error()
+                );
+                return false;
+            }
+            let sw = ag.stats().swaps_total - sw0;
+            let u_info = ag.units().into_iter().find(|u| u.id == u_cand).unwrap();
+            if arm < 2 {
+                true_swaps += sw;
+                min_blk = min_blk.min(u_info.swap_cand_blocks.min(u_info.swap_inc_blocks));
+            } else {
+                corrupt_gain = u_info.swap_gain_mean;
+            }
+        }
+        if true_swaps != 0 || min_blk < 8 || corrupt_gain < 0.05 {
+            println!(
+                "  [FAIL] Stage 12.5 non-vacuous HF failed true_swaps={true_swaps} min_blk={min_blk} corrupt_gain={corrupt_gain:.4}"
+            );
+            return false;
+        }
+    }
+
+    // 2. Multi-action (0.97, 0.015, 0.015) full-policy positivity: exact zero fake surplus.
+    {
+        let mut cfg = UnifiedDynConfig::new(2, 3, 8693);
+        cfg.enable_evolution = false;
+        let mut ag = UnifiedDynAgent::new(cfg);
+        let _u = ag.add_unit(
+            SignedSrc::new(Src::Obs(0), false),
+            SignedSrc::ONE,
+            SignedSrc::ONE,
+            1.0,
+            true,
+        );
+        let mut er = 8693u64 * 131 + 1;
+        let mut pr = 8693u64 * 131 + 2;
+        let probs = [0.97, 0.015, 0.015];
+        ag.step_observe(&[1.0, -1.0], None);
+        for _ in 0..4_000 {
+            let a = sample_p(&probs, &mut pr);
+            let x = [sign(&mut er), sign(&mut er)];
+            ag.step_transition_with_policy(a, Some(&probs), 0.5, &x, false, true);
+        }
+        if ag.stats().ext_act_surplus_ema != 0.0 || ag.stats().swaps_total != 0 {
+            println!(
+                "  [FAIL] Stage 12.5 3-action low-tail leaked surplus={:.6} swaps={}",
+                ag.stats().ext_act_surplus_ema,
+                ag.stats().swaps_total
+            );
+            return false;
+        }
+    }
+
+    // 3. Tight active-cone mastery_silence: active + ancestor preserved, unrelated dormant decays.
+    {
+        let mut cfg = UnifiedDynConfig::new(4, 2, 8694);
+        cfg.enable_evolution = false;
+        let mut ag = UnifiedDynAgent::new(cfg);
+        let u_anc = ag.add_unit(
+            SignedSrc::new(Src::Obs(0), false),
+            SignedSrc::new(Src::Obs(1), false),
+            SignedSrc::ONE,
+            1.0,
+            false,
+        );
+        let u_act = ag.add_unit(
+            SignedSrc::new(Src::Unit(u_anc), false),
+            SignedSrc::ONE,
+            SignedSrc::ONE,
+            1.0,
+            true,
+        );
+        let u_dorm = ag.add_unit(
+            SignedSrc::new(Src::Obs(2), false),
+            SignedSrc::new(Src::Obs(3), false),
+            SignedSrc::ONE,
+            1.0,
+            false,
+        );
+        let mut er = 8694u64 * 997 + 1;
+        let mut pr = 8694u64 * 997 + 2;
+        let mut x = [sign(&mut er), sign(&mut er), sign(&mut er), sign(&mut er)];
+        ag.step_observe(&x, None);
+        for _ in 0..2_000 {
+            let probs = [0.5, 0.5];
+            let a = sample_p(&probs, &mut pr);
+            let a_sign = if a == 1 { 1.0 } else { -1.0 };
+            let r = 0.5 + 0.20 * a_sign * (x[0] * x[1]) + 0.25 * (x[2] * x[3]);
+            x = [sign(&mut er), sign(&mut er), sign(&mut er), sign(&mut er)];
+            ag.step_transition_with_policy(a, Some(&probs), r, &x, false, true);
+        }
+        let mut e_act_mid = 0.0;
+        let mut e_anc_mid = 0.0;
+        for step in 0..6_000 {
+            let (probs, _) = ag.query_action_policy(0.0);
+            let a = sample_p(&probs, &mut pr);
+            let a_sign = if a == 1 { 1.0 } else { -1.0 };
+            let r = 0.5 + 0.20 * a_sign * (x[0] * x[1]);
+            x = [sign(&mut er), sign(&mut er), sign(&mut er), sign(&mut er)];
+            ag.step_transition_with_policy(a, Some(&probs), r, &x, false, true);
+            if step == 1_000 {
+                let us = ag.units();
+                e_act_mid = us.iter().find(|u| u.id == u_act).unwrap().energy;
+                e_anc_mid = us.iter().find(|u| u.id == u_anc).unwrap().energy;
+            }
+        }
+        let us = ag.units();
+        let e_act = us.iter().find(|u| u.id == u_act).unwrap().energy;
+        let e_anc = us.iter().find(|u| u.id == u_anc).unwrap().energy;
+        let e_dorm = us.iter().find(|u| u.id == u_dorm).unwrap().energy;
+        if (e_act - e_act_mid).abs() >= 1e-6
+            || (e_anc - e_anc_mid).abs() >= 1e-6
+            || e_dorm >= 0.05
+            || ag.conservation_error() >= 1e-12
+        {
+            println!(
+                "  [FAIL] Stage 12.5 active-cone mastery_silence failed act={e_act_mid:.2}->{e_act:.2} anc={e_anc_mid:.2}->{e_anc:.2} dorm={e_dorm:.4} cons={:e}",
+                ag.conservation_error()
+            );
+            return false;
+        }
+    }
+
+    // 4. 9ch + TwoArmStat + bg_ids + query_action_policy triple contract + checkpoint parity + Kahan < 1e-12.
+    {
+        let mut cfg = UnifiedDynConfig::new(9, 2, 8696);
+        cfg.max_active_units = 1;
+        cfg.enable_active_probe = true;
+        let mut ag = UnifiedDynAgent::new(cfg);
+        let mut er = 8697u64;
+        let mut pr = 8698u64;
+        let rand9 = |r: &mut u64| -> [f64; 9] {
+            [
+                sign(r),
+                sign(r),
+                sign(r),
+                sign(r),
+                sign(r),
+                sign(r),
+                sign(r),
+                sign(r),
+                sign(r),
+            ]
+        };
+        let mut obs = rand9(&mut er);
+        ag.step_observe(&obs, None);
+        for step in 0..2_500 {
+            let (probs, _) = ag.query_action_policy(0.15);
+            let a = sample_p(&probs, &mut pr);
+            let a_sign = if a == 1 { 1.0 } else { -1.0 };
+            let r = 0.5 + 0.30 * (obs[3] * obs[4]) + 0.15 * a_sign * (obs[0] * obs[1]);
+            obs = rand9(&mut er);
+            ag.step_transition_with_policy(a, Some(&probs), r, &obs, false, true);
+            if !ag.active_set_consistent() || ag.dangling_ref_count() != 0 {
+                println!("  [FAIL] Stage 12.5 9ch invariant failed at step={step}");
+                return false;
+            }
+        }
+        if ag.conservation_error() >= 1e-12 {
+            println!(
+                "  [FAIL] Stage 12.5 9ch Kahan cons={:e}",
+                ag.conservation_error()
+            );
+            return false;
+        }
+        let before = save_bytes(&ag).unwrap();
+        let _ = ag.query_action();
+        let _ = ag.query_q_values();
+        let _ = ag.query_action_policy(0.05);
+        let _ = ag.query_action_policy(0.0);
+        let _ = ag.units();
+        let _ = ag.stats();
+        if before != save_bytes(&ag).unwrap() {
+            println!("  [FAIL] Stage 12.5 read-only query_action_policy mutated state");
+            return false;
+        }
+        let mb = ag.model_bytes().unwrap();
+        let mut fz = ag.clone();
+        for _ in 0..40 {
+            let no = rand9(&mut er);
+            fz.step_transition_with_policy(0, Some(&[0.5, 0.5]), 0.5, &no, false, false);
+        }
+        if mb != fz.model_bytes().unwrap() {
+            println!("  [FAIL] Stage 12.5 frozen execution mutated model_bytes");
+            return false;
+        }
+        let mut copy: UnifiedDynAgent = load_bytes(&before).unwrap();
+        for _ in 0..100 {
+            let (p1, f1) = ag.query_action_policy(0.05);
+            let (p2, f2) = copy.query_action_policy(0.05);
+            if p1 != p2 || f1 != f2 {
+                println!("  [FAIL] Stage 12.5 checkpoint query_action_policy diverged");
+                return false;
+            }
+            let a = sample_p(&p1, &mut pr);
+            let a_sign = if a == 1 { 1.0 } else { -1.0 };
+            let r = 0.5 + 0.30 * (obs[3] * obs[4]) + 0.15 * a_sign * (obs[0] * obs[1]);
+            obs = rand9(&mut er);
+            ag.step_transition_with_policy(a, Some(&p1), r, &obs, false, true);
+            copy.step_transition_with_policy(a, Some(&p2), r, &obs, false, true);
+        }
+        if save_bytes(&ag).unwrap() != save_bytes(&copy).unwrap() {
+            println!("  [FAIL] Stage 12.5 checkpoint continuation diverged");
+            return false;
+        }
+    }
+
+    // 5. Full-trajectory 5ch 3-action white-noise silence WITH active_probe=true & full-policy IPW (seed 8699).
+    {
+        let mut cfg = UnifiedDynConfig::new(5, 3, 8699);
+        cfg.enable_active_probe = true;
+        let mut wn = UnifiedDynAgent::new(cfg);
+        let mut wr = 8699u64 * 131 + 7;
+        let mut pr = 8699u64 * 131 + 11;
+        let rand5 = |r: &mut u64| -> [f64; 5] { [sign(r), sign(r), sign(r), sign(r), sign(r)] };
+        let o0 = rand5(&mut wr);
+        wn.step_observe(&o0, None);
+        let mut probe_cnt = 0usize;
+        for step in 0..6_000 {
+            let (probs, probed) = wn.query_action_policy(0.20);
+            if probed {
+                probe_cnt += 1;
+            }
+            let a = sample_p(&probs, &mut pr);
+            let r = f64::from(next_u32(&mut wr) & 1);
+            let no = rand5(&mut wr);
+            wn.step_transition_with_policy(a, Some(&probs), r, &no, false, true);
+            if !wn.active_set_consistent() || wn.dangling_ref_count() != 0 {
+                println!("  [FAIL] Stage 12.5 5ch 3-act WN invariant failed at step={step}");
+                return false;
+            }
+        }
+        let wst = wn.stats();
+        if wst.max_c_seen != 0.0
+            || wst.active_steps_total != 0
+            || wst.swaps_total != 0
+            || probe_cnt != 0
+            || wst.ext_injected_total > 1e-12
+            || wn.conservation_error() >= 1e-12
+        {
+            println!(
+                "  [FAIL] Stage 12.5 5ch 3-act WN silence violated max_c={} act_steps={} swaps={} probes={} inj={}",
+                wst.max_c_seen,
+                wst.active_steps_total,
+                wst.swaps_total,
+                probe_cnt,
+                wst.ext_injected_total
+            );
+            return false;
+        }
+    }
+
+    println!(
+        "  [PASS] Stage 12.5 coverage & fixes (non-vacuous HF / 3-act positivity / active-cone mastery / 9ch+TwoArm+bg triple+ckpt / Kahan <1e-12 / 3-act active-probe WN silence)"
+    );
+    true
+}

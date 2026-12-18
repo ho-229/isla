@@ -9,6 +9,31 @@ use super::{SignedSrc, Src};
 pub(super) const HIST_LEN: usize = 256;
 
 #[inline]
+fn gcd_usize(mut a: usize, mut b: usize) -> usize {
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a
+}
+
+/// Largest shift in `1..=6` coprime to `obs_dim`, guaranteeing uniform cycle coverage over all
+/// `obs_dim` starting positions with zero modular blind spots (including `obs_dim = 9, 12, ...`).
+#[inline]
+pub(super) fn coprime_obs_step(obs_dim: usize) -> usize {
+    if obs_dim <= 6 {
+        return 0;
+    }
+    for k in (1..=6).rev() {
+        if gcd_usize(k, obs_dim) == 1 {
+            return k;
+        }
+    }
+    1
+}
+
+#[inline]
 pub(super) fn next_u64(state: &mut u64) -> u64 {
     let mut x = *state;
     if x == 0 {
