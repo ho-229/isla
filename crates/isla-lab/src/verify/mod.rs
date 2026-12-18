@@ -34,6 +34,7 @@ pub fn run_verify() -> bool {
     let c12 = dynamics::check_stage12_dynamics();
     let c121 = dynamics::check_stage12_1_integrity();
     let c122 = dynamics::check_stage12_2_unified();
+    let c123 = dynamics::check_stage12_3_second_order();
     let all = c1
         && c2
         && c3
@@ -54,9 +55,10 @@ pub fn run_verify() -> bool {
         && c112
         && c12
         && c121
-        && c122;
+        && c122
+        && c123;
     println!(
-        "VERIFY SUMMARY: readonly+checkpoint={} actionless={} noise_immunity={} stage4_p0_p1={} stage5_state={} stage6_unified={} stage7_relation={} stage7_1_lifecycle={} stage8_0_coexistence={} stage8_1_visibility={} stage8_2_reversibility={} stage9_budget_recurrence={} stage9_1_compound_deps={} stage10_metacognition={} stage10_1_self_knowledge={} stage11_0_action_delay={} stage11_1_relations_regimes={} stage11_2_purpose_cursor={} stage12_dynamics={} stage12_1_integrity={} stage12_2_unified={} => {}",
+        "VERIFY SUMMARY: readonly+checkpoint={} actionless={} noise_immunity={} stage4_p0_p1={} stage5_state={} stage6_unified={} stage7_relation={} stage7_1_lifecycle={} stage8_0_coexistence={} stage8_1_visibility={} stage8_2_reversibility={} stage9_budget_recurrence={} stage9_1_compound_deps={} stage10_metacognition={} stage10_1_self_knowledge={} stage11_0_action_delay={} stage11_1_relations_regimes={} stage11_2_purpose_cursor={} stage12_dynamics={} stage12_1_integrity={} stage12_2_unified={} stage12_3_second_order={} => {}",
         ok_str(c1),
         ok_str(c2),
         ok_str(c3),
@@ -78,6 +80,7 @@ pub fn run_verify() -> bool {
         ok_str(c12),
         ok_str(c121),
         ok_str(c122),
+        ok_str(c123),
         if all { "PASS" } else { "FAIL" }
     );
     all

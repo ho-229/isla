@@ -17,42 +17,18 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::unified_nom::{
+    HIST_LEN, HistFrame, NomView, canonical_tuple, eval_signed, lookup_state, next_f64, next_u64,
+    next_usize, pick_by_residual_unified, propose_second_order_single,
+};
 use super::{SignedSrc, Src};
 
 const ALPHAS: [f64; 4] = [1.0, 0.5, 0.25, 0.125];
-const HIST_LEN: usize = 128;
 const BLOCK_RHO: f64 = 0.92;
 const LIN_RIDGE: f64 = 0.04;
 const LIN_LAMBDA: f64 = 0.9992;
 const AUX_LAMBDA: f64 = 0.9985;
 const RLS_MAX_DIAG: f64 = 500.0;
-
-#[inline]
-fn next_u64(state: &mut u64) -> u64 {
-    let mut x = *state;
-    if x == 0 {
-        x = 0x9e37_79b9_7f4a_7c15;
-    }
-    x ^= x << 13;
-    x ^= x >> 7;
-    x ^= x << 17;
-    *state = x;
-    x
-}
-
-#[inline]
-fn next_f64(state: &mut u64) -> f64 {
-    ((next_u64(state) >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
-}
-
-#[inline]
-fn next_usize(state: &mut u64, bound: usize) -> usize {
-    if bound <= 1 {
-        0
-    } else {
-        (next_u64(state) as usize) % bound
-    }
-}
 
 /// Strictly linear online RLS head over `[Bias, x_{id_1}, ..., x_{id_k}]` (ZERO quadratic `Prod`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -189,6 +165,8 @@ pub struct UnifiedDynConfig {
     pub enable_evolution: bool,
     pub enable_residual_nomination: bool,
     pub shuffle_nomination_residual: bool,
+    pub enable_second_order_nomination: bool,
+    pub shuffle_second_order_time: bool,
     pub graded_conductance: bool,
     pub fixed_alpha_one: bool,
     pub enable_dormant_retention: bool,
@@ -208,7 +186,7 @@ impl UnifiedDynConfig {
             surplus_ema: 0.015,
             surplus_deadzone: 0.002,
             activate_min_gain: 0.0015,
-            activate_t_stat: 4.2,
+            activate_t_stat: 3.65,
             activate_eval_blocks: 8,
             energy_decay: 0.002,
             maint_cost: 0.0008,
@@ -223,6 +201,8 @@ impl UnifiedDynConfig {
             enable_evolution: true,
             enable_residual_nomination: true,
             shuffle_nomination_residual: false,
+            enable_second_order_nomination: true,
+            shuffle_second_order_time: false,
             graded_conductance: false,
             fixed_alpha_one: false,
             enable_dormant_retention: true,
@@ -306,6 +286,15 @@ impl BlockStat {
     #[inline]
     fn gain_mean(&self) -> f64 {
         self.mean
+    }
+
+    #[inline]
+    fn eff_df(&self) -> f64 {
+        if self.w2 <= 0.0 {
+            0.0
+        } else {
+            ((self.w1 * self.w1) / self.w2 - 1.0).max(1.0)
+        }
     }
 }
 
@@ -427,16 +416,7 @@ pub struct UnifiedDynStats {
     pub evicted_pass_buf_total: f64,
     pub mutations_total: u64,
     pub evictions_total: u64,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct HistFrame {
-    obs: Vec<f64>,
-    prev_act: Option<usize>,
-    outcome: f64,
-    substep_states: Vec<Vec<(u64, f64)>>,
-    act: usize,
-    err_r: f64,
+    pub nomination_ops_total: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -459,6 +439,8 @@ struct UnifiedModel {
     active_steps_total: u64,
     mutations_total: u64,
     evictions_total: u64,
+    nomination_ops_total: u64,
+    rr_cursor: usize,
     rng: u64,
 }
 
@@ -474,7 +456,7 @@ struct UnifiedRuntime {
     hist_pos: usize,
 }
 
-/// Stage 12.2 minimal unified equation-level dynamical agent.
+/// Stage 12.2/12.3 minimal unified equation-level dynamical agent.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct UnifiedDynAgent {
     model: UnifiedModel,
@@ -506,6 +488,8 @@ impl UnifiedDynAgent {
                 active_steps_total: 0,
                 mutations_total: 0,
                 evictions_total: 0,
+                nomination_ops_total: 0,
+                rr_cursor: 0,
                 rng,
             },
             rt: UnifiedRuntime {
@@ -643,7 +627,25 @@ impl UnifiedDynAgent {
             evicted_pass_buf_total: self.model.evicted_pass_buf_total,
             mutations_total: self.model.mutations_total,
             evictions_total: self.model.evictions_total,
+            nomination_ops_total: self.model.nomination_ops_total,
         }
+    }
+
+    /// Hard invariant (Stage 12.3 P0): `{u.id | u.c > 0} == active_ids` and `active_ids.len() <= max_active_units`.
+    pub fn active_set_consistent(&self) -> bool {
+        let cap = self.model.cfg.max_active_units.max(1);
+        if self.model.active_ids.len() > cap {
+            return false;
+        }
+        let mut live: Vec<u64> = self
+            .model
+            .units
+            .iter()
+            .filter(|u| u.c > 0.0)
+            .map(|u| u.id)
+            .collect();
+        live.sort_unstable();
+        live == self.model.active_ids
     }
 
     pub fn dangling_ref_count(&self) -> usize {
@@ -770,14 +772,14 @@ impl UnifiedDynAgent {
         }
         let mut new_ids: Vec<u64> = desired.into_iter().map(|(id, _)| id).collect();
         new_ids.sort_unstable();
-        if new_ids == self.model.active_ids {
-            return;
-        }
-        // Any unit dropped by active cap returns to c = 0.0 cleanly (without wiping stats!).
+        // P0 fix: ALWAYS clear excess units dropped by active cap BEFORE checking early return!
         for u in &mut self.model.units {
             if u.c > 0.0 && !new_ids.contains(&u.id) {
                 u.c = 0.0;
             }
+        }
+        if new_ids == self.model.active_ids {
+            return;
         }
         let old_ids = &self.model.active_ids;
         for r in &mut self.model.r_core {
@@ -967,6 +969,9 @@ impl UnifiedDynAgent {
 
             if !u.fixed_seed {
                 let t = u.stat.t_stat();
+                // Cornish-Fisher finite-df Student-t critical value eliminates small-df WN spikes.
+                let df = u.stat.eff_df();
+                let min_t_eff = min_t * (1.0 + (min_t * min_t + 1.0) / (4.0 * df));
                 let stay_active = c_before > 0.0
                     && u.x_var >= 1e-4
                     && u.stat.gain_mean() > 0.5 * min_gain
@@ -974,11 +979,11 @@ impl UnifiedDynAgent {
                 let can_activate = u.x_var >= 1e-4
                     && u.stat.blocks() >= min_blocks
                     && u.stat.gain_mean() > min_gain
-                    && t >= min_t;
+                    && t >= min_t_eff;
                 let target_c = if !can_activate && !stay_active {
                     0.0
                 } else if graded {
-                    ((t - if stay_active { 1.5 } else { min_t } + 0.5) / 2.5).clamp(0.0, 1.0)
+                    ((t - if stay_active { 1.5 } else { min_t_eff } + 0.5) / 2.5).clamp(0.0, 1.0)
                 } else {
                     1.0
                 };
@@ -1305,38 +1310,95 @@ impl UnifiedDynAgent {
             self.evict_cone(&vcone);
         }
 
-        let n_cands = if self.model.cfg.enable_residual_nomination {
-            self.model.cfg.nomination_candidates.max(1)
-        } else {
-            1
+        let living_units: Vec<(u64, f64)> =
+            self.model.units.iter().map(|u| (u.id, u.x_var)).collect();
+        let existing_keys: Vec<(SignedSrc, SignedSrc, SignedSrc, u64)> = self
+            .model
+            .units
+            .iter()
+            .map(UniUnit::canonical_key)
+            .collect();
+        let view = NomView {
+            obs_dim: self.model.cfg.obs_dim,
+            act_dim: self.model.cfg.act_dim,
+            enable_gating: self.model.cfg.enable_gating,
+            shuffle_residual: self.model.cfg.shuffle_nomination_residual,
+            enable_second_order: self.model.cfg.enable_second_order_nomination,
+            shuffle_s2_time: self.model.cfg.shuffle_second_order_time,
+            hist: &self.rt.hist,
+            hist_pos: self.rt.hist_pos,
+            living_units: &living_units,
+            existing_keys: &existing_keys,
         };
-        let mut cands: Vec<(SignedSrc, SignedSrc, SignedSrc, f64)> = Vec::with_capacity(n_cands);
-        for _ in 0..(n_cands * 4) {
-            if cands.len() >= n_cands {
-                break;
-            }
-            let (j, k, l, alpha) = self.sample_mutant();
-            let l_eff = if self.model.cfg.enable_gating {
-                l
-            } else {
-                SignedSrc::ONE
-            };
-            let key = canonical_tuple(j, k, l_eff, alpha);
-            if self.model.units.iter().all(|u| u.canonical_key() != key)
-                && cands
-                    .iter()
-                    .all(|&(cj, ck, cl, ca)| canonical_tuple(cj, ck, cl, ca) != key)
-            {
-                cands.push((j, k, l_eff, alpha));
-            }
-        }
-        if cands.is_empty() {
-            return;
-        }
-        let chosen = if self.model.cfg.enable_residual_nomination && self.rt.hist.len() >= 24 {
-            self.pick_by_residual(&cands)
+
+        let mode_b_cand = if self.model.cfg.enable_residual_nomination
+            && self.model.cfg.enable_second_order_nomination
+            && self.model.mutations_total % 3 == 1
+        {
+            propose_second_order_single(
+                &view,
+                &mut self.model.rr_cursor,
+                &mut self.model.rng,
+                &mut self.model.nomination_ops_total,
+            )
         } else {
-            cands[0]
+            None
+        };
+
+        let chosen = if let Some(c) = mode_b_cand {
+            c
+        } else {
+            let n_cands = if self.model.cfg.enable_residual_nomination {
+                self.model.cfg.nomination_candidates.max(1)
+            } else {
+                1
+            };
+            let mut cands: Vec<(SignedSrc, SignedSrc, SignedSrc, f64)> =
+                Vec::with_capacity(n_cands);
+            for _ in 0..(n_cands * 4) {
+                if cands.len() >= n_cands {
+                    break;
+                }
+                let (j, k, l, alpha) = self.sample_mutant();
+                let l_eff = if self.model.cfg.enable_gating {
+                    l
+                } else {
+                    SignedSrc::ONE
+                };
+                let key = canonical_tuple(j, k, l_eff, alpha);
+                if !existing_keys.contains(&key)
+                    && cands
+                        .iter()
+                        .all(|&(cj, ck, cl, ca)| canonical_tuple(cj, ck, cl, ca) != key)
+                {
+                    cands.push((j, k, l_eff, alpha));
+                }
+            }
+            if cands.is_empty() {
+                return;
+            }
+            if self.model.cfg.enable_residual_nomination && self.rt.hist.len() >= 24 {
+                let view_a = NomView {
+                    obs_dim: self.model.cfg.obs_dim,
+                    act_dim: self.model.cfg.act_dim,
+                    enable_gating: self.model.cfg.enable_gating,
+                    shuffle_residual: self.model.cfg.shuffle_nomination_residual,
+                    enable_second_order: self.model.cfg.enable_second_order_nomination,
+                    shuffle_s2_time: self.model.cfg.shuffle_second_order_time,
+                    hist: &self.rt.hist,
+                    hist_pos: self.rt.hist_pos,
+                    living_units: &living_units,
+                    existing_keys: &existing_keys,
+                };
+                pick_by_residual_unified(
+                    &view_a,
+                    &cands,
+                    &mut self.model.rng,
+                    &mut self.model.nomination_ops_total,
+                )
+            } else {
+                cands[0]
+            }
         };
 
         let id = self.model.next_unit_id;
@@ -1353,91 +1415,6 @@ impl UnifiedDynAgent {
         ));
         self.rt.states.push((id, 0.0));
         self.model.mutations_total += 1;
-    }
-
-    fn pick_by_residual(
-        &mut self,
-        cands: &[(SignedSrc, SignedSrc, SignedSrc, f64)],
-    ) -> (SignedSrc, SignedSrc, SignedSrc, f64) {
-        let hlen = self.rt.hist.len();
-        let start = if hlen < HIST_LEN { 0 } else { self.rt.hist_pos };
-        let order: Vec<usize> = (0..hlen).map(|k| (start + k) % hlen).collect();
-        let mut err_idx: Vec<usize> = (0..hlen).collect();
-        if self.model.cfg.shuffle_nomination_residual {
-            for i in (1..hlen).rev() {
-                let j = next_usize(&mut self.model.rng, i + 1);
-                err_idx.swap(i, j);
-            }
-        }
-        let act_dim = self.model.cfg.act_dim;
-        let gating = self.model.cfg.enable_gating;
-
-        let mut best_idx = 0usize;
-        let mut best_score = f64::NEG_INFINITY;
-        for (ci, &(j, k, l, alpha)) in cands.iter().enumerate() {
-            let mut x = 0.0f64;
-            let mut xs = Vec::with_capacity(hlen);
-            for &fi in &order {
-                let f = &self.rt.hist[fi];
-                for snap in &f.substep_states {
-                    let vj = eval_signed(j, &f.obs, f.prev_act, f.outcome, snap);
-                    let vk = eval_signed(k, &f.obs, f.prev_act, f.outcome, snap);
-                    let g = if !gating || l == SignedSrc::ONE {
-                        1.0
-                    } else {
-                        let vl = eval_signed(l, &f.obs, f.prev_act, f.outcome, snap);
-                        (0.5 * (1.0 + vl)).clamp(0.0, 1.0)
-                    };
-                    let rate = (alpha * g).clamp(0.0, 1.0);
-                    x = (x + rate * (vj * vk - x)).clamp(-1.0, 1.0);
-                }
-                xs.push(x);
-            }
-            let skip = 8.min(hlen / 2);
-            let m = (hlen - skip) as f64;
-            if m < 8.0 {
-                continue;
-            }
-            let mean_x = xs[skip..].iter().sum::<f64>() / m;
-            let var_x = xs[skip..].iter().map(|v| (v - mean_x).powi(2)).sum::<f64>() / m;
-            if var_x < 1e-4 {
-                continue;
-            }
-            let mut sum_x_a = vec![0.0; act_dim];
-            let mut sum_e_a = vec![0.0; act_dim];
-            let mut sum_xe_a = vec![0.0; act_dim];
-            let mut sum_xx_a = vec![0.0; act_dim];
-            let mut cnt_a = vec![0.0; act_dim];
-            for pos in skip..hlen {
-                let ef = &self.rt.hist[order[err_idx[pos]]];
-                let xc = xs[pos] - mean_x;
-                let a = ef.act;
-                if a < act_dim {
-                    cnt_a[a] += 1.0;
-                    sum_x_a[a] += xc;
-                    sum_e_a[a] += ef.err_r;
-                    sum_xe_a[a] += xc * ef.err_r;
-                    sum_xx_a[a] += xc * xc;
-                }
-            }
-            let mut score = 0.0;
-            for a in 0..act_dim {
-                if cnt_a[a] >= 4.0 {
-                    let mx = sum_x_a[a] / cnt_a[a];
-                    let me = sum_e_a[a] / cnt_a[a];
-                    let vx = (sum_xx_a[a] / cnt_a[a] - mx * mx).max(0.0);
-                    let cov = sum_xe_a[a] / cnt_a[a] - mx * me;
-                    if vx > 1e-4 {
-                        score += (cnt_a[a] / m) * (cov * cov) / (vx + 1e-6);
-                    }
-                }
-            }
-            if score > best_score {
-                best_score = score;
-                best_idx = ci;
-            }
-        }
-        cands[best_idx]
     }
 
     fn sample_alpha(&mut self) -> f64 {
@@ -1505,50 +1482,4 @@ impl UnifiedDynAgent {
         let k = self.sample_any_src(false);
         (j, k, SignedSrc::ONE, alpha)
     }
-}
-
-fn canonical_tuple(
-    mut j: SignedSrc,
-    mut k: SignedSrc,
-    l: SignedSrc,
-    alpha: f64,
-) -> (SignedSrc, SignedSrc, SignedSrc, u64) {
-    if j.neg && k.neg {
-        j.neg = false;
-        k.neg = false;
-    }
-    if j > k {
-        std::mem::swap(&mut j, &mut k);
-    }
-    (j, k, l, alpha.to_bits())
-}
-
-#[inline]
-fn lookup_state(states: &[(u64, f64)], id: u64) -> f64 {
-    states
-        .iter()
-        .find(|(uid, _)| *uid == id)
-        .map_or(0.0, |(_, v)| *v)
-}
-
-#[inline]
-fn eval_signed(
-    s: SignedSrc,
-    obs: &[f64],
-    prev_act: Option<usize>,
-    outcome: f64,
-    states: &[(u64, f64)],
-) -> f64 {
-    let raw = match s.src {
-        Src::ConstOne => 1.0,
-        Src::Obs(idx) => obs.get(idx).copied().unwrap_or(0.0).clamp(-1.0, 1.0),
-        Src::Act(a) => match prev_act {
-            Some(pa) if pa == a => 1.0,
-            Some(_) => -1.0,
-            None => 0.0,
-        },
-        Src::Unit(id) => lookup_state(states, id),
-        Src::Outcome => outcome,
-    };
-    if s.neg { -raw } else { raw }
 }

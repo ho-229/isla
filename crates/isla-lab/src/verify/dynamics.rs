@@ -538,3 +538,163 @@ pub(super) fn check_stage12_2_unified() -> bool {
     );
     true
 }
+
+pub(super) fn check_stage12_3_second_order() -> bool {
+    // 1. P0 active-set consistency stress test: cap=2 while 3 independent additive signals qualify.
+    let mut cfg = UnifiedDynConfig::new(3, 2, 8490);
+    cfg.max_active_units = 2;
+    cfg.max_units = 24;
+    let mut ag = UnifiedDynAgent::new(cfg);
+    for ch in 0..3 {
+        let _ = ag.add_unit(
+            SignedSrc::new(Src::Obs(ch), false),
+            SignedSrc::ONE,
+            SignedSrc::ONE,
+            1.0,
+            false,
+        );
+    }
+    let mut rng = 8491u64;
+    let sign = |r: &mut u64| if (next_u32(r) & 1) == 0 { 1.0 } else { -1.0 };
+    let mut obs = [sign(&mut rng), sign(&mut rng), sign(&mut rng)];
+    ag.step_observe(&obs, None);
+    let mut hit_cap = false;
+    for step in 0..4_000 {
+        let a = if (next_u32(&mut rng) % 4) == 0 {
+            (next_u32(&mut rng) % 2) as usize
+        } else {
+            ag.query_action()
+                .unwrap_or((next_u32(&mut rng) % 2) as usize)
+        };
+        let sum = (obs[0] + obs[1] + obs[2]) / 6.0;
+        let r = 0.5 + if a == 1 { sum } else { -sum };
+        obs = [sign(&mut rng), sign(&mut rng), sign(&mut rng)];
+        ag.step_transition(a, r, &obs, false, true);
+        if !ag.active_set_consistent() || ag.dangling_ref_count() != 0 {
+            println!(
+                "  [FAIL] Stage 12.3 P0 invariant violated at step={step} consistent={} dang={}",
+                ag.active_set_consistent(),
+                ag.dangling_ref_count()
+            );
+            return false;
+        }
+        if ag.stats().active_unit_count == 2 {
+            hit_cap = true;
+        }
+    }
+    if !hit_cap || ag.conservation_error() >= 1e-11 {
+        println!(
+            "  [FAIL] Stage 12.3 P0 cap stress failed hit_cap={hit_cap} err={:e}",
+            ag.conservation_error()
+        );
+        return false;
+    }
+
+    // 2. Template-free S^{(2)} triple contract on 5-channel E3b (read-only / frozen / checkpoint parity).
+    let mut ecfg = UnifiedDynConfig::new(5, 2, 8492);
+    ecfg.enable_second_order_nomination = true;
+    let mut evo = UnifiedDynAgent::new(ecfg);
+    let mut erng = 8493u64;
+    let mut tr = 1.0;
+    let mut pr = false;
+    let mut gen_e3b = |r: &mut u64| -> ([f64; 5], f64) {
+        if (next_u32(r) % 100) == 0 {
+            tr = -tr;
+        }
+        let y = if pr { tr } else { sign(r) };
+        let a = sign(r);
+        let nr = (next_u32(r) % 100) < 14;
+        let b = if nr { a } else { -a };
+        let d1 = sign(r);
+        let dr = (next_u32(r) % 100) < 14;
+        let d2 = if dr { d1 } else { -d1 };
+        pr = nr;
+        ([a, b, d1, d2, y], tr)
+    };
+    let (o0, mut ct) = gen_e3b(&mut erng);
+    evo.step_observe(&o0, None);
+    for step in 0..2_000 {
+        let a = (next_u32(&mut erng) % 2) as usize;
+        let r = if (a == 1) == (ct > 0.0) { 1.0 } else { 0.0 };
+        let (no, nt) = gen_e3b(&mut erng);
+        evo.step_transition(a, r, &no, false, true);
+        ct = nt;
+        if !evo.active_set_consistent() || evo.dangling_ref_count() != 0 {
+            println!("  [FAIL] Stage 12.3 S2 evolution invariant failed at step={step}");
+            return false;
+        }
+    }
+    if evo.stats().nomination_ops_total == 0 || evo.conservation_error() >= 1e-11 {
+        println!(
+            "  [FAIL] Stage 12.3 S2 ops/conservation failed ops={} err={:e}",
+            evo.stats().nomination_ops_total,
+            evo.conservation_error()
+        );
+        return false;
+    }
+    let before = save_bytes(&evo).unwrap();
+    let _ = evo.query_action();
+    let _ = evo.query_q_values();
+    let _ = evo.units();
+    let _ = evo.stats();
+    if before != save_bytes(&evo).unwrap() {
+        println!("  [FAIL] Stage 12.3 read-only query mutated state");
+        return false;
+    }
+    let mb = evo.model_bytes().unwrap();
+    let mut fz = evo.clone();
+    for _ in 0..40 {
+        let (no, _) = gen_e3b(&mut erng);
+        fz.step_transition(0, 1.0, &no, false, false);
+    }
+    if mb != fz.model_bytes().unwrap() {
+        println!("  [FAIL] Stage 12.3 frozen execution mutated model_bytes");
+        return false;
+    }
+    let mut copy: UnifiedDynAgent = load_bytes(&before).unwrap();
+    for _ in 0..80 {
+        let a = (next_u32(&mut erng) % 2) as usize;
+        let (no, nt) = gen_e3b(&mut erng);
+        let r = if (a == 1) == (nt > 0.0) { 1.0 } else { 0.0 };
+        evo.step_transition(a, r, &no, false, true);
+        copy.step_transition(a, r, &no, false, true);
+    }
+    if save_bytes(&evo).unwrap() != save_bytes(&copy).unwrap() {
+        println!("  [FAIL] Stage 12.3 checkpoint continuation diverged");
+        return false;
+    }
+
+    // 3. Full-trajectory 5-channel white-noise silence (6,000 steps, dev seed 8495).
+    let mut wn = UnifiedDynAgent::new(UnifiedDynConfig::new(5, 3, 8495));
+    let mut wrng = 8496u64;
+    let rand5 = |r: &mut u64| -> [f64; 5] { [sign(r), sign(r), sign(r), sign(r), sign(r)] };
+    let wo0 = rand5(&mut wrng);
+    wn.step_observe(&wo0, None);
+    for step in 0..6_000 {
+        let a = (next_u32(&mut wrng) % 3) as usize;
+        let r = f64::from(next_u32(&mut wrng) & 1);
+        let no = rand5(&mut wrng);
+        wn.step_transition(a, r, &no, false, true);
+        if !wn.active_set_consistent() || wn.dangling_ref_count() != 0 {
+            println!("  [FAIL] Stage 12.3 5ch WN invariant failed at step={step}");
+            return false;
+        }
+    }
+    let wst = wn.stats();
+    if wst.max_c_seen != 0.0
+        || wst.active_steps_total != 0
+        || wst.ext_injected_total > 1e-12
+        || wn.conservation_error() >= 1e-11
+    {
+        println!(
+            "  [FAIL] Stage 12.3 5ch WN silence violated max_c={} act_steps={} inj={}",
+            wst.max_c_seen, wst.active_steps_total, wst.ext_injected_total
+        );
+        return false;
+    }
+
+    println!(
+        "  [PASS] Stage 12.3 second-order (P0 active-set cap / S2 triple+ckpt / zero-dangling / 5ch full-traj WN silence)"
+    );
+    true
+}
