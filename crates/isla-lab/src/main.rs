@@ -1,4 +1,4 @@
-//! ISLA v2 laboratory runner: `verify`, `stage1..stage7`, `stage7_1`, `stage8_0`, `stage8_1`, `stage8_2`, `stage9`, `stage9_1`, `stage10`, `stage10_1`, `stage11_0`, `stage11_1`, `stage11_2`, `stage12`, `probes`, `blind`, or `all`.
+//! ISLA v2 laboratory runner: `verify`, `stage1..stage7`, `stage7_1`, `stage8_0`, `stage8_1`, `stage8_2`, `stage9`, `stage9_1`, `stage10`, `stage10_1`, `stage11_0`, `stage11_1`, `stage11_2`, `stage12`, `stage12_1`, `probes`, `blind`, or `all`.
 
 mod blind;
 mod dynamics;
@@ -37,6 +37,7 @@ fn main() {
         "stage11_1" => stage11_1::run_stage11_1(),
         "stage11_2" => stage11_2::run_stage11_2(),
         "stage12" => dynamics::run_stage12(),
+        "stage12_1" => dynamics::s12_1::run_stage12_1(),
         "blind" => {
             blind::run_blind();
             true
@@ -67,6 +68,7 @@ fn main() {
             let s111 = stage11_1::run_stage11_1();
             let s112 = stage11_2::run_stage11_2();
             let s12 = dynamics::run_stage12();
+            let s121 = dynamics::s12_1::run_stage12_1();
             v && s1
                 && s2
                 && s3
@@ -86,10 +88,11 @@ fn main() {
                 && s111
                 && s112
                 && s12
+                && s121
         }
         other => {
             eprintln!(
-                "Usage: isla-lab [verify|stage1|probes|stage2|stage3|stage4|stage5|stage6|stage7|stage7_1|stage8_0|stage8_1|stage8_2|stage9|stage9_1|stage10|stage10_1|stage11_0|stage11_1|stage11_2|stage12|blind|all] (got `{other}`)"
+                "Usage: isla-lab [verify|stage1|probes|stage2|stage3|stage4|stage5|stage6|stage7|stage7_1|stage8_0|stage8_1|stage8_2|stage9|stage9_1|stage10|stage10_1|stage11_0|stage11_1|stage11_2|stage12|stage12_1|blind|all] (got `{other}`)"
             );
             std::process::exit(2);
         }

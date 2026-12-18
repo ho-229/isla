@@ -3,11 +3,13 @@
 
 use isla_core::{DynAgent, DynConfig, SignedSrc, Src};
 
+pub mod s12_1;
+
 const SEED_START: u64 = 30300;
 const SEED_COUNT: usize = 24;
 
 #[inline]
-fn rng_u64(s: &mut u64) -> u64 {
+pub(super) fn rng_u64(s: &mut u64) -> u64 {
     let mut x = *s;
     if x == 0 {
         x = 0x9e37_79b9_7f4a_7c15;
@@ -20,16 +22,16 @@ fn rng_u64(s: &mut u64) -> u64 {
 }
 
 #[inline]
-fn rng_f64(s: &mut u64) -> f64 {
+pub(super) fn rng_f64(s: &mut u64) -> f64 {
     ((rng_u64(s) >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
 }
 
 #[inline]
-fn rng_sign(s: &mut u64) -> f64 {
+pub(super) fn rng_sign(s: &mut u64) -> f64 {
     if (rng_u64(s) & 1) == 0 { 1.0 } else { -1.0 }
 }
 
-fn permute_actions(act_dim: usize, rng: &mut u64) -> Vec<usize> {
+pub(super) fn permute_actions(act_dim: usize, rng: &mut u64) -> Vec<usize> {
     let mut p: Vec<usize> = (0..act_dim).collect();
     for i in (1..act_dim).rev() {
         let j = (rng_u64(rng) as usize) % (i + 1);
@@ -38,7 +40,12 @@ fn permute_actions(act_dim: usize, rng: &mut u64) -> Vec<usize> {
     p
 }
 
-fn select_eps_greedy(ag: &DynAgent, eps: f64, act_dim: usize, policy_rng: &mut u64) -> usize {
+pub(super) fn select_eps_greedy(
+    ag: &DynAgent,
+    eps: f64,
+    act_dim: usize,
+    policy_rng: &mut u64,
+) -> usize {
     if rng_f64(policy_rng) < eps {
         (rng_u64(policy_rng) as usize) % act_dim
     } else {
@@ -47,7 +54,7 @@ fn select_eps_greedy(ag: &DynAgent, eps: f64, act_dim: usize, policy_rng: &mut u
     }
 }
 
-fn food_check_reward(logical: usize, y_next: f64) -> f64 {
+pub(super) fn food_check_reward(logical: usize, y_next: f64) -> f64 {
     match logical {
         0 => {
             if y_next < 0.0 {
@@ -67,7 +74,7 @@ fn food_check_reward(logical: usize, y_next: f64) -> f64 {
     }
 }
 
-fn eval_food_check_frozen(
+pub(super) fn eval_food_check_frozen(
     ag_orig: &DynAgent,
     perm: &[usize],
     eval_seed: u64,
