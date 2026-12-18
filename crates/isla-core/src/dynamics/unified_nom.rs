@@ -93,6 +93,7 @@ pub(super) struct HistFrame {
 
 pub(super) struct NomView<'a> {
     pub(super) obs_dim: usize,
+    pub(super) obs_cursor: usize,
     pub(super) act_dim: usize,
     pub(super) enable_gating: bool,
     pub(super) shuffle_residual: bool,
@@ -287,8 +288,16 @@ fn build_target_series(
     unit_cursor: usize,
 ) -> Vec<TargetSeries> {
     let hlen = order.len();
-    let mut srcs: Vec<SignedSrc> = (0..view.obs_dim.min(6))
-        .map(|i| SignedSrc::new(Src::Obs(i), false))
+    let take_obs = view.obs_dim.min(6);
+    let mut srcs: Vec<SignedSrc> = (0..take_obs)
+        .map(|k| {
+            let idx = if view.obs_dim > 0 {
+                (view.obs_cursor + k) % view.obs_dim
+            } else {
+                0
+            };
+            SignedSrc::new(Src::Obs(idx), false)
+        })
         .collect();
     if include_units && !view.living_units.is_empty() {
         let max_u = 2.min(view.living_units.len());
@@ -366,8 +375,16 @@ pub(super) fn propose_second_order_single(
     }
 
     let cursor = *rr_cursor;
-    let mut sources: Vec<SignedSrc> = (0..view.obs_dim.min(6))
-        .map(|i| SignedSrc::new(Src::Obs(i), false))
+    let take_obs = view.obs_dim.min(6);
+    let mut sources: Vec<SignedSrc> = (0..take_obs)
+        .map(|k| {
+            let idx = if view.obs_dim > 0 {
+                (view.obs_cursor + k) % view.obs_dim
+            } else {
+                0
+            };
+            SignedSrc::new(Src::Obs(idx), false)
+        })
         .collect();
     let n_units = view.living_units.len();
     if n_units > 0 {

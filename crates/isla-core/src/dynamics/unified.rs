@@ -56,7 +56,12 @@ impl LinRls {
         }
     }
 
-    fn rebuild_preserving(&self, old_ids: &[u64], new_ids: &[u64]) -> Self {
+    fn rebuild_preserving(
+        &self,
+        old_ids: &[u64],
+        new_ids: &[u64],
+        warm_weights: &[(u64, f64)],
+    ) -> Self {
         let mut next = Self::new(1 + new_ids.len(), self.ridge);
         if !self.w.is_empty() && !next.w.is_empty() {
             next.w[0] = self.w[0];
@@ -66,6 +71,8 @@ impl LinRls {
                 next.w[1 + ni] = self.w[1 + oi];
                 next.p[(1 + ni) * next.dim + (1 + ni)] =
                     (1.0 / self.ridge).min(self.p[(1 + oi) * self.dim + (1 + oi)] * 4.0);
+            } else if let Some(&(_, w0)) = warm_weights.iter().find(|(id, _)| *id == nid) {
+                next.w[1 + ni] = w0.clamp(-25.0, 25.0);
             }
         }
         next.n = self.n;
@@ -170,6 +177,8 @@ pub struct UnifiedDynConfig {
     pub graded_conductance: bool,
     pub fixed_alpha_one: bool,
     pub enable_dormant_retention: bool,
+    pub enable_action_value: bool,
+    pub enable_predictive_survival: bool,
     pub observe_outcome: bool,
 }
 
@@ -206,6 +215,8 @@ impl UnifiedDynConfig {
             graded_conductance: false,
             fixed_alpha_one: false,
             enable_dormant_retention: true,
+            enable_action_value: true,
+            enable_predictive_survival: true,
             observe_outcome: false,
         }
     }
@@ -315,6 +326,13 @@ struct UniUnit {
     // Unified conductance `c in [0, 1]` and prospective blocked Welford stats
     c: f64,
     stat: BlockStat,
+    // IPW behavioral action-value stats & deployable replacement (`M - j + i` vs `M`)
+    act_stat: BlockStat,
+    act_surplus_ema: f64,
+    swap_target: Option<u64>,
+    w_swap: Vec<f64>,
+    w_swap_n: Vec<u64>,
+    swap_stat: BlockStat,
     // Exact pre-update actual-contribution surplus & trophic economy
     surplus_ema: f64,
     energy: f64,
@@ -351,6 +369,12 @@ impl UniUnit {
             u_trial: vec![0.0; act_dim],
             c: if fixed_seed { 1.0 } else { 0.0 },
             stat: BlockStat::new(),
+            act_stat: BlockStat::new(),
+            act_surplus_ema: 0.0,
+            swap_target: None,
+            w_swap: vec![0.0; act_dim],
+            w_swap_n: vec![0; act_dim],
+            swap_stat: BlockStat::new(),
             surplus_ema: 0.0,
             energy: init_e,
             pass_buf: 0.0,
@@ -393,6 +417,8 @@ pub struct UnifiedUnitInfo {
     pub c: f64,
     pub energy: f64,
     pub surplus_ema: f64,
+    pub act_gain_mean: f64,
+    pub pred_gain_mean: f64,
     pub direct_gain_total: f64,
     pub trophic_in_total: f64,
     pub proven: bool,
@@ -410,12 +436,14 @@ pub struct UnifiedDynStats {
     pub max_c_seen: f64,
     pub active_steps_total: u64,
     pub ext_surplus_ema: f64,
+    pub ext_act_surplus_ema: f64,
     pub ext_injected_total: f64,
     pub energy_gained_total: f64,
     pub pass_buf_total: f64,
     pub evicted_pass_buf_total: f64,
     pub mutations_total: u64,
     pub evictions_total: u64,
+    pub swaps_total: u64,
     pub nomination_ops_total: u64,
 }
 
@@ -432,6 +460,9 @@ struct UnifiedModel {
     next_unit_id: u64,
     step: u64,
     ext_surplus_ema: f64,
+    ext_act_surplus_ema: f64,
+    l_full_ema: f64,
+    has_seen_ipw: bool,
     ext_injected_total: f64,
     energy_gained_total: f64,
     evicted_pass_buf_total: f64,
@@ -439,8 +470,10 @@ struct UnifiedModel {
     active_steps_total: u64,
     mutations_total: u64,
     evictions_total: u64,
+    swaps_total: u64,
     nomination_ops_total: u64,
     rr_cursor: usize,
+    obs_cursor: usize,
     rng: u64,
 }
 
@@ -481,6 +514,9 @@ impl UnifiedDynAgent {
                 next_unit_id: 1,
                 step: 0,
                 ext_surplus_ema: 0.0,
+                ext_act_surplus_ema: 0.0,
+                l_full_ema: 0.0,
+                has_seen_ipw: false,
                 ext_injected_total: 0.0,
                 energy_gained_total: 0.0,
                 evicted_pass_buf_total: 0.0,
@@ -488,8 +524,10 @@ impl UnifiedDynAgent {
                 active_steps_total: 0,
                 mutations_total: 0,
                 evictions_total: 0,
+                swaps_total: 0,
                 nomination_ops_total: 0,
                 rr_cursor: 0,
+                obs_cursor: 0,
                 rng,
             },
             rt: UnifiedRuntime {
@@ -588,6 +626,8 @@ impl UnifiedDynAgent {
                 c: u.c,
                 energy: u.energy,
                 surplus_ema: u.surplus_ema,
+                act_gain_mean: u.act_stat.gain_mean(),
+                pred_gain_mean: u.stat.gain_mean(),
                 direct_gain_total: u.direct_gain_total,
                 trophic_in_total: u.trophic_in_total,
                 proven: u.proven,
@@ -621,12 +661,14 @@ impl UnifiedDynAgent {
             max_c_seen: self.model.max_c_seen,
             active_steps_total: self.model.active_steps_total,
             ext_surplus_ema: self.model.ext_surplus_ema,
+            ext_act_surplus_ema: self.model.ext_act_surplus_ema,
             ext_injected_total: self.model.ext_injected_total,
             energy_gained_total: self.model.energy_gained_total,
             pass_buf_total,
             evicted_pass_buf_total: self.model.evicted_pass_buf_total,
             mutations_total: self.model.mutations_total,
             evictions_total: self.model.evictions_total,
+            swaps_total: self.model.swaps_total,
             nomination_ops_total: self.model.nomination_ops_total,
         }
     }
@@ -745,20 +787,42 @@ impl UnifiedDynAgent {
     }
 
     fn sync_active_core(&mut self) {
-        let mut desired: Vec<(u64, f64)> = self
+        self.sync_active_core_warm(&[], &[]);
+    }
+
+    fn sync_active_core_warm(&mut self, warm_r: &[(u64, Vec<f64>)], warm_u: &[(u64, Vec<f64>)]) {
+        let use_act_rank = self.model.cfg.enable_action_value && self.model.has_seen_ipw;
+        let min_blocks = self.model.cfg.activate_eval_blocks;
+        let min_gain = self.model.cfg.activate_min_gain;
+        let min_t = self.model.cfg.activate_t_stat;
+        let mut desired: Vec<(u64, f64, f64)> = self
             .model
             .units
             .iter()
             .filter(|u| u.c > 0.0)
             .map(|u| {
-                (
-                    u.id,
-                    if u.fixed_seed {
-                        1e9
+                let pred = if u.fixed_seed {
+                    1e9
+                } else {
+                    u.stat.gain_mean()
+                };
+                let act_v = if u.fixed_seed {
+                    1e9
+                } else if use_act_rank {
+                    let df = u.act_stat.eff_df();
+                    let min_t_eff = min_t * (1.0 + (min_t * min_t + 1.0) / (4.0 * df));
+                    if u.act_stat.blocks() >= min_blocks
+                        && u.act_stat.gain_mean() > min_gain
+                        && u.act_stat.t_stat() >= min_t_eff
+                    {
+                        u.act_stat.gain_mean()
                     } else {
-                        u.stat.gain_mean()
-                    },
-                )
+                        0.0
+                    }
+                } else {
+                    0.0
+                };
+                (u.id, act_v, pred)
             })
             .collect();
         let cap = self.model.cfg.max_active_units.max(1);
@@ -766,11 +830,12 @@ impl UnifiedDynAgent {
             desired.sort_by(|a, b| {
                 b.1.partial_cmp(&a.1)
                     .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal))
                     .then_with(|| a.0.cmp(&b.0))
             });
             desired.truncate(cap);
         }
-        let mut new_ids: Vec<u64> = desired.into_iter().map(|(id, _)| id).collect();
+        let mut new_ids: Vec<u64> = desired.into_iter().map(|(id, _, _)| id).collect();
         new_ids.sort_unstable();
         // P0 fix: ALWAYS clear excess units dropped by active cap BEFORE checking early return!
         for u in &mut self.model.units {
@@ -782,13 +847,24 @@ impl UnifiedDynAgent {
             return;
         }
         let old_ids = &self.model.active_ids;
-        for r in &mut self.model.r_core {
-            *r = r.rebuild_preserving(old_ids, &new_ids);
+        for (a, r) in self.model.r_core.iter_mut().enumerate() {
+            let wa: Vec<(u64, f64)> = warm_r
+                .iter()
+                .filter_map(|(id, ws)| ws.get(a).copied().map(|w| (*id, w)))
+                .collect();
+            *r = r.rebuild_preserving(old_ids, &new_ids, &wa);
         }
-        for u in &mut self.model.u_core {
-            *u = u.rebuild_preserving(old_ids, &new_ids);
+        for (a, u) in self.model.u_core.iter_mut().enumerate() {
+            let wa: Vec<(u64, f64)> = warm_u
+                .iter()
+                .filter_map(|(id, ws)| ws.get(a).copied().map(|w| (*id, w)))
+                .collect();
+            *u = u.rebuild_preserving(old_ids, &new_ids, &wa);
         }
-        self.model.v_state = self.model.v_state.rebuild_preserving(old_ids, &new_ids);
+        self.model.v_state = self
+            .model
+            .v_state
+            .rebuild_preserving(old_ids, &new_ids, &[]);
         self.model.active_ids = new_ids;
     }
 
@@ -828,7 +904,7 @@ impl UnifiedDynAgent {
         }
     }
 
-    /// Complete one transition `(act, reward, next_obs, terminal, learn)`.
+    /// Complete one transition `(act, reward, next_obs, terminal, learn)` without explicit propensity.
     pub fn step_transition(
         &mut self,
         act: usize,
@@ -837,7 +913,23 @@ impl UnifiedDynAgent {
         terminal: bool,
         learn: bool,
     ) {
-        if act >= self.model.cfg.act_dim {
+        self.step_transition_with_prob(act, None, reward, next_obs, terminal, learn);
+    }
+
+    /// Complete one transition with explicit true execution probability `exec_prob = mu_t(act | h_t)`.
+    /// When `exec_prob` is in `[0.02, 0.98]`, enables unbiased IPW behavioral action-value estimation
+    /// and deployable replacement testing (`M - j + i` vs `M`); outside that range IPW stays `Unknown`.
+    pub fn step_transition_with_prob(
+        &mut self,
+        act: usize,
+        exec_prob: Option<f64>,
+        reward: f64,
+        next_obs: &[f64],
+        terminal: bool,
+        learn: bool,
+    ) {
+        let act_dim = self.model.cfg.act_dim;
+        if act >= act_dim {
             return;
         }
         let outcome = if self.model.cfg.observe_outcome {
@@ -854,16 +946,44 @@ impl UnifiedDynAgent {
             return;
         }
 
-        // 1. Snapshot pre-transition state & strictly linear active predictions.
+        // 1. Snapshot pre-transition state & strictly linear active predictions across all actions.
         let states_before = self.rt.states.clone();
         let substep_snaps_before = self.rt.last_substep_states.clone();
         let obs_before = self.rt.last_obs.clone();
         let prev_act_before = self.rt.last_prev_act;
         let outcome_before = self.rt.last_outcome;
         let phi_before = self.linear_features(&states_before);
-        let r_pred = self.model.r_core[act].predict(&phi_before);
-        let u_pred = self.model.u_core[act].predict(&phi_before);
+        let gamma = self.model.cfg.gamma;
+        let r_preds: Vec<f64> = (0..act_dim)
+            .map(|a| self.model.r_core[a].predict(&phi_before))
+            .collect();
+        let u_preds: Vec<f64> = (0..act_dim)
+            .map(|a| self.model.u_core[a].predict(&phi_before))
+            .collect();
+        let q_full: Vec<f64> = (0..act_dim)
+            .map(|a| r_preds[a] + gamma * u_preds[a])
+            .collect();
+        let r_pred = r_preds[act];
+        let u_pred = u_preds[act];
         let v_base_pred = self.model.v_state.predict(&phi_before);
+        let b_state = if act_dim > 0 {
+            r_preds.iter().sum::<f64>() / (act_dim as f64)
+        } else {
+            0.0
+        };
+        let pi_full = greedy_argmax(&q_full);
+
+        // Valid symmetric propensity window `[0.02, 0.98]` for exact unbiased IPW.
+        let ipw_mu = if self.model.cfg.enable_action_value
+            && act_dim >= 2
+            && let Some(mu) = exec_prob
+            && (0.02..=0.98).contains(&mu)
+        {
+            self.model.has_seen_ipw = true;
+            Some(mu)
+        } else {
+            None
+        };
 
         // 2. Advance fast dynamics to next state and compute action-centered continuation excess.
         let (v_next_obs, u_target) = if terminal {
@@ -879,7 +999,7 @@ impl UnifiedDynAgent {
             (v_next, v_next - v_base_pred)
         };
 
-        // 3. Organism-level immediate surplus over zero-unit action mean baseline.
+        // 3. Organism-level immediate prediction surplus + realized IPW behavioral surplus.
         let err_r = reward - r_pred;
         let l_full = err_r * err_r;
         let err_base = reward - self.model.base_r[act];
@@ -888,6 +1008,18 @@ impl UnifiedDynAgent {
         let alpha_s = self.model.cfg.surplus_ema;
         self.model.ext_surplus_ema =
             (1.0 - alpha_s) * self.model.ext_surplus_ema + alpha_s * s_ext_step;
+        self.model.l_full_ema = (1.0 - alpha_s) * self.model.l_full_ema + alpha_s * l_full;
+        if let Some(mu) = ipw_mu {
+            let s_act_org = (policy_prob(pi_full, act, act_dim) - 1.0 / (act_dim as f64)) / mu
+                * (reward - b_state);
+            self.model.ext_act_surplus_ema =
+                (1.0 - alpha_s) * self.model.ext_act_surplus_ema + alpha_s * s_act_org;
+        }
+
+        // Zero-error, zero-counterfactual mastery silence (eps = 0% deterministic success).
+        let mastery_silence = self.model.cfg.enable_action_value
+            && exec_prob.is_some_and(|p| p > 0.98)
+            && l_full <= 0.01;
 
         // Record local experience frame for strictly separated `Propose != Validate` nomination.
         if !substep_snaps_before.is_empty() {
@@ -908,22 +1040,65 @@ impl UnifiedDynAgent {
             }
         }
 
-        // 4. Unified prospective evaluation for ALL units (ZERO TrialProbe / ZERO global reset):
-        //    - Active units (`c_before > 0` in `active_ids`): exact linear leave-one-out `g_i(1)`
-        //      and exact pre-update `g_i(c_before)` from `r_core` / `u_core`.
-        //    - Inactive units (`c_before == 0`): O(1) local scalar prospective gain `g_i(1)`
-        //      with matched 1D bias cancellation (`g_actual == 0.0`).
+        // Precompute exact leave-one-active-out Q & r predictions so inactive units can evaluate
+        // deployable replacement `M - j + i` vs `M` in O(1).
+        let n_active = self.model.active_ids.len();
+        let cap = self.model.cfg.max_active_units.max(1);
+        let core_full = n_active >= cap;
+        let mut q_minus_active: Vec<Vec<f64>> = Vec::with_capacity(n_active);
+        let mut r_minus_active: Vec<f64> = Vec::with_capacity(n_active);
+        let mut active_nonfixed: Vec<(u64, f64)> = Vec::new();
+        for (ap, &aid) in self.model.active_ids.iter().enumerate() {
+            let (xc, c_b, fixed, ag) =
+                self.model
+                    .units
+                    .iter()
+                    .find(|u| u.id == aid)
+                    .map_or((0.0, 0.0, true, 0.0), |u| {
+                        (
+                            lookup_state(&states_before, u.id) - u.x_mean,
+                            u.c,
+                            u.fixed_seed,
+                            u.act_stat.gain_mean(),
+                        )
+                    });
+            let qm: Vec<f64> = (0..act_dim)
+                .map(|a| {
+                    let wr = self.model.r_core[a].weight(1 + ap);
+                    let wu = self.model.u_core[a].weight(1 + ap);
+                    q_full[a] - c_b * (wr + gamma * wu) * xc
+                })
+                .collect();
+            let rm = r_pred - c_b * self.model.r_core[act].weight(1 + ap) * xc;
+            q_minus_active.push(qm);
+            r_minus_active.push(rm);
+            if !fixed {
+                active_nonfixed.push((aid, ag));
+            }
+        }
+        active_nonfixed.sort_by(|a, b| {
+            a.1.partial_cmp(&b.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+
+        // 4. Unified prospective evaluation for ALL units (`G^pred` + IPW `G^act` / `M - j + i`).
         let dz = self.model.cfg.surplus_deadzone;
-        let g2 = self.model.cfg.gamma * self.model.cfg.gamma;
+        let g2 = gamma * gamma;
         let min_blocks = self.model.cfg.activate_eval_blocks;
         let min_gain = self.model.cfg.activate_min_gain;
         let min_t = self.model.cfg.activate_t_stat;
         let graded = self.model.cfg.graded_conductance;
         let cur_step = self.model.step;
+        let act_gated_full = self.model.cfg.enable_action_value && self.model.has_seen_ipw;
 
         let mut step_actual_g = vec![0.0; self.model.units.len()];
+        let mut step_act_g = vec![0.0; self.model.units.len()];
+        let mut pred_valid_inactive = vec![false; self.model.units.len()];
         let mut step_max_c = 0.0f64;
         let mut core_dirty = false;
+        let mut newly_activated_warm: Vec<(u64, Vec<f64>, Vec<f64>)> = Vec::new();
+        let mut best_swap: Option<(u64, u64, f64, Vec<f64>)> = None;
 
         for (idx, u) in self.model.units.iter_mut().enumerate() {
             let x_raw = lookup_state(&states_before, u.id);
@@ -931,22 +1106,34 @@ impl UnifiedDynAgent {
             let c_before = u.c;
             let active_pos = self.model.active_ids.iter().position(|&aid| aid == u.id);
 
-            let (g_r_pot, g_u_pot, g_r_act, g_u_act, count_sample) = if let Some(ap) = active_pos {
+            let (g_r_pot, g_u_pot, g_r_act, g_u_act, count_sample, unit_mastery) = if let Some(ap) =
+                active_pos
+            {
                 let wr = self.model.r_core[act].weight(1 + ap);
                 let wu = self.model.u_core[act].weight(1 + ap);
                 let zr = wr * xc;
                 let zu = wu * xc;
                 let e_mr = reward - (r_pred - c_before * zr);
                 let e_mu = u_target - (u_pred - c_before * zu);
-                // Potential gain g_i(1) at full activation
                 let grp = (e_mr * e_mr - (e_mr - zr).powi(2)).clamp(-1.0, l_base.max(0.25));
                 let gup = (e_mu * e_mu - (e_mu - zu).powi(2)).clamp(-1.0, 1.0);
-                // Exact pre-update actual contribution g_i(c_before)
                 let gra =
                     (e_mr * e_mr - (e_mr - c_before * zr).powi(2)).clamp(-1.0, l_base.max(0.25));
                 let gua = (e_mu * e_mu - (e_mu - c_before * zu).powi(2)).clamp(-1.0, 1.0);
-                let valid = e_mr * e_mr > 1e-4 || e_mu * e_mu > 1e-4;
-                (grp, gup, gra, gua, valid)
+                let active_contrib = zr.abs() > 0.02 || zu.abs() > 0.02;
+                let um = mastery_silence && u.proven && active_contrib;
+                let valid = !um && (e_mr * e_mr > 1e-4 || e_mu * e_mu > 1e-4 || !active_contrib);
+
+                if let Some(mu) = ipw_mu {
+                    let pi_minus = greedy_argmax(&q_minus_active[ap]);
+                    let ga = (policy_prob(pi_full, act, act_dim)
+                        - policy_prob(pi_minus, act, act_dim))
+                        / mu
+                        * (reward - b_state);
+                    u.act_stat.observe(ga, true);
+                    step_act_g[idx] = ga;
+                }
+                (grp, gup, gra, gua, valid, um)
             } else {
                 let zr = u.w_trial[act] * xc;
                 let zu = u.u_trial[act] * xc;
@@ -955,35 +1142,143 @@ impl UnifiedDynAgent {
                 let gup = (e_u * e_u - (e_u - zu).powi(2)).clamp(-1.0, 1.0);
                 let valid = u.w_n[act] >= 16 && (err_r * err_r > 1e-4 || e_u * e_u > 1e-4);
 
+                // IPW behavioral evaluation for inactive unit (Join when free, Swap M-j+i when full).
+                if let Some(mu) = ipw_mu {
+                    if !core_full {
+                        u.swap_target = None;
+                        let q_join: Vec<f64> = (0..act_dim)
+                            .map(|a| q_full[a] + (u.w_trial[a] + gamma * u.u_trial[a]) * xc)
+                            .collect();
+                        let pi_join = greedy_argmax(&q_join);
+                        let gj = (policy_prob(pi_join, act, act_dim)
+                            - policy_prob(pi_full, act, act_dim))
+                            / mu
+                            * (reward - b_state);
+                        u.act_stat.observe(gj, u.w_n[act] >= 16);
+                    } else if !active_nonfixed.is_empty() {
+                        let need_new_target = match u.swap_target {
+                            None => true,
+                            Some(tid) => {
+                                !active_nonfixed.iter().any(|(id, _)| *id == tid)
+                                    || (active_nonfixed.len() > 1
+                                        && u.swap_stat.blocks() >= 16
+                                        && u.swap_stat.gain_mean() <= min_gain)
+                            }
+                        };
+                        if need_new_target {
+                            let next_tid = if let Some(old_tid) = u.swap_target
+                                && let Some(pos) =
+                                    active_nonfixed.iter().position(|(id, _)| *id == old_tid)
+                            {
+                                active_nonfixed[(pos + 1) % active_nonfixed.len()].0
+                            } else {
+                                active_nonfixed[0].0
+                            };
+                            u.swap_target = Some(next_tid);
+                            u.swap_stat = BlockStat::new();
+                            for w in &mut u.w_swap {
+                                *w = 0.0;
+                            }
+                            for n in &mut u.w_swap_n {
+                                *n = 0;
+                            }
+                        }
+                        if let Some(tid) = u.swap_target
+                            && let Some(ap_j) =
+                                self.model.active_ids.iter().position(|&aid| aid == tid)
+                        {
+                            let q_swap: Vec<f64> = (0..act_dim)
+                                .map(|a| q_minus_active[ap_j][a] + u.w_swap[a] * xc)
+                                .collect();
+                            let pi_swap = greedy_argmax(&q_swap);
+                            let gs = (policy_prob(pi_swap, act, act_dim)
+                                - policy_prob(pi_full, act, act_dim))
+                                / mu
+                                * (reward - b_state);
+                            u.swap_stat.observe(gs, u.w_swap_n[act] >= 16);
+
+                            // Post-evaluation update of standalone leave-j-out swap weights.
+                            let e_mj = reward - r_minus_active[ap_j];
+                            let zs = u.w_swap[act] * xc;
+                            let lr = 0.06 / (1.0 + xc * xc);
+                            u.w_swap[act] =
+                                (u.w_swap[act] * 0.9995 + lr * (e_mj - zs) * xc).clamp(-5.0, 5.0);
+                            u.w_swap_n[act] += 1;
+
+                            let df_s = u.swap_stat.eff_df();
+                            let min_t_s = min_t * (1.0 + (min_t * min_t + 1.0) / (4.0 * df_s));
+                            if !u.fixed_seed
+                                && u.x_var >= 1e-4
+                                && u.swap_stat.blocks() >= min_blocks
+                                && u.swap_stat.gain_mean() > min_gain
+                                && u.swap_stat.t_stat() >= min_t_s
+                            {
+                                let gm = u.swap_stat.gain_mean();
+                                if best_swap.as_ref().is_none_or(|b| gm > b.2) {
+                                    best_swap = Some((u.id, tid, gm, u.w_swap.clone()));
+                                }
+                            }
+                        }
+                    }
+                }
+
                 // Local 1D scalar trial weight update (strictly post-evaluation, zero matrix inversion)
                 let lr = 0.06 / (1.0 + xc * xc);
                 u.w_trial[act] =
                     (u.w_trial[act] * 0.9995 + lr * (err_r - zr) * xc).clamp(-5.0, 5.0);
                 u.u_trial[act] = (u.u_trial[act] * 0.999 + lr * (e_u - zu) * xc).clamp(-5.0, 5.0);
                 u.w_n[act] += 1;
-                (grp, gup, 0.0, 0.0, valid)
+                (grp, gup, 0.0, 0.0, valid, false)
             };
 
             step_actual_g[idx] = g_r_act + 0.25 * g2 * g_u_act;
             u.stat.observe(g_r_pot + 0.25 * g2 * g_u_pot, count_sample);
 
+            let t_pred = u.stat.t_stat();
+            let df_pred = u.stat.eff_df();
+            let min_t_pred = min_t * (1.0 + (min_t * min_t + 1.0) / (4.0 * df_pred));
+            let pred_passed = u.x_var >= 1e-4
+                && u.stat.blocks() >= min_blocks
+                && u.stat.gain_mean() > min_gain
+                && t_pred >= min_t_pred;
+            if c_before == 0.0 && pred_passed {
+                pred_valid_inactive[idx] = true;
+            }
+
             if !u.fixed_seed {
-                let t = u.stat.t_stat();
-                // Cornish-Fisher finite-df Student-t critical value eliminates small-df WN spikes.
-                let df = u.stat.eff_df();
-                let min_t_eff = min_t * (1.0 + (min_t * min_t + 1.0) / (4.0 * df));
-                let stay_active = c_before > 0.0
+                let act_stay = ipw_mu.is_some()
+                    && c_before > 0.0
+                    && u.x_var >= 1e-4
+                    && u.stat.gain_mean() >= -min_gain
+                    && u.act_stat.gain_mean() > 0.5 * min_gain
+                    && u.act_stat.t_stat() >= 1.5;
+                let act_join = ipw_mu.is_some()
+                    && c_before == 0.0
+                    && !core_full
+                    && u.x_var >= 1e-4
+                    && u.stat.gain_mean() >= -min_gain
+                    && u.act_stat.blocks() >= min_blocks
+                    && u.act_stat.gain_mean() > min_gain
+                    && u.act_stat.t_stat()
+                        >= min_t * (1.0 + (min_t * min_t + 1.0) / (4.0 * u.act_stat.eff_df()));
+                let stay_active = (c_before > 0.0
                     && u.x_var >= 1e-4
                     && u.stat.gain_mean() > 0.5 * min_gain
-                    && t >= 1.5;
-                let can_activate = u.x_var >= 1e-4
-                    && u.stat.blocks() >= min_blocks
-                    && u.stat.gain_mean() > min_gain
-                    && t >= min_t_eff;
+                    && t_pred >= 1.5)
+                    || act_stay
+                    || unit_mastery;
+                // When execution slots are FULL under IPW action-value mode, inactive units enter
+                // ONLY via validated deployable replacement (`M - j + i`), never raw `G^pred`.
+                let can_activate = if act_gated_full && core_full {
+                    false
+                } else {
+                    pred_passed || act_join
+                };
                 let target_c = if !can_activate && !stay_active {
                     0.0
                 } else if graded {
-                    ((t - if stay_active { 1.5 } else { min_t_eff } + 0.5) / 2.5).clamp(0.0, 1.0)
+                    ((t_pred - if stay_active { 1.5 } else { min_t_pred } + 0.5) / 2.5)
+                        .clamp(0.0, 1.0)
                 } else {
                     1.0
                 };
@@ -998,6 +1293,9 @@ impl UnifiedDynAgent {
                 }
                 if (c_before == 0.0) != (u.c == 0.0) {
                     core_dirty = true;
+                    if c_before == 0.0 && u.c > 0.0 && act_gated_full {
+                        newly_activated_warm.push((u.id, u.w_trial.clone(), u.u_trial.clone()));
+                    }
                 }
             }
 
@@ -1016,13 +1314,6 @@ impl UnifiedDynAgent {
             u.x_var = ((1.0 - bm) * u.x_var + bm * dx * (x_raw - u.x_mean)).max(0.0);
         }
 
-        if step_max_c > self.model.max_c_seen {
-            self.model.max_c_seen = step_max_c;
-        }
-        if step_max_c > 0.0 {
-            self.model.active_steps_total += 1;
-        }
-
         // 5. Update strictly linear active RLS heads (ONLY for executed `act`; zero backprop).
         self.model.act_n[act] += 1;
         let base_lr = (1.0 / (self.model.act_n[act] as f64)).max(0.01);
@@ -1037,12 +1328,53 @@ impl UnifiedDynAgent {
             self.model.u_core[act].update(&phi_before, 0.0, AUX_LAMBDA);
         }
 
-        if core_dirty {
-            self.sync_active_core();
+        // Apply validated deployable replacement `M - j + i` (with warm-start weights) or free-slot sync.
+        if let Some((cand_id, victim_id, _, w_swap_warm)) = best_swap {
+            if let Some(vu) = self.model.units.iter_mut().find(|u| u.id == victim_id) {
+                vu.c = 0.0;
+                vu.swap_target = None;
+                vu.swap_stat = BlockStat::new();
+            }
+            if let Some(cu) = self.model.units.iter_mut().find(|u| u.id == cand_id) {
+                cu.c = 1.0;
+                cu.last_active_step = cur_step;
+                cu.act_stat = cu.swap_stat.clone();
+                cu.swap_target = None;
+                cu.swap_stat = BlockStat::new();
+                if cu.c > step_max_c {
+                    step_max_c = cu.c;
+                }
+            }
+            self.model.swaps_total += 1;
+            self.sync_active_core_warm(&[(cand_id, w_swap_warm)], &[]);
+        } else if core_dirty {
+            let wr: Vec<(u64, Vec<f64>)> = newly_activated_warm
+                .iter()
+                .map(|(id, w, _)| (*id, w.clone()))
+                .collect();
+            let wu: Vec<(u64, Vec<f64>)> = newly_activated_warm
+                .into_iter()
+                .map(|(id, _, u)| (id, u))
+                .collect();
+            self.sync_active_core_warm(&wr, &wu);
         }
 
-        // 6. Conserved organism-level surplus + cycle-safe upstream trophic energy transfer.
-        self.update_economy(&step_actual_g, dz);
+        if step_max_c > self.model.max_c_seen {
+            self.model.max_c_seen = step_max_c;
+        }
+        if step_max_c > 0.0 {
+            self.model.active_steps_total += 1;
+        }
+
+        // 6. Conserved organism-level predictive + behavioral surplus + evidence-gated maintenance.
+        self.update_economy(
+            &step_actual_g,
+            &step_act_g,
+            &pred_valid_inactive,
+            ipw_mu.is_some(),
+            mastery_silence,
+            dz,
+        );
 
         // 7. Slow local structural evolution (with residual-guided nomination & atomic cone GC).
         self.model.step += 1;
@@ -1057,30 +1389,78 @@ impl UnifiedDynAgent {
         }
     }
 
-    fn update_economy(&mut self, step_actual_g: &[f64], dz: f64) {
+    fn update_economy(
+        &mut self,
+        step_actual_g: &[f64],
+        step_act_g: &[f64],
+        pred_valid_inactive: &[bool],
+        has_ipw: bool,
+        mastery_silence: bool,
+        dz: f64,
+    ) {
         let alpha_s = self.model.cfg.surplus_ema;
         let n = self.model.units.len();
-        let mut raw_pos = vec![0.0; n];
-        let mut sum_pos = 0.0;
+        let mut raw_pred = vec![0.0; n];
+        let mut sum_pred = 0.0;
+        let mut raw_act = vec![0.0; n];
+        let mut sum_act = 0.0;
+        let mut raw_inact_pred = vec![0.0; n];
+        let mut sum_inact_pred = 0.0;
+        let pred_surv_on = self.model.cfg.enable_predictive_survival && self.model.has_seen_ipw;
+
         for (idx, u) in self.model.units.iter_mut().enumerate() {
             u.surplus_ema = (1.0 - alpha_s) * u.surplus_ema + alpha_s * step_actual_g[idx];
+            if has_ipw {
+                u.act_surplus_ema = (1.0 - alpha_s) * u.act_surplus_ema + alpha_s * step_act_g[idx];
+            }
             if u.c > 0.0 {
                 let pos = (u.surplus_ema - dz).max(0.0);
-                raw_pos[idx] = pos;
-                sum_pos += pos;
+                raw_pred[idx] = pos;
+                sum_pred += pos;
+                if has_ipw && self.model.cfg.enable_action_value {
+                    let apos = 0.25 * (u.act_surplus_ema - dz).max(0.0);
+                    raw_act[idx] = apos;
+                    sum_act += apos;
+                }
+            } else if pred_surv_on && pred_valid_inactive[idx] {
+                let ipos = 0.25 * (u.stat.gain_mean() - dz).max(0.0);
+                raw_inact_pred[idx] = ipos;
+                sum_inact_pred += ipos;
             }
         }
 
-        let ext_cap = (self.model.ext_surplus_ema - dz).max(0.0);
-        let scale = if sum_pos > ext_cap && sum_pos > 1e-12 {
-            ext_cap / sum_pos
+        let ext_pred_cap = (self.model.ext_surplus_ema - dz).max(0.0);
+        let scale_pred = if sum_pred > ext_pred_cap && sum_pred > 1e-12 {
+            ext_pred_cap / sum_pred
         } else {
             1.0
         };
+        let ext_act_cap = if has_ipw && self.model.cfg.enable_action_value {
+            0.25 * (self.model.ext_act_surplus_ema - dz).max(0.0)
+        } else {
+            0.0
+        };
+        let scale_act = if sum_act > ext_act_cap && sum_act > 1e-12 {
+            ext_act_cap / sum_act
+        } else {
+            1.0
+        };
+        let inact_pred_cap = if pred_surv_on {
+            0.25 * (self.model.l_full_ema - dz).max(0.0)
+        } else {
+            0.0
+        };
+        let scale_inact = if sum_inact_pred > inact_pred_cap && sum_inact_pred > 1e-12 {
+            inact_pred_cap / sum_inact_pred
+        } else {
+            1.0
+        };
+
         let mut g_inj = vec![0.0; n];
         let mut step_injected = 0.0;
         for i in 0..n {
-            g_inj[i] = raw_pos[i] * scale;
+            g_inj[i] =
+                raw_pred[i] * scale_pred + raw_act[i] * scale_act + raw_inact_pred[i] * scale_inact;
             step_injected += g_inj[i];
         }
         self.model.ext_injected_total += step_injected;
@@ -1143,7 +1523,13 @@ impl UnifiedDynAgent {
         for i in 0..n {
             let u = &mut self.model.units[i];
             let harm = if u.c > 0.0 {
-                (-u.surplus_ema - dz).max(0.0)
+                let h_pred = (-u.surplus_ema - dz).max(0.0);
+                let h_act = if has_ipw && self.model.cfg.enable_action_value {
+                    0.25 * (-u.act_surplus_ema - dz).max(0.0)
+                } else {
+                    0.0
+                };
+                h_pred + h_act
             } else {
                 0.0
             };
@@ -1157,7 +1543,12 @@ impl UnifiedDynAgent {
                 u.proven = true;
             }
             self.model.energy_gained_total += kept[i];
-            u.energy = (u.energy * decay + kept[i] - harm - maint).clamp(0.0, 10.0);
+            // Evidence-gated maintenance: under zero-error, zero-counterfactual mastery silence,
+            // do not starve proven structures simply because control eliminated error variance.
+            let pause_tax = mastery_silence && u.proven && harm == 0.0;
+            let eff_decay = if pause_tax { 1.0 } else { decay };
+            let eff_maint = if pause_tax { 0.0 } else { maint };
+            u.energy = (u.energy * eff_decay + kept[i] - harm - eff_maint).clamp(0.0, 10.0);
         }
     }
 
@@ -1200,6 +1591,14 @@ impl UnifiedDynAgent {
             }
         }
         self.rt.states.retain(|(uid, _)| !cone.contains(uid));
+        for u in &mut self.model.units {
+            if let Some(tid) = u.swap_target
+                && cone.contains(&tid)
+            {
+                u.swap_target = None;
+                u.swap_stat = BlockStat::new();
+            }
+        }
         if active_removed {
             self.sync_active_core();
         }
@@ -1318,8 +1717,10 @@ impl UnifiedDynAgent {
             .iter()
             .map(UniUnit::canonical_key)
             .collect();
+        let obs_cursor = self.model.obs_cursor;
         let view = NomView {
             obs_dim: self.model.cfg.obs_dim,
+            obs_cursor,
             act_dim: self.model.cfg.act_dim,
             enable_gating: self.model.cfg.enable_gating,
             shuffle_residual: self.model.cfg.shuffle_nomination_residual,
@@ -1380,6 +1781,7 @@ impl UnifiedDynAgent {
             if self.model.cfg.enable_residual_nomination && self.rt.hist.len() >= 24 {
                 let view_a = NomView {
                     obs_dim: self.model.cfg.obs_dim,
+                    obs_cursor,
                     act_dim: self.model.cfg.act_dim,
                     enable_gating: self.model.cfg.enable_gating,
                     shuffle_residual: self.model.cfg.shuffle_nomination_residual,
@@ -1400,6 +1802,9 @@ impl UnifiedDynAgent {
                 cands[0]
             }
         };
+        if self.model.cfg.obs_dim > 6 {
+            self.model.obs_cursor = (self.model.obs_cursor + 6) % self.model.cfg.obs_dim;
+        }
 
         let id = self.model.next_unit_id;
         self.model.next_unit_id += 1;
@@ -1481,5 +1886,49 @@ impl UnifiedDynAgent {
         let j = self.sample_any_src(false);
         let k = self.sample_any_src(false);
         (j, k, SignedSrc::ONE, alpha)
+    }
+}
+
+#[inline]
+fn greedy_argmax(qs: &[f64]) -> Option<usize> {
+    if qs.is_empty() {
+        return None;
+    }
+    let mut best_a = 0usize;
+    let mut best_q = qs[0];
+    let mut min_q = qs[0];
+    for (a, &q) in qs.iter().enumerate().skip(1) {
+        if q > best_q {
+            best_q = q;
+            best_a = a;
+        }
+        if q < min_q {
+            min_q = q;
+        }
+    }
+    if (best_q - min_q).abs() <= 1e-9 {
+        None
+    } else {
+        Some(best_a)
+    }
+}
+
+#[inline]
+fn policy_prob(pi: Option<usize>, act: usize, act_dim: usize) -> f64 {
+    match pi {
+        Some(a) => {
+            if a == act {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        None => {
+            if act_dim > 0 {
+                1.0 / (act_dim as f64)
+            } else {
+                0.0
+            }
+        }
     }
 }

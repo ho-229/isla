@@ -698,3 +698,249 @@ pub(super) fn check_stage12_3_second_order() -> bool {
     );
     true
 }
+
+pub(super) fn check_stage12_4_selection_pressure() -> bool {
+    let sign = |r: &mut u64| if (next_u32(r) & 1) == 0 { 1.0 } else { -1.0 };
+    let u01 = |r: &mut u64| (next_u32(r) as f64) / ((u32::MAX as f64) + 1.0);
+
+    // 1. Harvest/Famine state-dependent propensity confounding: exact IPW zero action gain & 0 swaps.
+    {
+        let mut cfg = UnifiedDynConfig::new(2, 2, 8590);
+        cfg.max_active_units = 1;
+        cfg.enable_evolution = false;
+        let mut ag = UnifiedDynAgent::new(cfg);
+        let _u_inc = ag.add_unit(
+            SignedSrc::new(Src::Obs(1), false),
+            SignedSrc::ONE,
+            SignedSrc::ONE,
+            1.0,
+            true,
+        );
+        let u_cand = ag.add_unit(
+            SignedSrc::new(Src::Obs(0), false),
+            SignedSrc::ONE,
+            SignedSrc::ONE,
+            1.0,
+            false,
+        );
+        let mut er = 8591u64;
+        let mut pr = 8592u64;
+        let mut harvest = (next_u32(&mut er) & 1) == 0;
+        let mut z = sign(&mut er);
+        ag.step_observe(&[if harvest { 1.0 } else { -1.0 }, z], None);
+        for step in 0..8_000 {
+            let p0 = if harvest { 0.9 } else { 0.1 };
+            let (a, mu) = if u01(&mut pr) < p0 {
+                (0usize, p0)
+            } else {
+                (1usize, 1.0 - p0)
+            };
+            let r = if harvest { 1.0 } else { 0.0 };
+            harvest = (next_u32(&mut er) & 1) == 0;
+            z = sign(&mut er);
+            ag.step_transition_with_prob(
+                a,
+                Some(mu),
+                r,
+                &[if harvest { 1.0 } else { -1.0 }, z],
+                false,
+                true,
+            );
+            if !ag.active_set_consistent() {
+                println!("  [FAIL] Stage 12.4 Harvest/Famine active_set_consistent at step={step}");
+                return false;
+            }
+        }
+        let cand_ag = ag
+            .units()
+            .into_iter()
+            .find(|u| u.id == u_cand)
+            .map_or(1.0, |u| u.act_gain_mean.abs());
+        if cand_ag >= 0.05 || ag.stats().swaps_total != 0 || ag.conservation_error() >= 1e-10 {
+            println!(
+                "  [FAIL] Stage 12.4 Harvest/Famine IPW failed |act_gain|={cand_ag:.4} swaps={} cons={:e}",
+                ag.stats().swaps_total,
+                ag.conservation_error()
+            );
+            return false;
+        }
+    }
+
+    // 2. 60%/40% deploy == validate replacement trap: cap=1 must NOT swap j (60%) for i (40%).
+    {
+        let mut cfg = UnifiedDynConfig::new(2, 2, 8593);
+        cfg.max_active_units = 1;
+        cfg.enable_evolution = false;
+        let mut ag = UnifiedDynAgent::new(cfg);
+        let uj = ag.add_unit(
+            SignedSrc::new(Src::Obs(0), false),
+            SignedSrc::ONE,
+            SignedSrc::ONE,
+            1.0,
+            false,
+        );
+        let ui = ag.add_unit(
+            SignedSrc::new(Src::Obs(1), false),
+            SignedSrc::ONE,
+            SignedSrc::ONE,
+            1.0,
+            false,
+        );
+        let mut er = 8594u64;
+        let mut pr = 8595u64;
+        let gen_ctx = |r: &mut u64| -> ([f64; 2], f64) {
+            let sg = sign(r);
+            if u01(r) < 0.60 {
+                ([1.0 * sg, -0.5 * sg], sg)
+            } else {
+                ([-0.5 * sg, 1.0 * sg], sg)
+            }
+        };
+        let (o0, mut cur_s) = gen_ctx(&mut er);
+        ag.step_observe(&o0, None);
+        for step in 0..10_000 {
+            let a = (next_u32(&mut pr) % 2) as usize;
+            let r = if (a == 1) == (cur_s > 0.0) { 1.0 } else { 0.0 };
+            let (no, ns) = gen_ctx(&mut er);
+            ag.step_transition_with_prob(a, Some(0.5), r, &no, false, true);
+            cur_s = ns;
+            if !ag.active_set_consistent() {
+                println!("  [FAIL] Stage 12.4 60/40 active_set_consistent at step={step}");
+                return false;
+            }
+        }
+        let j_act = ag.units().into_iter().any(|u| u.id == uj && u.c > 0.0);
+        let i_act = ag.units().into_iter().any(|u| u.id == ui && u.c > 0.0);
+        if !j_act || i_act || ag.conservation_error() >= 1e-10 {
+            println!(
+                "  [FAIL] Stage 12.4 60/40 trap violated j_act={j_act} i_act={i_act} cons={:e}",
+                ag.conservation_error()
+            );
+            return false;
+        }
+    }
+
+    // 3. IPW + 7-channel obs_cursor triple contract (read-only / frozen model_bytes / ckpt parity).
+    {
+        let mut cfg = UnifiedDynConfig::new(7, 2, 8596);
+        cfg.max_active_units = 1;
+        let mut ag = UnifiedDynAgent::new(cfg);
+        let mut er = 8597u64;
+        let mut pr = 8598u64;
+        let rand7 = |r: &mut u64| -> [f64; 7] {
+            [
+                sign(r),
+                sign(r),
+                sign(r),
+                sign(r),
+                sign(r),
+                sign(r),
+                sign(r),
+            ]
+        };
+        let mut obs = rand7(&mut er);
+        ag.step_observe(&obs, None);
+        for step in 0..2_000 {
+            let greedy = ag.query_action();
+            let a = if u01(&mut pr) < 0.25 {
+                (next_u32(&mut pr) % 2) as usize
+            } else {
+                greedy.unwrap_or_else(|| (next_u32(&mut pr) % 2) as usize)
+            };
+            let mu = match greedy {
+                Some(g) => {
+                    if a == g {
+                        0.875
+                    } else {
+                        0.125
+                    }
+                }
+                None => 0.5,
+            };
+            let a_sign = if a == 1 { 1.0 } else { -1.0 };
+            let r = 0.5 + 0.30 * (obs[5] * obs[6]) + 0.15 * a_sign * (obs[0] * obs[1]);
+            obs = rand7(&mut er);
+            ag.step_transition_with_prob(a, Some(mu), r, &obs, false, true);
+            if !ag.active_set_consistent() || ag.dangling_ref_count() != 0 {
+                println!("  [FAIL] Stage 12.4 IPW 7ch invariant failed at step={step}");
+                return false;
+            }
+        }
+        if ag.conservation_error() >= 1e-11 {
+            println!(
+                "  [FAIL] Stage 12.4 IPW 7ch conservation err={:e}",
+                ag.conservation_error()
+            );
+            return false;
+        }
+        let before = save_bytes(&ag).unwrap();
+        let _ = ag.query_action();
+        let _ = ag.query_q_values();
+        let _ = ag.units();
+        let _ = ag.stats();
+        if before != save_bytes(&ag).unwrap() {
+            println!("  [FAIL] Stage 12.4 read-only query mutated state");
+            return false;
+        }
+        let mb = ag.model_bytes().unwrap();
+        let mut fz = ag.clone();
+        for _ in 0..40 {
+            let no = rand7(&mut er);
+            fz.step_transition_with_prob(0, Some(0.5), 0.5, &no, false, false);
+        }
+        if mb != fz.model_bytes().unwrap() {
+            println!("  [FAIL] Stage 12.4 frozen IPW execution mutated model_bytes");
+            return false;
+        }
+        let mut copy: UnifiedDynAgent = load_bytes(&before).unwrap();
+        for _ in 0..100 {
+            let a = (next_u32(&mut pr) % 2) as usize;
+            let a_sign = if a == 1 { 1.0 } else { -1.0 };
+            let r = 0.5 + 0.30 * (obs[5] * obs[6]) + 0.15 * a_sign * (obs[0] * obs[1]);
+            obs = rand7(&mut er);
+            ag.step_transition_with_prob(a, Some(0.5), r, &obs, false, true);
+            copy.step_transition_with_prob(a, Some(0.5), r, &obs, false, true);
+        }
+        if save_bytes(&ag).unwrap() != save_bytes(&copy).unwrap() {
+            println!("  [FAIL] Stage 12.4 IPW checkpoint continuation diverged");
+            return false;
+        }
+    }
+
+    // 4. Full-trajectory 5-channel white-noise silence with IPW active (dev seed 8599, 6,000 steps).
+    {
+        let mut wn = UnifiedDynAgent::new(UnifiedDynConfig::new(5, 3, 8599));
+        let mut wr = 8599u64 * 131 + 7;
+        let rand5 = |r: &mut u64| -> [f64; 5] { [sign(r), sign(r), sign(r), sign(r), sign(r)] };
+        let o0 = rand5(&mut wr);
+        wn.step_observe(&o0, None);
+        for step in 0..6_000 {
+            let a = (next_u32(&mut wr) % 3) as usize;
+            let r = f64::from(next_u32(&mut wr) & 1);
+            let no = rand5(&mut wr);
+            wn.step_transition_with_prob(a, Some(1.0 / 3.0), r, &no, false, true);
+            if !wn.active_set_consistent() || wn.dangling_ref_count() != 0 {
+                println!("  [FAIL] Stage 12.4 IPW 5ch WN invariant failed at step={step}");
+                return false;
+            }
+        }
+        let wst = wn.stats();
+        if wst.max_c_seen != 0.0
+            || wst.active_steps_total != 0
+            || wst.swaps_total != 0
+            || wst.ext_injected_total > 1e-12
+            || wn.conservation_error() >= 1e-11
+        {
+            println!(
+                "  [FAIL] Stage 12.4 IPW 5ch WN silence violated max_c={} act_steps={} swaps={} inj={}",
+                wst.max_c_seen, wst.active_steps_total, wst.swaps_total, wst.ext_injected_total
+            );
+            return false;
+        }
+    }
+
+    println!(
+        "  [PASS] Stage 12.4 selection pressure (Harvest/Famine IPW=0 / 60-40 swap trap / 7ch+IPW triple+ckpt / IPW 5ch WN silence)"
+    );
+    true
+}
