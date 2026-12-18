@@ -197,3 +197,110 @@ pub(super) fn check_stage12_dynamics() -> bool {
     );
     true
 }
+
+pub(super) fn check_stage12_1_integrity() -> bool {
+    // 1. Long-horizon evolution under Normal / Shuffled-Recipient / Trophic-OFF:
+    //    zero dangling references on every step + exact 3-term energy conservation (< 1e-11).
+    for (idx, (trophic, shuffle)) in [(true, false), (true, true), (false, false)]
+        .into_iter()
+        .enumerate()
+    {
+        let seed = 8392 + (idx as u64);
+        let mut cfg = DynConfig::new(2, 2, seed);
+        cfg.enable_trophic_credit = trophic;
+        cfg.shuffle_trophic_recipient = shuffle;
+        let mut ag = DynAgent::new(cfg);
+        let mut rng = seed * 131 + 7;
+        let sign = |r: &mut u64| if (next_u32(r) & 1) == 0 { 1.0 } else { -1.0 };
+        let mut c_prev = sign(&mut rng);
+        let mut c_cur = sign(&mut rng);
+        let mut y_cur = sign(&mut rng);
+        ag.step_observe(&[c_cur, y_cur], None);
+        for step in 0..6_000 {
+            let a = if (next_u32(&mut rng) % 4) == 0 {
+                (next_u32(&mut rng) % 2) as usize
+            } else {
+                ag.query_action()
+                    .unwrap_or((next_u32(&mut rng) % 2) as usize)
+            };
+            let target = y_cur * c_prev;
+            let r = if (a == 1) == (target > 0.0) { 1.0 } else { 0.0 };
+            c_prev = c_cur;
+            c_cur = sign(&mut rng);
+            y_cur = sign(&mut rng);
+            ag.step_transition(a, r, &[c_cur, y_cur], false, true);
+            if ag.dangling_ref_count() != 0 {
+                println!(
+                    "  [FAIL] Stage 12.1 dangling ref detected arm={idx} step={step} count={}",
+                    ag.dangling_ref_count()
+                );
+                return false;
+            }
+        }
+        let st = ag.stats();
+        let cons_err = (st.energy_gained_total + st.pass_buf_total + st.evicted_pass_buf_total
+            - st.ext_injected_total)
+            .abs();
+        if st.evictions_total == 0 || cons_err >= 1e-11 {
+            println!(
+                "  [FAIL] Stage 12.1 arm={idx} evictions={} cons_err={cons_err:e}",
+                st.evictions_total
+            );
+            return false;
+        }
+    }
+
+    // 2. Non-authorized dead 2-cycle atomic eviction: zero deadlock + zero dangling refs + exact conservation.
+    let mut cfg = DynConfig::new(2, 2, 8396);
+    cfg.max_units = 2;
+    cfg.grace_steps = 40;
+    cfg.mutate_interval = 10;
+    let mut ag = DynAgent::new(cfg);
+    // Construct a manual 2-cycle via add_unit then let white noise demote & recycle it,
+    // plus test natural evolutionary evolution under max_units = 2.
+    let u1 = ag.add_unit(
+        SignedSrc::new(Src::Unit(2), false),
+        SignedSrc::ONE,
+        SignedSrc::ONE,
+        0.5,
+    );
+    let u2 = ag.add_unit(
+        SignedSrc::new(Src::Unit(u1), false),
+        SignedSrc::ONE,
+        SignedSrc::ONE,
+        0.5,
+    );
+    if (u1, u2) != (1, 2) || ag.dangling_ref_count() != 0 {
+        println!("  [FAIL] Stage 12.1 dead-cycle setup invalid");
+        return false;
+    }
+    let mut rng = 8397u64;
+    let sign = |r: &mut u64| if (next_u32(r) & 1) == 0 { 1.0 } else { -1.0 };
+    ag.step_observe(&[1.0, -1.0], None);
+    for step in 0..800 {
+        let a = (next_u32(&mut rng) % 2) as usize;
+        let r = f64::from(next_u32(&mut rng) & 1);
+        let o = [sign(&mut rng), sign(&mut rng)];
+        ag.step_transition(a, r, &o, false, true);
+        if ag.dangling_ref_count() != 0 {
+            println!("  [FAIL] Stage 12.1 dead-cycle dangling ref at step={step}");
+            return false;
+        }
+    }
+    let st = ag.stats();
+    let cons_err = (st.energy_gained_total + st.pass_buf_total + st.evicted_pass_buf_total
+        - st.ext_injected_total)
+        .abs();
+    if st.evictions_total < 2 || cons_err >= 1e-11 {
+        println!(
+            "  [FAIL] Stage 12.1 dead-cycle GC failed evictions={} cons_err={cons_err:e}",
+            st.evictions_total
+        );
+        return false;
+    }
+
+    println!(
+        "  [PASS] Stage 12.1 integrity (zero dangling refs / dead-cycle atomic GC / 3-term conservation <1e-11 / shuffled-recipient control)"
+    );
+    true
+}

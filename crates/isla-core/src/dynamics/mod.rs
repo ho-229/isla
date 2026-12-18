@@ -234,6 +234,7 @@ pub struct DynConfig {
     pub grace_steps: u64,
     pub enable_gating: bool,
     pub enable_trophic_credit: bool,
+    pub shuffle_trophic_recipient: bool,
     pub enable_evolution: bool,
 }
 
@@ -259,6 +260,7 @@ impl DynConfig {
             grace_steps: 320,
             enable_gating: true,
             enable_trophic_credit: true,
+            shuffle_trophic_recipient: false,
             enable_evolution: true,
         }
     }
@@ -454,6 +456,7 @@ pub struct DynStats {
     pub ext_injected_total: f64,
     pub energy_gained_total: f64,
     pub pass_buf_total: f64,
+    pub evicted_pass_buf_total: f64,
     pub max_unit_energy: f64,
     pub mutations_total: u64,
     pub promotions_total: u64,
@@ -478,6 +481,7 @@ struct DynModel {
     ext_surplus_ema: f64,
     ext_injected_total: f64,
     energy_gained_total: f64,
+    evicted_pass_buf_total: f64,
     mutations_total: u64,
     promotions_total: u64,
     evictions_total: u64,
@@ -525,6 +529,7 @@ impl DynAgent {
                 ext_surplus_ema: 0.0,
                 ext_injected_total: 0.0,
                 energy_gained_total: 0.0,
+                evicted_pass_buf_total: 0.0,
                 mutations_total: 0,
                 promotions_total: 0,
                 evictions_total: 0,
@@ -695,11 +700,27 @@ impl DynAgent {
             ext_injected_total: self.model.ext_injected_total,
             energy_gained_total: self.model.energy_gained_total,
             pass_buf_total,
+            evicted_pass_buf_total: self.model.evicted_pass_buf_total,
             max_unit_energy,
             mutations_total: self.model.mutations_total,
             promotions_total: self.model.promotions_total,
             evictions_total: self.model.evictions_total,
         }
+    }
+
+    /// Count port references across living units pointing to a non-existent unit ID (invariant: 0).
+    pub fn dangling_ref_count(&self) -> usize {
+        let mut count = 0usize;
+        for u in &self.model.units {
+            for s in [u.j.src, u.k.src, u.l.src] {
+                if let Src::Unit(pid) = s
+                    && !self.model.units.iter().any(|x| x.id == pid)
+                {
+                    count += 1;
+                }
+            }
+        }
+        count
     }
 
     /// Advance fast dynamics one synchronous tick on `(obs, prev_act)`.
@@ -965,10 +986,29 @@ impl DynAgent {
             } else {
                 kept[i] = (1.0 - beta) * f_i;
                 let share = (beta * f_i) / (parents.len() as f64);
-                for pid in parents {
-                    if let Some(pidx) = self.model.units.iter().position(|u| u.id == pid) {
-                        next_pass[pidx] += share;
-                        trophic_in[pidx] += share;
+                if self.model.cfg.shuffle_trophic_recipient && n > 1 {
+                    let src_id = self.model.units[i].id;
+                    for pid in parents {
+                        let cands: Vec<usize> = (0..n)
+                            .filter(|&k| k != i && self.model.units[k].id != pid)
+                            .collect();
+                        let ridx = if !cands.is_empty() {
+                            let mut h = self.model.cfg.seed
+                                ^ src_id.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                                ^ pid.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                            cands[(next_u64(&mut h) as usize) % cands.len()]
+                        } else {
+                            (i + 1) % n
+                        };
+                        next_pass[ridx] += share;
+                        trophic_in[ridx] += share;
+                    }
+                } else {
+                    for pid in parents {
+                        if let Some(pidx) = self.model.units.iter().position(|u| u.id == pid) {
+                            next_pass[pidx] += share;
+                            trophic_in[pidx] += share;
+                        }
                     }
                 }
             }
@@ -1014,9 +1054,33 @@ impl DynAgent {
             if let Some(u) = self.model.units.iter_mut().find(|u| u.id == did) {
                 u.authorized = false;
                 u.auth_age = 0;
+                u.probe = TrialProbe::new(self.model.cfg.act_dim, Vec::new());
             }
             self.model.auth_ids.retain(|&id| id != did);
             changed = true;
+        }
+
+        // If any unit was demoted, rebuild the core and reset all trial probes immediately
+        // before considering promotions (prevents stale pre-demotion probes from re-promoting).
+        if changed {
+            self.rebuild_core();
+            let specs: Vec<(u64, SignedSrc, SignedSrc, SignedSrc)> = self
+                .model
+                .units
+                .iter()
+                .map(|u| (u.id, u.j, u.k, u.l))
+                .collect();
+            let act_dim = self.model.cfg.act_dim;
+            let mut new_partners = Vec::with_capacity(specs.len());
+            for (uid, j, k, l) in specs {
+                new_partners.push(self.collect_partners(uid, j, k, l));
+            }
+            for (u, partners) in self.model.units.iter_mut().zip(new_partners) {
+                if !u.authorized {
+                    u.probe = TrialProbe::new(act_dim, partners);
+                }
+            }
+            return;
         }
 
         // 2. Find strongest non-constant trial candidate passing prospective significance gate.
@@ -1165,29 +1229,41 @@ impl DynAgent {
             let is_promising = |u: &UnitSpec| -> bool {
                 !u.authorized && u.probe.eval_n >= 2 && u.probe.t_stat() > 1.5 && u.age < hard_grace
             };
-            let has_warming_child = |pid: u64, units: &[UnitSpec]| -> bool {
-                units.iter().any(|c| {
-                    c.id != pid
-                        && (c.age < grace || is_promising(c) || (c.authorized && c.auth_age < 240))
-                        && (c.j.src == Src::Unit(pid)
-                            || c.k.src == Src::Unit(pid)
-                            || c.l.src == Src::Unit(pid))
-                })
-            };
             let init_e = self.model.cfg.init_energy;
             let victim = self
                 .model
                 .units
                 .iter()
-                .enumerate()
-                .filter(|(_, u)| {
-                    !u.authorized
-                        && u.age >= grace
-                        && u.energy <= init_e
-                        && !is_promising(u)
-                        && !has_warming_child(u.id, &self.model.units)
+                .filter(|u| !u.authorized && u.age >= grace && !is_promising(u))
+                .filter_map(|u| {
+                    let cone = self.dependent_cone(u.id);
+                    let mut has_auth_desc = false;
+                    for &cid in &cone {
+                        if cid == u.id {
+                            continue;
+                        }
+                        let Some(c) = self.model.units.iter().find(|x| x.id == cid) else {
+                            continue;
+                        };
+                        if c.age < grace
+                            || is_promising(c)
+                            || (c.authorized && c.auth_age < 240)
+                            || (!c.authorized && c.energy > init_e)
+                        {
+                            return None;
+                        }
+                        if c.authorized {
+                            has_auth_desc = true;
+                        }
+                    }
+                    let eligible = if has_auth_desc {
+                        u.energy <= 0.01
+                    } else {
+                        u.energy <= init_e
+                    };
+                    if eligible { Some((u, cone)) } else { None }
                 })
-                .min_by(|(_, a), (_, b)| {
+                .min_by(|(a, _), (b, _)| {
                     let key = |u: &UnitSpec| -> (u8, f64, u64) {
                         let earned = u.trophic_in_total > 0.05 && u.energy > 0.05;
                         let tier = if earned { 1 } else { 0 };
@@ -1200,11 +1276,11 @@ impl DynAgent {
                         .then_with(|| ka.1.partial_cmp(&kb.1).unwrap_or(std::cmp::Ordering::Equal))
                         .then_with(|| ka.2.cmp(&kb.2))
                 })
-                .map(|(idx, _)| idx);
-            let Some(vidx) = victim else {
+                .map(|(_, cone)| cone);
+            let Some(vcone) = victim else {
                 return;
             };
-            self.evict_unit_at(vidx);
+            self.evict_cone(&vcone);
         }
 
         for _ in 0..16 {
@@ -1348,10 +1424,65 @@ impl DynAgent {
         SignedSrc::new(src, neg)
     }
 
-    fn evict_unit_at(&mut self, idx: usize) {
-        let id = self.model.units.remove(idx).id;
-        self.rt.states.retain(|(uid, _)| *uid != id);
-        self.model.evictions_total += 1;
+    fn dependent_cone(&self, root_id: u64) -> Vec<u64> {
+        let mut cone = vec![root_id];
+        loop {
+            let mut added = false;
+            for u in &self.model.units {
+                if cone.contains(&u.id) {
+                    continue;
+                }
+                let refs_cone = [u.j.src, u.k.src, u.l.src]
+                    .into_iter()
+                    .any(|s| matches!(s, Src::Unit(pid) if cone.contains(&pid)));
+                if refs_cone {
+                    cone.push(u.id);
+                    added = true;
+                }
+            }
+            if !added {
+                break;
+            }
+        }
+        cone
+    }
+
+    fn evict_cone(&mut self, cone: &[u64]) {
+        let mut auth_removed = false;
+        let mut i = 0usize;
+        while i < self.model.units.len() {
+            if cone.contains(&self.model.units[i].id) {
+                let u = self.model.units.remove(i);
+                self.model.evicted_pass_buf_total += u.pass_buf;
+                if u.authorized {
+                    auth_removed = true;
+                }
+                self.model.evictions_total += 1;
+            } else {
+                i += 1;
+            }
+        }
+        self.rt.states.retain(|(uid, _)| !cone.contains(uid));
+        if auth_removed {
+            self.model.auth_ids.retain(|id| !cone.contains(id));
+            self.rebuild_core();
+            let specs: Vec<(u64, SignedSrc, SignedSrc, SignedSrc)> = self
+                .model
+                .units
+                .iter()
+                .map(|u| (u.id, u.j, u.k, u.l))
+                .collect();
+            let act_dim = self.model.cfg.act_dim;
+            let mut new_partners = Vec::with_capacity(specs.len());
+            for (uid, j, k, l) in specs {
+                new_partners.push(self.collect_partners(uid, j, k, l));
+            }
+            for (u, partners) in self.model.units.iter_mut().zip(new_partners) {
+                if !u.authorized {
+                    u.probe = TrialProbe::new(act_dim, partners);
+                }
+            }
+        }
     }
 
     fn raw_core_features(&self, states: &[(u64, f64)]) -> Vec<f64> {
