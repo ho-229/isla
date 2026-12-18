@@ -12,6 +12,9 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod unified;
+pub use unified::{UnifiedDynAgent, UnifiedDynConfig, UnifiedDynStats, UnifiedUnitInfo};
+
 const ALPHAS: [f64; 4] = [1.0, 0.5, 0.25, 0.125];
 const CORE_RIDGE: f64 = 0.04;
 const PROBE_RIDGE: f64 = 0.08;

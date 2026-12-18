@@ -1,7 +1,9 @@
 //! Stage 12 (`dynamics`) hard architectural invariant verification (Check #19, dev seeds `8380..=8395`).
 
 use isla_core::expr::next_u32;
-use isla_core::{DynAgent, DynConfig, SignedSrc, Src, load_bytes, save_bytes};
+use isla_core::{
+    DynAgent, DynConfig, SignedSrc, Src, UnifiedDynAgent, UnifiedDynConfig, load_bytes, save_bytes,
+};
 
 pub(super) fn check_stage12_dynamics() -> bool {
     // 1. Boundedness [-1, 1] under extreme inputs + exact 2-step continuous subtraction (a - b)/2.
@@ -301,6 +303,238 @@ pub(super) fn check_stage12_1_integrity() -> bool {
 
     println!(
         "  [PASS] Stage 12.1 integrity (zero dangling refs / dead-cycle atomic GC / 3-term conservation <1e-11 / shuffled-recipient control)"
+    );
+    true
+}
+
+pub(super) fn check_stage12_2_unified() -> bool {
+    // 1. Boundedness [-1, 1] and exact 2-step continuous subtraction (a - b)/2 under substeps=1.
+    let mut cfg = UnifiedDynConfig::new(2, 1, 8280);
+    cfg.substeps = 1;
+    cfg.enable_evolution = false;
+    let mut ag = UnifiedDynAgent::new(cfg);
+    let z = ag.add_unit(
+        SignedSrc::new(Src::ConstOne, true),
+        SignedSrc::ONE,
+        SignedSrc::new(Src::Obs(1), false),
+        1.0,
+        true,
+    );
+    let x = ag.add_unit(
+        SignedSrc::new(Src::Unit(z), false),
+        SignedSrc::ONE,
+        SignedSrc::new(Src::Obs(0), false),
+        1.0,
+        true,
+    );
+    ag.step_observe(&[100.0, -100.0], None);
+    let sx = ag.unit_state(x).unwrap();
+    let sz = ag.unit_state(z).unwrap();
+    if !(-1.0..=1.0).contains(&sx) || !(-1.0..=1.0).contains(&sz) {
+        println!("  [FAIL] Stage 12.2 boundedness violated: x={sx} z={sz}");
+        return false;
+    }
+    let mut max_sub_err = 0.0f64;
+    for ia in -10..=10 {
+        let a = (ia as f64) / 10.0;
+        for ib in -10..=10 {
+            let b = (ib as f64) / 10.0;
+            ag.set_unit_state(x, -1.0);
+            ag.set_unit_state(z, 1.0);
+            ag.step_observe(&[a, b], None);
+            ag.step_observe(&[0.0, 0.0], None);
+            max_sub_err = max_sub_err.max((ag.unit_state(x).unwrap() - 0.5 * (a - b)).abs());
+        }
+    }
+    if max_sub_err >= 1e-14 {
+        println!("  [FAIL] Stage 12.2 2-step subtraction err={max_sub_err:e}");
+        return false;
+    }
+
+    // 2. Active directed 3-cycle 3-term conservation + read-only query + frozen model_bytes + ckpt parity.
+    let mut ccfg = UnifiedDynConfig::new(1, 2, 8281);
+    ccfg.enable_evolution = false;
+    let mut cyc = UnifiedDynAgent::new(ccfg);
+    let u1 = cyc.add_unit(
+        SignedSrc::new(Src::Obs(0), false),
+        SignedSrc::ONE,
+        SignedSrc::new(Src::Unit(3), false),
+        1.0,
+        true,
+    );
+    let u2 = cyc.add_unit(
+        SignedSrc::new(Src::Unit(u1), false),
+        SignedSrc::ONE,
+        SignedSrc::ONE,
+        0.5,
+        true,
+    );
+    let u3 = cyc.add_unit(
+        SignedSrc::new(Src::Unit(u2), false),
+        SignedSrc::new(Src::Unit(u2), false),
+        SignedSrc::ONE,
+        0.5,
+        true,
+    );
+    if (u1, u2, u3) != (1, 2, 3) {
+        println!("  [FAIL] Stage 12.2 unexpected cyclic unit ids");
+        return false;
+    }
+    let mut rng = 8282u64;
+    let mut y = 1.0;
+    cyc.step_observe(&[y], None);
+    for _ in 0..800 {
+        let a = (next_u32(&mut rng) % 2) as usize;
+        let yn = if (next_u32(&mut rng) % 10) < 8 { y } else { -y };
+        let r = if (a == 1) == (yn > 0.0) { 1.0 } else { 0.0 };
+        cyc.step_transition(a, r, &[yn], false, true);
+        y = yn;
+    }
+    let st = cyc.stats();
+    let all_fed = cyc.units().iter().all(|u| u.trophic_in_total > 0.0);
+    if cyc.dangling_ref_count() != 0
+        || st.ext_injected_total <= 1.0
+        || !all_fed
+        || cyc.conservation_error() >= 1e-11
+    {
+        println!(
+            "  [FAIL] Stage 12.2 cyclic conservation inj={} all_fed={} err={:e}",
+            st.ext_injected_total,
+            all_fed,
+            cyc.conservation_error()
+        );
+        return false;
+    }
+    let before = save_bytes(&cyc).unwrap();
+    let _ = cyc.query_action();
+    let _ = cyc.query_q_values();
+    let _ = cyc.units();
+    let _ = cyc.stats();
+    if before != save_bytes(&cyc).unwrap() {
+        println!("  [FAIL] Stage 12.2 read-only query mutated state");
+        return false;
+    }
+    let mb = cyc.model_bytes().unwrap();
+    let mut fz = cyc.clone();
+    for _ in 0..40 {
+        let yn = if (next_u32(&mut rng) & 1) == 0 {
+            1.0
+        } else {
+            -1.0
+        };
+        let _ = fz.step_observe_with_gate_override(&[yn], Some(0), Some(&[(u2, 0.5)]));
+        fz.step_transition(0, 1.0, &[yn], false, false);
+    }
+    if mb != fz.model_bytes().unwrap() {
+        println!("  [FAIL] Stage 12.2 frozen/gate-override mutated persistent model");
+        return false;
+    }
+    let mut copy: UnifiedDynAgent = load_bytes(&before).unwrap();
+    for _ in 0..80 {
+        let a = (next_u32(&mut rng) % 2) as usize;
+        let yn = if (next_u32(&mut rng) & 1) == 0 {
+            1.0
+        } else {
+            -1.0
+        };
+        let r = if (a == 1) == (yn > 0.0) { 1.0 } else { 0.0 };
+        cyc.step_transition(a, r, &[yn], false, true);
+        copy.step_transition(a, r, &[yn], false, true);
+    }
+    if save_bytes(&cyc).unwrap() != save_bytes(&copy).unwrap() {
+        println!("  [FAIL] Stage 12.2 checkpoint continuation diverged");
+        return false;
+    }
+
+    // 3. 6,000-step evolution across Normal / Shuffled-Trophic / Trophic-OFF:
+    //    zero dangling refs on every tick + evictions > 0 + 3-term conservation < 1e-11.
+    for (idx, (trophic, shuffle)) in [(true, false), (true, true), (false, false)]
+        .into_iter()
+        .enumerate()
+    {
+        let seed = 8284 + (idx as u64);
+        let mut ecfg = UnifiedDynConfig::new(2, 2, seed);
+        ecfg.enable_trophic_credit = trophic;
+        ecfg.shuffle_trophic_recipient = shuffle;
+        let mut evo = UnifiedDynAgent::new(ecfg);
+        let mut erng = seed * 131 + 7;
+        let sign = |r: &mut u64| if (next_u32(r) & 1) == 0 { 1.0 } else { -1.0 };
+        let mut cp = sign(&mut erng);
+        let mut cc = sign(&mut erng);
+        let mut yc = sign(&mut erng);
+        evo.step_observe(&[cc, yc], None);
+        for step in 0..6_000 {
+            let a = if (next_u32(&mut erng) % 4) == 0 {
+                (next_u32(&mut erng) % 2) as usize
+            } else {
+                evo.query_action()
+                    .unwrap_or((next_u32(&mut erng) % 2) as usize)
+            };
+            let r = if (a == 1) == (yc * cp > 0.0) {
+                1.0
+            } else {
+                0.0
+            };
+            cp = cc;
+            cc = sign(&mut erng);
+            yc = sign(&mut erng);
+            evo.step_transition(a, r, &[cc, yc], false, true);
+            if evo.dangling_ref_count() != 0 {
+                println!(
+                    "  [FAIL] Stage 12.2 dangling ref arm={idx} step={step} count={}",
+                    evo.dangling_ref_count()
+                );
+                return false;
+            }
+        }
+        let est = evo.stats();
+        if est.evictions_total == 0 || evo.conservation_error() >= 1e-11 {
+            println!(
+                "  [FAIL] Stage 12.2 evo arm={idx} evictions={} err={:e}",
+                est.evictions_total,
+                evo.conservation_error()
+            );
+            return false;
+        }
+    }
+
+    // 4. Full-trajectory white-noise silence on dev seed 8290 (6,000 steps).
+    let mut wn = UnifiedDynAgent::new(UnifiedDynConfig::new(3, 3, 8290));
+    let mut wrng = 8291u64;
+    let rand_obs = |r: &mut u64| -> [f64; 3] {
+        [
+            if (next_u32(r) & 1) == 0 { 1.0 } else { -1.0 },
+            if (next_u32(r) & 1) == 0 { 1.0 } else { -1.0 },
+            if (next_u32(r) & 1) == 0 { 1.0 } else { -1.0 },
+        ]
+    };
+    let o0 = rand_obs(&mut wrng);
+    wn.step_observe(&o0, None);
+    for step in 0..6_000 {
+        let a = (next_u32(&mut wrng) % 3) as usize;
+        let r = f64::from(next_u32(&mut wrng) & 1);
+        let no = rand_obs(&mut wrng);
+        wn.step_transition(a, r, &no, false, true);
+        if wn.dangling_ref_count() != 0 {
+            println!("  [FAIL] Stage 12.2 WN dangling ref at step={step}");
+            return false;
+        }
+    }
+    let wst = wn.stats();
+    if wst.max_c_seen != 0.0
+        || wst.active_steps_total != 0
+        || wst.ext_injected_total > 1e-12
+        || wn.conservation_error() >= 1e-11
+    {
+        println!(
+            "  [FAIL] Stage 12.2 full-trajectory WN silence violated (max_c={}, act_steps={}, inj={})",
+            wst.max_c_seen, wst.active_steps_total, wst.ext_injected_total
+        );
+        return false;
+    }
+
+    println!(
+        "  [PASS] Stage 12.2 unified (boundedness / 2-step sub / cycle conservation / readonly+ckpt / zero-dangling evo / full-traj WN silence)"
     );
     true
 }
