@@ -1,5 +1,6 @@
-//! ISLA v2 laboratory runner: `verify`, `stage1..stage7`, `stage7_1`, `stage8_0`, `stage8_1`, `stage8_2`, `stage9`, `stage9_1`, `stage10`, `stage10_1`, `stage11_0`, `stage11_1`, `stage11_2`, `stage12`, `stage12_1`, `probes`, `blind`, or `all`.
+//! ISLA v2 laboratory runner: `verify`, `stage1..stage7`, `stage7_1`, `stage8_0`, `stage8_1`, `stage8_2`, `stage9`, `stage9_1`, `stage10`, `stage10_1`, `stage11_0`, `stage11_1`, `stage11_2`, `stage12`, `stage12_1`, `behavior`, `probes`, `blind`, or `all`.
 
+mod behavior;
 mod blind;
 mod dynamics;
 mod probes;
@@ -38,6 +39,10 @@ fn main() {
         "stage11_2" => stage11_2::run_stage11_2(),
         "stage12" => dynamics::run_stage12(),
         "stage12_1" => dynamics::s12_1::run_stage12_1(),
+        "behavior" => {
+            behavior::run();
+            true
+        }
         "blind" => {
             blind::run_blind();
             true
@@ -92,7 +97,7 @@ fn main() {
         }
         other => {
             eprintln!(
-                "Usage: isla-lab [verify|stage1|probes|stage2|stage3|stage4|stage5|stage6|stage7|stage7_1|stage8_0|stage8_1|stage8_2|stage9|stage9_1|stage10|stage10_1|stage11_0|stage11_1|stage11_2|stage12|stage12_1|blind|all] (got `{other}`)"
+                "Usage: isla-lab [verify|stage1|probes|stage2|stage3|stage4|stage5|stage6|stage7|stage7_1|stage8_0|stage8_1|stage8_2|stage9|stage9_1|stage10|stage10_1|stage11_0|stage11_1|stage11_2|stage12|stage12_1|behavior|blind|all] (got `{other}`)"
             );
             std::process::exit(2);
         }

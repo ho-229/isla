@@ -173,6 +173,8 @@ pub enum Src {
     Obs(usize),
     Act(usize),
     Unit(u64),
+    /// Payoff of the last executed action, available only on the following tick.
+    Outcome,
 }
 
 /// Signed port reference (allows negation on any port).
@@ -236,6 +238,9 @@ pub struct DynConfig {
     pub enable_trophic_credit: bool,
     pub shuffle_trophic_recipient: bool,
     pub enable_evolution: bool,
+    /// Expose the received scalar to mutation as one extra source, clipped like an observation.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub observe_outcome: bool,
 }
 
 impl DynConfig {
@@ -262,6 +267,7 @@ impl DynConfig {
             enable_trophic_credit: true,
             shuffle_trophic_recipient: false,
             enable_evolution: true,
+            observe_outcome: false,
         }
     }
 }
@@ -736,14 +742,25 @@ impl DynAgent {
         prev_act: Option<usize>,
         gate_override: Option<&[(u64, f64)]>,
     ) -> Vec<(u64, f64)> {
+        self.advance(obs, prev_act, 0.0, gate_override)
+    }
+
+    fn advance(
+        &mut self,
+        obs: &[f64],
+        prev_act: Option<usize>,
+        outcome: f64,
+        gate_override: Option<&[(u64, f64)]>,
+    ) -> Vec<(u64, f64)> {
         let old_states = self.rt.states.clone();
+        let read = |s| eval_signed(s, obs, prev_act, outcome, &old_states);
         let mut new_states = Vec::with_capacity(self.model.units.len());
         let mut gates = Vec::with_capacity(self.model.units.len());
 
         for u in &self.model.units {
             let x_old = lookup_state(&old_states, u.id);
-            let vj = eval_signed(u.j, obs, prev_act, &old_states);
-            let vk = eval_signed(u.k, obs, prev_act, &old_states);
+            let vj = read(u.j);
+            let vk = read(u.k);
             let g_gate = if let Some(ov) = gate_override
                 && let Some((_, g)) = ov.iter().find(|(uid, _)| *uid == u.id)
             {
@@ -751,7 +768,7 @@ impl DynAgent {
             } else if !self.model.cfg.enable_gating || u.l == SignedSrc::ONE {
                 1.0
             } else {
-                let vl = eval_signed(u.l, obs, prev_act, &old_states);
+                let vl = read(u.l);
                 (0.5 * (1.0 + vl)).clamp(0.0, 1.0)
             };
             let rate = (u.alpha * g_gate).clamp(0.0, 1.0);
@@ -818,11 +835,16 @@ impl DynAgent {
         if act >= self.model.cfg.act_dim {
             return;
         }
+        let outcome = if self.model.cfg.observe_outcome {
+            reward.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
         if !learn {
             if terminal {
                 self.reset_episode();
             } else {
-                self.step_observe(next_obs, Some(act));
+                self.advance(next_obs, Some(act), outcome, None);
             }
             return;
         }
@@ -840,7 +862,7 @@ impl DynAgent {
             self.reset_episode();
             (0.0, 0.0)
         } else {
-            self.step_observe(next_obs, Some(act));
+            self.advance(next_obs, Some(act), outcome, None);
             let qs_next = self.query_q_values();
             let v_next = qs_next
                 .into_iter()
@@ -1399,10 +1421,16 @@ impl DynAgent {
 
     fn sample_external_src(&mut self, allow_neg: bool) -> SignedSrc {
         let obs_dim = self.model.cfg.obs_dim;
+        let inputs = obs_dim + usize::from(self.model.cfg.observe_outcome);
         let act_dim = self.model.cfg.act_dim;
-        let use_obs = obs_dim > 0 && (act_dim == 0 || next_f64(&mut self.model.rng) < 0.82);
+        let use_obs = inputs > 0 && (act_dim == 0 || next_f64(&mut self.model.rng) < 0.82);
         let src = if use_obs {
-            Src::Obs(next_usize(&mut self.model.rng, obs_dim))
+            let i = next_usize(&mut self.model.rng, inputs);
+            if i == obs_dim {
+                Src::Outcome
+            } else {
+                Src::Obs(i)
+            }
         } else if act_dim > 0 {
             Src::Act(next_usize(&mut self.model.rng, act_dim))
         } else {
@@ -1548,7 +1576,13 @@ fn lookup_state(states: &[(u64, f64)], id: u64) -> f64 {
 }
 
 #[inline]
-fn eval_signed(s: SignedSrc, obs: &[f64], prev_act: Option<usize>, states: &[(u64, f64)]) -> f64 {
+fn eval_signed(
+    s: SignedSrc,
+    obs: &[f64],
+    prev_act: Option<usize>,
+    outcome: f64,
+    states: &[(u64, f64)],
+) -> f64 {
     let raw = match s.src {
         Src::ConstOne => 1.0,
         Src::Obs(idx) => obs.get(idx).copied().unwrap_or(0.0).clamp(-1.0, 1.0),
@@ -1558,6 +1592,7 @@ fn eval_signed(s: SignedSrc, obs: &[f64], prev_act: Option<usize>, states: &[(u6
             None => 0.0,
         },
         Src::Unit(id) => lookup_state(states, id),
+        Src::Outcome => outcome,
     };
     if s.neg { -raw } else { raw }
 }
