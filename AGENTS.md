@@ -6,8 +6,8 @@
   - `v1` (`73249d7`): ISLA v1 (`RelGraph`, `isla-embodied`, `isla-bench`, `v1-*.json`) preserved verbatim.
   - `archive/v2-symbolic` (`496e244`): Complete ISLA v2 Stage 1–12.7 history, including all symbolic/relational/transducer/`DynAgent` modules (`learner.rs`, `abstractor.rs`, `state.rs`, `transducer/`, `relation/`, Stage 1–12.1 `SPEC` files, and verbatim PASS/FAIL records), preserved verbatim.
 - **2-crate dynamics-only `master` separation**:
-  - `crates/isla-core`: domain-agnostic single-equation bounded gated bilinear dynamical substrate (`UnifiedDynAgent` in `dynamics/unified.rs`, `unified_stats.rs`, `unified_nom.rs`) and contemporaneous takeover credit controller (`TakeoverController` in `dynamics/takeover.rs`). Only `serde` and `serde_json` are permitted as external dependencies. Zero hardcoded task/cognitive slots (`speaker`, `context`, `subgoal`, `tool`, `delay`, `2D`), zero backpropagation, zero `HashSet`/`VecDeque` in production code.
-  - `crates/isla-lab`: experimental environments, hard architectural invariant verification (`verify`), and confirmatory suites (`stage12_2..stage12_7`).
+  - `crates/isla-core`: domain-agnostic single-equation bounded gated bilinear dynamical substrate (`UnifiedDynAgent` in `dynamics/unified.rs`, `unified_stats.rs`, `unified_nom.rs`), contemporaneous takeover credit controller (`TakeoverController` in `dynamics/takeover.rs`), and compositional credit self-calibrator (`CreditCalibrator` in `dynamics/credit_cal.rs`). Only `serde` and `serde_json` are permitted as external dependencies. Zero hardcoded task/cognitive slots (`speaker`, `context`, `subgoal`, `tool`, `delay`, `2D`), zero backpropagation, zero `HashSet`/`VecDeque` in production code.
+  - `crates/isla-lab`: experimental environments, hard architectural invariant verification (`verify`), and confirmatory suites (`stage12_2..stage12_8`).
 
 ## Learning and Input Contracts
 

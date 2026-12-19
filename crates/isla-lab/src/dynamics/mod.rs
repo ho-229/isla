@@ -1,4 +1,4 @@
-//! Unified dynamics confirmatory benchmark suites (`Stage 12.2..Stage 12.7`).
+//! Unified dynamics confirmatory benchmark suites (`Stage 12.2..Stage 12.8`).
 
 pub mod s12_2;
 pub mod s12_3;
@@ -6,6 +6,7 @@ pub mod s12_4;
 pub mod s12_5;
 pub mod s12_6;
 pub mod s12_7;
+pub mod s12_8;
 
 #[inline]
 pub(super) fn rng_u64(s: &mut u64) -> u64 {

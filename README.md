@@ -10,12 +10,13 @@ ISLA v2 Dynamics is a backpropagation-free online learning prototype investigati
 
 ## Workspace Layout
 
-- **`crates/isla-core`** (~4,860 lines of unified dynamics; only `serde` + `serde_json` dependencies):
+- **`crates/isla-core`** (~5,170 lines of unified dynamics; only `serde` + `serde_json` dependencies):
   - `src/dynamics/mod.rs`: anonymous signed ports (`Src`, `SignedSrc`) and public re-exports.
   - `src/dynamics/unified.rs` (`1,990` L), `unified_stats.rs` (`917` L), `unified_nom.rs` (`584` L): `UnifiedDynAgent` (`K = 2` micro-ticks, strictly linear `LinRls`, `O(1)` blocked Welford & `TwoArmStat` Kish/Cornish-Fisher evidence, template-free 1st/2nd-order `Propose != Validate` nomination, Kahan conserved trophic energy flow, dormant retention, opt-in local readout/timescale meta-plasticity, and revocable capacity-paying retention hook `set_retained_roots`).
   - `src/dynamics/takeover.rs` (`1,299` L): `TakeoverController` (explicit `PolicyRole` attribution ledger, strictly contemporaneous randomized AB/BA paired trials & long-horizon probation, effective rewarded-step clock `fb_step`, non-escalating `Incomplete` exit, and explicit verification vs. normal cost accounting).
+  - `src/dynamics/credit_cal.rs` (`303` L, incl. unit tests): `CreditCalibrator` (pure compositional reuse of two native `UnifiedDynAgent(act_dim = 1)` instances learning signed credit bias $\hat\epsilon$ and price-independent split-half unbiased gross Value of Verification $\hat v$ with strict `step_unaudited` `model_bytes()` immutability).
 - **`crates/isla-lab`**:
-  - CLI subcommands: `verify` (6 unified-dynamics hard architectural checks), `stage12_2` (`30500..=30523`), `stage12_3` (`30600..=30623`), `stage12_4` (`30700..=30723`), `stage12_5` (`30800..=30823`), `stage12_6` (`30900..=30923`), `stage12_7` (`31000..=31023`), and `all`.
+  - CLI subcommands: `verify` (7 unified-dynamics hard architectural checks), `stage12_2` (`30500..=30523`), `stage12_3` (`30600..=30623`), `stage12_4` (`30700..=30723`), `stage12_5` (`30800..=30823`), `stage12_6` (`30900..=30923`), `stage12_7` (`31000..=31023`), `stage12_8` (`31100..=31123`), and `all`.
 
 ## Quick Run
 
@@ -23,7 +24,7 @@ ISLA v2 Dynamics is a backpropagation-free online learning prototype investigati
 RUSTFLAGS="-D warnings" cargo test --release --workspace --offline -j 2 -- --test-threads=1
 RUSTFLAGS="-D warnings" cargo build --release --offline -j 2 -p isla-lab
 ./target/release/isla-lab verify
-./target/release/isla-lab stage12_7
+./target/release/isla-lab stage12_8
 ```
 
 ## Stage 12.2 Confirmatory Status (`docs/SPEC-STAGE12.2.md`, Frozen at `8b889af`, 24 Unseen Seeds `30500..=30523`)
@@ -184,6 +185,30 @@ Zero edits to `crates/isla-core/`, `crates/isla-lab/src/verify/`, `crates/isla-l
   - `Anti-Action Cont (12k)`: `FullTk(on = 0.92272, fz = 1.00000, inc = 24/24, vsteps = 384)` vs. `1Step(0.93023, 1.00000)` (`d_on = -0.00751, d_fz = +0.00000`);
   - `Xor-M63 Cont (24k)`: `FullTk(on = 0.76992, fz = 0.76311, inc = 24/24, vsteps = 684)` vs. `1Step(0.76553, 0.74482)` (`d_on = +0.00439, d_fz = +0.01829`).
 
+## Stage 12.8 Confirmatory Status (`docs/SPEC-STAGE12.8.md`, Frozen at `de37ac4`, 24 Unseen Seeds `31100..=31123`)
+
+Zero edits to `crates/isla-core/`, `crates/isla-lab/src/verify/`, `crates/isla-lab/tests/stage12_8_dev.rs`, or `docs/SPEC-STAGE12.8.md` after freeze commit `de37ac4` (compositional `CreditCalibrator` in `dynamics/credit_cal.rs` reusing two native `UnifiedDynAgent(act_dim = 1)` instances with zero new unit equations, zero separate metacognitive algorithm, zero edits to `unified*.rs`/`takeover.rs`, price-independent split-half unbiased gross Value of Verification `SplitHalfOutcome::from_halves`, and strict `step_unaudited` `model_bytes()` immutability; `verify` **`7/7` PASS**; Stage 12.8 confirmatory summary: **`PASS (5/5)`** on the single confirmatory run):
+
+- `verify` (`stage12_8_credit_calibration`): **PASS** (`7/7` unified-dynamics checks; read-only / 500-step `step_unaudited` / `learn = false` `model_bytes()` immutability + 64-step mid-run checkpoint continuation parity + `< 1e-12` conservation, unobservable twin-world invariance, split-half null-world silence, and frozen zero-shot $7\times$ price-jump reuse).
+- `M128-1` (Explicit Pre-Audit Credit Error Self-Prediction & Emergent Self-Correction): **PASS** (`max_cons = 3.55e-15`)
+  - `1a [Systematic Bias x0*x1]`: **`raw_MSE = 0.3173 -> corr_MSE = 0.0070`** (`-97.8%`), **`active = 24/24`**, emergent developmental arc **`early_ver = 0.963 -> late_ver = 0.126`** (at `12%` audit floor) with **`late_unver_opt = 0.9929`**;
+  - `1b [Hetero Unrel x0*x1]`: **`vov_act = 24/24`**, **`vov_hat(clean = 0.006, trap = 0.310)`**, **`ver_rate(clean = 0.130, trap = 1.000)`**.
+- `M128-2` (Silent Switch & Structural-vs-ZeroUnit Dissociation): **PASS** (`max_cons = 3.55e-15`)
+  - `2a [Global 3-Phase Switch]`: `FullGraph(aRLS)` and `ZeroUnit(aRLS)` both `ver = (0.15, 0.15, 0.14)`, **`opt_act = (0.998, 0.998, 0.996)`** (honest ZeroUnit parity on stateless global shift);
+  - `2b [Balanced Context-Flip Switch]`: **`FullGraph(aRLS)`** recovers all 3 phases **`ver_sep = (+0.780, +0.756, +0.776)`**, **`late_ret = (0.7421, 0.7405, 0.7438)`** while **`ZeroUnit(aRLS)`** stays strictly blind **`(+0.000, +0.000, +0.000)`**, `late_ret = (0.7120, 0.7139, 0.7115)` (**`+3.01 / +2.66 / +3.23 pp`**).
+- `M128-3` (Conditional Full-Lifetime Net Return Under Matched `5%` Off-Greedy Exploration, ZERO Pretraining): **PASS** (`max_cons = 3.55e-15`)
+  - `3a 4-bit Static (16 cells)`: **`SelfModel-ISLA = 0.7375 (late 0.7518)`** vs. `Always-Verify = 0.7129 (+2.46 pp)`, `ZeroUnit-RLS = 0.7097 (+2.78 pp)`, `Lookup-SelfMod = 0.7278 (+0.97 pp)`, `Action-ISLA = 0.7317 (+0.58 pp)`, `FixedPairDict = 0.7241 (+1.34 pp)`, `Always-Trust = 0.6232`, while tabular 16-cell `LookupTable = 0.7422 (late 0.7520)` leads full-lifetime by `+0.47 pp`;
+  - `3b 8-bit Sparse (256 cells, 6 distractors)`: **`SelfModel-ISLA = 0.7341 (late 0.7531)`** beats `LookupTable = 0.7045 (+2.96 pp)`, `Lookup-SelfMod = 0.6499 (+8.42 pp)`, `FixedPairDict = 0.7257 (+0.84 pp)`, `Always-Verify = 0.7124 (+2.17 pp)`, `ZeroUnit-RLS = 0.7090 (+2.51 pp)`, `Action-ISLA = 0.7340 (late 0.7487)`, `Always-Trust = 0.6248`;
+  - `3c 4-bit Temporal (x0_{t-1}*x1_t)`: **`SelfModel-ISLA = 0.7248 (late 0.7437)`** beats every baseline — `Action-ISLA = 0.7141 (0.7219)`, `Always-Verify = 0.7129 (0.7139)`, `ZeroUnit-RLS = 0.7103 (0.7134)`, `LookupTable = 0.6991 (0.7058)`, `FixedPairDict = 0.6913 (0.7042)`, `Lookup-SelfMod = 0.6754 (0.6858)`, `Always-Trust = 0.6271 (0.6220)`.
+- `M128-4` (Unobservable Twin, Split-Half Null Silence, & No Self-Reinforcement): **PASS** (`max_cons = 0.00e0`)
+  - `4a [Unobservable Twin World]`: **`byte_exact = 24/24`**;
+  - `4b [Zero-Adv Null World]`: **`SelfModel(false_struct = 0/24, |bias| = 0.0117, vov = 0.0036, ver_rate = 0.124, ver>30% = 0/24)`** vs. **`Action-ISLA(false_struct = 0/24, extreme_pref = 21/24)`**;
+  - `4c [No Self-Reinforcement]`: 500 unaudited steps **`byte_exact = 24/24`**.
+- `M128-5` (Frozen Zero-Shot $7\times$ Verification Price Jump `0.08 -> 0.55 -> 0.08`, `eps = 0`): **PASS** (`max_cons = 8.88e-16`)
+  - **`SelfModel-ISLA`**: **`ret = (0.7638, 0.6439, 0.7632)`**, **`trap_ver = (1.00, 0.00, 1.00)`**, **`frozen_bytes_exact = 24/24`**, while at `c = 0.55` STILL predicting **`vov(trap) = 0.313` vs. `vov(clean) = 0.013`**;
+  - Direct-action baselines all stay locked at `trap_ver = 1.00` and collapse at `c = 0.55`: `Action-ISLA = 0.5107 (-13.32 pp)`, `LookupTable = 0.5313 (-11.26 pp)`, `FixedPairDict = 0.5262 (-11.77 pp)` (`Always-Trust = 0.6441`, `Always-Verify = 0.2450`).
+- **Non-Gating `DIAG` (Real Stage 12.7 Bridge Event Sparsity, 98,304 steps, 24 seeds)**: `mean_trials = 10.29 [min = 2, max = 35]`, `mean_accepted = 1.75` vs. `~256`-sample `UnifiedDynAgent` activation threshold — explicitly quantifying why real Stage 12.7 takeover events alone do not yet generate enough online meta-samples within a single 24k–98k lifetime.
+
 ## Specifications
 
 Active dynamics specifications on `master`:
@@ -193,5 +218,6 @@ Active dynamics specifications on `master`:
 - [docs/SPEC-STAGE12.5.md](docs/SPEC-STAGE12.5.md) (Stage 12.5 Frozen Pre-Registration)
 - [docs/SPEC-STAGE12.6.md](docs/SPEC-STAGE12.6.md) (Stage 12.6 Frozen Pre-Registration)
 - [docs/SPEC-STAGE12.7.md](docs/SPEC-STAGE12.7.md) (Stage 12.7 Frozen Pre-Registration)
+- [docs/SPEC-STAGE12.8.md](docs/SPEC-STAGE12.8.md) (Stage 12.8 Frozen Pre-Registration)
 
 Archived Stage 1–12.1 specifications (`SPEC.md`..`SPEC-STAGE12.1.md`, `BLIND-PROBE.md`, `BEHAVIOR-PROBE.md`) and verbatim historical records are preserved on branch `archive/v2-symbolic` (`496e244`).
