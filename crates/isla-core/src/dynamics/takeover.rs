@@ -23,7 +23,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::unified::UnifiedDynAgent;
-use super::unified_stats::cornish_fisher_t;
+use super::unified_stats::{WeightedArmStat, cornish_fisher_t};
 
 /// Takeover verification discipline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -140,85 +140,6 @@ pub struct TakeoverStats {
     pub missing_steps: u64,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct ArmStat {
-    blocks: u64,
-    raw_n: u64,
-    blk_wy: f64,
-    blk_w: f64,
-    blk_n: u64,
-    blk_ticks: u64,
-    sum_w: f64,
-    sum_w2: f64,
-    mean: f64,
-    m2: f64,
-}
-
-impl ArmStat {
-    fn new() -> Self {
-        Self {
-            blocks: 0,
-            raw_n: 0,
-            blk_wy: 0.0,
-            blk_w: 0.0,
-            blk_n: 0,
-            blk_ticks: 0,
-            sum_w: 0.0,
-            sum_w2: 0.0,
-            mean: 0.0,
-            m2: 0.0,
-        }
-    }
-
-    fn tick(&mut self, sample: Option<(f64, f64)>) {
-        self.blk_ticks += 1;
-        if let Some((w, y)) = sample {
-            self.blk_wy += w * y;
-            self.blk_w += w;
-            self.blk_n += 1;
-            self.raw_n += 1;
-        }
-        if self.blk_n >= 1 && self.blk_ticks >= 32 && self.blk_w > 1e-12 {
-            let wb = self.blk_w;
-            let yb = self.blk_wy / wb;
-            self.blocks += 1;
-            self.sum_w = 0.90 * self.sum_w + wb;
-            self.sum_w2 = 0.81 * self.sum_w2 + wb * wb;
-            let d = yb - self.mean;
-            self.mean += (wb / self.sum_w) * d;
-            let d2 = yb - self.mean;
-            self.m2 = (0.90 * self.m2 + wb * d * d2).max(0.0);
-            self.blk_wy = 0.0;
-            self.blk_w = 0.0;
-            self.blk_n = 0;
-            self.blk_ticks = 0;
-        }
-    }
-
-    fn n_eff(&self) -> f64 {
-        if self.blocks < 2 || self.sum_w2 <= 1e-12 {
-            0.0
-        } else {
-            (self.sum_w * self.sum_w) / self.sum_w2
-        }
-    }
-
-    fn se_sq(&self, var_prior: f64) -> Option<f64> {
-        if self.blocks < 2 || self.sum_w <= 1e-12 || self.sum_w2 <= 1e-12 {
-            return None;
-        }
-        let denom = self.sum_w - self.sum_w2 / self.sum_w;
-        let ne = self.n_eff();
-        if denom <= 1e-12 || ne < 1.5 {
-            return None;
-        }
-        let mean_blk_n = ((self.raw_n as f64) / (self.blocks as f64)).max(1.0);
-        let eff_prior = (var_prior / mean_blk_n).max(1e-18);
-        let var = (self.m2 / denom).max(eff_prior);
-        Some(var / ne)
-    }
-}
-
 /// Strictly state-dependent slow linear contrast head (NO fast intercept).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct UnitHead {
@@ -228,8 +149,8 @@ struct UnitHead {
     w: Vec<f64>,
     n_act: Vec<u64>,
     age: u64,
-    arm_for: ArmStat,
-    arm_against: ArmStat,
+    arm_for: WeightedArmStat,
+    arm_against: WeightedArmStat,
     screen_inc_id: Option<u64>,
     cooldown_until_fb: u64,
     refuted_count: u32,
@@ -244,8 +165,8 @@ impl UnitHead {
             w: vec![0.0; act_dim],
             n_act: vec![0; act_dim],
             age: 0,
-            arm_for: ArmStat::new(),
-            arm_against: ArmStat::new(),
+            arm_for: WeightedArmStat::new(),
+            arm_against: WeightedArmStat::new(),
             screen_inc_id: None,
             cooldown_until_fb: 0,
             refuted_count: 0,
@@ -302,8 +223,8 @@ impl UnitHead {
     ) {
         if self.screen_inc_id != inc_id {
             self.screen_inc_id = inc_id;
-            self.arm_for = ArmStat::new();
-            self.arm_against = ArmStat::new();
+            self.arm_for = WeightedArmStat::new();
+            self.arm_against = WeightedArmStat::new();
         }
         let xc = x_raw - self.x_mean;
         let ready = self.n_act.iter().all(|&n| n >= 16)
@@ -369,12 +290,12 @@ impl UnitHead {
     }
 
     fn screen_passes(&self, var_prior: f64, screen_z: f64) -> Option<f64> {
-        let min_b = self.arm_for.blocks.min(self.arm_against.blocks);
+        let min_b = self.arm_for.blocks().min(self.arm_against.blocks());
         let min_ne = self.arm_for.n_eff().min(self.arm_against.n_eff());
         if min_b < 8 || min_ne < 6.0 {
             return None;
         }
-        let diff = self.arm_for.mean - self.arm_against.mean;
+        let diff = self.arm_for.mean() - self.arm_against.mean();
         if diff <= 0.02 {
             return None;
         }

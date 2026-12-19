@@ -1,13 +1,8 @@
-//! Unified dynamics confirmatory benchmark suites (`Stage 12.2..Stage 12.8`).
+//! Unified dynamics confirmatory benchmark suites (`Stage 13.0+`).
+//!
+//! Historical Stage 12.2–12.8 suites are preserved verbatim on branch `archive/v2-stage12` (`16b6d66`).
 
-pub mod s12_2;
-pub mod s12_3;
-pub mod s12_4;
-pub mod s12_5;
-pub mod s12_6;
-pub mod s12_7;
-pub mod s12_8;
-
+#[allow(dead_code)]
 #[inline]
 pub(super) fn rng_u64(s: &mut u64) -> u64 {
     let mut x = *s;
@@ -21,21 +16,14 @@ pub(super) fn rng_u64(s: &mut u64) -> u64 {
     x
 }
 
+#[allow(dead_code)]
 #[inline]
 pub(super) fn rng_f64(s: &mut u64) -> f64 {
     ((rng_u64(s) >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
 }
 
+#[allow(dead_code)]
 #[inline]
 pub(super) fn rng_sign(s: &mut u64) -> f64 {
     if (rng_u64(s) & 1) == 0 { 1.0 } else { -1.0 }
-}
-
-pub(super) fn permute_actions(act_dim: usize, rng: &mut u64) -> Vec<usize> {
-    let mut p: Vec<usize> = (0..act_dim).collect();
-    for i in (1..act_dim).rev() {
-        let j = (rng_u64(rng) as usize) % (i + 1);
-        p.swap(i, j);
-    }
-    p
 }

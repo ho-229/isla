@@ -1,7 +1,8 @@
-//! Hard architectural invariant verification (`isla-lab verify`) for the unified dynamics core.
+//! Hard architectural invariant verification (`isla-lab verify`) for the unified 4-pillar
+//! Stage 13.0 dynamical core, takeover controller, and credit self-calibrator.
 
+mod core_dyn;
 mod credit_cal;
-mod dynamics;
 mod takeover;
 
 #[inline]
@@ -13,24 +14,22 @@ pub(super) fn next_u32(rng: &mut u64) -> u32 {
 }
 
 pub fn run_verify() -> bool {
-    println!("=== ISLA v2 Dynamics Hard Architectural Invariant Verification ===");
-    let c122 = dynamics::check_stage12_2_unified();
-    let c123 = dynamics::check_stage12_3_second_order();
-    let c124 = dynamics::check_stage12_4_selection_pressure();
-    let c125 = dynamics::check_stage12_5_coverage_and_fixes();
-    let c126 = dynamics::check_stage12_6_plasticity_memory();
-    let c127 = takeover::check_stage12_7_takeover_credit();
-    let c128 = credit_cal::check_stage12_8_credit_calibration();
-    let all = c122 && c123 && c124 && c125 && c126 && c127 && c128;
+    println!("=== ISLA v2 Dynamics (Stage 13.0+) Hard Architectural Invariant Verification ===");
+    let c1 = core_dyn::check_coordinate_and_rollout();
+    let c2 = core_dyn::check_equation_conservation_and_triple();
+    let c3 = core_dyn::check_epistemic_and_wn_silence();
+    let c4 = core_dyn::check_plasticity_invariants();
+    let c5 = takeover::check_stage12_7_takeover_credit();
+    let c6 = credit_cal::check_stage12_8_credit_calibration();
+    let all = c1 && c2 && c3 && c4 && c5 && c6;
     println!(
-        "VERIFY SUMMARY: stage12_2_unified={} stage12_3_second_order={} stage12_4_selection_pressure={} stage12_5_coverage_fixes={} stage12_6_plasticity_memory={} stage12_7_takeover_credit={} stage12_8_credit_calibration={} => {}",
-        ok_str(c122),
-        ok_str(c123),
-        ok_str(c124),
-        ok_str(c125),
-        ok_str(c126),
-        ok_str(c127),
-        ok_str(c128),
+        "VERIFY SUMMARY: coord_rollout={} eq_cons_triple={} epistemic_wn={} plasticity={} takeover={} credit_cal={} => {}",
+        ok_str(c1),
+        ok_str(c2),
+        ok_str(c3),
+        ok_str(c4),
+        ok_str(c5),
+        ok_str(c6),
         if all { "PASS" } else { "FAIL" }
     );
     all

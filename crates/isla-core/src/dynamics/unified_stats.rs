@@ -1,9 +1,10 @@
-//! Acyclic leaf statistics & linear RLS module for `UnifiedDynAgent`:
+//! Acyclic leaf statistics & fixed-origin linear RLS module for `UnifiedDynAgent`:
 //! - `KahanSum`: Neumaier compensated summation for exact long-horizon energy conservation (`< 1e-12`).
-//! - `LinRls`: strictly linear online RLS head (zero quadratic `Prod`).
+//! - `LinRls`: strictly linear online RLS head in fixed raw coordinates (zero quadratic `Prod`,
+//!   zero cross-action coordinate drift) with optional local steady-state-gain meta-plasticity.
 //! - `BlockStat`: exact single-rate exponential-forgetting blocked Welford statistics + Cornish-Fisher.
-//! - `TwoArmStat`: self-normalized propensity-weighted two-arm disagreement evidence with Kish
-//!   effective sample sizes and bottleneck-capped Welch-Satterthwaite Cornish-Fisher calibration.
+//! - `WeightedArmStat` & `TwoArmStat`: shared propensity-weighted bilateral disagreement evidence
+//!   used by both `UnifiedDynAgent` and `TakeoverController`.
 
 use serde::{Deserialize, Serialize};
 
@@ -14,7 +15,15 @@ const ARM_RHO: f64 = 0.90;
 const RLS_MAX_DIAG: f64 = 500.0;
 pub(super) const IPW_MIN_PROB: f64 = 0.02;
 
-/// Configuration for the Stage 12.2+ unified dynamical learner.
+/// Experimental causal-intervention overrides (strictly `false` in normal execution).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbeOverrides {
+    pub shuffle_trophic_recipient: bool,
+    pub shuffle_nomination_residual: bool,
+    pub shuffle_second_order_time: bool,
+}
+
+/// Configuration for the Stage 13.0+ unified 4-pillar dynamical learner.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct UnifiedDynConfig {
     pub obs_dim: usize,
@@ -23,39 +32,29 @@ pub struct UnifiedDynConfig {
     pub substeps: usize,
     pub max_units: usize,
     pub max_active_units: usize,
+    /// Discount factor (`0.0` disables the optional TD continuation head completely).
     pub gamma: f64,
-    pub surplus_ema: f64,
-    pub surplus_deadzone: f64,
-    pub activate_min_gain: f64,
-    pub activate_t_stat: f64,
-    pub activate_eval_blocks: u64,
-    pub energy_decay: f64,
-    pub maint_cost: f64,
-    pub init_energy: f64,
+    /// Enable shared next-observation vector prediction head `obs_core[act][dim]`.
+    pub predict_obs: bool,
+    pub observe_outcome: bool,
+    /// Fraction of unit energy passed upstream to parents (`0.0` disables trophic backflow).
     pub trophic_share: f64,
     pub mutate_interval: u64,
     pub grace_steps: u64,
-    pub nomination_candidates: usize,
     pub enable_gating: bool,
-    pub enable_trophic_credit: bool,
-    pub shuffle_trophic_recipient: bool,
     pub enable_evolution: bool,
     pub enable_residual_nomination: bool,
-    pub shuffle_nomination_residual: bool,
     pub enable_second_order_nomination: bool,
-    pub shuffle_second_order_time: bool,
-    pub graded_conductance: bool,
-    pub fixed_alpha_one: bool,
     pub enable_dormant_retention: bool,
     pub enable_action_value: bool,
     pub enable_predictive_survival: bool,
     pub enable_predictive_baseline: bool,
-    pub enable_active_probe: bool,
     pub enable_adaptive_rls: bool,
     pub enable_adaptive_alpha: bool,
     pub readout_lambda: f64,
     pub alpha_pool: Vec<f64>,
-    pub observe_outcome: bool,
+    #[serde(default)]
+    pub probes: ProbeOverrides,
 }
 
 impl UnifiedDynConfig {
@@ -67,39 +66,25 @@ impl UnifiedDynConfig {
             substeps: 2,
             max_units: 48,
             max_active_units: 8,
-            gamma: 0.80,
-            surplus_ema: 0.015,
-            surplus_deadzone: 0.002,
-            activate_min_gain: 0.0015,
-            activate_t_stat: 3.65,
-            activate_eval_blocks: 8,
-            energy_decay: 0.002,
-            maint_cost: 0.0008,
-            init_energy: 0.45,
+            gamma: 0.0,
+            predict_obs: false,
+            observe_outcome: false,
             trophic_share: 0.45,
             mutate_interval: 12,
             grace_steps: 320,
-            nomination_candidates: 16,
             enable_gating: true,
-            enable_trophic_credit: true,
-            shuffle_trophic_recipient: false,
             enable_evolution: true,
             enable_residual_nomination: true,
-            shuffle_nomination_residual: false,
             enable_second_order_nomination: true,
-            shuffle_second_order_time: false,
-            graded_conductance: false,
-            fixed_alpha_one: false,
             enable_dormant_retention: true,
             enable_action_value: true,
             enable_predictive_survival: true,
             enable_predictive_baseline: true,
-            enable_active_probe: false,
             enable_adaptive_rls: false,
             enable_adaptive_alpha: false,
             readout_lambda: 0.9992,
             alpha_pool: vec![1.0, 0.5, 0.25, 0.125],
-            observe_outcome: false,
+            probes: ProbeOverrides::default(),
         }
     }
 }
@@ -118,10 +103,6 @@ pub struct UnifiedUnitInfo {
     pub surplus_ema: f64,
     pub act_gain_mean: f64,
     pub swap_gain_mean: f64,
-    pub swap_cand_blocks: u64,
-    pub swap_inc_blocks: u64,
-    pub swap_cand_raw_n: u64,
-    pub swap_cand_eff: f64,
     pub pred_gain_mean: f64,
     pub in_bg_baseline: bool,
     pub direct_gain_total: f64,
@@ -178,8 +159,9 @@ impl KahanSum {
     }
 }
 
-/// Strictly linear online RLS head over `[Bias, x_{id_1}, ..., x_{id_k}]` (ZERO quadratic `Prod`)
-/// with optional steady-state-gain local meta-plasticity (`beta = ln(1 - lambda)`).
+/// Strictly linear online RLS head over fixed-origin features `[1.0, c_1 * x_1, ..., c_m * x_m]`
+/// (ZERO quadratic `Prod`, ZERO cross-action coordinate drift) with optional steady-state-gain
+/// local meta-plasticity (`beta = ln(1 - lambda)`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct LinRls {
     dim: usize,
@@ -205,22 +187,33 @@ impl LinRls {
             w: vec![0.0; dim],
             p,
             h: vec![0.0; dim],
-            beta: -4.5, // initial effective forgetting rate ~0.0111 (lambda ~0.9889)
+            beta: -4.5,
             e2_ema: 0.0,
             n: 0,
         }
     }
 
+    /// Rebuild head for a new active unit set while preserving existing weights and applying the
+    /// exact one-time intercept shift for dropped units (`+w_old * mu_old`) and warm-started
+    /// units (`-w_warm * mu_new`) so the fixed-origin function is continuous at membership changes
+    /// and never drifts thereafter.
     pub(super) fn rebuild_preserving(
         &self,
         old_ids: &[u64],
+        old_means: &[f64],
         new_ids: &[u64],
-        warm_weights: &[(u64, f64)],
+        warm_weights: &[(u64, f64, f64)],
     ) -> Self {
         let mut next = Self::new(1 + new_ids.len(), self.ridge);
         if !self.w.is_empty() && !next.w.is_empty() {
             next.w[0] = self.w[0];
             next.h[0] = self.h[0];
+        }
+        for (oi, &oid) in old_ids.iter().enumerate() {
+            if !new_ids.contains(&oid) && !next.w.is_empty() {
+                let mu = old_means.get(oi).copied().unwrap_or(0.0);
+                next.w[0] += self.w[1 + oi] * mu;
+            }
         }
         for (ni, &nid) in new_ids.iter().enumerate() {
             if let Some(oi) = old_ids.iter().position(|&oid| oid == nid) {
@@ -228,9 +221,14 @@ impl LinRls {
                 next.h[1 + ni] = self.h[1 + oi];
                 next.p[(1 + ni) * next.dim + (1 + ni)] =
                     (1.0 / self.ridge).min(self.p[(1 + oi) * self.dim + (1 + oi)] * 4.0);
-            } else if let Some(&(_, w0)) = warm_weights.iter().find(|(id, _)| *id == nid) {
-                next.w[1 + ni] = w0.clamp(-1e6, 1e6);
+            } else if let Some(&(_, w0, mu0)) = warm_weights.iter().find(|(id, _, _)| *id == nid) {
+                let wc = w0.clamp(-1e6, 1e6);
+                next.w[1 + ni] = wc;
+                next.w[0] -= wc * mu0;
             }
+        }
+        if !next.w.is_empty() {
+            next.w[0] = next.w[0].clamp(-1e6, 1e6);
         }
         next.beta = self.beta;
         next.e2_ema = self.e2_ema;
@@ -243,8 +241,6 @@ impl LinRls {
         (1.0 - self.beta.exp()).clamp(0.92, 0.9995)
     }
 
-    /// Copy ONLY plasticity state `(p, h, beta, e2_ema)` from `other` (requires identical `dim`),
-    /// preserving `self.w` bit-for-bit so step-1 predictions are unchanged.
     pub(super) fn copy_plasticity_from(&mut self, other: &Self) {
         if self.dim == other.dim {
             self.p.clone_from(&other.p);
@@ -254,7 +250,6 @@ impl LinRls {
         }
     }
 
-    /// Copy ONLY `(p, beta)` from `other`, preserving `w`, `h`, and `e2_ema`.
     pub(super) fn copy_p_and_beta_from(&mut self, other: &Self) {
         if self.dim == other.dim {
             self.p.clone_from(&other.p);
@@ -262,21 +257,18 @@ impl LinRls {
         }
     }
 
-    /// Copy ONLY covariance precision `p` from `other`, preserving `w`, `h`, `beta`, and `e2_ema`.
     pub(super) fn copy_p_only_from(&mut self, other: &Self) {
         if self.dim == other.dim {
             self.p.clone_from(&other.p);
         }
     }
 
-    /// Copy ONLY log-forgetting rate `beta` from `other`, preserving `w`, `p`, `h`, and `e2_ema`.
     pub(super) fn copy_beta_only_from(&mut self, other: &Self) {
         if self.dim == other.dim {
             self.beta = other.beta;
         }
     }
 
-    /// Copy ONLY weights `w` from `other` (requires identical `dim`), preserving `self`'s plasticity.
     pub(super) fn copy_weights_from(&mut self, other: &Self) {
         if self.dim == other.dim {
             self.w.clone_from(&other.w);
@@ -319,10 +311,6 @@ impl LinRls {
                 x_dot_h += x[i] * self.h[i];
             }
             if self.n >= 8 && self.e2_ema > 1e-18 {
-                // Local O(d) steady-state-gain directional error-autocorrelation heuristic
-                // (approximates d(w)/d(beta) in the steady-state P ~ (1-lambda) C^-1 limit;
-                // NOT exact transient d(P)/d(beta) differentiation).
-                // Positive on correlated regime flips (speed up); negative on i.i.d. noise (cool down).
                 let align = (err * x_dot_h / self.e2_ema).clamp(-3.0, 3.0);
                 self.beta = (self.beta + 0.25 * align).clamp(-6.2, -2.5);
             }
@@ -487,9 +475,9 @@ impl BlockStat {
     }
 }
 
-/// Time-decorrelated propensity-weighted Welford accumulator for one arm on disagreement states.
+/// Shared time-decorrelated propensity-weighted Welford accumulator for one arm.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct WeightedArmStat {
+pub(super) struct WeightedArmStat {
     blocks: u64,
     raw_n: u64,
     blk_wy: f64,
@@ -503,7 +491,7 @@ struct WeightedArmStat {
 }
 
 impl WeightedArmStat {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             blocks: 0,
             raw_n: 0,
@@ -518,7 +506,7 @@ impl WeightedArmStat {
         }
     }
 
-    fn tick(&mut self, sample: Option<(f64, f64)>) {
+    pub(super) fn tick(&mut self, sample: Option<(f64, f64)>) {
         self.blk_ticks += 1;
         if let Some((w, y)) = sample {
             self.blk_wy += w * y;
@@ -544,7 +532,17 @@ impl WeightedArmStat {
     }
 
     #[inline]
-    fn n_eff(&self) -> f64 {
+    pub(super) fn blocks(&self) -> u64 {
+        self.blocks
+    }
+
+    #[inline]
+    pub(super) fn mean(&self) -> f64 {
+        self.mean
+    }
+
+    #[inline]
+    pub(super) fn n_eff(&self) -> f64 {
         if self.blocks < 2 || self.sum_w2 <= 1e-12 {
             0.0
         } else {
@@ -552,7 +550,7 @@ impl WeightedArmStat {
         }
     }
 
-    fn se_sq(&self, var_prior: f64) -> Option<f64> {
+    pub(super) fn se_sq(&self, var_prior: f64) -> Option<f64> {
         if self.blocks < 2 || self.sum_w <= 1e-12 || self.sum_w2 <= 1e-12 {
             return None;
         }
@@ -560,13 +558,10 @@ impl WeightedArmStat {
         if denom <= 1e-12 {
             return None;
         }
-        let ne = (self.sum_w * self.sum_w) / self.sum_w2;
+        let ne = self.n_eff();
         if ne < 1.5 {
             return None;
         }
-        // Scale-free empirical null-variance floor regularizer (`var_prior / mean_blk_n`):
-        // dampens zero-variance coin-flip streaks on sparse 1-sample blocks while remaining
-        // reward-scale invariant (empirical regularizer, not a universal distribution-free bound).
         let mean_blk_n = ((self.raw_n as f64) / (self.blocks as f64)).max(1.0);
         let eff_prior = (var_prior / mean_blk_n).max(1e-18);
         let var = (self.m2 / denom).max(eff_prior);
@@ -575,15 +570,6 @@ impl WeightedArmStat {
 }
 
 /// Self-normalized propensity-weighted bilateral disagreement evidence (`cand` vs `inc`).
-///
-/// Key properties:
-/// - Shift-invariant on the disagreement region: an unmodeled additive background shift
-///   shifts `cand` and `inc` equally, cancelling out of `cand.mean - inc.mean`.
-/// - Zero-support safety: when either arm has `0` (or insufficient) actual executions on
-///   disagreement states, `se_diff()` is `None` (`Unknown`, `t_stat = 0.0`) — preventing
-///   one-sided IPW tail hallucinations.
-/// - Propensity-deconfounded: weights every execution by `1 / mu_t(a_t | h_t)` under strict
-///   pre-execution full-policy positivity (`min_a mu_t(a | h_t) >= p_min`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct TwoArmStat {
     cand: WeightedArmStat,
@@ -602,10 +588,6 @@ impl TwoArmStat {
         }
     }
 
-    /// Observe one step under verified full-policy positivity (`w_exec = 1 / mu_t(a_t)`).
-    /// `dis_weight` is in `[0, 1]` (`0` when agreeing, `1` for distinct decisive actions,
-    /// `(act_dim - 1) / act_dim` when one policy is a uniform tie).
-    /// `which_cand`: `Some(true)` if `a_t` follows `pi_cand`, `Some(false)` if `a_t` follows `pi_inc`.
     pub(super) fn observe(
         &mut self,
         dis_weight: f64,
@@ -634,23 +616,8 @@ impl TwoArmStat {
     }
 
     #[inline]
-    pub(super) fn cand_blocks(&self) -> u64 {
-        self.cand.blocks
-    }
-
-    #[inline]
-    pub(super) fn inc_blocks(&self) -> u64 {
-        self.inc.blocks
-    }
-
-    #[inline]
     pub(super) fn min_arm_blocks(&self) -> u64 {
-        self.cand.blocks.min(self.inc.blocks)
-    }
-
-    #[inline]
-    pub(super) fn cand_eff(&self) -> f64 {
-        self.cand.n_eff()
+        self.cand.blocks().min(self.inc.blocks())
     }
 
     #[inline]
@@ -659,16 +626,11 @@ impl TwoArmStat {
     }
 
     #[inline]
-    pub(super) fn cand_raw_n(&self) -> u64 {
-        self.cand.raw_n
-    }
-
-    #[inline]
     pub(super) fn diff_mean(&self) -> f64 {
-        if self.cand.blocks == 0 || self.inc.blocks == 0 {
+        if self.cand.blocks() == 0 || self.inc.blocks() == 0 {
             0.0
         } else {
-            self.cand.mean - self.inc.mean
+            self.cand.mean() - self.inc.mean()
         }
     }
 
@@ -685,7 +647,7 @@ impl TwoArmStat {
         if se <= 1e-12 {
             0.0
         } else {
-            (self.cand.mean - self.inc.mean) / se
+            (self.cand.mean() - self.inc.mean()) / se
         }
     }
 
@@ -701,8 +663,6 @@ impl TwoArmStat {
         ws.min(nc.min(ni)).max(1.0)
     }
 
-    /// Validated superiority with bilateral experience coverage, empirical-Bayes variance
-    /// regularization, and bottleneck-capped Cornish-Fisher calibration.
     pub(super) fn passes_with_prior(
         &self,
         min_arm_blocks: u64,
@@ -719,18 +679,6 @@ impl TwoArmStat {
         }
         self.t_stat_with_prior(var_prior)
             >= cornish_fisher_t(z_crit, self.eff_df_with_prior(var_prior))
-    }
-
-    /// True when the challenger arm already has sufficient evidence showing it is worse.
-    pub(super) fn is_refuted_with_prior(&self, var_prior: f64) -> bool {
-        self.min_arm_blocks() >= 3
-            && self.min_arm_eff() >= 2.5
-            && self.t_stat_with_prior(var_prior) <= -2.0
-    }
-
-    /// True when challenger arm coverage is still below target and not yet refuted.
-    pub(super) fn needs_probe_with_prior(&self, var_prior: f64) -> bool {
-        self.cand.n_eff() < 6.0 && !self.is_refuted_with_prior(var_prior)
     }
 }
 
@@ -778,7 +726,6 @@ pub(super) fn policy_prob(pi: Option<usize>, act: usize, act_dim: usize) -> f64 
     }
 }
 
-/// Strictly pre-execution positivity check over the exact action support of the two compared policies.
 #[inline]
 pub(super) fn pair_positivity(
     pi_cand: Option<usize>,
@@ -792,8 +739,6 @@ pub(super) fn pair_positivity(
     }
 }
 
-/// Returns `(disagreement_weight in [0, 1], which_arm)` where `Some(true)` means executed action
-/// followed `pi_cand` on a disagreement branch and `Some(false)` means it followed `pi_inc`.
 #[inline]
 pub(super) fn disagreement_arms(
     pi_cand: Option<usize>,
@@ -840,6 +785,7 @@ pub(super) struct UniUnit {
     pub(super) w_trial: Vec<f64>,
     pub(super) w_n: Vec<u64>,
     pub(super) u_trial: Vec<f64>,
+    pub(super) w_obs_trial: Vec<Vec<f64>>,
     pub(super) c: f64,
     pub(super) stat: BlockStat,
     pub(super) act_stat: TwoArmStat,
@@ -867,6 +813,9 @@ impl UniUnit {
         l: SignedSrc,
         alpha: f64,
         act_dim: usize,
+        obs_dim: usize,
+        predict_obs: bool,
+        use_td: bool,
         init_e: f64,
         fixed_seed: bool,
     ) -> Self {
@@ -881,7 +830,16 @@ impl UniUnit {
             x_var: 0.0,
             w_trial: vec![0.0; act_dim],
             w_n: vec![0; act_dim],
-            u_trial: vec![0.0; act_dim],
+            u_trial: if use_td {
+                vec![0.0; act_dim]
+            } else {
+                Vec::new()
+            },
+            w_obs_trial: if predict_obs {
+                vec![vec![0.0; obs_dim]; act_dim]
+            } else {
+                Vec::new()
+            },
             c: if fixed_seed { 1.0 } else { 0.0 },
             stat: BlockStat::new(),
             act_stat: TwoArmStat::new(),

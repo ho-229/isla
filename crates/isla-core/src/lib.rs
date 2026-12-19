@@ -10,8 +10,9 @@ pub mod dynamics;
 
 pub use dynamics::{
     CreditCalConfig, CreditCalStats, CreditCalibrator, CreditEstimate, HandoffMode, PolicyRole,
-    SignedSrc, SplitHalfOutcome, Src, TakeoverConfig, TakeoverController, TakeoverStats,
-    UnifiedDynAgent, UnifiedDynConfig, UnifiedDynStats, UnifiedUnitInfo, VerifyMode,
+    ProbeOverrides, RolloutStep, RolloutView, SignedSrc, SplitHalfOutcome, Src, TakeoverConfig,
+    TakeoverController, TakeoverStats, UnifiedDynAgent, UnifiedDynConfig, UnifiedDynStats,
+    UnifiedUnitInfo, VerifyMode,
 };
 
 use serde::{Deserialize, Serialize};

@@ -1,6 +1,7 @@
 //! Acyclic leaf helper module for `UnifiedDynAgent`:
-//! local experience ring buffer frames, signed source evaluation, canonical keys,
-//! and template-free second-order conditional-validity nomination (`S^{(2)}`) over `substep_states[1]`.
+//! local experience ring buffer frames (multi-channel error vectors for unified reward +
+//! next-observation prediction), signed source evaluation, canonical keys, and 1st/2nd-order
+//! `Propose != Validate` nomination over `substep_states[1]`.
 
 use serde::{Deserialize, Serialize};
 
@@ -18,8 +19,6 @@ fn gcd_usize(mut a: usize, mut b: usize) -> usize {
     a
 }
 
-/// Largest shift in `1..=6` coprime to `obs_dim`, guaranteeing uniform cycle coverage over all
-/// `obs_dim` starting positions with zero modular blind spots (including `obs_dim = 9, 12, ...`).
 #[inline]
 pub(super) fn coprime_obs_step(obs_dim: usize) -> usize {
     if obs_dim <= 6 {
@@ -113,7 +112,8 @@ pub(super) struct HistFrame {
     pub(super) outcome: f64,
     pub(super) substep_states: Vec<Vec<(u64, f64)>>,
     pub(super) act: usize,
-    pub(super) err_r: f64,
+    /// Multi-channel prediction residual vector: `[err_r_bg]` or `[err_r_bg, err_obs_0, ...]`.
+    pub(super) err_vec: Vec<f64>,
 }
 
 pub(super) struct NomView<'a> {
@@ -142,6 +142,35 @@ struct SecondOrderStats {
     neg_mag: f64,
     sign_agree: f64,
     valid_n: usize,
+}
+
+/// Select the residual channel in `err_vec` with the largest variance across `hist`
+/// (automatically targets reward error when `predict_obs == false` and the most unexplained
+/// sensory dimension when `predict_obs == true`).
+fn dominant_err_channel(hist: &[HistFrame], order: &[usize]) -> usize {
+    let n_ch = hist.first().map_or(0, |f| f.err_vec.len());
+    if n_ch <= 1 {
+        return 0;
+    }
+    let m = order.len().max(1) as f64;
+    let mut best_ch = 0usize;
+    let mut best_var = -1.0f64;
+    for ch in 0..n_ch {
+        let mut s = 0.0;
+        let mut s2 = 0.0;
+        for &fi in order {
+            let e = hist[fi].err_vec.get(ch).copied().unwrap_or(0.0);
+            s += e;
+            s2 += e * e;
+        }
+        let mean = s / m;
+        let var = (s2 / m - mean * mean).max(0.0);
+        if var > best_var {
+            best_var = var;
+            best_ch = ch;
+        }
+    }
+    best_ch
 }
 
 fn eval_second_order(
@@ -270,45 +299,54 @@ fn eval_first_order_chi2(
     if var_x < 1e-4 {
         return (0.0, hlen - skip);
     }
-    let mut sum_x = vec![0.0; act_dim];
-    let mut sum_e = vec![0.0; act_dim];
-    let mut sum_xe = vec![0.0; act_dim];
-    let mut sum_xx = vec![0.0; act_dim];
-    let mut sum_ee = vec![0.0; act_dim];
-    let mut cnt = vec![0.0; act_dim];
-    for pos in skip..hlen {
-        let ef = &hist[order[err_idx[pos]]];
-        let xc = xs[pos] - mean_x;
-        let a = ef.act;
-        if a < act_dim {
-            cnt[a] += 1.0;
-            sum_x[a] += xc;
-            sum_e[a] += ef.err_r;
-            sum_xe[a] += xc * ef.err_r;
-            sum_xx[a] += xc * xc;
-            sum_ee[a] += ef.err_r * ef.err_r;
-        }
-    }
-    let mut chi2 = 0.0;
-    for a in 0..act_dim {
-        if cnt[a] >= 4.0 {
-            let mx = sum_x[a] / cnt[a];
-            let me = sum_e[a] / cnt[a];
-            let vx = (sum_xx[a] / cnt[a] - mx * mx).max(0.0);
-            let ve = (sum_ee[a] / cnt[a] - me * me).max(0.0);
-            let cov = sum_xe[a] / cnt[a] - mx * me;
-            if vx > 1e-4 {
-                chi2 += cnt[a] * (cov * cov) / ((vx + 1e-4) * (ve + 0.02));
+    let n_ch = hist.first().map_or(0, |f| f.err_vec.len()).max(1);
+    let mut best_chi2 = 0.0f64;
+    for ch in 0..n_ch {
+        let mut sum_x = vec![0.0; act_dim];
+        let mut sum_e = vec![0.0; act_dim];
+        let mut sum_xe = vec![0.0; act_dim];
+        let mut sum_xx = vec![0.0; act_dim];
+        let mut sum_ee = vec![0.0; act_dim];
+        let mut cnt = vec![0.0; act_dim];
+        for pos in skip..hlen {
+            let ef = &hist[order[err_idx[pos]]];
+            let err_val = ef.err_vec.get(ch).copied().unwrap_or(0.0);
+            let xc = xs[pos] - mean_x;
+            let a = ef.act;
+            if a < act_dim {
+                cnt[a] += 1.0;
+                sum_x[a] += xc;
+                sum_e[a] += err_val;
+                sum_xe[a] += xc * err_val;
+                sum_xx[a] += xc * xc;
+                sum_ee[a] += err_val * err_val;
             }
         }
+        let mut chi2 = 0.0;
+        for a in 0..act_dim {
+            if cnt[a] >= 4.0 {
+                let mx = sum_x[a] / cnt[a];
+                let me = sum_e[a] / cnt[a];
+                let vx = (sum_xx[a] / cnt[a] - mx * mx).max(0.0);
+                let ve = (sum_ee[a] / cnt[a] - me * me).max(0.0);
+                let cov = sum_xe[a] / cnt[a] - mx * me;
+                if vx > 1e-4 {
+                    chi2 += cnt[a] * (cov * cov) / ((vx + 1e-4) * (ve + 0.02));
+                }
+            }
+        }
+        if chi2 > best_chi2 {
+            best_chi2 = chi2;
+        }
     }
-    (chi2, hlen - skip)
+    (best_chi2, (hlen - skip) * n_ch)
 }
 
 fn build_target_series(
     view: &NomView<'_>,
     order: &[usize],
     err_idx: &[usize],
+    err_ch: usize,
     include_units: bool,
     unit_cursor: usize,
 ) -> Vec<TargetSeries> {
@@ -341,9 +379,10 @@ fn build_target_series(
         for pos in 0..hlen {
             let f = &view.hist[order[pos]];
             let ef = &view.hist[order[err_idx[pos]]];
+            let err_val = ef.err_vec.get(err_ch).copied().unwrap_or(0.0);
             let snap = f.substep_states.last().map(Vec::as_slice).unwrap_or(&[]);
             let xv = eval_signed(src, &f.obs, f.prev_act, f.outcome, snap);
-            m.push(xv * ef.err_r);
+            m.push(xv * err_val);
             act.push(ef.act);
         }
         out.push(TargetSeries { src, m, act });
@@ -399,6 +438,7 @@ pub(super) fn propose_second_order_single(
         }
     }
 
+    let err_ch = dominant_err_channel(view.hist, &order);
     let cursor = *rr_cursor;
     let take_obs = view.obs_dim.min(6);
     let mut sources: Vec<SignedSrc> = (0..take_obs)
@@ -423,7 +463,7 @@ pub(super) fn propose_second_order_single(
         *rr_cursor = (cursor + take) % n_units;
     }
 
-    let targets = build_target_series(view, &order, &err_idx, true, cursor);
+    let targets = build_target_series(view, &order, &err_idx, err_ch, true, cursor);
     if sources.is_empty() || targets.is_empty() {
         return None;
     }
@@ -507,9 +547,10 @@ pub(super) fn pick_by_residual_unified(
         }
     }
 
+    let err_ch = dominant_err_channel(view.hist, &order);
     let use_s2 = view.enable_second_order && hlen >= 96;
     let targets = if use_s2 {
-        build_target_series(view, &order, &err_idx, false, 0)
+        build_target_series(view, &order, &err_idx, err_ch, false, 0)
     } else {
         Vec::new()
     };

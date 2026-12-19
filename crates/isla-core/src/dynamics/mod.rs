@@ -20,7 +20,10 @@ pub use credit_cal::{
 pub use takeover::{
     HandoffMode, PolicyRole, TakeoverConfig, TakeoverController, TakeoverStats, VerifyMode,
 };
-pub use unified::{UnifiedDynAgent, UnifiedDynConfig, UnifiedDynStats, UnifiedUnitInfo};
+pub use unified::{
+    ProbeOverrides, RolloutStep, RolloutView, UnifiedDynAgent, UnifiedDynConfig, UnifiedDynStats,
+    UnifiedUnitInfo,
+};
 
 /// Anonymous signal source feeding any of a unit's three ports `(j, k, l)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]

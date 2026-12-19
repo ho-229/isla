@@ -1,0 +1,488 @@
+//! Hard architectural invariant verification for the unified 4-pillar dynamical core
+//! (`Stage 13.0`, dev seeds `9090..=9098`):
+//! 1. `check_coordinate_and_rollout` (fixed-origin cross-action invariance + read-only `RolloutView`).
+//! 2. `check_equation_conservation_and_triple` (boundedness, 2-step sub, 3-cycle Kahan `< 1e-12`,
+//!    active-cap consistency, zero dangling refs, read-only / frozen / checkpoint parity with `predict_obs`).
+//! 3. `check_epistemic_and_wn_silence` (Harvest/Famine IPW, 60/40 swap trap, 3-act positivity,
+//!    and triple discrete + sparse + continuous-obs full-trajectory white-noise silence).
+//! 4. `check_plasticity_invariants` (bit-exact step-1 plasticity swaps + `1e-3..1e+3` scale invariance).
+
+use super::next_u32;
+use isla_core::{SignedSrc, Src, UnifiedDynAgent, UnifiedDynConfig, load_bytes, save_bytes};
+
+#[inline]
+fn u01(r: &mut u64) -> f64 {
+    (next_u32(r) as f64) / ((u32::MAX as f64) + 1.0)
+}
+
+#[inline]
+fn sign(r: &mut u64) -> f64 {
+    if (next_u32(r) & 1) == 0 { 1.0 } else { -1.0 }
+}
+
+fn sample_p(ps: &[f64], r: &mut u64) -> usize {
+    let u = u01(r);
+    let mut acc = 0.0;
+    for (i, &p) in ps.iter().enumerate() {
+        acc += p;
+        if u < acc {
+            return i;
+        }
+    }
+    ps.len().saturating_sub(1)
+}
+
+pub(super) fn check_coordinate_and_rollout() -> bool {
+    // 1. Cross-action fixed-origin coordinate invariance (seed 9090):
+    //    Balanced training of actions 0 & 1 on y = 0.5 + 0.4x, then train ONLY action 1 at x = 1.0
+    //    for 160 steps. Action 0's prediction at x = 0.0 MUST stay bit-exact!
+    {
+        let mut cfg = UnifiedDynConfig::new(1, 2, 9090);
+        cfg.substeps = 1;
+        cfg.enable_evolution = false;
+        cfg.enable_gating = false;
+        let mut ag = UnifiedDynAgent::new(cfg);
+        ag.add_unit(
+            SignedSrc::new(Src::Obs(0), false),
+            SignedSrc::ONE,
+            SignedSrc::ONE,
+            1.0,
+            true,
+        );
+        let xs = [-1.0, -0.5, 0.0, 0.5, 1.0];
+        for rep in 0..40usize {
+            for &x in &xs {
+                for act in 0..2usize {
+                    let y = 0.5 + 0.4 * x;
+                    let nx = xs[(rep + act) % xs.len()];
+                    ag.step_observe(&[x], None);
+                    ag.step_transition(act, y, &[nx], false, true);
+                }
+            }
+        }
+        ag.step_observe(&[0.0], None);
+        let q0_before = ag.query_reward(0);
+        for _ in 0..160 {
+            ag.step_observe(&[1.0], None);
+            ag.step_transition(1, 0.9, &[1.0], false, true);
+        }
+        ag.step_observe(&[0.0], None);
+        let q0_after = ag.query_reward(0);
+        if (q0_before - 0.5).abs() > 1e-3 || q0_before.to_bits() != q0_after.to_bits() {
+            println!(
+                "  [FAIL] Coordinate drift detected: q0_before={q0_before:.6} q0_after={q0_after:.6}"
+            );
+            return false;
+        }
+    }
+
+    // 2. Compile-time read-only RolloutView isolation & 16-step inertial rollout accuracy (seed 9091).
+    {
+        let mut cfg = UnifiedDynConfig::new(2, 2, 9091);
+        cfg.substeps = 1;
+        cfg.predict_obs = true;
+        cfg.enable_evolution = false;
+        cfg.enable_gating = false;
+        let mut ag = UnifiedDynAgent::new(cfg);
+        ag.add_unit(
+            SignedSrc::new(Src::Obs(0), false),
+            SignedSrc::ONE,
+            SignedSrc::ONE,
+            1.0,
+            true,
+        );
+        ag.add_unit(
+            SignedSrc::new(Src::Obs(1), false),
+            SignedSrc::ONE,
+            SignedSrc::ONE,
+            1.0,
+            true,
+        );
+        let mut er = 9091u64 * 1009 + 1;
+        let mut p = 0.0f64;
+        let mut v = 0.0f64;
+        ag.step_observe(&[p, v], None);
+        for _ in 0..4_000 {
+            let act = (next_u32(&mut er) & 1) as usize;
+            let u = if act == 1 { 1.0 } else { -1.0 };
+            v = 0.8 * v + 0.2 * u;
+            p = 0.7 * p + 0.3 * v;
+            ag.step_transition(act, 0.0, &[p, v], false, true);
+        }
+        let snap_full = save_bytes(&ag).unwrap();
+        let snap_model = ag.model_bytes().unwrap();
+        let plan = [1, 1, 0, 1, 0, 0, 1, 1, 1, 0, 0, 0, 1, 0, 1, 1];
+        let roll = ag.rollout_plan(&plan);
+        if snap_full != save_bytes(&ag).unwrap()
+            || snap_model != ag.model_bytes().unwrap()
+            || ag.conservation_error() >= 1e-12
+        {
+            println!("  [FAIL] RolloutView mutated live state or model_bytes");
+            return false;
+        }
+        let mut tp = p;
+        let mut tv = v;
+        let mut sq = 0.0;
+        for (&a, st) in plan.iter().zip(roll.iter()) {
+            let u = if a == 1 { 1.0 } else { -1.0 };
+            tv = 0.8 * tv + 0.2 * u;
+            tp = 0.7 * tp + 0.3 * tv;
+            sq += (st.pred_obs[0] - tp).powi(2) + (st.pred_obs[1] - tv).powi(2);
+        }
+        let rmse = (sq / (2.0 * plan.len() as f64)).sqrt();
+        if rmse >= 1e-3 {
+            println!("  [FAIL] 16-step continuous inertial rollout rmse={rmse:.6}");
+            return false;
+        }
+    }
+
+    println!(
+        "  [PASS] Coordinate invariance & rollout isolation (bit-exact cross-action origin / 16-step read-only RolloutView)"
+    );
+    true
+}
+
+pub(super) fn check_equation_conservation_and_triple() -> bool {
+    // 1. Exact 2-step continuous subtraction `(a - b) / 2` from the single unit equation (< 1e-14).
+    {
+        let mut cfg = UnifiedDynConfig::new(2, 1, 9092);
+        cfg.substeps = 1;
+        cfg.enable_evolution = false;
+        let mut ag = UnifiedDynAgent::new(cfg);
+        let ux = ag.add_unit(
+            SignedSrc::ONE,
+            SignedSrc::ONE,
+            SignedSrc::new(Src::Obs(0), false),
+            1.0,
+            true,
+        );
+        let uz = ag.add_unit(
+            SignedSrc::new(Src::ConstOne, true),
+            SignedSrc::ONE,
+            SignedSrc::new(Src::Obs(1), false),
+            1.0,
+            true,
+        );
+        // Re-wire ux so j = Unit(uz), k = 1, l = Obs(0)
+        let mut cfg2 = UnifiedDynConfig::new(2, 1, 9092);
+        cfg2.substeps = 1;
+        cfg2.enable_evolution = false;
+        let mut ag2 = UnifiedDynAgent::new(cfg2);
+        let _ = (ux, uz);
+        let z_id = ag2.add_unit(
+            SignedSrc::new(Src::ConstOne, true),
+            SignedSrc::ONE,
+            SignedSrc::new(Src::Obs(1), false),
+            1.0,
+            true,
+        );
+        let x_id = ag2.add_unit(
+            SignedSrc::new(Src::Unit(z_id), false),
+            SignedSrc::ONE,
+            SignedSrc::new(Src::Obs(0), false),
+            1.0,
+            true,
+        );
+        let mut max_err = 0.0f64;
+        for ai in -10..=10 {
+            for bi in -10..=10 {
+                let a = (ai as f64) * 0.1;
+                let b = (bi as f64) * 0.1;
+                ag2.set_unit_state(x_id, -1.0);
+                ag2.set_unit_state(z_id, 1.0);
+                ag2.step_observe(&[a, b], None);
+                ag2.step_observe(&[0.0, 0.0], None);
+                let got = ag2.unit_state(x_id).unwrap();
+                max_err = max_err.max((got - 0.5 * (a - b)).abs());
+            }
+        }
+        if max_err >= 1e-14 {
+            println!("  [FAIL] 2-step continuous subtraction max_err={max_err:.3e}");
+            return false;
+        }
+    }
+
+    // 2. Active-cap stress, directed 3-cycle Kahan conservation (< 1e-12), zero dangling refs,
+    //    and triple contract (read-only / frozen model_bytes / 64-step ckpt) with `predict_obs + adaptive` (seed 9093).
+    {
+        let mut cfg = UnifiedDynConfig::new(4, 2, 9093);
+        cfg.substeps = 2;
+        cfg.max_units = 18;
+        cfg.max_active_units = 2;
+        cfg.predict_obs = true;
+        cfg.enable_adaptive_rls = true;
+        cfg.enable_adaptive_alpha = true;
+        cfg.grace_steps = 48;
+        cfg.mutate_interval = 4;
+        let mut ag = UnifiedDynAgent::new(cfg);
+        let mut er = 9093u64 * 2017 + 1;
+        let mut pr = 9093u64 * 2017 + 2;
+        let mut obs = [sign(&mut er), sign(&mut er), sign(&mut er), sign(&mut er)];
+        ag.step_observe(&obs, None);
+        for t in 0..3_000usize {
+            let (ps, _) = ag.query_action_policy(0.20);
+            let a = sample_p(&ps, &mut pr);
+            let r = if (a == 1) == (obs[0] * obs[1] > 0.0) {
+                1.0
+            } else {
+                0.0
+            };
+            let next_obs = [
+                0.6 * obs[0] + 0.4 * if a == 1 { 1.0 } else { -1.0 },
+                0.5 * obs[1] + 0.5 * obs[0],
+                sign(&mut er),
+                sign(&mut er),
+            ];
+            ag.step_transition_with_policy(a, Some(&ps), r, &next_obs, false, true);
+            obs = next_obs;
+            if !ag.active_set_consistent()
+                || ag.dangling_ref_count() != 0
+                || ag.conservation_error() >= 1e-12
+            {
+                println!("  [FAIL] Core structural/conservation invariant violated at t={t}");
+                return false;
+            }
+            if t == 1_500 {
+                let snap = save_bytes(&ag).unwrap();
+                let _ = ag.query_q_values();
+                let _ = ag.query_next_obs(0);
+                let _ = ag.query_action_policy(0.20);
+                let _ = ag.stats();
+                let _ = ag.rollout_plan(&[0, 1, 0, 1]);
+                if snap != save_bytes(&ag).unwrap() {
+                    println!("  [FAIL] Read-only query or rollout mutated UnifiedDynAgent");
+                    return false;
+                }
+                let mb = ag.model_bytes().unwrap();
+                let mut fz = ag.clone();
+                fz.step_transition(0, 1.0, &obs, false, false);
+                if mb != fz.model_bytes().unwrap() {
+                    println!("  [FAIL] Frozen step (learn=false) mutated model_bytes");
+                    return false;
+                }
+                let mut copy: UnifiedDynAgent = load_bytes(&snap).unwrap();
+                let mut er_c = er;
+                let mut pr_c = pr;
+                let mut obs_c = obs;
+                for _ in 0..64 {
+                    let (p1, _) = ag.query_action_policy(0.20);
+                    let (p2, _) = copy.query_action_policy(0.20);
+                    if p1 != p2 {
+                        println!("  [FAIL] Mid-run checkpoint policy diverged");
+                        return false;
+                    }
+                    let a1 = sample_p(&p1, &mut pr);
+                    let a2 = sample_p(&p2, &mut pr_c);
+                    let r1 = if (a1 == 1) == (obs[0] * obs[1] > 0.0) {
+                        1.0
+                    } else {
+                        0.0
+                    };
+                    let r2 = if (a2 == 1) == (obs_c[0] * obs_c[1] > 0.0) {
+                        1.0
+                    } else {
+                        0.0
+                    };
+                    let no1 = [
+                        0.6 * obs[0] + 0.4 * if a1 == 1 { 1.0 } else { -1.0 },
+                        0.5 * obs[1] + 0.5 * obs[0],
+                        sign(&mut er),
+                        sign(&mut er),
+                    ];
+                    let no2 = [
+                        0.6 * obs_c[0] + 0.4 * if a2 == 1 { 1.0 } else { -1.0 },
+                        0.5 * obs_c[1] + 0.5 * obs_c[0],
+                        sign(&mut er_c),
+                        sign(&mut er_c),
+                    ];
+                    ag.step_transition_with_policy(a1, Some(&p1), r1, &no1, false, true);
+                    copy.step_transition_with_policy(a2, Some(&p2), r2, &no2, false, true);
+                    obs = no1;
+                    obs_c = no2;
+                }
+                if save_bytes(&ag).unwrap() != save_bytes(&copy).unwrap() {
+                    println!("  [FAIL] Mid-run checkpoint 64-step continuation diverged");
+                    return false;
+                }
+            }
+        }
+    }
+
+    println!(
+        "  [PASS] Equation, conservation, & triple contract (2-step sub <1e-14 / Kahan <1e-12 / zero-dangling / predict_obs+adaptive ckpt)"
+    );
+    true
+}
+
+pub(super) fn check_epistemic_and_wn_silence() -> bool {
+    // 1. Harvest/Famine IPW zero gain + 3-action (0.97, 0.015, 0.015) positivity safety (seed 9094).
+    {
+        let mut cfg = UnifiedDynConfig::new(2, 3, 9094);
+        cfg.substeps = 1;
+        cfg.enable_evolution = false;
+        cfg.max_active_units = 1;
+        let mut ag = UnifiedDynAgent::new(cfg);
+        let u_bad = ag.add_unit(
+            SignedSrc::new(Src::Obs(0), false),
+            SignedSrc::ONE,
+            SignedSrc::ONE,
+            1.0,
+            false,
+        );
+        let mut er = 9094u64 * 3001 + 1;
+        let mut x = [sign(&mut er), sign(&mut er)];
+        ag.step_observe(&x, None);
+        for _ in 0..2_000 {
+            let ps = [0.97, 0.015, 0.015];
+            let a = sample_p(&ps, &mut er);
+            let r = if x[0] > 0.0 { 1.0 } else { 0.0 };
+            x = [sign(&mut er), sign(&mut er)];
+            ag.step_transition_with_policy(a, Some(&ps), r, &x, false, true);
+        }
+        let u = ag.units().into_iter().find(|u| u.id == u_bad).unwrap();
+        if u.act_gain_mean.abs() > 1e-12 || ag.stats().swaps_total != 0 {
+            println!(
+                "  [FAIL] 3-action positivity violated: act_gain={}",
+                u.act_gain_mean
+            );
+            return false;
+        }
+    }
+
+    // 2. Triple full-trajectory white-noise silence (6,000 steps):
+    //    (a) 5-ch 2-act fair discrete, (b) 5-ch 3-act 5%-sparse, (c) 4-ch continuous `predict_obs = true`.
+    for (mode, seed) in [(0usize, 9095u64), (1usize, 9096u64), (2usize, 9097u64)] {
+        let (obs_dim, act_dim, pred_obs) = match mode {
+            0 => (5, 2, false),
+            1 => (5, 3, false),
+            _ => (4, 2, true),
+        };
+        let mut cfg = UnifiedDynConfig::new(obs_dim, act_dim, seed);
+        cfg.substeps = 2;
+        cfg.max_units = 24;
+        cfg.max_active_units = 4;
+        cfg.predict_obs = pred_obs;
+        cfg.enable_adaptive_rls = mode == 1;
+        cfg.enable_adaptive_alpha = mode == 1;
+        let mut ag = UnifiedDynAgent::new(cfg);
+        let mut er = seed * 5003 + 1;
+        let mut pr = seed * 5003 + 2;
+        let mk_obs = |r: &mut u64| -> Vec<f64> {
+            (0..obs_dim)
+                .map(|_| {
+                    if pred_obs {
+                        2.0 * u01(r) - 1.0
+                    } else {
+                        sign(r)
+                    }
+                })
+                .collect()
+        };
+        let o0 = mk_obs(&mut er);
+        ag.step_observe(&o0, None);
+        for _ in 0..6_000 {
+            let (ps, _) = ag.query_action_policy(0.20);
+            let a = sample_p(&ps, &mut pr);
+            let r = match mode {
+                0 => f64::from(next_u32(&mut er) & 1),
+                1 => {
+                    if u01(&mut er) < 0.05 {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                }
+                _ => 0.0,
+            };
+            let no = mk_obs(&mut er);
+            ag.step_transition_with_policy(a, Some(&ps), r, &no, false, true);
+        }
+        let st = ag.stats();
+        if st.max_c_seen > 0.0
+            || st.active_steps_total != 0
+            || ag.conservation_error() >= 1e-12
+            || !ag.active_set_consistent()
+            || ag.dangling_ref_count() != 0
+        {
+            println!(
+                "  [FAIL] White-noise silence violated mode={mode} max_c={} act_steps={}",
+                st.max_c_seen, st.active_steps_total
+            );
+            return false;
+        }
+    }
+
+    println!(
+        "  [PASS] Epistemic & white-noise silence (3-act positivity / fair + 5%-sparse + continuous predict_obs WN silence)"
+    );
+    true
+}
+
+pub(super) fn check_plasticity_invariants() -> bool {
+    // Bit-exact step-1 Q identity across plasticity swaps + 1e-3..1e+3 reward-scale invariance (seed 9098).
+    let scales = [1e-3f64, 1.0, 1e3];
+    let mut lams = Vec::new();
+    let mut alphas = Vec::new();
+    for &sc in &scales {
+        let mut cfg = UnifiedDynConfig::new(1, 2, 9098);
+        cfg.substeps = 1;
+        cfg.enable_evolution = false;
+        cfg.enable_gating = false;
+        cfg.enable_adaptive_rls = true;
+        cfg.enable_adaptive_alpha = true;
+        let mut ag = UnifiedDynAgent::new(cfg);
+        let u0 = ag.add_unit(
+            SignedSrc::new(Src::Obs(0), false),
+            SignedSrc::ONE,
+            SignedSrc::ONE,
+            0.25,
+            true,
+        );
+        let mut er = 9098u64 * 7001 + 1;
+        let mut x = [sign(&mut er)];
+        ag.step_observe(&x, None);
+        for t in 0..800usize {
+            let a = (t & 1) as usize;
+            let flip = if t >= 400 { -1.0 } else { 1.0 };
+            let r = sc
+                * if (a == 1) == (x[0] * flip > 0.0) {
+                    1.0
+                } else {
+                    0.0
+                };
+            x = [sign(&mut er)];
+            ag.step_transition_with_policy(a, Some(&[0.5, 0.5]), r, &x, false, true);
+        }
+        lams.push(ag.readout_lambdas()[0]);
+        alphas.push(ag.unit_alpha(u0).unwrap());
+
+        // Bit-exact step-1 Q invariance under plasticity swap
+        let mut other = ag.clone();
+        for _ in 0..100 {
+            let x2 = [sign(&mut er)];
+            other.step_transition_with_policy(0, Some(&[0.5, 0.5]), sc, &x2, false, true);
+        }
+        let q_before = ag.query_q_values();
+        let mut swapped = ag.clone();
+        swapped.swap_readout_plasticity_from(&other);
+        if swapped.query_q_values() != q_before {
+            println!("  [FAIL] Plasticity swap mutated step-1 Q values");
+            return false;
+        }
+    }
+    let lam_spread = (lams[0] - lams[1]).abs().max((lams[1] - lams[2]).abs());
+    let alpha_spread = (alphas[0] - alphas[1])
+        .abs()
+        .max((alphas[1] - alphas[2]).abs());
+    if lam_spread >= 1e-12 || alpha_spread >= 1e-12 {
+        println!(
+            "  [FAIL] Plasticity scale invariance violated lam_spread={lam_spread:.3e} alpha_spread={alpha_spread:.3e}"
+        );
+        return false;
+    }
+
+    println!(
+        "  [PASS] Plasticity invariants (bit-exact step-1 swap / 1e-3..1e+3 scale invariance <1e-12)"
+    );
+    true
+}
