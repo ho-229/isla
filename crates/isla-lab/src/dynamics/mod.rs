@@ -8,6 +8,7 @@ pub mod s12_2;
 pub mod s12_3;
 pub mod s12_4;
 pub mod s12_5;
+pub mod s12_6;
 
 const SEED_START: u64 = 30300;
 const SEED_COUNT: usize = 24;

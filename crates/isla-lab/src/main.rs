@@ -1,4 +1,4 @@
-//! ISLA v2 laboratory runner: `verify`, `stage1..stage7`, `stage7_1`, `stage8_0`, `stage8_1`, `stage8_2`, `stage9`, `stage9_1`, `stage10`, `stage10_1`, `stage11_0`, `stage11_1`, `stage11_2`, `stage12`, `stage12_1`, `stage12_2`, `stage12_3`, `stage12_4`, `stage12_5`, `behavior`, `probes`, `blind`, or `all`.
+//! ISLA v2 laboratory runner: `verify`, `stage1..stage7`, `stage7_1`, `stage8_0`, `stage8_1`, `stage8_2`, `stage9`, `stage9_1`, `stage10`, `stage10_1`, `stage11_0`, `stage11_1`, `stage11_2`, `stage12`, `stage12_1`, `stage12_2`, `stage12_3`, `stage12_4`, `stage12_5`, `stage12_6`, `behavior`, `probes`, `blind`, or `all`.
 
 mod behavior;
 mod blind;
@@ -43,6 +43,7 @@ fn main() {
         "stage12_3" => dynamics::s12_3::run_stage12_3(),
         "stage12_4" => dynamics::s12_4::run_stage12_4(),
         "stage12_5" => dynamics::s12_5::run_stage12_5(),
+        "stage12_6" => dynamics::s12_6::run_stage12_6(),
         "behavior" => {
             behavior::run();
             true
@@ -82,6 +83,7 @@ fn main() {
             let s123 = dynamics::s12_3::run_stage12_3();
             let s124 = dynamics::s12_4::run_stage12_4();
             let s125 = dynamics::s12_5::run_stage12_5();
+            let s126 = dynamics::s12_6::run_stage12_6();
             v && s1
                 && s2
                 && s3
@@ -106,10 +108,11 @@ fn main() {
                 && s123
                 && s124
                 && s125
+                && s126
         }
         other => {
             eprintln!(
-                "Usage: isla-lab [verify|stage1|probes|stage2|stage3|stage4|stage5|stage6|stage7|stage7_1|stage8_0|stage8_1|stage8_2|stage9|stage9_1|stage10|stage10_1|stage11_0|stage11_1|stage11_2|stage12|stage12_1|stage12_2|stage12_3|stage12_4|stage12_5|behavior|blind|all] (got `{other}`)"
+                "Usage: isla-lab [verify|stage1|probes|stage2|stage3|stage4|stage5|stage6|stage7|stage7_1|stage8_0|stage8_1|stage8_2|stage9|stage9_1|stage10|stage10_1|stage11_0|stage11_1|stage11_2|stage12|stage12_1|stage12_2|stage12_3|stage12_4|stage12_5|stage12_6|behavior|blind|all] (got `{other}`)"
             );
             std::process::exit(2);
         }
