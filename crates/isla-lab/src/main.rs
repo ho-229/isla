@@ -1,4 +1,4 @@
-//! ISLA v2 Dynamics (Stage 13.0+) laboratory runner: `verify`, or `all`.
+//! ISLA v2 Dynamics (Stage 13.0+) laboratory runner: `verify`, `stage13_0`, or `all`.
 
 mod dynamics;
 mod verify;
@@ -6,9 +6,15 @@ mod verify;
 fn main() {
     let cmd = std::env::args().nth(1).unwrap_or_else(|| "all".to_string());
     let ok = match cmd.as_str() {
-        "verify" | "all" => verify::run_verify(),
+        "verify" => verify::run_verify(),
+        "stage13_0" => dynamics::s13_0::run_stage13_0(),
+        "all" => {
+            let v = verify::run_verify();
+            let s130 = dynamics::s13_0::run_stage13_0();
+            v && s130
+        }
         other => {
-            eprintln!("Usage: isla-lab [verify|all] (got `{other}`)");
+            eprintln!("Usage: isla-lab [verify|stage13_0|all] (got `{other}`)");
             std::process::exit(2);
         }
     };
