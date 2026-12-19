@@ -1,5 +1,6 @@
-//! Unified equation-level dynamical substrate (`UnifiedDynAgent`) and Stage 12.7
-//! takeover credit controller (`TakeoverController`).
+//! Unified equation-level dynamical substrate (`UnifiedDynAgent`), Stage 12.7
+//! takeover credit controller (`TakeoverController`), and Stage 12.8 compositional
+//! credit self-calibrator (`CreditCalibrator`).
 //!
 //! Every internal unit obeys the single bounded gated bilinear equation:
 //! `x_i^{t+1} = clamp(x_i^t + clamp(alpha_i * g_i^t, 0, 1) * (x_j^t * x_k^t - x_i^t), -1, 1)`
@@ -7,11 +8,15 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod credit_cal;
 pub mod takeover;
 pub mod unified;
 mod unified_nom;
 mod unified_stats;
 
+pub use credit_cal::{
+    CreditCalConfig, CreditCalStats, CreditCalibrator, CreditEstimate, SplitHalfOutcome,
+};
 pub use takeover::{
     HandoffMode, PolicyRole, TakeoverConfig, TakeoverController, TakeoverStats, VerifyMode,
 };

@@ -1,6 +1,6 @@
 //! ISLA v2 Dynamics core: domain-agnostic online learning over a single bounded gated
-//! bilinear dynamical substrate (`UnifiedDynAgent`) and contemporaneous takeover credit
-//! (`TakeoverController`).
+//! bilinear dynamical substrate (`UnifiedDynAgent`), contemporaneous takeover credit
+//! (`TakeoverController`), and compositional credit self-calibration (`CreditCalibrator`).
 //!
 //! Historical Stage 1–12.1 symbolic, relational, and early `DynAgent` prototypes are
 //! preserved verbatim on archive branch `archive/v2-symbolic` (`496e244`); ISLA v1 is
@@ -9,7 +9,8 @@
 pub mod dynamics;
 
 pub use dynamics::{
-    HandoffMode, PolicyRole, SignedSrc, Src, TakeoverConfig, TakeoverController, TakeoverStats,
+    CreditCalConfig, CreditCalStats, CreditCalibrator, CreditEstimate, HandoffMode, PolicyRole,
+    SignedSrc, SplitHalfOutcome, Src, TakeoverConfig, TakeoverController, TakeoverStats,
     UnifiedDynAgent, UnifiedDynConfig, UnifiedDynStats, UnifiedUnitInfo, VerifyMode,
 };
 
