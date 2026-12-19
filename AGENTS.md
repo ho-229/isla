@@ -1,17 +1,19 @@
-# ISLA v2 Engineering Rules (2-Crate Workspace)
+# ISLA v2 Dynamics Engineering Rules (2-Crate Workspace)
 
 ## Architecture Boundaries
 
-- **Frozen v1 Archive**: ISLA v1 (`RelGraph`, `isla-embodied`, `isla-bench`, `v1-*.json`) is preserved verbatim on branch `v1`.
-- **2-crate v2 separation**:
-  - `crates/isla-core`: domain-agnostic online hypothesis discovery, functional self-monitoring (`P(error | phi)`), three-tier permissions (`Think / Predict / Act`), interventional subgoal verification, and frontier disagreement querying. Only `serde` and `serde_json` are permitted as external dependencies. Zero hardcoded task/cognitive slots (`speaker`, `context`, `subgoal`, `tool`, `delay`, `2D`), zero backpropagation, zero `HashSet`/`VecDeque` in production code. Keep Stage 1 production source `< 1,200` `rustfmt`-formatted lines (excluding `#[cfg(test)]`).
-  - `crates/isla-lab`: discrete experimental environments, invariant verification (`verify`), Stage 1 suite (`T1..T4a`), and boundary diagnostic probes (`D1..D3`).
+- **Frozen Archives**:
+  - `v1` (`73249d7`): ISLA v1 (`RelGraph`, `isla-embodied`, `isla-bench`, `v1-*.json`) preserved verbatim.
+  - `archive/v2-symbolic` (`496e244`): Complete ISLA v2 Stage 1–12.7 history, including all symbolic/relational/transducer/`DynAgent` modules (`learner.rs`, `abstractor.rs`, `state.rs`, `transducer/`, `relation/`, Stage 1–12.1 `SPEC` files, and verbatim PASS/FAIL records), preserved verbatim.
+- **2-crate dynamics-only `master` separation**:
+  - `crates/isla-core`: domain-agnostic single-equation bounded gated bilinear dynamical substrate (`UnifiedDynAgent` in `dynamics/unified.rs`, `unified_stats.rs`, `unified_nom.rs`) and contemporaneous takeover credit controller (`TakeoverController` in `dynamics/takeover.rs`). Only `serde` and `serde_json` are permitted as external dependencies. Zero hardcoded task/cognitive slots (`speaker`, `context`, `subgoal`, `tool`, `delay`, `2D`), zero backpropagation, zero `HashSet`/`VecDeque` in production code.
+  - `crates/isla-lab`: experimental environments, hard architectural invariant verification (`verify`), and confirmatory suites (`stage12_2..stage12_7`).
 
 ## Learning and Input Contracts
 
-- Core learners receive only anonymous binary observations, executed action copies (`prev_action: Option<u16>`), scalar/binary outcomes, and explicit `missing` / `reset_episode` boundaries.
-- Candidate nomination (`propose`) and prospective validation (`validate`) must stay strictly separated: nominated subtrees start fresh with zero leaf stats and `EvidenceGate = 0.0`, validated strictly on unseen future samples.
-- Read-only queries (`&self`) must leave full serialized state byte-identical; mid-run `save_bytes`/`load_bytes` must continue byte-identically.
+- Core learners receive only anonymous observations, executed action copies, scalar/binary external rewards, and explicit `missing` / `terminal` boundaries.
+- Candidate nomination (`propose`) and prospective validation (`validate`) must stay strictly separated; unverified internal predictions must never self-reinforce without real external execution/audit.
+- Read-only queries (`&self`) must leave full serialized state byte-identical; frozen execution (`learn = false`) must leave `model_bytes()` byte-identical; mid-run `save_bytes`/`load_bytes` must continue byte-identically.
 
 ## Verification Discipline
 
@@ -24,4 +26,4 @@
   deslop-please --lang rust
   git diff --check
   ```
-- Freeze specs in `docs/SPEC.md` before implementation; report failures and outliers without post-hoc threshold edits or seed selection.
+- Strictly follow two-commit pre-registration: freeze core, `verify`, and `docs/SPEC-STAGE*.md` in Commit 1 BEFORE touching unseen confirmatory seeds in Commit 2; report failures and outliers verbatim without post-hoc threshold edits or seed selection.

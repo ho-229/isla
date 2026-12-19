@@ -1,7 +1,7 @@
 //! Stage 12.7 Takeover Credit (`G_i^(k)`) hard architectural invariant verification
 //! (Check #26, dev seeds `8890..=8899`).
 
-use isla_core::expr::next_u32;
+use super::next_u32;
 use isla_core::{
     SignedSrc, Src, TakeoverConfig, TakeoverController, UnifiedDynAgent, UnifiedDynConfig,
     VerifyMode, load_bytes, save_bytes,
