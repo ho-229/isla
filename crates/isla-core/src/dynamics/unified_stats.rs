@@ -7,7 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::SignedSrc;
+use super::{SignedSrc, Src};
 
 const BLOCK_RHO: f64 = 0.92;
 const ARM_RHO: f64 = 0.90;
@@ -51,6 +51,10 @@ pub struct UnifiedDynConfig {
     pub enable_predictive_survival: bool,
     pub enable_predictive_baseline: bool,
     pub enable_active_probe: bool,
+    pub enable_adaptive_rls: bool,
+    pub enable_adaptive_alpha: bool,
+    pub readout_lambda: f64,
+    pub alpha_pool: Vec<f64>,
     pub observe_outcome: bool,
 }
 
@@ -91,6 +95,10 @@ impl UnifiedDynConfig {
             enable_predictive_survival: true,
             enable_predictive_baseline: true,
             enable_active_probe: false,
+            enable_adaptive_rls: false,
+            enable_adaptive_alpha: false,
+            readout_lambda: 0.9992,
+            alpha_pool: vec![1.0, 0.5, 0.25, 0.125],
             observe_outcome: false,
         }
     }
@@ -170,13 +178,17 @@ impl KahanSum {
     }
 }
 
-/// Strictly linear online RLS head over `[Bias, x_{id_1}, ..., x_{id_k}]` (ZERO quadratic `Prod`).
+/// Strictly linear online RLS head over `[Bias, x_{id_1}, ..., x_{id_k}]` (ZERO quadratic `Prod`)
+/// with optional steady-state-gain local meta-plasticity (`beta = ln(1 - lambda)`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct LinRls {
     dim: usize,
     ridge: f64,
     w: Vec<f64>,
     p: Vec<f64>,
+    h: Vec<f64>,
+    beta: f64,
+    e2_ema: f64,
     n: u64,
 }
 
@@ -192,6 +204,9 @@ impl LinRls {
             ridge,
             w: vec![0.0; dim],
             p,
+            h: vec![0.0; dim],
+            beta: -4.5, // initial effective forgetting rate ~0.0111 (lambda ~0.9889)
+            e2_ema: 0.0,
             n: 0,
         }
     }
@@ -205,18 +220,67 @@ impl LinRls {
         let mut next = Self::new(1 + new_ids.len(), self.ridge);
         if !self.w.is_empty() && !next.w.is_empty() {
             next.w[0] = self.w[0];
+            next.h[0] = self.h[0];
         }
         for (ni, &nid) in new_ids.iter().enumerate() {
             if let Some(oi) = old_ids.iter().position(|&oid| oid == nid) {
                 next.w[1 + ni] = self.w[1 + oi];
+                next.h[1 + ni] = self.h[1 + oi];
                 next.p[(1 + ni) * next.dim + (1 + ni)] =
                     (1.0 / self.ridge).min(self.p[(1 + oi) * self.dim + (1 + oi)] * 4.0);
             } else if let Some(&(_, w0)) = warm_weights.iter().find(|(id, _)| *id == nid) {
-                next.w[1 + ni] = w0.clamp(-25.0, 25.0);
+                next.w[1 + ni] = w0.clamp(-1e6, 1e6);
             }
         }
+        next.beta = self.beta;
+        next.e2_ema = self.e2_ema;
         next.n = self.n;
         next
+    }
+
+    #[inline]
+    pub(super) fn eff_lambda(&self) -> f64 {
+        (1.0 - self.beta.exp()).clamp(0.92, 0.9995)
+    }
+
+    /// Copy ONLY plasticity state `(p, h, beta, e2_ema)` from `other` (requires identical `dim`),
+    /// preserving `self.w` bit-for-bit so step-1 predictions are unchanged.
+    pub(super) fn copy_plasticity_from(&mut self, other: &Self) {
+        if self.dim == other.dim {
+            self.p.clone_from(&other.p);
+            self.h.clone_from(&other.h);
+            self.beta = other.beta;
+            self.e2_ema = other.e2_ema;
+        }
+    }
+
+    /// Copy ONLY `(p, beta)` from `other`, preserving `w`, `h`, and `e2_ema`.
+    pub(super) fn copy_p_and_beta_from(&mut self, other: &Self) {
+        if self.dim == other.dim {
+            self.p.clone_from(&other.p);
+            self.beta = other.beta;
+        }
+    }
+
+    /// Copy ONLY covariance precision `p` from `other`, preserving `w`, `h`, `beta`, and `e2_ema`.
+    pub(super) fn copy_p_only_from(&mut self, other: &Self) {
+        if self.dim == other.dim {
+            self.p.clone_from(&other.p);
+        }
+    }
+
+    /// Copy ONLY log-forgetting rate `beta` from `other`, preserving `w`, `p`, `h`, and `e2_ema`.
+    pub(super) fn copy_beta_only_from(&mut self, other: &Self) {
+        if self.dim == other.dim {
+            self.beta = other.beta;
+        }
+    }
+
+    /// Copy ONLY weights `w` from `other` (requires identical `dim`), preserving `self`'s plasticity.
+    pub(super) fn copy_weights_from(&mut self, other: &Self) {
+        if self.dim == other.dim {
+            self.w.clone_from(&other.w);
+        }
     }
 
     #[inline]
@@ -234,10 +298,46 @@ impl LinRls {
     }
 
     pub(super) fn update(&mut self, x: &[f64], target: f64, lambda: f64) {
+        self.update_with_mode(x, target, lambda, false);
+    }
+
+    pub(super) fn update_with_mode(
+        &mut self,
+        x: &[f64],
+        target: f64,
+        base_lambda: f64,
+        adaptive: bool,
+    ) {
         let d = self.dim;
         if d == 0 || x.len() != d {
             return;
         }
+        let err = target - self.predict(x);
+        if adaptive {
+            let mut x_dot_h = 0.0;
+            for i in 0..d {
+                x_dot_h += x[i] * self.h[i];
+            }
+            if self.n >= 8 && self.e2_ema > 1e-18 {
+                // Local O(d) steady-state-gain directional error-autocorrelation heuristic
+                // (approximates d(w)/d(beta) in the steady-state P ~ (1-lambda) C^-1 limit;
+                // NOT exact transient d(P)/d(beta) differentiation).
+                // Positive on correlated regime flips (speed up); negative on i.i.d. noise (cool down).
+                let align = (err * x_dot_h / self.e2_ema).clamp(-3.0, 3.0);
+                self.beta = (self.beta + 0.25 * align).clamp(-6.2, -2.5);
+            }
+            self.e2_ema = if self.n == 0 {
+                err * err
+            } else {
+                0.95 * self.e2_ema + 0.05 * err * err
+            };
+        }
+        let eff_lambda = if adaptive {
+            self.eff_lambda()
+        } else {
+            base_lambda
+        };
+
         let mut px = vec![0.0; d];
         for i in 0..d {
             let row = i * d;
@@ -251,16 +351,25 @@ impl LinRls {
         for i in 0..d {
             xpx += x[i] * px[i];
         }
-        let denom = lambda + xpx;
+        let denom = eff_lambda + xpx;
         if denom <= 1e-12 || !denom.is_finite() {
             return;
         }
-        let err = target - self.predict(x);
         let inv_denom = 1.0 / denom;
-        for i in 0..d {
-            self.w[i] = (self.w[i] + px[i] * inv_denom * err).clamp(-25.0, 25.0);
+        if adaptive {
+            let mut x_dot_h = 0.0;
+            for i in 0..d {
+                x_dot_h += x[i] * self.h[i];
+            }
+            let dh_err = err - x_dot_h;
+            for i in 0..d {
+                self.h[i] = (self.h[i] + px[i] * inv_denom * dh_err).clamp(-1e6, 1e6);
+            }
         }
-        let inv_lam = 1.0 / lambda;
+        for i in 0..d {
+            self.w[i] = (self.w[i] + px[i] * inv_denom * err).clamp(-1e6, 1e6);
+        }
+        let inv_lam = 1.0 / eff_lambda;
         for i in 0..d {
             let row = i * d;
             let pxi = px[i] * inv_denom;
@@ -443,7 +552,7 @@ impl WeightedArmStat {
         }
     }
 
-    fn se_sq(&self) -> Option<f64> {
+    fn se_sq(&self, var_prior: f64) -> Option<f64> {
         if self.blocks < 2 || self.sum_w <= 1e-12 || self.sum_w2 <= 1e-12 {
             return None;
         }
@@ -455,7 +564,12 @@ impl WeightedArmStat {
         if ne < 1.5 {
             return None;
         }
-        let var = (self.m2 / denom).max(1e-6);
+        // Scale-free empirical null-variance floor regularizer (`var_prior / mean_blk_n`):
+        // dampens zero-variance coin-flip streaks on sparse 1-sample blocks while remaining
+        // reward-scale invariant (empirical regularizer, not a universal distribution-free bound).
+        let mean_blk_n = ((self.raw_n as f64) / (self.blocks as f64)).max(1.0);
+        let eff_prior = (var_prior / mean_blk_n).max(1e-18);
+        let var = (self.m2 / denom).max(eff_prior);
         Some(var / ne)
     }
 }
@@ -563,8 +677,8 @@ impl TwoArmStat {
         self.dis_ema * self.diff_mean()
     }
 
-    pub(super) fn t_stat(&self) -> f64 {
-        let (Some(vc), Some(vi)) = (self.cand.se_sq(), self.inc.se_sq()) else {
+    pub(super) fn t_stat_with_prior(&self, var_prior: f64) -> f64 {
+        let (Some(vc), Some(vi)) = (self.cand.se_sq(var_prior), self.inc.se_sq(var_prior)) else {
             return 0.0;
         };
         let se = (vc + vi).sqrt();
@@ -575,8 +689,8 @@ impl TwoArmStat {
         }
     }
 
-    pub(super) fn eff_df(&self) -> f64 {
-        let (Some(vc), Some(vi)) = (self.cand.se_sq(), self.inc.se_sq()) else {
+    pub(super) fn eff_df_with_prior(&self, var_prior: f64) -> f64 {
+        let (Some(vc), Some(vi)) = (self.cand.se_sq(var_prior), self.inc.se_sq(var_prior)) else {
             return 1.0;
         };
         let nc = (self.cand.n_eff() - 1.0).max(1.0);
@@ -587,25 +701,36 @@ impl TwoArmStat {
         ws.min(nc.min(ni)).max(1.0)
     }
 
-    /// Validated superiority with bilateral experience coverage and Cornish-Fisher calibration.
-    pub(super) fn passes(&self, min_arm_blocks: u64, min_gain: f64, z_crit: f64) -> bool {
-        if self.min_arm_blocks() < min_arm_blocks || self.min_arm_eff() < 3.5 {
+    /// Validated superiority with bilateral experience coverage, empirical-Bayes variance
+    /// regularization, and bottleneck-capped Cornish-Fisher calibration.
+    pub(super) fn passes_with_prior(
+        &self,
+        min_arm_blocks: u64,
+        min_arm_eff: f64,
+        min_gain: f64,
+        z_crit: f64,
+        var_prior: f64,
+    ) -> bool {
+        if self.min_arm_blocks() < min_arm_blocks || self.min_arm_eff() < min_arm_eff {
             return false;
         }
         if self.total_gain() <= min_gain {
             return false;
         }
-        self.t_stat() >= cornish_fisher_t(z_crit, self.eff_df())
+        self.t_stat_with_prior(var_prior)
+            >= cornish_fisher_t(z_crit, self.eff_df_with_prior(var_prior))
     }
 
     /// True when the challenger arm already has sufficient evidence showing it is worse.
-    pub(super) fn is_refuted(&self) -> bool {
-        self.min_arm_blocks() >= 3 && self.min_arm_eff() >= 2.5 && self.t_stat() <= -2.0
+    pub(super) fn is_refuted_with_prior(&self, var_prior: f64) -> bool {
+        self.min_arm_blocks() >= 3
+            && self.min_arm_eff() >= 2.5
+            && self.t_stat_with_prior(var_prior) <= -2.0
     }
 
     /// True when challenger arm coverage is still below target and not yet refuted.
-    pub(super) fn needs_probe(&self) -> bool {
-        self.cand.n_eff() < 6.0 && !self.is_refuted()
+    pub(super) fn needs_probe_with_prior(&self, var_prior: f64) -> bool {
+        self.cand.n_eff() < 6.0 && !self.is_refuted_with_prior(var_prior)
     }
 }
 
@@ -698,5 +823,95 @@ pub(super) fn disagreement_arms(
             (dw, w)
         }
         _ => (0.0, None),
+    }
+}
+
+/// Internal state of one dynamical unit in `UnifiedDynAgent`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct UniUnit {
+    pub(super) id: u64,
+    pub(super) j: SignedSrc,
+    pub(super) k: SignedSrc,
+    pub(super) l: SignedSrc,
+    pub(super) alpha: f64,
+    pub(super) fixed_seed: bool,
+    pub(super) x_mean: f64,
+    pub(super) x_var: f64,
+    pub(super) w_trial: Vec<f64>,
+    pub(super) w_n: Vec<u64>,
+    pub(super) u_trial: Vec<f64>,
+    pub(super) c: f64,
+    pub(super) stat: BlockStat,
+    pub(super) act_stat: TwoArmStat,
+    pub(super) act_surplus_ema: f64,
+    pub(super) swap_target: Option<u64>,
+    pub(super) w_swap: Vec<f64>,
+    pub(super) w_swap_n: Vec<u64>,
+    pub(super) swap_stat: TwoArmStat,
+    pub(super) surplus_ema: f64,
+    pub(super) energy: f64,
+    pub(super) pass_buf: f64,
+    pub(super) direct_gain_total: f64,
+    pub(super) trophic_in_total: f64,
+    pub(super) proven: bool,
+    pub(super) last_active_step: u64,
+    pub(super) age: u64,
+}
+
+impl UniUnit {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new(
+        id: u64,
+        j: SignedSrc,
+        k: SignedSrc,
+        l: SignedSrc,
+        alpha: f64,
+        act_dim: usize,
+        init_e: f64,
+        fixed_seed: bool,
+    ) -> Self {
+        Self {
+            id,
+            j,
+            k,
+            l,
+            alpha: alpha.clamp(0.0, 1.0),
+            fixed_seed,
+            x_mean: 0.0,
+            x_var: 0.0,
+            w_trial: vec![0.0; act_dim],
+            w_n: vec![0; act_dim],
+            u_trial: vec![0.0; act_dim],
+            c: if fixed_seed { 1.0 } else { 0.0 },
+            stat: BlockStat::new(),
+            act_stat: TwoArmStat::new(),
+            act_surplus_ema: 0.0,
+            swap_target: None,
+            w_swap: vec![0.0; act_dim],
+            w_swap_n: vec![0; act_dim],
+            swap_stat: TwoArmStat::new(),
+            surplus_ema: 0.0,
+            energy: init_e,
+            pass_buf: 0.0,
+            direct_gain_total: 0.0,
+            trophic_in_total: 0.0,
+            proven: fixed_seed,
+            last_active_step: 0,
+            age: 0,
+        }
+    }
+
+    pub(super) fn distinct_unit_parents(&self, units: &[UniUnit]) -> Vec<u64> {
+        let mut out = Vec::new();
+        for s in [self.j.src, self.k.src, self.l.src] {
+            if let Src::Unit(pid) = s
+                && pid != self.id
+                && units.iter().any(|u| u.id == pid)
+                && !out.contains(&pid)
+            {
+                out.push(pid);
+            }
+        }
+        out
     }
 }

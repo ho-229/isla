@@ -1293,3 +1293,276 @@ pub(super) fn check_stage12_5_coverage_and_fixes() -> bool {
     );
     true
 }
+
+pub(super) fn check_stage12_6_plasticity_memory() -> bool {
+    let sign = |r: &mut u64| if (next_u32(r) & 1) == 0 { 1.0 } else { -1.0 };
+    let u01 = |r: &mut u64| (next_u32(r) as f64) / ((u32::MAX as f64) + 1.0);
+    let sample_p = |probs: &[f64], r: &mut u64| -> usize {
+        let u = u01(r);
+        let mut acc = 0.0;
+        for (i, &p) in probs.iter().enumerate() {
+            acc += p;
+            if u < acc {
+                return i;
+            }
+        }
+        probs.len().saturating_sub(1)
+    };
+
+    // 1. Triple contract (read-only byte-exactness, frozen model_bytes parity, mid-run checkpoint
+    //    continuation parity) with BOTH enable_adaptive_rls=true & enable_adaptive_alpha=true (seed 8790).
+    {
+        let mut cfg = UnifiedDynConfig::new(3, 2, 8790);
+        cfg.max_active_units = 2;
+        cfg.enable_adaptive_rls = true;
+        cfg.enable_adaptive_alpha = true;
+        cfg.enable_active_probe = true;
+        cfg.alpha_pool = vec![1.0, 0.25, 0.0625, 0.015625];
+        let mut ag = UnifiedDynAgent::new(cfg);
+        let mut er = 8791u64;
+        let mut pr = 8792u64;
+        let mut obs = [sign(&mut er), sign(&mut er), sign(&mut er)];
+        ag.step_observe(&obs, None);
+        for step in 0..1_200 {
+            let (probs, _) = ag.query_action_policy(0.15);
+            let a = sample_p(&probs, &mut pr);
+            let a_sign = if a == 1 { 1.0 } else { -1.0 };
+            let r = if a_sign * obs[0] > 0.0 { 1.0 } else { 0.0 };
+            obs = [sign(&mut er), sign(&mut er), sign(&mut er)];
+            ag.step_transition_with_policy(a, Some(&probs), r, &obs, false, true);
+            if !ag.active_set_consistent() || ag.dangling_ref_count() != 0 {
+                println!("  [FAIL] Stage 12.6 triple invariant failed at step={step}");
+                return false;
+            }
+        }
+        if ag.conservation_error() >= 1e-12 {
+            println!(
+                "  [FAIL] Stage 12.6 Kahan conservation={:e}",
+                ag.conservation_error()
+            );
+            return false;
+        }
+        let before = save_bytes(&ag).unwrap();
+        let _ = ag.query_action();
+        let _ = ag.query_q_values();
+        let _ = ag.query_action_policy(0.10);
+        let _ = ag.readout_lambdas();
+        for u in ag.units() {
+            let _ = ag.unit_alpha(u.id);
+            let _ = ag.unit_v_state(u.id);
+        }
+        if before != save_bytes(&ag).unwrap() {
+            println!("  [FAIL] Stage 12.6 read-only query mutated adaptive state");
+            return false;
+        }
+        let mb = ag.model_bytes().unwrap();
+        let mut fz = ag.clone();
+        for _ in 0..40 {
+            let no = [sign(&mut er), sign(&mut er), sign(&mut er)];
+            fz.step_transition_with_policy(0, Some(&[0.5, 0.5]), 1.0, &no, false, false);
+        }
+        if mb != fz.model_bytes().unwrap() {
+            println!("  [FAIL] Stage 12.6 frozen execution mutated model_bytes");
+            return false;
+        }
+        let mut copy: UnifiedDynAgent = load_bytes(&before).unwrap();
+        for _ in 0..80 {
+            let (p1, f1) = ag.query_action_policy(0.10);
+            let (p2, f2) = copy.query_action_policy(0.10);
+            if p1 != p2 || f1 != f2 || ag.readout_lambdas() != copy.readout_lambdas() {
+                println!("  [FAIL] Stage 12.6 checkpoint query diverged");
+                return false;
+            }
+            let a = sample_p(&p1, &mut pr);
+            let a_sign = if a == 1 { 1.0 } else { -1.0 };
+            let r = if a_sign * obs[0] > 0.0 { 1.0 } else { 0.0 };
+            obs = [sign(&mut er), sign(&mut er), sign(&mut er)];
+            ag.step_transition_with_policy(a, Some(&p1), r, &obs, false, true);
+            copy.step_transition_with_policy(a, Some(&p2), r, &obs, false, true);
+        }
+        if save_bytes(&ag).unwrap() != save_bytes(&copy).unwrap() {
+            println!("  [FAIL] Stage 12.6 checkpoint continuation diverged");
+            return false;
+        }
+    }
+
+    // 2. Bit-exact step-1 Q/action identity across all readout component swaps & unit alpha swap (seed 8793).
+    {
+        let mk = |seed: u64| {
+            let mut cfg = UnifiedDynConfig::new(2, 2, seed);
+            cfg.substeps = 1;
+            cfg.enable_evolution = false;
+            cfg.enable_adaptive_rls = true;
+            cfg.enable_adaptive_alpha = true;
+            let mut ag = UnifiedDynAgent::new(cfg);
+            let uid = ag.add_unit(
+                SignedSrc::new(Src::Obs(0), false),
+                SignedSrc::ONE,
+                SignedSrc::ONE,
+                0.25,
+                true,
+            );
+            (ag, uid)
+        };
+        let (mut a1, u1) = mk(8793);
+        let (mut a2, u2) = mk(8793);
+        let mut er1 = 8794u64;
+        let mut er2 = 8794u64;
+        let mut pr1 = 8795u64;
+        let mut pr2 = 8795u64;
+        let mut x1 = [sign(&mut er1), sign(&mut er1)];
+        let mut x2 = [sign(&mut er2), sign(&mut er2)];
+        a1.step_observe(&x1, None);
+        a2.step_observe(&x2, None);
+        for t in 0..800 {
+            let p1 = [0.5, 0.5];
+            let act1 = sample_p(&p1, &mut pr1);
+            let law1 = if ((t / 100) % 2) == 0 { 1.0 } else { -1.0 };
+            let r1 = 0.5 + 0.25 * law1 * (if act1 == 1 { 1.0 } else { -1.0 }) * x1[0];
+            x1 = [sign(&mut er1), sign(&mut er1)];
+            a1.step_transition_with_policy(act1, Some(&p1), r1, &x1, false, true);
+
+            let act2 = sample_p(&p1, &mut pr2);
+            let law2 = if u01(&mut er2) < 0.25 { -1.0 } else { 1.0 };
+            let r2 = 0.5 + 0.25 * law2 * (if act2 == 1 { 1.0 } else { -1.0 }) * x2[0];
+            x2 = [sign(&mut er2), sign(&mut er2)];
+            a2.step_transition_with_policy(act2, Some(&p1), r2, &x2, false, true);
+        }
+        let q_base = a2.query_q_values();
+        let act_base = a2.query_action();
+        let mut s_beta = a2.clone();
+        s_beta.swap_readout_beta_only_from(&a1);
+        let mut s_p = a2.clone();
+        s_p.swap_readout_p_only_from(&a1);
+        let mut s_pb = a2.clone();
+        s_pb.swap_readout_p_and_beta_from(&a1);
+        let mut s_full = a2.clone();
+        s_full.swap_readout_plasticity_from(&a1);
+        let mut s_alpha = a2.clone();
+        s_alpha.set_unit_alpha(u2, a1.unit_alpha(u1).unwrap());
+        for (name, c) in [
+            ("beta", &s_beta),
+            ("P", &s_p),
+            ("P+beta", &s_pb),
+            ("full", &s_full),
+            ("alpha", &s_alpha),
+        ] {
+            if c.query_q_values() != q_base || c.query_action() != act_base {
+                println!("  [FAIL] Stage 12.6 swap ({name}) changed step-1 Q/action");
+                return false;
+            }
+        }
+    }
+
+    // 3. Pre-seeded local reward-scale invariance across 1e-3 / 1.0 / 1e+3 (seed 8796).
+    {
+        let mut lams = [0.0; 3];
+        let mut alphas = [0.0; 3];
+        for (idx, scale) in [1e-3f64, 1.0, 1e3].into_iter().enumerate() {
+            let mut cfg = UnifiedDynConfig::new(2, 2, 8796);
+            cfg.substeps = 1;
+            cfg.enable_evolution = false;
+            cfg.enable_adaptive_rls = true;
+            cfg.enable_adaptive_alpha = true;
+            let mut ag = UnifiedDynAgent::new(cfg);
+            let uid = ag.add_unit(
+                SignedSrc::new(Src::Obs(0), false),
+                SignedSrc::ONE,
+                SignedSrc::ONE,
+                0.25,
+                true,
+            );
+            let mut er = 8797u64;
+            let mut pr = 8798u64;
+            let mut hist = [0.0f64; 31];
+            let mut y = sign(&mut er);
+            hist[0] = y;
+            ag.step_observe(&[y, sign(&mut er)], None);
+            for t in 1..2_000usize {
+                let probs = [0.5, 0.5];
+                let a = sample_p(&probs, &mut pr);
+                let maj = if hist.iter().sum::<f64>() >= 0.0 {
+                    1.0
+                } else {
+                    -1.0
+                };
+                let r = scale * (0.5 + 0.5 * (if a == 1 { 1.0 } else { -1.0 }) * maj);
+                y = sign(&mut er);
+                hist[t % 31] = y;
+                ag.step_transition_with_policy(
+                    a,
+                    Some(&probs),
+                    r,
+                    &[y, sign(&mut er)],
+                    false,
+                    true,
+                );
+            }
+            let ls = ag.readout_lambdas();
+            lams[idx] = 0.5 * (ls[0] + ls[1]);
+            alphas[idx] = ag.unit_alpha(uid).unwrap();
+        }
+        let l_sp = (lams[0] - lams[1]).abs().max((lams[2] - lams[1]).abs());
+        let a_sp = (alphas[0] - alphas[1])
+            .abs()
+            .max((alphas[2] - alphas[1]).abs());
+        if l_sp >= 1e-12 || a_sp >= 1e-12 {
+            println!(
+                "  [FAIL] Stage 12.6 pre-seeded scale invariance violated l_sp={l_sp:e} a_sp={a_sp:e}"
+            );
+            return false;
+        }
+    }
+
+    // 4. Fair 50/50 & 5% sparse skewed 5ch 3-act active-probe WN silence with adaptive flags ON (seed 8799).
+    for (sparse, seed_off) in [(false, 0u64), (true, 1u64)] {
+        let mut cfg = UnifiedDynConfig::new(5, 3, 8799 - seed_off);
+        cfg.enable_active_probe = true;
+        cfg.enable_adaptive_rls = true;
+        cfg.enable_adaptive_alpha = true;
+        let mut wn = UnifiedDynAgent::new(cfg);
+        let mut wr = (8799 - seed_off) * 197 + 1;
+        let mut pr = (8799 - seed_off) * 197 + 2;
+        let rand5 = |r: &mut u64| -> [f64; 5] { [sign(r), sign(r), sign(r), sign(r), sign(r)] };
+        let o0 = rand5(&mut wr);
+        wn.step_observe(&o0, None);
+        let mut probes = 0usize;
+        for step in 0..6_000 {
+            let (probs, probed) = wn.query_action_policy(0.20);
+            if probed {
+                probes += 1;
+            }
+            let a = sample_p(&probs, &mut pr);
+            let r = if sparse {
+                if u01(&mut wr) < 0.05 { 1.0 } else { 0.0 }
+            } else {
+                f64::from(next_u32(&mut wr) & 1)
+            };
+            let no = rand5(&mut wr);
+            wn.step_transition_with_policy(a, Some(&probs), r, &no, false, true);
+            if !wn.active_set_consistent() || wn.dangling_ref_count() != 0 {
+                println!("  [FAIL] Stage 12.6 WN invariant failed sparse={sparse} step={step}");
+                return false;
+            }
+        }
+        let wst = wn.stats();
+        if wst.max_c_seen != 0.0
+            || wst.active_steps_total != 0
+            || wst.swaps_total != 0
+            || probes != 0
+            || wst.ext_injected_total > 1e-12
+            || wn.conservation_error() >= 1e-12
+        {
+            println!(
+                "  [FAIL] Stage 12.6 WN silence violated sparse={sparse} max_c={} act={} sw={} p={}",
+                wst.max_c_seen, wst.active_steps_total, wst.swaps_total, probes
+            );
+            return false;
+        }
+    }
+
+    println!(
+        "  [PASS] Stage 12.6 plasticity memory (adaptive triple+ckpt / bit-exact swap components / pre-seeded 1e-3..1e+3 scale / fair+5%-sparse 3-act WN silence)"
+    );
+    true
+}

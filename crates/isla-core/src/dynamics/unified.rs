@@ -22,7 +22,7 @@ use super::unified_nom::{
     next_f64, next_u64, next_usize, pick_by_residual_unified, propose_second_order_single,
 };
 use super::unified_stats::{
-    BlockStat, IPW_MIN_PROB, KahanSum, LinRls, TwoArmStat, cornish_fisher_t, disagreement_arms,
+    IPW_MIN_PROB, KahanSum, LinRls, TwoArmStat, UniUnit, cornish_fisher_t, disagreement_arms,
     greedy_argmax, pair_positivity, policy_prob,
 };
 pub use super::unified_stats::{UnifiedDynConfig, UnifiedDynStats, UnifiedUnitInfo};
@@ -30,106 +30,12 @@ use super::{SignedSrc, Src};
 
 const ALPHAS: [f64; 4] = [1.0, 0.5, 0.25, 0.125];
 const LIN_RIDGE: f64 = 0.04;
-const LIN_LAMBDA: f64 = 0.9992;
 const AUX_LAMBDA: f64 = 0.9985;
-const MIN_ARM_BLOCKS: u64 = 4;
+const MIN_JOIN_BLOCKS: u64 = 8;
+const MIN_JOIN_EFF: f64 = 6.0;
+const MIN_SWAP_BLOCKS: u64 = 6;
+const MIN_SWAP_EFF: f64 = 5.0;
 const MAX_BG_UNITS: usize = 4;
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct UniUnit {
-    id: u64,
-    j: SignedSrc,
-    k: SignedSrc,
-    l: SignedSrc,
-    alpha: f64,
-    fixed_seed: bool,
-    x_mean: f64,
-    x_var: f64,
-    // O(1) local scalar prospective heads for inactive units (`c == 0`)
-    w_trial: Vec<f64>,
-    w_n: Vec<u64>,
-    u_trial: Vec<f64>,
-    // Unified conductance `c in [0, 1]` and prospective blocked Welford stats
-    c: f64,
-    stat: BlockStat,
-    // Bilateral propensity-weighted behavioral evidence (`TwoArmStat`) & deployable swap (`M - j + i`)
-    act_stat: TwoArmStat,
-    act_surplus_ema: f64,
-    swap_target: Option<u64>,
-    w_swap: Vec<f64>,
-    w_swap_n: Vec<u64>,
-    swap_stat: TwoArmStat,
-    // Exact pre-update actual-contribution surplus & trophic economy
-    surplus_ema: f64,
-    energy: f64,
-    pass_buf: f64,
-    direct_gain_total: f64,
-    trophic_in_total: f64,
-    proven: bool,
-    last_active_step: u64,
-    age: u64,
-}
-
-impl UniUnit {
-    fn new(
-        id: u64,
-        j: SignedSrc,
-        k: SignedSrc,
-        l: SignedSrc,
-        alpha: f64,
-        act_dim: usize,
-        init_e: f64,
-        fixed_seed: bool,
-    ) -> Self {
-        Self {
-            id,
-            j,
-            k,
-            l,
-            alpha: alpha.clamp(0.0, 1.0),
-            fixed_seed,
-            x_mean: 0.0,
-            x_var: 0.0,
-            w_trial: vec![0.0; act_dim],
-            w_n: vec![0; act_dim],
-            u_trial: vec![0.0; act_dim],
-            c: if fixed_seed { 1.0 } else { 0.0 },
-            stat: BlockStat::new(),
-            act_stat: TwoArmStat::new(),
-            act_surplus_ema: 0.0,
-            swap_target: None,
-            w_swap: vec![0.0; act_dim],
-            w_swap_n: vec![0; act_dim],
-            swap_stat: TwoArmStat::new(),
-            surplus_ema: 0.0,
-            energy: init_e,
-            pass_buf: 0.0,
-            direct_gain_total: 0.0,
-            trophic_in_total: 0.0,
-            proven: fixed_seed,
-            last_active_step: 0,
-            age: 0,
-        }
-    }
-
-    fn canonical_key(&self) -> (SignedSrc, SignedSrc, SignedSrc, u64) {
-        canonical_tuple(self.j, self.k, self.l, self.alpha)
-    }
-
-    fn distinct_unit_parents(&self, units: &[UniUnit]) -> Vec<u64> {
-        let mut out = Vec::new();
-        for s in [self.j.src, self.k.src, self.l.src] {
-            if let Src::Unit(pid) = s
-                && pid != self.id
-                && units.iter().any(|u| u.id == pid)
-                && !out.contains(&pid)
-            {
-                out.push(pid);
-            }
-        }
-        out
-    }
-}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct UnifiedModel {
@@ -167,6 +73,7 @@ struct UnifiedModel {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct UnifiedRuntime {
     states: Vec<(u64, f64)>,
+    v_states: Vec<(u64, f64)>,
     last_gates: Vec<(u64, f64)>,
     last_substep_states: Vec<Vec<(u64, f64)>>,
     last_obs: Vec<f64>,
@@ -222,6 +129,7 @@ impl UnifiedDynAgent {
             },
             rt: UnifiedRuntime {
                 states: Vec::new(),
+                v_states: Vec::new(),
                 last_gates: Vec::new(),
                 last_substep_states: Vec::new(),
                 last_obs: vec![0.0; obs_dim],
@@ -243,6 +151,9 @@ impl UnifiedDynAgent {
 
     pub fn reset_episode(&mut self) {
         for (_, v) in &mut self.rt.states {
+            *v = 0.0;
+        }
+        for (_, v) in &mut self.rt.v_states {
             *v = 0.0;
         }
         self.rt.last_gates.clear();
@@ -282,6 +193,7 @@ impl UnifiedDynAgent {
             active,
         ));
         self.rt.states.push((id, 0.0));
+        self.rt.v_states.push((id, 0.0));
         if active {
             self.sync_active_core();
         }
@@ -300,6 +212,85 @@ impl UnifiedDynAgent {
             .iter()
             .find(|(uid, _)| *uid == id)
             .map(|(_, v)| *v)
+    }
+
+    pub fn unit_v_state(&self, id: u64) -> Option<f64> {
+        self.rt
+            .v_states
+            .iter()
+            .find(|(uid, _)| *uid == id)
+            .map(|(_, v)| *v)
+    }
+
+    pub fn set_unit_v_state(&mut self, id: u64, value: f64) {
+        if let Some((_, v)) = self.rt.v_states.iter_mut().find(|(uid, _)| *uid == id) {
+            *v = value.clamp(-1.0, 1.0);
+        }
+    }
+
+    pub fn unit_alpha(&self, id: u64) -> Option<f64> {
+        self.model
+            .units
+            .iter()
+            .find(|u| u.id == id)
+            .map(|u| u.alpha)
+    }
+
+    pub fn set_unit_alpha(&mut self, id: u64, alpha: f64) {
+        if let Some(u) = self.model.units.iter_mut().find(|u| u.id == id) {
+            u.alpha = alpha.clamp(0.0, 1.0);
+        }
+    }
+
+    pub fn readout_lambdas(&self) -> Vec<f64> {
+        let base_lam = self.model.cfg.readout_lambda.clamp(0.5, 0.9999);
+        self.model
+            .r_core
+            .iter()
+            .map(|r| {
+                if self.model.cfg.enable_adaptive_rls {
+                    r.eff_lambda()
+                } else {
+                    base_lam
+                }
+            })
+            .collect()
+    }
+
+    /// Copy ONLY readout plasticity state `(P, h, beta, e2_ema)` from `other`, preserving
+    /// readout weights `w` bit-for-bit so step-1 predictions and greedy actions are identical.
+    pub fn swap_readout_plasticity_from(&mut self, other: &Self) {
+        for (dst, src) in self.model.r_core.iter_mut().zip(other.model.r_core.iter()) {
+            dst.copy_plasticity_from(src);
+        }
+    }
+
+    /// Copy ONLY `(P, beta)` from `other` (preserving `w`, `h`, and `e2_ema`).
+    pub fn swap_readout_p_and_beta_from(&mut self, other: &Self) {
+        for (dst, src) in self.model.r_core.iter_mut().zip(other.model.r_core.iter()) {
+            dst.copy_p_and_beta_from(src);
+        }
+    }
+
+    /// Copy ONLY covariance matrix `P` from `other` (preserving `w`, `h`, `beta`, and `e2_ema`).
+    pub fn swap_readout_p_only_from(&mut self, other: &Self) {
+        for (dst, src) in self.model.r_core.iter_mut().zip(other.model.r_core.iter()) {
+            dst.copy_p_only_from(src);
+        }
+    }
+
+    /// Copy ONLY log-forgetting rate `beta` from `other` (preserving `w`, `P`, `h`, and `e2_ema`).
+    pub fn swap_readout_beta_only_from(&mut self, other: &Self) {
+        for (dst, src) in self.model.r_core.iter_mut().zip(other.model.r_core.iter()) {
+            dst.copy_beta_only_from(src);
+        }
+    }
+
+    /// Copy ONLY readout weights `w` from `other`, preserving `self`'s plasticity state.
+    pub fn copy_readout_weights_from(&mut self, other: &Self) {
+        for (dst, src) in self.model.r_core.iter_mut().zip(other.model.r_core.iter()) {
+            dst.copy_weights_from(src);
+        }
     }
 
     pub fn units(&self) -> Vec<UnifiedUnitInfo> {
@@ -434,12 +425,15 @@ impl UnifiedDynAgent {
 
         for _ in 0..substeps {
             let old_states = self.rt.states.clone();
+            let old_v_states = self.rt.v_states.clone();
             substep_snaps.push(old_states.clone());
             let mut new_states = Vec::with_capacity(self.model.units.len());
+            let mut new_v_states = Vec::with_capacity(self.model.units.len());
             last_gates.clear();
 
             for u in &self.model.units {
                 let x_old = lookup_state(&old_states, u.id);
+                let v_old = lookup_state(&old_v_states, u.id);
                 let vj = eval_signed(u.j, obs, prev_act, outcome, &old_states);
                 let vk = eval_signed(u.k, obs, prev_act, outcome, &old_states);
                 let g_gate = if let Some(ov) = gate_override
@@ -454,10 +448,13 @@ impl UnifiedDynAgent {
                 };
                 let rate = (u.alpha * g_gate).clamp(0.0, 1.0);
                 let x_new = (x_old + rate * (vj * vk - x_old)).clamp(-1.0, 1.0);
+                let v_new = (v_old + rate * (x_old - v_old)).clamp(-1.0, 1.0);
                 new_states.push((u.id, x_new));
+                new_v_states.push((u.id, v_new));
                 last_gates.push((u.id, g_gate));
             }
             self.rt.states = new_states;
+            self.rt.v_states = new_v_states;
         }
 
         self.rt.last_gates = last_gates.clone();
@@ -549,6 +546,11 @@ impl UnifiedDynAgent {
         }
     }
 
+    #[inline]
+    fn arm_var_prior(&self) -> f64 {
+        self.model.l_full_bg_ema.max(1e-6)
+    }
+
     fn sync_active_core(&mut self) {
         self.sync_active_core_warm(&[], &[]);
     }
@@ -557,6 +559,7 @@ impl UnifiedDynAgent {
         let use_act_rank = self.model.cfg.enable_action_value && self.model.has_seen_ipw;
         let min_gain = self.model.cfg.activate_min_gain;
         let min_t = self.model.cfg.activate_t_stat;
+        let var_prior = self.arm_var_prior();
         let mut desired: Vec<(u64, f64, f64)> = self
             .model
             .units
@@ -570,7 +573,15 @@ impl UnifiedDynAgent {
                 };
                 let act_v = if u.fixed_seed {
                     1e9
-                } else if use_act_rank && u.act_stat.passes(MIN_ARM_BLOCKS, min_gain, min_t) {
+                } else if use_act_rank
+                    && u.act_stat.passes_with_prior(
+                        MIN_JOIN_BLOCKS,
+                        MIN_JOIN_EFF,
+                        min_gain,
+                        min_t,
+                        var_prior,
+                    )
+                {
                     u.act_stat.total_gain()
                 } else {
                     0.0
@@ -708,6 +719,7 @@ impl UnifiedDynAgent {
             );
         }
 
+        let var_prior = self.arm_var_prior();
         let surprised = self.model.l_full_bg_ema > 0.02;
         let mut best_margin = 0.08f64;
         let mut probe_act: Option<usize> = None;
@@ -722,7 +734,9 @@ impl UnifiedDynAgent {
             }
             let xc = lookup_state(&self.rt.states, u.id) - u.x_mean;
             if core_full {
-                if !u.swap_stat.needs_probe() || !u.w_swap_n.iter().any(|&n| n >= 16) {
+                if !u.swap_stat.needs_probe_with_prior(var_prior)
+                    || !u.w_swap_n.iter().any(|&n| n >= 16)
+                {
                     continue;
                 }
                 let Some(tid) = u.swap_target else {
@@ -744,7 +758,8 @@ impl UnifiedDynAgent {
                     }
                 }
             } else {
-                if !u.act_stat.needs_probe() || !u.w_n.iter().any(|&n| n >= 16) {
+                if !u.act_stat.needs_probe_with_prior(var_prior) || !u.w_n.iter().any(|&n| n >= 16)
+                {
                     continue;
                 }
                 let q_join: Vec<f64> = (0..act_dim)
@@ -847,6 +862,7 @@ impl UnifiedDynAgent {
 
         // 1. Snapshot pre-transition state & strictly linear active predictions across all actions.
         let states_before = self.rt.states.clone();
+        let v_states_before = self.rt.v_states.clone();
         let substep_snaps_before = self.rt.last_substep_states.clone();
         let obs_before = self.rt.last_obs.clone();
         let prev_act_before = self.rt.last_prev_act;
@@ -1005,6 +1021,7 @@ impl UnifiedDynAgent {
         let graded = self.model.cfg.graded_conductance;
         let cur_step = self.model.step;
         let act_gated_full = self.model.cfg.enable_action_value && self.model.has_seen_ipw;
+        let var_prior = self.arm_var_prior();
 
         let mut step_actual_g = vec![0.0; self.model.units.len()];
         let mut step_act_g = vec![0.0; self.model.units.len()];
@@ -1159,7 +1176,13 @@ impl UnifiedDynAgent {
                                 if !u.fixed_seed
                                     && pair_ok
                                     && u.x_var >= 1e-4
-                                    && u.swap_stat.passes(MIN_ARM_BLOCKS, min_gain, min_t)
+                                    && u.swap_stat.passes_with_prior(
+                                        MIN_SWAP_BLOCKS,
+                                        MIN_SWAP_EFF,
+                                        min_gain,
+                                        min_t,
+                                        var_prior,
+                                    )
                                 {
                                     let gm = u.swap_stat.total_gain();
                                     if best_swap.as_ref().is_none_or(|b| gm > b.2) {
@@ -1201,13 +1224,19 @@ impl UnifiedDynAgent {
                     && u.x_var >= 1e-4
                     && u.act_stat.min_arm_blocks() >= 2
                     && u.act_stat.total_gain() > 0.5 * min_gain
-                    && u.act_stat.t_stat() >= 1.5;
+                    && u.act_stat.t_stat_with_prior(var_prior) >= 1.5;
                 let act_join = valid_probs.is_some()
                     && c_before == 0.0
                     && !core_full
                     && u.x_var >= 1e-4
                     && u.stat.gain_mean() >= -min_gain
-                    && u.act_stat.passes(MIN_ARM_BLOCKS, min_gain, min_t);
+                    && u.act_stat.passes_with_prior(
+                        MIN_JOIN_BLOCKS,
+                        MIN_JOIN_EFF,
+                        min_gain,
+                        min_t,
+                        var_prior,
+                    );
                 let stay_active = (c_before > 0.0
                     && u.x_var >= 1e-4
                     && u.stat.gain_mean() > 0.5 * min_gain
@@ -1253,6 +1282,20 @@ impl UnifiedDynAgent {
                 u.last_active_step = cur_step;
             }
 
+            if self.model.cfg.enable_adaptive_alpha
+                && !self.model.cfg.fixed_alpha_one
+                && let Some(ap) = active_pos
+                && self.model.l_full_bg_ema > 1e-18
+            {
+                let v_raw = lookup_state(&v_states_before, u.id);
+                let wr = self.model.r_core[act].weight(1 + ap);
+                let sens = x_raw - v_raw;
+                let grad =
+                    (err_r_bg * c_before * wr * sens / self.model.l_full_bg_ema).clamp(-2.0, 2.0);
+                let log_a = (u.alpha.max(0.002).ln() + 0.005 * grad).clamp(0.002f64.ln(), 0.0);
+                u.alpha = log_a.exp();
+            }
+
             // Update running centering & variance strictly post-evaluation
             u.age += 1;
             let bm = (1.0 / (u.age as f64)).max(0.005);
@@ -1266,7 +1309,13 @@ impl UnifiedDynAgent {
         self.model.act_n[act] += 1;
         let base_lr = (1.0 / (self.model.act_n[act] as f64)).max(0.01);
         self.model.base_r[act] += base_lr * (reward - self.model.base_r[act]);
-        self.model.r_core[act].update(&phi_before, reward, LIN_LAMBDA);
+        let base_lam = self.model.cfg.readout_lambda.clamp(0.5, 0.9999);
+        self.model.r_core[act].update_with_mode(
+            &phi_before,
+            reward,
+            base_lam,
+            self.model.cfg.enable_adaptive_rls,
+        );
         if self.model.cfg.enable_predictive_baseline
             && self.model.has_seen_ipw
             && !self.model.bg_ids.is_empty()
@@ -1591,6 +1640,7 @@ impl UnifiedDynAgent {
             }
         }
         self.rt.states.retain(|(uid, _)| !cone.contains(uid));
+        self.rt.v_states.retain(|(uid, _)| !cone.contains(uid));
         for u in &mut self.model.units {
             if let Some(tid) = u.swap_target
                 && cone.contains(&tid)
@@ -1729,7 +1779,7 @@ impl UnifiedDynAgent {
             .model
             .units
             .iter()
-            .map(UniUnit::canonical_key)
+            .map(|u| canonical_tuple(u.j, u.k, u.l, u.alpha))
             .collect();
         let obs_cursor = self.model.obs_cursor;
         let view = NomView {
@@ -1842,12 +1892,16 @@ impl UnifiedDynAgent {
             false,
         ));
         self.rt.states.push((id, 0.0));
+        self.rt.v_states.push((id, 0.0));
         self.model.mutations_total += 1;
     }
 
     fn sample_alpha(&mut self) -> f64 {
         if self.model.cfg.fixed_alpha_one {
             1.0
+        } else if !self.model.cfg.alpha_pool.is_empty() {
+            let idx = next_usize(&mut self.model.rng, self.model.cfg.alpha_pool.len());
+            self.model.cfg.alpha_pool[idx].clamp(1e-4, 1.0)
         } else {
             ALPHAS[next_usize(&mut self.model.rng, ALPHAS.len())]
         }
