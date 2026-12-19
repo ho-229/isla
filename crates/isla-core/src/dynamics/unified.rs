@@ -1,19 +1,8 @@
-//! Stage 12.2 unified equation-level dynamical learner (`UnifiedDynAgent`):
-//! 1. Single universal bounded gated bilinear equation with `K = 2` internal micro-ticks per
-//!    environment step (moving all multiplication, gating, lag, and 2-step subtraction inside
-//!    the graph — zero quadratic `Prod(a, b)` readout privilege).
-//! 2. Strictly LINEAR readout (`Q(x, a) = R_hat(x, a) + gamma * U_hat(x, a)`): compact linear-only
-//!    `LinRls` over currently active units (`c_i > 0`, `<= max_active_units`, zero `Prod(a, b)`)
-//!    paired with O(1) local scalar prospective evaluators for inactive units (`c_i == 0`, zero
-//!    `TrialProbe` partner tables, zero `DyadProbe`, zero global probe wiping on core updates).
-//! 3. Exact separation of potential gain `g_i(1)` (with matched 1D bias cancellation for
-//!    strictly prospective activation) from actual pre-update contribution `g_i(c_i)` for
-//!    conserved trophic energy flow (`3-term conservation < 1e-11`, zero-dangling atomic cone GC).
-//! 4. Strictly separated `Propose != Validate` residual-guided candidate nomination over a
-//!    128-step local sensory/residual ring buffer, exact single-rate exponential-forgetting
-//!    blocked Welford validation with active hysteresis, natural dormant retention of quiet
-//!    formerly-proven structures (enabling same-`UnitId` re-awakening without a separate
-//!    `DormantBank`), optional `Src::Outcome`, and full-trajectory white-noise peak tracking.
+//! Stage 12.2–12.7 unified equation-level dynamical learner (`UnifiedDynAgent`):
+//! Single bounded gated bilinear equation (`K = 2` micro-ticks), strictly linear active `LinRls`,
+//! `O(1)` local scalar trial evaluators, exact blocked Welford + `TwoArmStat` bilateral evidence,
+//! `Propose != Validate` 128-step nomination, conserved Kahan energy flow, opt-in local readout /
+//! unit-timescale meta-plasticity, and revocable capacity-paying structural retention.
 
 use serde::{Deserialize, Serialize};
 
@@ -43,6 +32,7 @@ struct UnifiedModel {
     units: Vec<UniUnit>,
     active_ids: Vec<u64>,
     bg_ids: Vec<u64>,
+    retained_roots: Vec<u64>,
     r_core: Vec<LinRls>,
     u_core: Vec<LinRls>,
     v_state: LinRls,
@@ -101,6 +91,7 @@ impl UnifiedDynAgent {
                 units: Vec::new(),
                 active_ids: Vec::new(),
                 bg_ids: Vec::new(),
+                retained_roots: Vec::new(),
                 r_core: (0..act_dim).map(|_| LinRls::new(1, LIN_RIDGE)).collect(),
                 u_core: (0..act_dim).map(|_| LinRls::new(1, 0.08)).collect(),
                 v_state: LinRls::new(1, 0.08),
@@ -239,6 +230,32 @@ impl UnifiedDynAgent {
     pub fn set_unit_alpha(&mut self, id: u64, alpha: f64) {
         if let Some(u) = self.model.units.iter_mut().find(|u| u.id == id) {
             u.alpha = alpha.clamp(0.0, 1.0);
+        }
+    }
+
+    /// Set revocable structural retention roots (default empty). Retained roots and their
+    /// upstream `ancestor_cone` are exempt from eviction while continuing to consume finite
+    /// `max_units` capacity with zero free energy, conductance, or action authority.
+    pub fn set_retained_roots(&mut self, roots: &[u64]) {
+        let mut next: Vec<u64> = roots
+            .iter()
+            .copied()
+            .filter(|id| self.model.units.iter().any(|u| u.id == *id))
+            .collect();
+        next.sort_unstable();
+        next.dedup();
+        self.model.retained_roots = next;
+    }
+
+    pub fn retained_roots(&self) -> &[u64] {
+        &self.model.retained_roots
+    }
+
+    pub fn retained_cone(&self) -> Vec<u64> {
+        if self.model.retained_roots.is_empty() {
+            Vec::new()
+        } else {
+            self.ancestor_cone(&self.model.retained_roots)
         }
     }
 
@@ -1641,6 +1658,7 @@ impl UnifiedDynAgent {
         }
         self.rt.states.retain(|(uid, _)| !cone.contains(uid));
         self.rt.v_states.retain(|(uid, _)| !cone.contains(uid));
+        self.model.retained_roots.retain(|id| !cone.contains(id));
         for u in &mut self.model.units {
             if let Some(tid) = u.swap_target
                 && cone.contains(&tid)
@@ -1685,6 +1703,7 @@ impl UnifiedDynAgent {
                 .filter(|u| u.c == 0.0 && u.proven)
                 .count();
 
+            let retained = self.retained_cone();
             let is_promising = |u: &UniUnit| -> bool {
                 u.c == 0.0 && u.age < hard_grace && u.stat.blocks() >= 2 && u.stat.t_stat() > 1.6
             };
@@ -1698,10 +1717,14 @@ impl UnifiedDynAgent {
                 .filter(|u| {
                     !u.fixed_seed
                         && u.c == 0.0
+                        && !retained.contains(&u.id)
                         && (is_dead_const(u) || (u.age >= grace && !is_promising(u)))
                 })
                 .filter_map(|u| {
                     let cone = self.dependent_cone(u.id);
+                    if !retained.is_empty() && cone.iter().any(|cid| retained.contains(cid)) {
+                        return None;
+                    }
                     let mut has_active_desc = false;
                     let mut proven_in_cone = usize::from(u.proven);
                     for &cid in &cone {

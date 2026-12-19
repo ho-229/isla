@@ -15,8 +15,9 @@ pub mod value_probe;
 pub use abstractor::{Abstractor, BinOp, BoolExpr, CmpOp, NumExpr, OpLibrary, ProgramHyp};
 pub use control::{CausalAgent, FrontierTracker};
 pub use dynamics::{
-    DynAgent, DynConfig, DynStats, FeatKey, SignedSrc, Src, UnifiedDynAgent, UnifiedDynConfig,
-    UnifiedDynStats, UnifiedUnitInfo, UnitInfo,
+    DynAgent, DynConfig, DynStats, FeatKey, HandoffMode, PolicyRole, SignedSrc, Src,
+    TakeoverConfig, TakeoverController, TakeoverStats, UnifiedDynAgent, UnifiedDynConfig,
+    UnifiedDynStats, UnifiedUnitInfo, UnitInfo, VerifyMode,
 };
 pub use expr::{ConceptExpr, ConceptPool, FeatureConfig, FeaturePool};
 pub use gate::{EvidenceGate, brier_loss};

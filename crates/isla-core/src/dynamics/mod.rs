@@ -12,9 +12,13 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod takeover;
 pub mod unified;
 mod unified_nom;
 mod unified_stats;
+pub use takeover::{
+    HandoffMode, PolicyRole, TakeoverConfig, TakeoverController, TakeoverStats, VerifyMode,
+};
 pub use unified::{UnifiedDynAgent, UnifiedDynConfig, UnifiedDynStats, UnifiedUnitInfo};
 
 const ALPHAS: [f64; 4] = [1.0, 0.5, 0.25, 0.125];
