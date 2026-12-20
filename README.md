@@ -17,13 +17,13 @@ ISLA v2 Dynamics is a backpropagation-free online learning prototype built aroun
 
 - **`crates/isla-core`** (only `serde` + `serde_json` dependencies; zero `HashSet`/`VecDeque`):
   - `src/dynamics/mod.rs`: anonymous signed ports (`Src`, `SignedSrc`) and public re-exports.
-  - `src/dynamics/unified/mod.rs`, `unified/evo.rs`, & `unified/rollout.rs`: `UnifiedDynAgent`, `RolloutView<'a>`, `RolloutStep` (`pred_obs: Option<Vec<f64>>`), fixed-origin dimensionless multi-target prediction (`r_core`, opt-in `u_core`, `obs_core`), monotonic power-of-two `obs_scale`, FWL orthogonalized trial evaluation, persistent behavioral protection (`act_proven`), unbiased `pred_swap_stat` sampling, conserved Kahan trophic economy, and intercept-preserving atomic cone eviction.
-  - `src/dynamics/unified_stats.rs`: `UnifiedDynConfig`, fixed-origin `LinRls` with covariant column rescaling and exact one-time intercept shift on membership change, `ProjCov`, `BlockStat`, shared `WeightedArmStat`, and `TwoArmStat`.
+  - `src/dynamics/unified/mod.rs`, `unified/evo.rs`, `unified/rollout.rs`, & `unified/latent.rs`: `UnifiedDynAgent`, `RolloutView<'a>`, `RolloutMode` (`ObsFed`, `Latent`, origin-frozen `Auto`), `RolloutStep` (`pred_obs: Option<Vec<f64>>`), fixed-origin dimensionless multi-target prediction (`r_core`, opt-in `u_core`, `obs_core`, `state_core`), grounded-target innovation discovery, per-usage-mode `(obs_channel, second_action)` interval compositional credit $G(\lambda) = 2\lambda A - \lambda^2 B$ ($\underline{G} \le G \le \overline{G}$) separating epistemic certification (`Compete`) from rational action (`Decision`), monotonic power-of-two `obs_scale`, FWL orthogonalized trial evaluation, persistent behavioral protection (`act_proven`), unbiased `pred_swap_stat` sampling, conserved Kahan trophic economy, and intercept-preserving atomic cone eviction.
+  - `src/dynamics/unified_stats.rs`: `UnifiedDynConfig`, fixed-origin `LinRls` with covariant column rescaling and exact one-time intercept shift on membership change, `ProjCov`, `BlockStat` (pre-committed fixed-ESS block target + exact coupled joint second moment), `IntervalStat`, `CompositePolicy` (`Compete`, `Decision`, `RawLatent`, `NonNegContinuous`, `SignOnly`, `Continuous`), `CompositeCreditSnap`, shared `WeightedArmStat`, and `TwoArmStat`.
   - `src/dynamics/unified_nom.rs`: ring-rotation-invariant dimensionless Pearson residual & 2nd-order `Propose != Validate` nomination (`err_vec`).
   - `src/dynamics/takeover.rs`: `TakeoverController` reusing shared `WeightedArmStat` (contemporaneous randomized AB/BA paired trials/probation, `fb_step` clock, non-escalating `Incomplete` exit).
   - `src/dynamics/credit_cal.rs`: `CreditCalibrator` composing two native `UnifiedDynAgent(act_dim = 1)` instances over split-half unbiased gross Value of Verification.
 - **`crates/isla-lab`**:
-  - CLI subcommands: `verify` (6 hard architectural invariant suites), `stage13_0` (`31200..=31223`), `stage13_1` (`31300..=31323`), and `all`.
+  - CLI subcommands: `verify` (6 hard architectural invariant suites), `stage13_0` (`31200..=31223`), `stage13_1` (`31300..=31323`), `stage13_2` (`31400..=31423`), and `all`.
 
 ## Quick Run
 
@@ -33,7 +33,64 @@ RUSTFLAGS="-D warnings" cargo build --release --offline -j 2 -p isla-lab
 ./target/release/isla-lab verify
 ./target/release/isla-lab stage13_0
 ./target/release/isla-lab stage13_1
+./target/release/isla-lab stage13_2
 ```
+
+## Stage 13.2 Confirmatory Status (`docs/SPEC-STAGE13.2.md`, Frozen at `6142cb8`, 24 Unseen Seeds `31400..=31423`)
+
+Zero edits to `crates/isla-core/`, `crates/isla-lab/`, or `docs/SPEC-STAGE13.2.md` after freeze commit `6142cb8` (`30/30` release workspace tests PASS; `verify` **`6/6` PASS**; Stage 13.2 confirmatory summary: **`PASS (4/4)`**, `max_cons = 2.274e-13`, recorded verbatim alongside full Stage 13.1 & Stage 13.0 regression checks):
+
+- `R132-1` (Compositional Generalization, Origin-Frozen `RolloutMode::Auto`, & Weak-Relation Discovery): **PASS**
+  - `1a [World 2B Unseen Action-Pair Holdouts, ALL 4 pairs]`:
+    - `(1,1)`: **`Latent = 100.00% (rmse=0.0262)`**, `Sparse55 = 100.00% (rmse=0.0223)` vs. `ObsFed = 55.86% | Dir4 = 49.58% | DirAdd = 0.29% | DirBilin = 55.35%`;
+    - `(1,0)`: **`Latent = 100.00% (rmse=0.0232)`**, `Sparse55 = 98.00% (rmse=0.0274)` vs. `ObsFed = 52.34% | Dir4 = 50.94% | DirAdd = 10.48% | DirBilin = 56.84%`;
+    - `(0,1)`: **`Latent = 100.00% (rmse=0.0219)`**, `Sparse55 = 100.00% (rmse=0.0174)` vs. `ObsFed = 55.73% | Dir4 = 49.79% | DirAdd = 3.47% | DirBilin = 54.93%`;
+    - `(0,0)`: **`Latent = 100.00% (rmse=0.0268)`**, `Sparse55 = 100.00% (rmse=0.0224)` vs. `ObsFed = 58.35% | Dir4 = 50.11% | DirAdd = 0.24% | DirBilin = 53.43%`.
+  - `1b [Origin-Frozen RolloutMode::Auto Arbiter]`:
+    - 6 Linear Inertial Encodings (144 runs): `ObsFed (>0.1: 7/144, max=5.0518)` | `Latent (>0.1: 0/144, max=0.0269)` | **`Auto (>0.1: 0/144, max=0.0339)`**;
+    - Deterministic Nonlinear 8-Step Map: `ObsFed = 0.00006 | Latent = 0.00950` | **`Auto = 0.00006 (ObsFed = 24/24)`**;
+    - Position-Only Closed-Loop MPC (`H = 6`): `ObsFed = 0.0399 | Latent = 0.0397` | **`Auto = 0.0398 (lat = 7/24)`**.
+  - `1c [Empty-Pool Weak-Relation Discovery (World 2B +1)]`: `Full`: **`z = 16/24, bc = 13/24, raw = 75.76%, dec = 70.12%`** vs. `NoLD`: **`z = 17/24, bc = 0/24, raw = 49.19%, dec = 50.42%`**.
+- `R132-2` (Credit Honesty — Anti-Self-Crediting Traps, Collider Positivity Spectrum, `Bernoulli(0.05)` Rare Counterexample, & Unified Origin Baseline): **PASS**
+  - `2a [Anti-Self-Crediting Traps]`: `Pure Cont WN = 0/24`, `CopyLoop+Period2Osc = 0/24`, `Closed-Gate 2-Substep = 0/24`, `Centered Null-Act Jensen (act=1/24, bc=0/24, cert=0/24)`, `Uncentered Null-Act Jensen (act=16/24, bc=0/24, cert=0/24)`;
+  - `2b [Post-Intermediate Collider |z| > 0.65]`:
+    - Null Collider (`p = 50%, 5.0%, 1.9%, 1.0%, 0.0%` Manski): **`0/24` final AND `0/24` ever across ALL FIVE regimes (`0/120` total)**; `Dec` regret `0.0021 / 0.0100 / 0.0166 / 0.0027 / 0.0000` vs. `Raw = 0.1223`;
+    - True Causal (`c = +0.5`): `p = 5.0%` **`24/24` final / `24/24` ever** (`Dec reg = 0.0003`); `p = 1.9%` **`24/24` final / `24/24` ever** (`Dec reg = 0.0115`);
+  - `2c [Bernoulli(0.05) Rare Counterexample]`: `Uniform 50/50`, `Random 2.5% ZeroGap`, `Rare |z|<0.25 p=1.9%`, AND `Rare |z|<0.25 p=0.0%`: **`0/24` ever AND `0/24` final across ALL FOUR regimes (`0/96` total)**; `Dec` regret `0.0003 / 0.0000 / 0.0033 / 0.0021` vs. `Raw = 0.0117–0.0120`;
+  - `2d [Unified Origin Baseline, 1,024 windows]`: `WeakEff Uniform 50/50` **`24/24 (Dec 100.00%)`**; `WeakEff Skewed 85/15` **`22/24 (Dec 100.00%)`**; `NullEff Uniform 50/50` **`0/24 (Dec 51.17%)`**.
+- `R132-3` (Reversibility, Interval Unknowns, Scoped Refutation, & Local Knowledge Retention): **PASS**
+  - `3a [Confounded 2-Unit]`: `Null (d=0.0)` `dir+ = 0, dir- = 0, cert = 0`; `Reversal (d=+0.5)` **`dir- = 24, cert = 24, y(raw=-0.3312, nn=+0.0013, comb=+0.3355), acc = 100.0%`**; `Consist (d=-0.5)` **`dir+ = 24, cert = 24, y(raw/nn/comb=+0.3355), acc = 100.0%`**;
+  - `3b-i [8ch Refutation Isolation (NonNegContinuous)]`: **`bc_rev_demoted = 24/24`**, **`bc_con_survived = 24/24`**, **`ch4_valid = 24/24`**, **`ch4_acc = 100.00%`**;
+  - `3b-ii [Mid-Run Reversal (A flips at 6k, B unchanged)]`: `Compete` **`B_ever_lost = 0/24 (0.0 steps), B = 100.00%, A = 69.24%`**; `Decision` **`B_ever_lost = 0/24 (0.0 steps), B = 100.00%, A = 87.24%`**;
+  - `3c [3-Phase Paused Exploration (6k -> 6k fixed a1=0 -> 6k)]`: ALL THREE regimes (`Stable`, `HiddenRev a1=1`, `VisibleRev a1=0`): **`bc_p2 = 24/24`**, **`a1_cert_p2 = 0/24`** (honest Unknown without false refutation), **`a0_p2 = 100.00%`**, Phase-3 `Decision` recovery `a1_1k = 93.97% / 92.73% / 94.10%`, `a1_6k = 98.99% / 98.79% / 99.02%`, `a0_6k = 100.00%`.
+- `R132-4` (Closed-Loop Online Lifetime Value & Varying-Price Decision Regret): **PASS**
+  - `4a [Online Lifetime Return, 5,000 windows, eps=0.30]`:
+    - `Reversal (2-unit, d=+0.5)`: `RawLatent = -0.2243 (late -0.2327, 97%)` | `Compete = +0.2024 (late +0.2346, 86%)` | **`Decision = +0.2260 (late +0.2346, 96%)`**;
+    - `Consist (2-unit, d=-0.5)`: `RawLatent = +0.2299 (late +0.2348, 97%)` | `Compete = +0.1849 (late +0.2300, 78%)` | **`Decision = +0.2274 (late +0.2348, 96%)`**;
+    - `Pre-seeded Jensen 2B`: `RawLatent = +0.1798 (100%)` | `Compete = +0.1373 (1%)` | **`Decision = +0.1738 (late +0.1793, 87%)`**;
+    - `Empty-Pool Jensen 2B`: `RawLatent = +0.1472 (late +0.1580, 37%)` | `Compete = +0.1368 (0%)` | **`Decision = +0.1459 (late +0.1560, 29%)`**.
+  - `4b [Varying-Price Decision Regret]`:
+    - `Seeded Reversal (lam*=-2.0)`: `win(Z/R/S/C) = 0/0/0/24`, `Zero = 0.0919 | Raw = 0.2074 | Sign = 0.0238` | **`Cont/Comp/Dec = 0.0008`**;
+    - `Seeded Consist (lam*=+0.67)`: `win(Z/R/S/C) = 0/0/0/24`, `Zero = 0.0939 | Raw = 0.0228 | Sign = 0.0795` | **`Cont/Comp/Dec = 0.0006`**;
+    - `EmptyP Reversal / Consist`: `Raw = 0.0022 / 0.0032 | Comp = 0.0375 / 0.0259` | **`Dec = 0.0018 / 0.0029`**;
+    - `Seeded 2B Jensen (lam*=+1.0)`: `win(Z/R/S/C) = 24/0/0/0`, `Zero/Sign/Cont/Comp = 0.0224 | Raw = 0.0003` | **`Dec = 0.0027`**.
+- **Honest Scope Boundaries**:
+  1. Zero-coverage Manski intervals rely on strictly past empirical support `[obs_min, obs_max]` (plus `±2*std` floor) — scale-invariant on bounded worlds, NOT a distribution-free guarantee against unseen unbounded heavy tails;
+  2. Compositional credit heads are indexed by 2-step `(obs_channel, second_action)` usage mode (`obs_dim * act_dim`) — Stage 13.3+ long-horizon embodied MPC must avoid $A^H$ sequence tables;
+  3. On `R132-1a`, Codex's `Sparse55` direct subset-selection baseline over an explicitly supplied 55-pair bilinear basis also solves unseen action pairs (`98–100%`); `Latent`'s gain is structural efficiency without hand-specified 2-step interaction bases.
+- **Historical Regression Checks on `6142cb8` (Recorded Verbatim — Both Regressed)**:
+  - **Stage 13.1 (`31300..=31323`)**: **`FAIL (2/4)`** (regressed from `3/4 FAIL` at `1afee2b`):
+    - `R131-1`: PASS (`168/168` WN silent, `max_comp_err = 0.000e0`, `rmse_1step = 0.003861`);
+    - `R131-2`: PASS (`216/216` iso, `>0.1 = 10/216`, `worst_16s = 6.59195`);
+    - **`R131-3`: FAIL** (`3a p2_s1 = 19/24 < 20/24`, `3b p3_B = 16/24 < 20/24`; `3a'` `diff = 1, invariant = 23/24`, `3c` `0/24` & `24/24` PASS);
+    - **`R131-4`: FAIL** (`4a Pair-A = 48/48`, **`Pair-B hits = 38/48 < 40/48, both_ok = 15/24 < 17/24`** vs. `mem_ablated = 24/48`; `4b MPC(H=6) = 0.0401`, `oracle = 0.0388`, `settle = 0.0139`, `frozen_exact = 24/24`).
+  - **Stage 13.0 (`31200..=31223`)**: **`FAIL (4/6)`** (regressed from `5/6 FAIL` at `1afee2b`):
+    - `R130-1`: PASS (`24/24`, `[-1,1] 16s = 0.001731`, `[0,1] 16s = 0.006433`);
+    - `R130-2`: PASS (`acc = 0.9264, sol = 19/24, zero_c_fed = 23/24`);
+    - **`R130-3`: FAIL** (`3a` WN silence `72/72`, `3b Dormant-ON p2_zero = 15/24 < 23/24, same_id = 19/24` vs. `Dormant-OFF same_id = 11/24`);
+    - `R130-4`: PASS (`+0.01182, 24/24`, `48/48`);
+    - **`R130-5`: FAIL** (`5a FastEcho = 0/24, Legit = 24/24`, `5b M127 +0.01826 / protOFF +0.01442`, `Xor-M63 +0.03795 / protOFF +0.00588`);
+    - `R130-6`: PASS (`0/24`, `+9.81 pp`, `24/24`).
 
 ## Stage 13.1 Confirmatory Status (`docs/SPEC-STAGE13.1.md`, Frozen at `1afee2b`, 24 Unseen Seeds `31300..=31323`)
 
@@ -99,5 +156,6 @@ Zero edits to `crates/isla-core/`, `crates/isla-lab/src/verify/`, `crates/isla-l
 Active specifications on `master`:
 - [docs/SPEC-STAGE13.0.md](docs/SPEC-STAGE13.0.md) (Stage 13.0 Frozen Pre-Registration)
 - [docs/SPEC-STAGE13.1.md](docs/SPEC-STAGE13.1.md) (Stage 13.1 Frozen Pre-Registration)
+- [docs/SPEC-STAGE13.2.md](docs/SPEC-STAGE13.2.md) (Stage 13.2 Frozen Pre-Registration)
 
 Archived specifications (`SPEC.md`..`SPEC-STAGE12.8.md`) are preserved verbatim on `archive/v2-symbolic` (`496e244`) and `archive/v2-stage12` (`16b6d66`).
