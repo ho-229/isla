@@ -12,7 +12,7 @@ use super::{SignedSrc, Src};
 
 const BLOCK_RHO: f64 = 0.92;
 const ARM_RHO: f64 = 0.90;
-const RLS_MAX_DIAG: f64 = 500.0;
+const RLS_MAX_DIAG: f64 = 1e6;
 pub(super) const IPW_MIN_PROB: f64 = 0.02;
 
 /// Experimental causal-intervention overrides (strictly `false` in normal execution).
@@ -98,6 +98,7 @@ pub struct UnifiedUnitInfo {
     pub l: SignedSrc,
     pub alpha: f64,
     pub state: f64,
+    pub x_mean: f64,
     pub c: f64,
     pub energy: f64,
     pub surplus_ema: f64,
@@ -108,6 +109,7 @@ pub struct UnifiedUnitInfo {
     pub direct_gain_total: f64,
     pub trophic_in_total: f64,
     pub proven: bool,
+    pub act_proven: bool,
     pub age: u64,
 }
 
@@ -159,6 +161,93 @@ impl KahanSum {
     }
 }
 
+/// Shared inverse-covariance tracker for exact Frisch-Waugh-Lovell (FWL) orthogonalization
+/// of inactive candidate units against the active core subspace `phi = [1, c_1 x_1, ...]`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct ProjCov {
+    dim: usize,
+    ridge: f64,
+    p: Vec<f64>,
+}
+
+impl ProjCov {
+    pub(super) fn new(dim: usize, ridge: f64) -> Self {
+        let mut p = vec![0.0; dim * dim];
+        let diag = 1.0 / ridge;
+        for i in 0..dim {
+            p[i * dim + i] = diag;
+        }
+        Self { dim, ridge, p }
+    }
+
+    pub(super) fn scale_column(&mut self, col: usize, factor: f64) {
+        let d = self.dim;
+        if col >= d || !factor.is_finite() || factor <= 0.0 {
+            return;
+        }
+        for j in 0..d {
+            self.p[col * d + j] *= factor;
+        }
+        for i in 0..d {
+            self.p[i * d + col] *= factor;
+        }
+    }
+
+    /// Update inverse covariance `P` with `phi` and return the RLS gain vector
+    /// `k = P phi / (lam + phi^T P phi)` shared by all inactive units.
+    pub(super) fn step_gain(&mut self, phi: &[f64], lambda: f64) -> Vec<f64> {
+        let d = self.dim;
+        if phi.len() != d || d == 0 {
+            return vec![0.0; d];
+        }
+        let lam = lambda.clamp(0.9, 0.9999);
+        let mut px = vec![0.0; d];
+        for i in 0..d {
+            let mut s = 0.0;
+            let row = i * d;
+            for j in 0..d {
+                s += self.p[row + j] * phi[j];
+            }
+            px[i] = s;
+        }
+        let mut xpx = 0.0;
+        for i in 0..d {
+            xpx += phi[i] * px[i];
+        }
+        let denom = lam + xpx.max(0.0);
+        if denom <= 1e-12 || !denom.is_finite() {
+            return vec![0.0; d];
+        }
+        let mut k = vec![0.0; d];
+        for i in 0..d {
+            k[i] = px[i] / denom;
+        }
+        let inv_lam = 1.0 / lam;
+        let mut max_diag = 0.0f64;
+        for i in 0..d {
+            let row = i * d;
+            for j in 0..d {
+                self.p[row + j] = (self.p[row + j] - k[i] * px[j]) * inv_lam;
+            }
+            let dv = self.p[row + i];
+            if !dv.is_finite() || dv < 0.0 {
+                *self = Self::new(d, self.ridge);
+                return k;
+            }
+            if dv > max_diag {
+                max_diag = dv;
+            }
+        }
+        if max_diag > RLS_MAX_DIAG {
+            let sc = RLS_MAX_DIAG / max_diag;
+            for v in &mut self.p {
+                *v *= sc;
+            }
+        }
+        k
+    }
+}
+
 /// Strictly linear online RLS head over fixed-origin features `[1.0, c_1 * x_1, ..., c_m * x_m]`
 /// (ZERO quadratic `Prod`, ZERO cross-action coordinate drift) with optional steady-state-gain
 /// local meta-plasticity (`beta = ln(1 - lambda)`).
@@ -194,15 +283,15 @@ impl LinRls {
     }
 
     /// Rebuild head for a new active unit set while preserving existing weights and applying the
-    /// exact one-time intercept shift for dropped units (`+w_old * mu_old`) and warm-started
-    /// units (`-w_warm * mu_new`) so the fixed-origin function is continuous at membership changes
-    /// and never drifts thereafter.
+    /// exact one-time intercept/projection compensation for dropped units (`+w_old * mu_old`) and
+    /// warm-started units (`-w_warm * q_proj`, where `q_proj = [mu]` or FWL projection `[q_0, q_1, ...]`)
+    /// so the fixed-origin function is continuous at membership changes and never drifts thereafter.
     pub(super) fn rebuild_preserving(
         &self,
         old_ids: &[u64],
         old_means: &[f64],
         new_ids: &[u64],
-        warm_weights: &[(u64, f64, f64)],
+        warm_weights: &[(u64, f64, &[f64])],
     ) -> Self {
         let mut next = Self::new(1 + new_ids.len(), self.ridge);
         if !self.w.is_empty() && !next.w.is_empty() {
@@ -221,14 +310,32 @@ impl LinRls {
                 next.h[1 + ni] = self.h[1 + oi];
                 next.p[(1 + ni) * next.dim + (1 + ni)] =
                     (1.0 / self.ridge).min(self.p[(1 + oi) * self.dim + (1 + oi)] * 4.0);
-            } else if let Some(&(_, w0, mu0)) = warm_weights.iter().find(|(id, _, _)| *id == nid) {
-                let wc = w0.clamp(-1e6, 1e6);
-                next.w[1 + ni] = wc;
-                next.w[0] -= wc * mu0;
             }
         }
-        if !next.w.is_empty() {
-            next.w[0] = next.w[0].clamp(-1e6, 1e6);
+        for (ni, &nid) in new_ids.iter().enumerate() {
+            if old_ids.contains(&nid) {
+                continue;
+            }
+            if let Some(&(_, w0, q_proj)) = warm_weights.iter().find(|(id, _, _)| *id == nid) {
+                let wc = w0.clamp(-1e6, 1e6);
+                next.w[1 + ni] = wc;
+                if let Some(&q0) = q_proj.first() {
+                    next.w[0] -= wc * q0;
+                }
+                for (oi, &oid) in old_ids.iter().enumerate() {
+                    if let Some(&qk) = q_proj.get(1 + oi) {
+                        if let Some(nk) = new_ids.iter().position(|&x| x == oid) {
+                            next.w[1 + nk] -= wc * qk;
+                        } else {
+                            let mu = old_means.get(oi).copied().unwrap_or(0.0);
+                            next.w[0] -= wc * qk * mu;
+                        }
+                    }
+                }
+            }
+        }
+        for wv in &mut next.w {
+            *wv = wv.clamp(-1e6, 1e6);
         }
         next.beta = self.beta;
         next.e2_ema = self.e2_ema;
@@ -250,28 +357,20 @@ impl LinRls {
         }
     }
 
-    pub(super) fn copy_p_and_beta_from(&mut self, other: &Self) {
-        if self.dim == other.dim {
-            self.p.clone_from(&other.p);
-            self.beta = other.beta;
+    /// Exact covariant linear scaling for column `col` when feature `x[col]` is divided by `factor`:
+    /// `w[col] *= f`, `h[col] *= f`, and `P' = T^{-T} P T^{-1}` (both row `col` and col `col` scaled).
+    pub(super) fn scale_column(&mut self, col: usize, factor: f64) {
+        let d = self.dim;
+        if col >= d || !factor.is_finite() || factor <= 0.0 {
+            return;
         }
-    }
-
-    pub(super) fn copy_p_only_from(&mut self, other: &Self) {
-        if self.dim == other.dim {
-            self.p.clone_from(&other.p);
+        self.w[col] = (self.w[col] * factor).clamp(-1e6, 1e6);
+        self.h[col] = (self.h[col] * factor).clamp(-1e6, 1e6);
+        for j in 0..d {
+            self.p[col * d + j] *= factor;
         }
-    }
-
-    pub(super) fn copy_beta_only_from(&mut self, other: &Self) {
-        if self.dim == other.dim {
-            self.beta = other.beta;
-        }
-    }
-
-    pub(super) fn copy_weights_from(&mut self, other: &Self) {
-        if self.dim == other.dim {
-            self.w.clone_from(&other.w);
+        for i in 0..d {
+            self.p[i * d + col] *= factor;
         }
     }
 
@@ -734,8 +833,10 @@ pub(super) fn pair_positivity(
 ) -> bool {
     match (pi_cand, pi_inc) {
         (Some(ac), Some(ai)) if ac != ai => probs[ac] >= IPW_MIN_PROB && probs[ai] >= IPW_MIN_PROB,
-        (Some(_), None) | (None, Some(_)) => probs.iter().all(|&p| p >= IPW_MIN_PROB),
-        _ => true,
+        // Agreement or tie steps only update `p_disagree` when every arm has positivity;
+        // otherwise low exploration censors disagreement steps while still feeding `dw = 0`
+        // agreement steps, creating severe selection bias that erodes `total_gain`.
+        _ => probs.iter().all(|&p| p >= IPW_MIN_PROB),
     }
 }
 
@@ -782,6 +883,8 @@ pub(super) struct UniUnit {
     pub(super) fixed_seed: bool,
     pub(super) x_mean: f64,
     pub(super) x_var: f64,
+    pub(super) q_proj: Vec<f64>,
+    pub(super) x_perp_var: f64,
     pub(super) w_trial: Vec<f64>,
     pub(super) w_n: Vec<u64>,
     pub(super) u_trial: Vec<f64>,
@@ -792,14 +895,17 @@ pub(super) struct UniUnit {
     pub(super) act_surplus_ema: f64,
     pub(super) swap_target: Option<u64>,
     pub(super) w_swap: Vec<f64>,
+    pub(super) w_obs_swap: Vec<Vec<f64>>,
     pub(super) w_swap_n: Vec<u64>,
     pub(super) swap_stat: TwoArmStat,
+    pub(super) pred_swap_stat: BlockStat,
     pub(super) surplus_ema: f64,
     pub(super) energy: f64,
     pub(super) pass_buf: f64,
     pub(super) direct_gain_total: f64,
     pub(super) trophic_in_total: f64,
     pub(super) proven: bool,
+    pub(super) act_proven: bool,
     pub(super) last_active_step: u64,
     pub(super) age: u64,
 }
@@ -814,6 +920,7 @@ impl UniUnit {
         alpha: f64,
         act_dim: usize,
         obs_dim: usize,
+        active_dim: usize,
         predict_obs: bool,
         use_td: bool,
         init_e: f64,
@@ -828,6 +935,8 @@ impl UniUnit {
             fixed_seed,
             x_mean: 0.0,
             x_var: 0.0,
+            q_proj: vec![0.0; 1 + active_dim],
+            x_perp_var: 0.0,
             w_trial: vec![0.0; act_dim],
             w_n: vec![0; act_dim],
             u_trial: if use_td {
@@ -846,14 +955,21 @@ impl UniUnit {
             act_surplus_ema: 0.0,
             swap_target: None,
             w_swap: vec![0.0; act_dim],
+            w_obs_swap: if predict_obs {
+                vec![vec![0.0; obs_dim]; act_dim]
+            } else {
+                Vec::new()
+            },
             w_swap_n: vec![0; act_dim],
             swap_stat: TwoArmStat::new(),
+            pred_swap_stat: BlockStat::new(),
             surplus_ema: 0.0,
             energy: init_e,
             pass_buf: 0.0,
             direct_gain_total: 0.0,
             trophic_in_total: 0.0,
             proven: fixed_seed,
+            act_proven: false,
             last_active_step: 0,
             age: 0,
         }

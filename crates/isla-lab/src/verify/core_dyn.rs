@@ -124,10 +124,31 @@ pub(super) fn check_coordinate_and_rollout() -> bool {
         let mut tv = v;
         let mut sq = 0.0;
         for (&a, st) in plan.iter().zip(roll.iter()) {
+            let Some(po) = st.pred_obs.as_ref() else {
+                println!("  [FAIL] RolloutStep::pred_obs unexpectedly None when predict_obs=true");
+                return false;
+            };
             let u = if a == 1 { 1.0 } else { -1.0 };
             tv = 0.8 * tv + 0.2 * u;
             tp = 0.7 * tp + 0.3 * tv;
-            sq += (st.pred_obs[0] - tp).powi(2) + (st.pred_obs[1] - tv).powi(2);
+            sq += (po[0] - tp).powi(2) + (po[1] - tv).powi(2);
+        }
+        // Verify P1 explicit `None` when predict_obs=false or act >= act_dim
+        let mut rv_oob = ag.start_rollout();
+        if rv_oob.step(99).pred_obs.is_some() {
+            println!("  [FAIL] Out-of-bounds rollout action returned Some(pred_obs)");
+            return false;
+        }
+        let mut cfg_off = UnifiedDynConfig::new(2, 2, 9091);
+        cfg_off.predict_obs = false;
+        let mut ag_off = UnifiedDynAgent::new(cfg_off);
+        ag_off.step_observe(&[0.2, -0.3], None);
+        let mut rv_off = ag_off.start_rollout();
+        if rv_off.step_with_obs(0, &[0.9, 0.9]).pred_obs.is_some()
+            || rv_off.step(0).pred_obs.is_some()
+        {
+            println!("  [FAIL] predict_obs=false returned Some(pred_obs)");
+            return false;
         }
         let rmse = (sq / (2.0 * plan.len() as f64)).sqrt();
         if rmse >= 1e-3 {

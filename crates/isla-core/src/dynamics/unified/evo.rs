@@ -9,10 +9,90 @@ use crate::dynamics::unified_nom::{
     NomView, canonical_tuple, coprime_obs_step, next_f64, next_u64, next_usize,
     pick_by_residual_unified, propose_second_order_single,
 };
-use crate::dynamics::unified_stats::{TwoArmStat, UniUnit};
+use crate::dynamics::unified_stats::{BlockStat, TwoArmStat, UniUnit};
 use crate::dynamics::{SignedSrc, Src};
 
 impl UnifiedDynAgent {
+    fn reset_unit_swap_trackers(u: &mut UniUnit) {
+        u.swap_target = None;
+        u.swap_stat = TwoArmStat::new();
+        u.pred_swap_stat = BlockStat::new();
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub(super) fn apply_membership_updates(
+        &mut self,
+        cur_step: u64,
+        step_max_c: &mut f64,
+        best_act_swap: Option<(u64, u64, f64, Vec<f64>, f64)>,
+        best_pred_swap: Option<(u64, u64, f64, Vec<f64>, Vec<Vec<f64>>, f64)>,
+        core_dirty: bool,
+        newly_activated_warm: Vec<(u64, Vec<f64>, Vec<f64>, Vec<Vec<f64>>, Vec<f64>)>,
+    ) {
+        let old_active_means = self.unit_means_for(&self.model.active_ids);
+        if let Some((cand_id, victim_id, _, w_swap_warm, cand_mu)) = best_act_swap {
+            if let Some(vu) = self.model.units.iter_mut().find(|u| u.id == victim_id) {
+                vu.c = 0.0;
+                vu.act_proven = false;
+                Self::reset_unit_swap_trackers(vu);
+            }
+            if let Some(cu) = self.model.units.iter_mut().find(|u| u.id == cand_id) {
+                cu.c = 1.0;
+                cu.act_proven = true;
+                cu.last_active_step = cur_step;
+                cu.act_stat = cu.swap_stat.clone();
+                Self::reset_unit_swap_trackers(cu);
+                if cu.c > *step_max_c {
+                    *step_max_c = cu.c;
+                }
+            }
+            self.model.swaps_total += 1;
+            self.sync_active_core_with_old_means(
+                &old_active_means,
+                &[(cand_id, w_swap_warm, vec![cand_mu])],
+                &[],
+                &[],
+            );
+        } else if let Some((cand_id, victim_id, _, w_swap_warm, w_obs_warm, cand_mu)) =
+            best_pred_swap
+        {
+            if let Some(vu) = self.model.units.iter_mut().find(|u| u.id == victim_id) {
+                vu.c = 0.0;
+                vu.act_proven = false;
+                Self::reset_unit_swap_trackers(vu);
+            }
+            if let Some(cu) = self.model.units.iter_mut().find(|u| u.id == cand_id) {
+                cu.c = 1.0;
+                cu.last_active_step = cur_step;
+                Self::reset_unit_swap_trackers(cu);
+                if cu.c > *step_max_c {
+                    *step_max_c = cu.c;
+                }
+            }
+            self.model.swaps_total += 1;
+            self.sync_active_core_with_old_means(
+                &old_active_means,
+                &[(cand_id, w_swap_warm, vec![cand_mu])],
+                &[],
+                &[(cand_id, w_obs_warm, vec![cand_mu])],
+            );
+        } else if core_dirty {
+            let wr: Vec<(u64, Vec<f64>, Vec<f64>)> = newly_activated_warm
+                .iter()
+                .map(|(id, w, _, _, qp)| (*id, w.clone(), qp.clone()))
+                .collect();
+            let wu: Vec<(u64, Vec<f64>, Vec<f64>)> = newly_activated_warm
+                .iter()
+                .map(|(id, _, u, _, qp)| (*id, u.clone(), qp.clone()))
+                .collect();
+            let wo: Vec<(u64, Vec<Vec<f64>>, Vec<f64>)> = newly_activated_warm
+                .into_iter()
+                .map(|(id, _, _, o, qp)| (id, o, qp))
+                .collect();
+            self.sync_active_core_with_old_means(&old_active_means, &wr, &wu, &wo);
+        }
+    }
+
     pub(super) fn ancestor_cone(&self, roots: &[u64]) -> Vec<u64> {
         let mut cone: Vec<u64> = roots.to_vec();
         loop {
@@ -236,6 +316,8 @@ impl UnifiedDynAgent {
 
     fn evict_cone(&mut self, cone: &[u64]) {
         let mut active_removed = false;
+        // P0-A fix: snapshot BOTH old active and bg means BEFORE removing evicted units!
+        let old_active_means = self.unit_means_for(&self.model.active_ids);
         let old_bg_means = self.unit_means_for(&self.model.bg_ids);
         let mut i = 0usize;
         while i < self.model.units.len() {
@@ -259,6 +341,7 @@ impl UnifiedDynAgent {
             {
                 u.swap_target = None;
                 u.swap_stat = TwoArmStat::new();
+                u.pred_swap_stat = BlockStat::new();
             }
         }
         if !self.model.bg_ids.is_empty() && self.model.bg_ids.iter().any(|bid| cone.contains(bid)) {
@@ -278,7 +361,7 @@ impl UnifiedDynAgent {
             self.model.bg_ids = kept_bg;
         }
         if active_removed {
-            self.sync_active_core();
+            self.sync_active_core_with_old_means(&old_active_means, &[], &[], &[]);
         }
     }
 
@@ -303,7 +386,7 @@ impl UnifiedDynAgent {
                 u.c == 0.0 && u.age < hard_grace && u.stat.blocks() >= 2 && u.stat.t_stat() > 1.6
             };
             let is_dead_const =
-                |u: &UniUnit| -> bool { u.c == 0.0 && !u.proven && u.age >= 64 && u.x_var < 1e-6 };
+                |u: &UniUnit| -> bool { u.c == 0.0 && !u.proven && u.age >= 64 && u.x_var < 1e-14 };
 
             let victim = self
                 .model
@@ -399,6 +482,11 @@ impl UnifiedDynAgent {
             .iter()
             .map(|u| canonical_tuple(u.j, u.k, u.l, u.alpha))
             .collect();
+        let mut err_scales = Vec::with_capacity(1 + self.model.obs_var_ema.len());
+        err_scales.push(self.model.r_var_ema);
+        if self.model.cfg.predict_obs {
+            err_scales.extend_from_slice(&self.model.obs_var_ema);
+        }
         let obs_cursor = self.model.obs_cursor;
         let view = NomView {
             obs_dim: self.model.cfg.obs_dim,
@@ -410,6 +498,7 @@ impl UnifiedDynAgent {
             shuffle_s2_time: self.model.cfg.probes.shuffle_second_order_time,
             hist: &self.hist,
             hist_pos: self.hist_pos,
+            err_scales: &err_scales,
             living_units: &living_units,
             existing_keys: &existing_keys,
         };
@@ -483,6 +572,7 @@ impl UnifiedDynAgent {
                     shuffle_s2_time: self.model.cfg.probes.shuffle_second_order_time,
                     hist: &self.hist,
                     hist_pos: self.hist_pos,
+                    err_scales: &err_scales,
                     living_units: &living_units,
                     existing_keys: &existing_keys,
                 };
@@ -509,6 +599,7 @@ impl UnifiedDynAgent {
             chosen.3,
             self.model.cfg.act_dim,
             self.model.cfg.obs_dim,
+            self.model.active_ids.len(),
             pred_obs,
             use_td,
             INIT_ENERGY,

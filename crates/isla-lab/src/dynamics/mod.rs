@@ -3,6 +3,7 @@
 //! Historical Stage 12.2–12.8 suites are preserved verbatim on branch `archive/v2-stage12` (`16b6d66`).
 
 pub mod s13_0;
+pub mod s13_1;
 
 #[allow(dead_code)]
 #[inline]

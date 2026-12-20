@@ -1,26 +1,34 @@
-//! Stage 13.0 unified 4-pillar equation-level dynamical learner (`UnifiedDynAgent`):
-//! 1. State evolution: single bounded gated bilinear equation (`K` micro-ticks) + sensitivity `v`.
-//! 2. Unified future prediction: fixed-origin strictly linear `LinRls` heads (zero cross-action
-//!    coordinate drift) for immediate reward `r_core`, optional TD continuation `u_core` (`gamma > 0`),
-//!    and optional next-observation vector prediction `obs_core` (`predict_obs = true`).
-//! 3. Finite-resource structural evolution: `Propose != Validate` residual/2nd-order nomination,
-//!    conserved Kahan trophic energy flow, dormant retention, and atomic cone eviction.
+//! Stage 13.1 unified 4-pillar equation-level dynamical learner (`UnifiedDynAgent`):
+//! 1. State evolution: single bounded gated bilinear equation (`K` micro-ticks) + sensitivity `v`,
+//!    with a monotonic power-of-two observation envelope `obs_scale` (never shrinking, read-only
+//!    during frozen execution and internal rollouts).
+//! 2. Unified fixed-origin future prediction: strictly linear `LinRls` heads (zero cross-action
+//!    coordinate drift) for reward `r_core`, opt-in TD `u_core` (`gamma > 0`), and next-observation
+//!    vectors `obs_core` (`predict_obs = true`), scored by pre-observation dimensionless variance
+//!    reduction `0.25 * Delta_L / S_{k, t-1}`.
+//! 3. Finite-resource structural evolution: ring-rotation-invariant dimensionless Pearson nomination,
+//!    conserved Kahan trophic energy flow, persistent behavioral protection (`act_proven`),
+//!    contemporaneous deployable predictive swap (`M - j + i` vs `M` on unprotected slots),
+//!    and intercept-preserving atomic cone eviction.
 //! 4. Real experience vs. compile-time read-only internal rollout (`RolloutView<'_>`): shares the
-//!    exact same state evolution and prediction heads while structurally forbidding self-crediting.
+//!    exact same state evolution and prediction heads while explicitly returning `Option<Vec<f64>>`
+//!    for `pred_obs` and structurally forbidding self-crediting.
 
 mod evo;
+mod rollout;
 
 use serde::{Deserialize, Serialize};
 
 use super::unified_nom::{HIST_LEN, HistFrame, eval_signed, lookup_state};
 use super::unified_stats::{
-    IPW_MIN_PROB, KahanSum, LinRls, TwoArmStat, UniUnit, cornish_fisher_t, disagreement_arms,
-    greedy_argmax, pair_positivity, policy_prob,
+    IPW_MIN_PROB, KahanSum, LinRls, ProjCov, TwoArmStat, UniUnit, cornish_fisher_t,
+    disagreement_arms, greedy_argmax, pair_positivity, policy_prob,
 };
 pub use super::unified_stats::{
     ProbeOverrides, UnifiedDynConfig, UnifiedDynStats, UnifiedUnitInfo,
 };
 use super::{SignedSrc, Src};
+pub use rollout::{RolloutStep, RolloutView};
 
 const LIN_RIDGE: f64 = 0.04;
 const AUX_LAMBDA: f64 = 0.9985;
@@ -38,6 +46,8 @@ const MIN_JOIN_EFF: f64 = 6.0;
 const MIN_SWAP_BLOCKS: u64 = 6;
 const MIN_SWAP_EFF: f64 = 5.0;
 const MAX_BG_UNITS: usize = 4;
+const MIN_X_VAR: f64 = 1e-12;
+const CANON_VAR: f64 = 0.25;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct UnifiedModel {
@@ -46,6 +56,10 @@ struct UnifiedModel {
     active_ids: Vec<u64>,
     bg_ids: Vec<u64>,
     retained_roots: Vec<u64>,
+    /// Monotonic power-of-two per-channel sensory envelope (starts at 1.0, doubles only on `learn=true`).
+    obs_scale: Vec<f64>,
+    /// Shared inverse covariance of active features `phi` for exact Frisch-Waugh-Lovell trial projection.
+    phi_proj: ProjCov,
     r_core: Vec<LinRls>,
     u_core: Vec<LinRls>,
     v_state: LinRls,
@@ -54,6 +68,13 @@ struct UnifiedModel {
     v_bg: LinRls,
     base_r: Vec<f64>,
     act_n: Vec<u64>,
+    /// Strictly pre-observation running target variances `S_{k, t-1}` and current residual variances
+    /// `R_{d, t-1}` for dimensionless credit (updated strictly AFTER evaluation).
+    r_var_ema: f64,
+    r_var_n: u64,
+    obs_var_ema: Vec<f64>,
+    obs_var_n: Vec<u64>,
+    obs_res_ema: Vec<f64>,
     next_unit_id: u64,
     step: u64,
     ext_surplus_ema: f64,
@@ -88,94 +109,48 @@ struct DynRuntime {
     last_outcome: f64,
 }
 
-/// Output of one strictly read-only imagined step inside `RolloutView`.
-#[derive(Clone, Debug, PartialEq)]
-pub struct RolloutStep {
-    pub pred_obs: Vec<f64>,
-    pub pred_reward: f64,
-    pub pred_q: Vec<f64>,
-}
-
-/// Compile-time read-only internal rollout handle sharing the exact same state evolution equation
-/// and prediction heads as real execution while structurally forbidding any learning, crediting,
-/// or mutation to the live `UnifiedDynAgent`.
-pub struct RolloutView<'a> {
-    agent: &'a UnifiedDynAgent,
-    rt: DynRuntime,
-}
-
-impl<'a> RolloutView<'a> {
-    /// Predict future observation, reward, and Q-values for candidate action `act`, then advance
-    /// ONLY the private rollout runtime using the model's own predicted next observation.
-    pub fn step(&mut self, act: usize) -> RolloutStep {
-        let pred_q = self.agent.query_q_values_from(&self.rt.states);
-        let pred_reward = self.agent.query_reward_from(&self.rt.states, act);
-        let pred_obs = self
-            .agent
-            .query_next_obs_from(&self.rt.states, act)
-            .unwrap_or_else(|| self.rt.last_obs.clone());
-        let outcome = if self.agent.model.cfg.observe_outcome {
-            pred_reward.clamp(-1.0, 1.0)
-        } else {
-            0.0
-        };
-        let _ = advance_runtime(
-            &self.agent.model,
-            &mut self.rt,
-            &pred_obs,
-            Some(act),
-            outcome,
-            None,
-        );
-        RolloutStep {
-            pred_obs,
-            pred_reward,
-            pred_q,
+impl UnifiedModel {
+    fn linear_features(&self, states: &[(u64, f64)]) -> Vec<f64> {
+        let mut phi = Vec::with_capacity(1 + self.active_ids.len());
+        phi.push(1.0);
+        for &aid in &self.active_ids {
+            if let Some(u) = self.units.iter().find(|x| x.id == aid) {
+                phi.push(u.c * lookup_state(states, aid));
+            } else {
+                phi.push(0.0);
+            }
         }
+        phi
     }
 
-    /// Strictly read-only step using an externally supplied observation (e.g., open-loop probe).
-    pub fn step_with_obs(&mut self, act: usize, next_obs: &[f64]) -> RolloutStep {
-        let pred_q = self.agent.query_q_values_from(&self.rt.states);
-        let pred_reward = self.agent.query_reward_from(&self.rt.states, act);
-        let pred_obs = self
-            .agent
-            .query_next_obs_from(&self.rt.states, act)
-            .unwrap_or_else(|| next_obs.to_vec());
-        let outcome = if self.agent.model.cfg.observe_outcome {
-            pred_reward.clamp(-1.0, 1.0)
-        } else {
-            0.0
+    fn query_reward_from(&self, states: &[(u64, f64)], act: usize) -> f64 {
+        let Some(head) = self.r_core.get(act) else {
+            return 0.0;
         };
-        let _ = advance_runtime(
-            &self.agent.model,
-            &mut self.rt,
-            next_obs,
-            Some(act),
-            outcome,
-            None,
-        );
-        RolloutStep {
-            pred_obs,
-            pred_reward,
-            pred_q,
-        }
+        let phi = self.linear_features(states);
+        head.predict(&phi)
     }
 
-    pub fn query_q_values(&self) -> Vec<f64> {
-        self.agent.query_q_values_from(&self.rt.states)
+    fn query_q_values_from(&self, states: &[(u64, f64)]) -> Vec<f64> {
+        let phi = self.linear_features(states);
+        let gamma = self.cfg.gamma;
+        let use_td = gamma > 0.0 && self.u_core.len() == self.cfg.act_dim;
+        (0..self.cfg.act_dim)
+            .map(|a| {
+                let r = self.r_core[a].predict(&phi);
+                if use_td {
+                    r + gamma * self.u_core[a].predict(&phi)
+                } else {
+                    r
+                }
+            })
+            .collect()
     }
 
-    pub fn query_next_obs(&self, act: usize) -> Option<Vec<f64>> {
-        self.agent.query_next_obs_from(&self.rt.states, act)
-    }
-
-    pub fn unit_state(&self, id: u64) -> Option<f64> {
-        self.rt
-            .states
-            .iter()
-            .find(|(uid, _)| *uid == id)
-            .map(|(_, v)| *v)
+    fn query_next_obs_from(&self, states: &[(u64, f64)], act: usize) -> Option<Vec<f64>> {
+        let heads = self.obs_core.get(act)?;
+        let phi = self.linear_features(states);
+        Some(heads.iter().map(|h| h.predict(&phi)).collect())
     }
 }
 
@@ -190,6 +165,7 @@ fn advance_runtime(
     let substeps = model.cfg.substeps.max(1);
     let mut substep_snaps = Vec::with_capacity(substeps);
     let mut last_gates = Vec::with_capacity(model.units.len());
+    let scales = &model.obs_scale;
 
     for _ in 0..substeps {
         let old_states = rt.states.clone();
@@ -202,8 +178,8 @@ fn advance_runtime(
         for u in &model.units {
             let x_old = lookup_state(&old_states, u.id);
             let v_old = lookup_state(&old_v_states, u.id);
-            let vj = eval_signed(u.j, obs, prev_act, outcome, &old_states);
-            let vk = eval_signed(u.k, obs, prev_act, outcome, &old_states);
+            let vj = eval_signed(u.j, obs, scales, prev_act, outcome, &old_states);
+            let vk = eval_signed(u.k, obs, scales, prev_act, outcome, &old_states);
             let g_gate = if let Some(ov) = gate_override
                 && let Some((_, g)) = ov.iter().find(|(uid, _)| *uid == u.id)
             {
@@ -211,7 +187,7 @@ fn advance_runtime(
             } else if !model.cfg.enable_gating || u.l == SignedSrc::ONE {
                 1.0
             } else {
-                let vl = eval_signed(u.l, obs, prev_act, outcome, &old_states);
+                let vl = eval_signed(u.l, obs, scales, prev_act, outcome, &old_states);
                 (0.5 * (1.0 + vl)).clamp(0.0, 1.0)
             };
             let rate = (u.alpha * g_gate).clamp(0.0, 1.0);
@@ -257,6 +233,8 @@ impl UnifiedDynAgent {
                 active_ids: Vec::new(),
                 bg_ids: Vec::new(),
                 retained_roots: Vec::new(),
+                obs_scale: vec![1.0; obs_dim],
+                phi_proj: ProjCov::new(1, LIN_RIDGE),
                 r_core: (0..act_dim).map(|_| LinRls::new(1, LIN_RIDGE)).collect(),
                 u_core: if use_td {
                     (0..act_dim).map(|_| LinRls::new(1, 0.08)).collect()
@@ -279,6 +257,11 @@ impl UnifiedDynAgent {
                 v_bg: LinRls::new(1, 0.08),
                 base_r: vec![0.0; act_dim],
                 act_n: vec![0; act_dim],
+                r_var_ema: 0.0,
+                r_var_n: 0,
+                obs_var_ema: vec![0.0; obs_dim],
+                obs_var_n: vec![0; obs_dim],
+                obs_res_ema: vec![0.0; obs_dim],
                 next_unit_id: 1,
                 step: 0,
                 ext_surplus_ema: 0.0,
@@ -318,22 +301,12 @@ impl UnifiedDynAgent {
         &self.model.cfg
     }
 
+    pub fn obs_scales(&self) -> &[f64] {
+        &self.model.obs_scale
+    }
+
     pub fn model_bytes(&self) -> Result<Vec<u8>, String> {
         crate::save_bytes(&self.model)
-    }
-
-    /// Start a strictly read-only multi-step internal rollout from the current dynamical state.
-    pub fn start_rollout(&self) -> RolloutView<'_> {
-        RolloutView {
-            agent: self,
-            rt: self.rt.clone(),
-        }
-    }
-
-    /// Execute a multi-step imagined action sequence purely via `&self` (zero mutation/credit).
-    pub fn rollout_plan(&self, actions: &[usize]) -> Vec<RolloutStep> {
-        let mut rv = self.start_rollout();
-        actions.iter().map(|&a| rv.step(a)).collect()
     }
 
     pub fn reset_episode(&mut self) {
@@ -377,6 +350,7 @@ impl UnifiedDynAgent {
             alpha,
             self.model.cfg.act_dim,
             self.model.cfg.obs_dim,
+            self.model.active_ids.len(),
             pred_obs,
             use_td,
             INIT_ENERGY,
@@ -429,11 +403,11 @@ impl UnifiedDynAgent {
         self.model.retained_roots = next;
     }
 
-    pub fn retained_roots(&self) -> &[u64] {
+    pub(crate) fn retained_roots(&self) -> &[u64] {
         &self.model.retained_roots
     }
 
-    pub fn retained_cone(&self) -> Vec<u64> {
+    pub(crate) fn retained_cone(&self) -> Vec<u64> {
         if self.model.retained_roots.is_empty() {
             Vec::new()
         } else {
@@ -456,164 +430,106 @@ impl UnifiedDynAgent {
             .collect()
     }
 
-    // --- Experimental causal-intervention helpers (readout plasticity swaps) ---
-
-    pub fn swap_readout_plasticity_from(&mut self, other: &Self) {
-        for (dst, src) in self.model.r_core.iter_mut().zip(other.model.r_core.iter()) {
-            dst.copy_plasticity_from(src);
-        }
-    }
-
-    pub fn swap_readout_p_and_beta_from(&mut self, other: &Self) {
-        for (dst, src) in self.model.r_core.iter_mut().zip(other.model.r_core.iter()) {
-            dst.copy_p_and_beta_from(src);
-        }
-    }
-
-    pub fn swap_readout_p_only_from(&mut self, other: &Self) {
-        for (dst, src) in self.model.r_core.iter_mut().zip(other.model.r_core.iter()) {
-            dst.copy_p_only_from(src);
-        }
-    }
-
-    pub fn swap_readout_beta_only_from(&mut self, other: &Self) {
-        for (dst, src) in self.model.r_core.iter_mut().zip(other.model.r_core.iter()) {
-            dst.copy_beta_only_from(src);
-        }
-    }
-
-    pub fn copy_readout_weights_from(&mut self, other: &Self) {
-        for (dst, src) in self.model.r_core.iter_mut().zip(other.model.r_core.iter()) {
-            dst.copy_weights_from(src);
-        }
-    }
-
-    pub fn units(&self) -> Vec<UnifiedUnitInfo> {
-        self.model
-            .units
-            .iter()
-            .map(|u| UnifiedUnitInfo {
-                id: u.id,
-                j: u.j,
-                k: u.k,
-                l: u.l,
-                alpha: u.alpha,
-                state: lookup_state(&self.rt.states, u.id),
-                c: u.c,
-                energy: u.energy,
-                surplus_ema: u.surplus_ema,
-                act_gain_mean: u.act_stat.total_gain(),
-                swap_gain_mean: u.swap_stat.total_gain(),
-                pred_gain_mean: u.stat.gain_mean(),
-                in_bg_baseline: self.model.bg_ids.contains(&u.id),
-                direct_gain_total: u.direct_gain_total,
-                trophic_in_total: u.trophic_in_total,
-                proven: u.proven,
-                age: u.age,
-            })
-            .collect()
-    }
-
-    pub fn stats(&self) -> UnifiedDynStats {
-        let mut active_unit_count = 0usize;
-        let mut proven_dormant_count = 0usize;
-        let mut max_c_now = 0.0f64;
-        let mut pass_buf_total = 0.0;
-        for u in &self.model.units {
-            if u.c > 0.0 {
-                active_unit_count += 1;
-            } else if u.proven {
-                proven_dormant_count += 1;
-            }
-            if u.c > max_c_now {
-                max_c_now = u.c;
-            }
-            pass_buf_total += u.pass_buf;
-        }
-        UnifiedDynStats {
-            step: self.model.step,
-            unit_count: self.model.units.len(),
-            active_unit_count,
-            bg_unit_count: self.model.bg_ids.len(),
-            proven_dormant_count,
-            max_c_now,
-            max_c_seen: self.model.max_c_seen,
-            active_steps_total: self.model.active_steps_total,
-            ext_surplus_ema: self.model.ext_surplus_ema,
-            ext_act_surplus_ema: self.model.ext_act_surplus_ema,
-            ext_injected_total: self.model.ext_injected_total.total(),
-            energy_gained_total: self.model.energy_gained_total.total(),
-            pass_buf_total,
-            evicted_pass_buf_total: self.model.evicted_pass_buf_total.total(),
-            mutations_total: self.model.mutations_total,
-            evictions_total: self.model.evictions_total,
-            swaps_total: self.model.swaps_total,
-            nomination_ops_total: self.model.nomination_ops_total,
-        }
-    }
-
-    pub fn active_set_consistent(&self) -> bool {
-        let cap = self.model.cfg.max_active_units.max(1);
-        if self.model.active_ids.len() > cap {
-            return false;
-        }
-        let mut live: Vec<u64> = self
-            .model
-            .units
-            .iter()
-            .filter(|u| u.c > 0.0)
-            .map(|u| u.id)
-            .collect();
-        live.sort_unstable();
-        live == self.model.active_ids
-    }
-
-    pub fn dangling_ref_count(&self) -> usize {
-        let mut count = 0usize;
-        for u in &self.model.units {
-            for s in [u.j.src, u.k.src, u.l.src] {
-                if let Src::Unit(pid) = s
-                    && !self.model.units.iter().any(|x| x.id == pid)
-                {
-                    count += 1;
-                }
-            }
-        }
-        count
-    }
-
-    pub fn conservation_error(&self) -> f64 {
-        let st = self.stats();
-        (st.energy_gained_total + st.pass_buf_total + st.evicted_pass_buf_total
-            - st.ext_injected_total)
-            .abs()
-    }
-
     pub fn step_observe(&mut self, obs: &[f64], prev_act: Option<usize>) {
         let _ = advance_runtime(&self.model, &mut self.rt, obs, prev_act, 0.0, None);
     }
 
-    pub fn step_observe_with_gate_override(
-        &mut self,
-        obs: &[f64],
-        prev_act: Option<usize>,
-        gate_override: Option<&[(u64, f64)]>,
-    ) -> Vec<(u64, f64)> {
-        advance_runtime(&self.model, &mut self.rt, obs, prev_act, 0.0, gate_override)
+    /// Monotonically expand power-of-two `obs_scale[d]` ONLY when `learn = true` and `|obs[d]| > s_d`.
+    /// Applies exact linear covariant column rescaling `(w, h, P)` to pure linear `Obs(d)` active
+    /// units; nonlinear/gated units cannot be linearly rescaled and adapt organically.
+    fn maybe_expand_obs_scale(&mut self, obs: &[f64]) -> bool {
+        let obs_dim = self.model.obs_scale.len().min(obs.len());
+        let mut expanded = false;
+        for (d, &val) in obs.iter().take(obs_dim).enumerate() {
+            if !val.is_finite() {
+                continue;
+            }
+            let old_s = self.model.obs_scale[d];
+            let mut new_s = old_s;
+            while val.abs() > new_s && new_s < 1e12 {
+                new_s *= 2.0;
+            }
+            if new_s <= old_s {
+                continue;
+            }
+            expanded = true;
+            let factor = new_s / old_s;
+            self.model.obs_scale[d] = new_s;
+            let inv_f = 1.0 / factor;
+            let inv_f2 = inv_f * inv_f;
+            let mut scaled_active_cols = Vec::new();
+            for u in &mut self.model.units {
+                let is_pure_linear_d = matches!(u.j.src, Src::Obs(idx) if idx == d)
+                    && u.k == SignedSrc::ONE
+                    && u.l == SignedSrc::ONE;
+                if !is_pure_linear_d {
+                    continue;
+                }
+                u.x_mean *= inv_f;
+                u.x_var *= inv_f2;
+                u.x_perp_var *= inv_f2;
+                for q in &mut u.q_proj {
+                    *q *= inv_f;
+                }
+                for w in &mut u.w_trial {
+                    *w = (*w * factor).clamp(-1e6, 1e6);
+                }
+                for w in &mut u.w_swap {
+                    *w = (*w * factor).clamp(-1e6, 1e6);
+                }
+                for row in &mut u.w_obs_trial {
+                    for w in row {
+                        *w = (*w * factor).clamp(-1e6, 1e6);
+                    }
+                }
+                for row in &mut u.w_obs_swap {
+                    for w in row {
+                        *w = (*w * factor).clamp(-1e6, 1e6);
+                    }
+                }
+                if let Some((_, st)) = self.rt.states.iter_mut().find(|(id, _)| *id == u.id) {
+                    *st = (*st * inv_f).clamp(-1.0, 1.0);
+                }
+                if let Some((_, vst)) = self.rt.v_states.iter_mut().find(|(id, _)| *id == u.id) {
+                    *vst = (*vst * inv_f).clamp(-1.0, 1.0);
+                }
+                if let Some(ap) = self.model.active_ids.iter().position(|&aid| aid == u.id) {
+                    let col = 1 + ap;
+                    scaled_active_cols.push(col);
+                    for r in &mut self.model.r_core {
+                        r.scale_column(col, factor);
+                    }
+                    for u_h in &mut self.model.u_core {
+                        u_h.scale_column(col, factor);
+                    }
+                    if self.model.cfg.gamma > 0.0 {
+                        self.model.v_state.scale_column(col, factor);
+                    }
+                    for row in &mut self.model.obs_core {
+                        for h in row {
+                            h.scale_column(col, factor);
+                        }
+                    }
+                }
+                if let Some(bp) = self.model.bg_ids.iter().position(|&bid| bid == u.id) {
+                    self.model.v_bg.scale_column(1 + bp, factor);
+                }
+            }
+            for col in scaled_active_cols {
+                self.model.phi_proj.scale_column(col, factor);
+                for u in &mut self.model.units {
+                    if let Some(q) = u.q_proj.get_mut(col) {
+                        *q = (*q * factor).clamp(-1e4, 1e4);
+                    }
+                }
+            }
+        }
+        expanded
     }
 
     /// Fixed-origin linear basis `[1.0, c_1 * x_1, ..., c_m * x_m]` (ZERO cross-action drift!).
     fn linear_features(&self, states: &[(u64, f64)]) -> Vec<f64> {
-        let mut phi = Vec::with_capacity(1 + self.model.active_ids.len());
-        phi.push(1.0);
-        for &aid in &self.model.active_ids {
-            if let Some(u) = self.model.units.iter().find(|x| x.id == aid) {
-                phi.push(u.c * lookup_state(states, aid));
-            } else {
-                phi.push(0.0);
-            }
-        }
-        phi
+        self.model.linear_features(states)
     }
 
     /// Fixed-origin background control-variate basis `[1.0, x_{b_1}, ..., x_{b_k}]`.
@@ -640,7 +556,7 @@ impl UnifiedDynAgent {
         self.model.v_bg.predict(phi_bg)
     }
 
-    fn unit_means_for(&self, ids: &[u64]) -> Vec<f64> {
+    pub(super) fn unit_means_for(&self, ids: &[u64]) -> Vec<f64> {
         ids.iter()
             .map(|&id| {
                 self.model
@@ -694,21 +610,34 @@ impl UnifiedDynAgent {
 
     #[inline]
     fn arm_var_prior(&self) -> f64 {
-        self.model.l_full_bg_ema.max(1e-6)
+        self.model.l_full_bg_ema.max(1e-12)
+    }
+
+    #[inline]
+    fn act_min_gain(&self, s_r: Option<f64>) -> f64 {
+        0.003 * s_r.unwrap_or(CANON_VAR).sqrt()
     }
 
     fn sync_active_core(&mut self) {
-        self.sync_active_core_warm(&[], &[], &[]);
+        let old_means = self.unit_means_for(&self.model.active_ids);
+        self.sync_active_core_with_old_means(&old_means, &[], &[], &[]);
     }
 
-    fn sync_active_core_warm(
+    pub(super) fn sync_active_core_with_old_means(
         &mut self,
-        warm_r: &[(u64, Vec<f64>, f64)],
-        warm_u: &[(u64, Vec<f64>, f64)],
-        warm_obs: &[(u64, Vec<Vec<f64>>, f64)],
+        old_means: &[f64],
+        warm_r: &[(u64, Vec<f64>, Vec<f64>)],
+        warm_u: &[(u64, Vec<f64>, Vec<f64>)],
+        warm_obs: &[(u64, Vec<Vec<f64>>, Vec<f64>)],
     ) {
         let use_act_rank = self.model.cfg.enable_action_value && self.model.has_seen_ipw;
         let var_prior = self.arm_var_prior();
+        let s_r = if self.model.r_var_n >= 2 && self.model.r_var_ema > 1e-12 {
+            Some(self.model.r_var_ema)
+        } else {
+            None
+        };
+        let min_act = self.act_min_gain(s_r);
         let mut desired: Vec<(u64, f64, f64)> = self
             .model
             .units
@@ -723,15 +652,16 @@ impl UnifiedDynAgent {
                 let act_v = if u.fixed_seed {
                     1e9
                 } else if use_act_rank
-                    && u.act_stat.passes_with_prior(
-                        MIN_JOIN_BLOCKS,
-                        MIN_JOIN_EFF,
-                        ACTIVATE_MIN_GAIN,
-                        ACTIVATE_T_STAT,
-                        var_prior,
-                    )
+                    && (u.act_proven
+                        || u.act_stat.passes_with_prior(
+                            MIN_JOIN_BLOCKS,
+                            MIN_JOIN_EFF,
+                            min_act,
+                            ACTIVATE_T_STAT,
+                            var_prior,
+                        ))
                 {
-                    u.act_stat.total_gain()
+                    u.act_stat.total_gain().max(min_act)
                 } else {
                     0.0
                 };
@@ -753,6 +683,7 @@ impl UnifiedDynAgent {
         for u in &mut self.model.units {
             if u.c > 0.0 && !new_ids.contains(&u.id) {
                 u.c = 0.0;
+                u.act_proven = false;
             }
         }
         if !self.model.bg_ids.is_empty()
@@ -777,96 +708,350 @@ impl UnifiedDynAgent {
         if new_ids == self.model.active_ids {
             return;
         }
-        let old_means = self.unit_means_for(&self.model.active_ids);
         let old_ids = &self.model.active_ids;
         for (a, r) in self.model.r_core.iter_mut().enumerate() {
-            let wa: Vec<(u64, f64, f64)> = warm_r
+            let wa: Vec<(u64, f64, &[f64])> = warm_r
                 .iter()
-                .filter_map(|(id, ws, mu)| ws.get(a).copied().map(|w| (*id, w, *mu)))
+                .filter_map(|(id, ws, qp)| ws.get(a).copied().map(|w| (*id, w, qp.as_slice())))
                 .collect();
-            *r = r.rebuild_preserving(old_ids, &old_means, &new_ids, &wa);
+            *r = r.rebuild_preserving(old_ids, old_means, &new_ids, &wa);
         }
         for (a, u) in self.model.u_core.iter_mut().enumerate() {
-            let wa: Vec<(u64, f64, f64)> = warm_u
+            let wa: Vec<(u64, f64, &[f64])> = warm_u
                 .iter()
-                .filter_map(|(id, ws, mu)| ws.get(a).copied().map(|w| (*id, w, *mu)))
+                .filter_map(|(id, ws, qp)| ws.get(a).copied().map(|w| (*id, w, qp.as_slice())))
                 .collect();
-            *u = u.rebuild_preserving(old_ids, &old_means, &new_ids, &wa);
+            *u = u.rebuild_preserving(old_ids, old_means, &new_ids, &wa);
         }
         if self.model.cfg.gamma > 0.0 {
             self.model.v_state =
                 self.model
                     .v_state
-                    .rebuild_preserving(old_ids, &old_means, &new_ids, &[]);
+                    .rebuild_preserving(old_ids, old_means, &new_ids, &[]);
         }
         for (a, heads_a) in self.model.obs_core.iter_mut().enumerate() {
             for (d, h) in heads_a.iter_mut().enumerate() {
-                let wa: Vec<(u64, f64, f64)> = warm_obs
+                let wa: Vec<(u64, f64, &[f64])> = warm_obs
                     .iter()
-                    .filter_map(|(id, wmat, mu)| {
+                    .filter_map(|(id, wmat, qp)| {
                         wmat.get(a)
                             .and_then(|row| row.get(d))
                             .copied()
-                            .map(|w| (*id, w, *mu))
+                            .map(|w| (*id, w, qp.as_slice()))
                     })
                     .collect();
-                *h = h.rebuild_preserving(old_ids, &old_means, &new_ids, &wa);
+                *h = h.rebuild_preserving(old_ids, old_means, &new_ids, &wa);
             }
+        }
+        // Rebuild shared FWL inverse covariance and preserve per-unit projections onto kept active slots.
+        self.model.phi_proj = ProjCov::new(1 + new_ids.len(), LIN_RIDGE);
+        for u in &mut self.model.units {
+            let mut next_q = vec![0.0; 1 + new_ids.len()];
+            next_q[0] = u.q_proj.first().copied().unwrap_or(u.x_mean);
+            for (oi, &oid) in old_ids.iter().enumerate() {
+                if let Some(&qk) = u.q_proj.get(1 + oi) {
+                    if let Some(ni) = new_ids.iter().position(|&nid| nid == oid) {
+                        next_q[1 + ni] = qk;
+                    } else {
+                        let mu = old_means.get(oi).copied().unwrap_or(0.0);
+                        next_q[0] += qk * mu;
+                    }
+                }
+            }
+            u.q_proj = next_q;
         }
         self.model.active_ids = new_ids;
     }
 
-    fn query_reward_from(&self, states: &[(u64, f64)], act: usize) -> f64 {
-        let Some(head) = self.model.r_core.get(act) else {
-            return 0.0;
+    fn validate_action_probs<'a>(
+        &mut self,
+        action_probs: Option<&'a [f64]>,
+        act: usize,
+    ) -> (Option<&'a [f64]>, Option<f64>) {
+        let act_dim = self.model.cfg.act_dim;
+        let valid_probs: Option<&'a [f64]> = if self.model.cfg.enable_action_value
+            && act_dim >= 2
+            && let Some(ps) = action_probs
+            && ps.len() == act_dim
+            && ps.iter().all(|&p| p.is_finite() && p >= 0.0)
+            && (ps.iter().sum::<f64>() - 1.0).abs() <= 1e-4
+        {
+            self.model.has_seen_ipw = true;
+            Some(ps)
+        } else {
+            None
         };
-        let phi = self.linear_features(states);
-        head.predict(&phi)
+        let full_ipw_mu = valid_probs.and_then(|ps| {
+            if ps.iter().all(|&p| p >= IPW_MIN_PROB) {
+                Some(ps[act])
+            } else {
+                None
+            }
+        });
+        (valid_probs, full_ipw_mu)
     }
 
-    fn query_q_values_from(&self, states: &[(u64, f64)]) -> Vec<f64> {
-        let phi = self.linear_features(states);
-        let gamma = self.model.cfg.gamma;
-        let use_td = gamma > 0.0 && self.model.u_core.len() == self.model.cfg.act_dim;
-        (0..self.model.cfg.act_dim)
-            .map(|a| {
-                let r = self.model.r_core[a].predict(&phi);
-                if use_td {
-                    r + gamma * self.model.u_core[a].predict(&phi)
-                } else {
-                    r
+    fn push_nomination_frame(
+        &mut self,
+        obs: Vec<f64>,
+        prev_act: Option<usize>,
+        outcome: f64,
+        substep_states: Vec<Vec<(u64, f64)>>,
+        act: usize,
+        err_r_bg: f64,
+        err_obs: &[f64],
+    ) {
+        if substep_states.is_empty() {
+            return;
+        }
+        let mut err_vec = Vec::with_capacity(1 + err_obs.len());
+        err_vec.push(err_r_bg);
+        err_vec.extend_from_slice(err_obs);
+        let frame = HistFrame {
+            obs,
+            prev_act,
+            outcome,
+            substep_states,
+            act,
+            err_vec,
+        };
+        if self.hist.len() < HIST_LEN {
+            self.hist.push(frame);
+        } else {
+            let p = self.hist_pos;
+            self.hist[p] = frame;
+            self.hist_pos = (p + 1) % HIST_LEN;
+        }
+    }
+
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
+    fn leave_one_active_out(
+        &self,
+        states_before: &[(u64, f64)],
+        q_full: &[f64],
+        r_pred: f64,
+        obs_preds: &[f64],
+        pred_obs_on: bool,
+        act: usize,
+        use_td: bool,
+        gamma: f64,
+    ) -> (
+        Vec<Vec<f64>>,
+        Vec<f64>,
+        Vec<Vec<f64>>,
+        Vec<bool>,
+        Vec<(u64, f64, bool)>,
+    ) {
+        let act_dim = self.model.cfg.act_dim;
+        let obs_dim = self.model.cfg.obs_dim;
+        let n_active = self.model.active_ids.len();
+        let mut q_minus_active: Vec<Vec<f64>> = Vec::with_capacity(n_active);
+        let mut r_minus_active: Vec<f64> = Vec::with_capacity(n_active);
+        let mut obs_minus_active: Vec<Vec<f64>> = Vec::with_capacity(n_active);
+        let mut active_protected: Vec<bool> = Vec::with_capacity(n_active);
+        let mut active_nonfixed: Vec<(u64, f64, bool)> = Vec::new();
+        for (ap, &aid) in self.model.active_ids.iter().enumerate() {
+            let (xc, c_b, fixed, act_prot, ag) =
+                self.model.units.iter().find(|u| u.id == aid).map_or(
+                    (0.0, 0.0, true, true, 0.0),
+                    |u| {
+                        (
+                            lookup_state(states_before, u.id) - u.x_mean,
+                            u.c,
+                            u.fixed_seed,
+                            u.fixed_seed || u.act_proven,
+                            u.act_stat.total_gain(),
+                        )
+                    },
+                );
+            let qm: Vec<f64> = (0..act_dim)
+                .map(|a| {
+                    let wr = self.model.r_core[a].weight(1 + ap);
+                    let wu = if use_td {
+                        self.model.u_core[a].weight(1 + ap)
+                    } else {
+                        0.0
+                    };
+                    q_full[a] - c_b * (wr + gamma * wu) * xc
+                })
+                .collect();
+            let rm = r_pred - c_b * self.model.r_core[act].weight(1 + ap) * xc;
+            let om: Vec<f64> = if pred_obs_on {
+                (0..obs_dim)
+                    .map(|d| obs_preds[d] - c_b * self.model.obs_core[act][d].weight(1 + ap) * xc)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            q_minus_active.push(qm);
+            r_minus_active.push(rm);
+            obs_minus_active.push(om);
+            active_protected.push(act_prot);
+            if !fixed {
+                active_nonfixed.push((aid, ag, act_prot));
+            }
+        }
+        active_nonfixed.sort_by(|a, b| {
+            a.2.cmp(&b.2)
+                .then_with(|| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        (
+            q_minus_active,
+            r_minus_active,
+            obs_minus_active,
+            active_protected,
+            active_nonfixed,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn adaptive_alpha_grad(
+        r_core_act: &LinRls,
+        obs_core_act: Option<&[LinRls]>,
+        l_full_bg_ema: f64,
+        ap: usize,
+        c_before: f64,
+        sens: f64,
+        err_r_bg: f64,
+        s_r_pre: Option<f64>,
+        err_obs: &[f64],
+        s_obs_pre: &[Option<f64>],
+        active_obs_var_cnt: usize,
+        inv_obs_var_cnt: f64,
+    ) -> f64 {
+        let mut grad_sum = 0.0;
+        if let Some(sr) = s_r_pre {
+            let wr = r_core_act.weight(1 + ap);
+            grad_sum += err_r_bg * c_before * wr * sens / l_full_bg_ema.max(sr * 1e-6);
+        }
+        if let Some(obs_heads) = obs_core_act
+            && active_obs_var_cnt > 0
+        {
+            for (d, &eo) in err_obs.iter().enumerate() {
+                let Some(so) = s_obs_pre[d] else {
+                    continue;
+                };
+                let wo = obs_heads[d].weight(1 + ap);
+                grad_sum += (eo * c_before * wo * sens / so) * inv_obs_var_cnt;
+            }
+        }
+        grad_sum.clamp(-2.0, 2.0)
+    }
+
+    fn update_unit_post_stats(
+        u: &mut UniUnit,
+        x_raw: f64,
+        x_perp: f64,
+        k_proj: &[f64],
+        is_free_inactive: bool,
+    ) {
+        u.age += 1;
+        let bm = (1.0 / (u.age as f64)).max(0.005);
+        let dx = x_raw - u.x_mean;
+        u.x_mean += bm * dx;
+        u.x_var = ((1.0 - bm) * u.x_var + bm * dx * (x_raw - u.x_mean)).max(0.0);
+        if is_free_inactive {
+            for (q, &k) in u.q_proj.iter_mut().zip(k_proj.iter()) {
+                *q = (*q + x_perp * k).clamp(-1e4, 1e4);
+            }
+            u.x_perp_var = ((1.0 - bm) * u.x_perp_var + bm * x_perp * x_perp).max(0.0);
+        } else {
+            u.x_perp_var = u.x_var;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn update_readouts_and_variances(
+        &mut self,
+        act: usize,
+        reward: f64,
+        next_obs: &[f64],
+        terminal: bool,
+        pred_obs_on: bool,
+        phi_before: &[f64],
+        phi_bg: &[f64],
+        r_pred: f64,
+        l_base_raw: f64,
+        err_obs: &[f64],
+        err_ob_raw: &[f64],
+        use_td: bool,
+        v_next_obs: f64,
+        u_target: f64,
+    ) {
+        let obs_dim = self.model.cfg.obs_dim;
+        let had_prev_act = self.model.act_n[act] > 0;
+        self.model.act_n[act] += 1;
+        let base_lr = (1.0 / (self.model.act_n[act] as f64)).max(0.01);
+        self.model.base_r[act] += base_lr * (reward - self.model.base_r[act]);
+        if had_prev_act {
+            self.model.r_var_n += 1;
+            let rv_lr = (1.0 / (self.model.r_var_n as f64)).max(0.01);
+            self.model.r_var_ema = (1.0 - rv_lr) * self.model.r_var_ema + rv_lr * l_base_raw;
+        }
+
+        let base_lam = self.model.cfg.readout_lambda.clamp(0.5, 0.9999);
+        self.model.r_core[act].update_with_mode(
+            phi_before,
+            reward,
+            base_lam,
+            self.model.cfg.enable_adaptive_rls,
+        );
+        if pred_obs_on {
+            for (d, &yo) in next_obs.iter().take(obs_dim).enumerate() {
+                self.model.obs_base[act][d] += base_lr * (yo - self.model.obs_base[act][d]);
+                if had_prev_act {
+                    self.model.obs_var_n[d] += 1;
+                    let ov_lr = (1.0 / (self.model.obs_var_n[d] as f64)).max(0.01);
+                    let eob2 = err_ob_raw[d] * err_ob_raw[d];
+                    let eor2 = err_obs[d] * err_obs[d];
+                    self.model.obs_var_ema[d] =
+                        (1.0 - ov_lr) * self.model.obs_var_ema[d] + ov_lr * eob2;
+                    self.model.obs_res_ema[d] =
+                        (1.0 - ov_lr) * self.model.obs_res_ema[d] + ov_lr * eor2;
                 }
-            })
-            .collect()
+                self.model.obs_core[act][d].update_with_mode(
+                    phi_before,
+                    yo,
+                    base_lam,
+                    self.model.cfg.enable_adaptive_rls,
+                );
+            }
+        }
+        if self.model.cfg.enable_predictive_baseline
+            && self.model.has_seen_ipw
+            && !self.model.bg_ids.is_empty()
+        {
+            self.model.v_bg.update(phi_bg, reward - r_pred, AUX_LAMBDA);
+        }
+        if use_td {
+            if !terminal {
+                self.model
+                    .v_state
+                    .update(phi_before, v_next_obs, AUX_LAMBDA);
+                self.model.u_core[act].update(phi_before, u_target, AUX_LAMBDA);
+            } else {
+                self.model.u_core[act].update(phi_before, 0.0, AUX_LAMBDA);
+            }
+        }
     }
 
-    fn query_next_obs_from(&self, states: &[(u64, f64)], act: usize) -> Option<Vec<f64>> {
-        let heads = self.model.obs_core.get(act)?;
-        let phi = self.linear_features(states);
-        Some(heads.iter().map(|h| h.predict(&phi)).collect())
-    }
-
-    /// Read-only immediate reward prediction (`&self`, zero mutation).
     pub fn query_reward(&self, act: usize) -> f64 {
-        self.query_reward_from(&self.rt.states, act)
+        self.model.query_reward_from(&self.rt.states, act)
     }
 
-    /// Read-only Q-value query (`&self`, zero mutation).
     pub fn query_q_values(&self) -> Vec<f64> {
-        self.query_q_values_from(&self.rt.states)
+        self.model.query_q_values_from(&self.rt.states)
     }
 
-    /// Read-only next-observation vector prediction (`&self`, zero mutation; `Some` iff `predict_obs`).
     pub fn query_next_obs(&self, act: usize) -> Option<Vec<f64>> {
-        self.query_next_obs_from(&self.rt.states, act)
+        self.model.query_next_obs_from(&self.rt.states, act)
     }
 
-    /// Read-only greedy action query (`&self`, returns `None` on tie).
     pub fn query_action(&self) -> Option<usize> {
         greedy_argmax(&self.query_q_values())
     }
 
-    /// Read-only `base_eps`-greedy behavior policy distribution (`&self`, zero mutation).
     pub fn query_action_policy(&self, base_eps: f64) -> (Vec<f64>, bool) {
         let act_dim = self.model.cfg.act_dim;
         if act_dim == 0 {
@@ -952,21 +1137,73 @@ impl UnifiedDynAgent {
             return;
         }
 
+        // Expand monotonic power-of-two observation envelope on tick 0 if initial obs exceeded 1.0
+        if self.model.step == 0 && !self.rt.last_obs.is_empty() {
+            let init_obs = self.rt.last_obs.clone();
+            self.maybe_expand_obs_scale(&init_obs);
+        }
+
         // 1. Snapshot pre-transition state & fixed-origin predictions across all active heads.
-        let states_before = self.rt.states.clone();
-        let v_states_before = self.rt.v_states.clone();
+        let mut states_before = self.rt.states.clone();
+        let mut v_states_before = self.rt.v_states.clone();
         let substep_snaps_before = self.rt.last_substep_states.clone();
-        let obs_before = self.rt.last_obs.clone();
+        let obs_before_scaled: Vec<f64> = self
+            .rt
+            .last_obs
+            .iter()
+            .enumerate()
+            .map(|(d, &v)| {
+                let sc = self.model.obs_scale.get(d).copied().unwrap_or(1.0).max(1.0);
+                (v / sc).clamp(-1.0, 1.0)
+            })
+            .collect();
         let prev_act_before = self.rt.last_prev_act;
         let outcome_before = self.rt.last_outcome;
-        let phi_before = self.linear_features(&states_before);
+        let mut phi_before = self.linear_features(&states_before);
         let gamma = self.model.cfg.gamma;
         let use_td = gamma > 0.0 && self.model.u_core.len() == act_dim;
+        let obs_dim = self.model.cfg.obs_dim;
         let pred_obs_on = !terminal
             && self.model.cfg.predict_obs
             && !self.model.obs_core.is_empty()
-            && next_obs.len() >= self.model.cfg.obs_dim;
-        let obs_dim = self.model.cfg.obs_dim;
+            && next_obs.len() >= obs_dim;
+
+        // Strictly pre-observation target variance estimates `S_{k, t-1}` (updated ONLY AFTER crediting!).
+        let s_r_pre: Option<f64> = if self.model.r_var_n >= 2 && self.model.r_var_ema > 1e-16 {
+            Some(self.model.r_var_ema)
+        } else {
+            None
+        };
+        let s_obs_pre: Vec<Option<f64>> = (0..obs_dim)
+            .map(|d| {
+                if pred_obs_on && self.model.obs_var_n[d] >= 2 && self.model.obs_var_ema[d] > 1e-16
+                {
+                    Some(self.model.obs_var_ema[d])
+                } else {
+                    None
+                }
+            })
+            .collect();
+        // Pre-observation residual variance `R_{d, t-1}` for incremental marginal `g_o_pot`:
+        // identical to `S_{d, t-1}` on white noise (zero active units), while allowing 2nd-order
+        // physical terms (e.g. hidden velocity on smooth position) to pass `ACTIVATE_MIN_GAIN`.
+        let s_obs_res_pre: Vec<Option<f64>> = (0..obs_dim)
+            .map(|d| {
+                let so = s_obs_pre[d]?;
+                let res = self.model.obs_res_ema[d];
+                if res > 0.0 {
+                    Some(res.clamp(1e-4 * so, so))
+                } else {
+                    Some(so)
+                }
+            })
+            .collect();
+        let active_obs_var_cnt = s_obs_pre.iter().filter(|x| x.is_some()).count();
+        let inv_obs_var_cnt = if active_obs_var_cnt > 0 {
+            1.0 / (active_obs_var_cnt as f64)
+        } else {
+            0.0
+        };
 
         let r_preds: Vec<f64> = (0..act_dim)
             .map(|a| self.model.r_core[a].predict(&phi_before))
@@ -1006,27 +1243,15 @@ impl UnifiedDynAgent {
         let b_state_bg = b_state + bg_delta;
         let pi_full = greedy_argmax(&q_full);
 
-        let valid_probs: Option<&[f64]> = if self.model.cfg.enable_action_value
-            && act_dim >= 2
-            && let Some(ps) = action_probs
-            && ps.len() == act_dim
-            && ps.iter().all(|&p| p.is_finite() && p >= 0.0)
-            && (ps.iter().sum::<f64>() - 1.0).abs() <= 1e-4
-        {
-            self.model.has_seen_ipw = true;
-            Some(ps)
-        } else {
-            None
-        };
-        let full_ipw_mu: Option<f64> = valid_probs.and_then(|ps| {
-            if ps.iter().all(|&p| p >= IPW_MIN_PROB) {
-                Some(ps[act])
-            } else {
-                None
-            }
-        });
+        let (valid_probs, full_ipw_mu) = self.validate_action_probs(action_probs, act);
 
-        // 2. Advance fast dynamics to next state (optional TD continuation target).
+        // 2. Advance fast dynamics to next state (expanding envelope on next_obs if needed,
+        //    and keeping `states_before`/`phi_before` covariantly aligned with rescaled heads!).
+        if !terminal && self.maybe_expand_obs_scale(next_obs) {
+            states_before = self.rt.states.clone();
+            v_states_before = self.rt.v_states.clone();
+            phi_before = self.linear_features(&states_before);
+        }
         let (v_next_obs, u_target) = if terminal {
             self.reset_episode();
             (0.0, 0.0)
@@ -1051,123 +1276,110 @@ impl UnifiedDynAgent {
             }
         };
 
-        // 3. Organism-level reward + next-observation prediction surplus & realized IPW surplus.
+        // 3. Organism-level dimensionless prediction surplus (`0.25 * Delta_L / S_{k, t-1}`).
         let err_r = reward - r_pred;
         let err_r_bg = reward - (r_pred + bg_delta);
-        let l_full = err_r * err_r;
-        let l_full_bg = err_r_bg * err_r_bg;
+        let l_full_raw = err_r * err_r;
+        let l_full_bg_raw = err_r_bg * err_r_bg;
         let err_base = reward - self.model.base_r[act];
-        let l_base = err_base * err_base;
+        let l_base_raw = err_base * err_base;
+
+        let (l_r_norm, l_r_base_norm) = if let Some(sr) = s_r_pre {
+            (CANON_VAR * l_full_raw / sr, CANON_VAR * l_base_raw / sr)
+        } else {
+            (0.0, 0.0)
+        };
+        let l_r_bg_norm = if let Some(sr) = s_r_pre {
+            CANON_VAR * l_full_bg_raw / sr
+        } else {
+            0.0
+        };
 
         let mut err_obs = Vec::new();
-        let mut l_obs_full = 0.0;
-        let mut l_obs_base = 0.0;
+        let mut err_ob_raw = Vec::new();
+        let mut l_obs_norm = 0.0;
+        let mut l_obs_base_norm = 0.0;
+        let mut l_obs_raw_mean = 0.0;
         if pred_obs_on {
             err_obs.reserve(obs_dim);
+            err_ob_raw.reserve(obs_dim);
             let inv_d = 1.0 / (obs_dim as f64);
             for d in 0..obs_dim {
                 let eo = next_obs[d] - obs_preds[d];
                 let eob = next_obs[d] - self.model.obs_base[act][d];
                 err_obs.push(eo);
-                l_obs_full += eo * eo * inv_d;
-                l_obs_base += eob * eob * inv_d;
+                err_ob_raw.push(eob);
+                l_obs_raw_mean += eo * eo * inv_d;
+                if let Some(so) = s_obs_pre[d] {
+                    l_obs_norm += CANON_VAR * (eo * eo / so) * inv_obs_var_cnt;
+                    l_obs_base_norm += CANON_VAR * (eob * eob / so) * inv_obs_var_cnt;
+                }
             }
         }
-        let s_ext_step = (l_base - l_full) + (l_obs_base - l_obs_full);
+        let s_ext_step = (l_r_base_norm - l_r_norm) + (l_obs_base_norm - l_obs_norm);
         self.model.ext_surplus_ema =
             (1.0 - SURPLUS_EMA) * self.model.ext_surplus_ema + SURPLUS_EMA * s_ext_step;
         self.model.l_full_ema =
-            (1.0 - SURPLUS_EMA) * self.model.l_full_ema + SURPLUS_EMA * (l_full + l_obs_full);
+            (1.0 - SURPLUS_EMA) * self.model.l_full_ema + SURPLUS_EMA * (l_r_norm + l_obs_norm);
         self.model.l_full_bg_ema =
-            (1.0 - SURPLUS_EMA) * self.model.l_full_bg_ema + SURPLUS_EMA * l_full_bg;
+            (1.0 - SURPLUS_EMA) * self.model.l_full_bg_ema + SURPLUS_EMA * l_full_bg_raw;
         if pred_obs_on {
             self.model.l_obs_ema =
-                (1.0 - SURPLUS_EMA) * self.model.l_obs_ema + SURPLUS_EMA * l_obs_full;
+                (1.0 - SURPLUS_EMA) * self.model.l_obs_ema + SURPLUS_EMA * l_obs_raw_mean;
         }
         if let Some(mu) = full_ipw_mu {
             let s_act_org = (policy_prob(pi_full, act, act_dim) - 1.0 / (act_dim as f64)) / mu
                 * (reward - b_state_bg);
+            let s_act_norm = if let Some(sr) = s_r_pre {
+                0.5 * s_act_org / sr.sqrt()
+            } else {
+                s_act_org
+            };
             self.model.ext_act_surplus_ema =
-                (1.0 - SURPLUS_EMA) * self.model.ext_act_surplus_ema + SURPLUS_EMA * s_act_org;
+                (1.0 - SURPLUS_EMA) * self.model.ext_act_surplus_ema + SURPLUS_EMA * s_act_norm;
         }
 
         let mastery_silence = valid_probs.is_some_and(|ps| {
-            ps.iter().copied().fold(0.0f64, f64::max) > 0.99 && (l_full_bg + l_obs_full) <= 0.01
+            ps.iter().copied().fold(0.0f64, f64::max) > 0.99 && (l_r_bg_norm + l_obs_norm) <= 0.01
         });
 
-        // Record experience frame for `Propose != Validate` nomination (reward + sensory residuals).
-        if !substep_snaps_before.is_empty() {
-            let mut err_vec = Vec::with_capacity(1 + err_obs.len());
-            err_vec.push(err_r_bg);
-            err_vec.extend_from_slice(&err_obs);
-            let frame = HistFrame {
-                obs: obs_before,
-                prev_act: prev_act_before,
-                outcome: outcome_before,
-                substep_states: substep_snaps_before,
-                act,
-                err_vec,
-            };
-            if self.hist.len() < HIST_LEN {
-                self.hist.push(frame);
-            } else {
-                let p = self.hist_pos;
-                self.hist[p] = frame;
-                self.hist_pos = (p + 1) % HIST_LEN;
-            }
-        }
+        // Record scaled experience frame for ring-rotation-invariant nomination.
+        self.push_nomination_frame(
+            obs_before_scaled,
+            prev_act_before,
+            outcome_before,
+            substep_snaps_before,
+            act,
+            err_r_bg,
+            &err_obs,
+        );
 
-        // Precompute exact zero-mean leave-one-active-out Q & r predictions (fixed-origin safe!).
+        // Precompute exact zero-mean leave-one-active-out Q, r, & obs predictions.
         let n_active = self.model.active_ids.len();
         let cap = self.model.cfg.max_active_units.max(1);
         let core_full = n_active >= cap;
-        let mut q_minus_active: Vec<Vec<f64>> = Vec::with_capacity(n_active);
-        let mut r_minus_active: Vec<f64> = Vec::with_capacity(n_active);
-        let mut active_nonfixed: Vec<(u64, f64)> = Vec::new();
-        for (ap, &aid) in self.model.active_ids.iter().enumerate() {
-            let (xc, c_b, fixed, ag) =
-                self.model
-                    .units
-                    .iter()
-                    .find(|u| u.id == aid)
-                    .map_or((0.0, 0.0, true, 0.0), |u| {
-                        (
-                            lookup_state(&states_before, u.id) - u.x_mean,
-                            u.c,
-                            u.fixed_seed,
-                            u.act_stat.total_gain(),
-                        )
-                    });
-            let qm: Vec<f64> = (0..act_dim)
-                .map(|a| {
-                    let wr = self.model.r_core[a].weight(1 + ap);
-                    let wu = if use_td {
-                        self.model.u_core[a].weight(1 + ap)
-                    } else {
-                        0.0
-                    };
-                    q_full[a] - c_b * (wr + gamma * wu) * xc
-                })
-                .collect();
-            let rm = r_pred - c_b * self.model.r_core[act].weight(1 + ap) * xc;
-            q_minus_active.push(qm);
-            r_minus_active.push(rm);
-            if !fixed {
-                active_nonfixed.push((aid, ag));
-            }
-        }
-        active_nonfixed.sort_by(|a, b| {
-            a.1.partial_cmp(&b.1)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.0.cmp(&b.0))
-        });
+        let (q_minus_active, r_minus_active, obs_minus_active, active_protected, active_nonfixed) =
+            self.leave_one_active_out(
+                &states_before,
+                &q_full,
+                r_pred,
+                &obs_preds,
+                pred_obs_on,
+                act,
+                use_td,
+                gamma,
+            );
 
-        // 4. Unified prospective evaluation for ALL units (reward + obs + bilateral IPW).
+        // 4. Unified prospective evaluation for ALL units (dimensionless pred + IPW + deployable swaps).
         let g2 = gamma * gamma;
         let cur_step = self.model.step;
         let act_gated_full = self.model.cfg.enable_action_value && self.model.has_seen_ipw;
         let var_prior = self.arm_var_prior();
-        let gain_cap = (l_base + l_obs_base).max(0.25);
+        let min_act_gain = self.act_min_gain(s_r_pre);
+
+        // Precompute shared FWL RLS projection gain vector on `phi_before` (depends ONLY on pre-transition
+        // active state, strictly causal and shared across all inactive units in O(m^2)).
+        let k_proj = self.model.phi_proj.step_gain(&phi_before, 0.995);
 
         let mut step_actual_g = vec![0.0; self.model.units.len()];
         let mut step_act_g = vec![0.0; self.model.units.len()];
@@ -1175,9 +1387,10 @@ impl UnifiedDynAgent {
         let mut unit_mastery_flags = vec![false; self.model.units.len()];
         let mut step_max_c = 0.0f64;
         let mut core_dirty = false;
-        let mut newly_activated_warm: Vec<(u64, Vec<f64>, Vec<f64>, Vec<Vec<f64>>, f64)> =
+        let mut newly_activated_warm: Vec<(u64, Vec<f64>, Vec<f64>, Vec<Vec<f64>>, Vec<f64>)> =
             Vec::new();
-        let mut best_swap: Option<(u64, u64, f64, Vec<f64>, f64)> = None;
+        let mut best_act_swap: Option<(u64, u64, f64, Vec<f64>, f64)> = None;
+        let mut best_pred_swap: Option<(u64, u64, f64, Vec<f64>, Vec<Vec<f64>>, f64)> = None;
 
         for (idx, u) in self.model.units.iter_mut().enumerate() {
             let x_raw = lookup_state(&states_before, u.id);
@@ -1185,6 +1398,25 @@ impl UnifiedDynAgent {
             let c_before = u.c;
             let active_pos = self.model.active_ids.iter().position(|&aid| aid == u.id);
             let bg_pos = self.model.bg_ids.iter().position(|&bid| bid == u.id);
+            if u.q_proj.len() != phi_before.len() {
+                u.q_proj = vec![0.0; phi_before.len()];
+                if !u.q_proj.is_empty() {
+                    u.q_proj[0] = u.x_mean;
+                }
+            }
+            // Exact Frisch-Waugh-Lovell orthogonalized feature for inactive additive evaluation:
+            // `x_perp = x_raw - q_proj^T phi_before` (reduces identically to `xc` when `active_ids` is empty).
+            let x_perp = if active_pos.is_some() || bg_pos.is_some() {
+                xc
+            } else {
+                let mut proj = 0.0;
+                for (&q, &p) in u.q_proj.iter().zip(phi_before.iter()) {
+                    proj += q * p;
+                }
+                x_raw - proj
+            };
+            let lr_trial = 0.12 / (u.x_var.max(MIN_X_VAR) + xc * xc);
+            let lr_perp = 0.12 / (u.x_perp_var.max(MIN_X_VAR) + x_perp * x_perp);
 
             let (
                 g_r_pot,
@@ -1207,13 +1439,22 @@ impl UnifiedDynAgent {
                 let zu = wu * xc;
                 let e_mr = reward - (r_pred + bg_delta - c_before * zr);
                 let e_mu = u_target - (u_pred - c_before * zu);
-                let grp = (e_mr * e_mr - (e_mr - zr).powi(2)).clamp(-1.0, gain_cap);
+                let (grp, gra, l_mr_norm) = if let Some(sr) = s_r_pre {
+                    let gp = CANON_VAR * (e_mr * e_mr - (e_mr - zr).powi(2)) / sr;
+                    let ga = CANON_VAR * (e_mr * e_mr - (e_mr - c_before * zr).powi(2)) / sr;
+                    (
+                        gp.clamp(-1.0, 1.0),
+                        ga.clamp(-1.0, 1.0),
+                        CANON_VAR * e_mr * e_mr / sr,
+                    )
+                } else {
+                    (0.0, 0.0, 0.0)
+                };
                 let gup = if use_td {
                     (e_mu * e_mu - (e_mu - zu).powi(2)).clamp(-1.0, 1.0)
                 } else {
                     0.0
                 };
-                let gra = (e_mr * e_mr - (e_mr - c_before * zr).powi(2)).clamp(-1.0, gain_cap);
                 let gua = if use_td {
                     (e_mu * e_mu - (e_mu - c_before * zu).powi(2)).clamp(-1.0, 1.0)
                 } else {
@@ -1221,26 +1462,37 @@ impl UnifiedDynAgent {
                 };
                 let mut gop = 0.0;
                 let mut goa = 0.0;
-                let mut max_zo = 0.0f64;
-                let mut l_mo = 0.0;
-                if pred_obs_on {
-                    let inv_d = 1.0 / (obs_dim as f64);
+                let mut max_rel_zo = 0.0f64;
+                let mut l_mo_norm = 0.0;
+                if pred_obs_on && active_obs_var_cnt > 0 {
                     for d in 0..obs_dim {
+                        let Some(so) = s_obs_pre[d] else {
+                            continue;
+                        };
+                        let s_res = s_obs_res_pre[d].unwrap_or(so);
                         let wo = self.model.obs_core[act][d].weight(1 + ap);
                         let zo = wo * xc;
-                        max_zo = max_zo.max(zo.abs());
+                        max_rel_zo = max_rel_zo.max(zo.abs() / so.sqrt());
                         let e_mo = next_obs[d] - (obs_preds[d] - c_before * zo);
-                        l_mo += e_mo * e_mo * inv_d;
-                        gop += (e_mo * e_mo - (e_mo - zo).powi(2)) * inv_d;
-                        goa += (e_mo * e_mo - (e_mo - c_before * zo).powi(2)) * inv_d;
+                        l_mo_norm += CANON_VAR * (e_mo * e_mo / so) * inv_obs_var_cnt;
+                        gop += CANON_VAR
+                            * ((e_mo * e_mo - (e_mo - zo).powi(2)) / s_res)
+                            * inv_obs_var_cnt;
+                        goa += CANON_VAR
+                            * ((e_mo * e_mo - (e_mo - c_before * zo).powi(2)) / so)
+                            * inv_obs_var_cnt;
                     }
-                    gop = gop.clamp(-1.0, gain_cap);
-                    goa = goa.clamp(-1.0, gain_cap);
+                    gop = gop.clamp(-1.0, 1.0);
+                    goa = goa.clamp(-1.0, 1.0);
                 }
-                let ac = zr.abs() > 0.02 || zu.abs() > 0.02 || max_zo > 0.02;
+                let rel_zr = zr.abs() / s_r_pre.unwrap_or(CANON_VAR).sqrt();
+                let ac = rel_zr > 0.04 || zu.abs() > 0.02 || max_rel_zo > 0.04;
                 let um = mastery_silence && u.proven && ac;
                 let valid = !um
-                    && (e_mr * e_mr > 1e-4 || (use_td && e_mu * e_mu > 1e-4) || l_mo > 1e-4 || !ac);
+                    && (l_mr_norm > 1e-4
+                        || (use_td && e_mu * e_mu > 1e-4)
+                        || l_mo_norm > 1e-4
+                        || !ac);
 
                 let pi_minus = greedy_argmax(&q_minus_active[ap]);
                 if let Some(ps) = valid_probs
@@ -1255,12 +1507,16 @@ impl UnifiedDynAgent {
                         - policy_prob(pi_minus, act, act_dim))
                         / mu
                         * (reward - b_state_bg);
-                    step_act_g[idx] = ga;
+                    step_act_g[idx] = if let Some(sr) = s_r_pre {
+                        0.5 * ga / sr.sqrt()
+                    } else {
+                        ga
+                    };
                 }
                 (grp, gup, gop, gra, gua, goa, valid, um, ac)
             } else {
-                let zr = u.w_trial[act] * xc;
-                let zu = if use_td { u.u_trial[act] * xc } else { 0.0 };
+                let zr = u.w_trial[act] * x_perp;
+                let zu = if use_td { u.u_trial[act] * x_perp } else { 0.0 };
                 let e_u = u_target - u_pred;
                 let self_bg_term = if let Some(bp) = bg_pos {
                     self.model.v_bg.weight(1 + bp) * xc
@@ -1272,10 +1528,14 @@ impl UnifiedDynAgent {
                 } else {
                     err_r_bg
                 };
-                let grp = if bg_pos.is_some() {
-                    (e_pred_ref * e_pred_ref - (e_pred_ref - self_bg_term).powi(2)).clamp(-1.0, 1.0)
+                let grp = if let Some(sr) = s_r_pre {
+                    let pred_term = if bg_pos.is_some() { self_bg_term } else { zr };
+                    let g = CANON_VAR
+                        * (e_pred_ref * e_pred_ref - (e_pred_ref - pred_term).powi(2))
+                        / sr;
+                    g.clamp(-1.0, 1.0)
                 } else {
-                    (e_pred_ref * e_pred_ref - (e_pred_ref - zr).powi(2)).clamp(-1.0, 1.0)
+                    0.0
                 };
                 let gup = if use_td {
                     (e_u * e_u - (e_u - zu).powi(2)).clamp(-1.0, 1.0)
@@ -1283,26 +1543,30 @@ impl UnifiedDynAgent {
                     0.0
                 };
                 let mut gop = 0.0;
-                if pred_obs_on && u.w_obs_trial.len() == act_dim {
-                    let inv_d = 1.0 / (obs_dim as f64);
+                if pred_obs_on && active_obs_var_cnt > 0 && u.w_obs_trial.len() == act_dim {
                     for (d, &eo) in err_obs.iter().enumerate() {
-                        let zo = u.w_obs_trial[act][d] * xc;
-                        gop += (eo * eo - (eo - zo).powi(2)) * inv_d;
+                        let Some(s_res) = s_obs_res_pre[d] else {
+                            continue;
+                        };
+                        let zo = u.w_obs_trial[act][d] * x_perp;
+                        gop +=
+                            CANON_VAR * ((eo * eo - (eo - zo).powi(2)) / s_res) * inv_obs_var_cnt;
                     }
-                    gop = gop.clamp(-1.0, gain_cap);
+                    gop = gop.clamp(-1.0, 1.0);
                 }
                 let valid = (bg_pos.is_some() || u.w_n[act] >= 16)
-                    && (e_pred_ref * e_pred_ref > 1e-4
+                    && (s_r_pre.is_some()
                         || (use_td && e_u * e_u > 1e-4)
-                        || l_obs_full > 1e-4);
+                        || active_obs_var_cnt > 0);
 
-                if let Some(ps) = valid_probs {
-                    if !core_full {
-                        u.swap_target = None;
+                // Bilateral behavioral join (when free) OR deployable swap `M - j + i` (when full).
+                if !core_full {
+                    u.swap_target = None;
+                    if let Some(ps) = valid_probs {
                         let q_join: Vec<f64> = (0..act_dim)
                             .map(|a| {
                                 let tu = if use_td { gamma * u.u_trial[a] } else { 0.0 };
-                                q_full[a] + (u.w_trial[a] + tu) * xc
+                                q_full[a] + (u.w_trial[a] + tu) * x_perp
                             })
                             .collect();
                         let pi_join = greedy_argmax(&q_join);
@@ -1316,43 +1580,62 @@ impl UnifiedDynAgent {
                                 u.w_n[act] >= 16,
                             );
                         }
-                    } else if !active_nonfixed.is_empty() {
-                        let need_new_target = match u.swap_target {
-                            None => true,
-                            Some(tid) => {
-                                !active_nonfixed.iter().any(|(id, _)| *id == tid)
-                                    || (active_nonfixed.len() > 1
-                                        && u.swap_stat.min_arm_blocks() >= 8
-                                        && u.swap_stat.total_gain() <= ACTIVATE_MIN_GAIN)
-                            }
-                        };
-                        if need_new_target {
-                            let next_tid = if let Some(old_tid) = u.swap_target
-                                && let Some(pos) =
-                                    active_nonfixed.iter().position(|(id, _)| *id == old_tid)
-                            {
-                                active_nonfixed[(pos + 1) % active_nonfixed.len()].0
-                            } else {
-                                active_nonfixed[0].0
-                            };
-                            u.swap_target = Some(next_tid);
-                            u.swap_stat = TwoArmStat::new();
-                            for w in &mut u.w_swap {
-                                *w = 0.0;
-                            }
-                            for n in &mut u.w_swap_n {
-                                *n = 0;
+                    }
+                } else if !active_nonfixed.is_empty() {
+                    let need_new_target = match u.swap_target {
+                        None => true,
+                        Some(tid) => {
+                            let entry = active_nonfixed.iter().find(|(id, _, _)| *id == tid);
+                            match entry {
+                                None => true,
+                                Some(&(_, _, target_prot)) => {
+                                    active_nonfixed.len() > 1
+                                        && ((valid_probs.is_some()
+                                            && u.swap_stat.min_arm_blocks() >= 8
+                                            && u.swap_stat.total_gain() <= min_act_gain)
+                                            || (!target_prot
+                                                && u.pred_swap_stat.blocks() >= 8
+                                                && u.pred_swap_stat.gain_mean()
+                                                    <= ACTIVATE_MIN_GAIN))
+                                }
                             }
                         }
-                        if let Some(tid) = u.swap_target
-                            && let Some(ap_j) =
-                                self.model.active_ids.iter().position(|&aid| aid == tid)
+                    };
+                    if need_new_target {
+                        let next_tid = if let Some(old_tid) = u.swap_target
+                            && let Some(pos) =
+                                active_nonfixed.iter().position(|(id, _, _)| *id == old_tid)
                         {
+                            active_nonfixed[(pos + 1) % active_nonfixed.len()].0
+                        } else {
+                            active_nonfixed[0].0
+                        };
+                        u.swap_target = Some(next_tid);
+                        u.swap_stat = TwoArmStat::new();
+                        u.pred_swap_stat = super::unified_stats::BlockStat::new();
+                        for w in &mut u.w_swap {
+                            *w = 0.0;
+                        }
+                        for row in &mut u.w_obs_swap {
+                            for w in row {
+                                *w = 0.0;
+                            }
+                        }
+                        for n in &mut u.w_swap_n {
+                            *n = 0;
+                        }
+                    }
+                    if let Some(tid) = u.swap_target
+                        && let Some(ap_j) = self.model.active_ids.iter().position(|&aid| aid == tid)
+                    {
+                        let target_prot = active_protected[ap_j];
+                        let mut pair_ok = false;
+                        if let Some(ps) = valid_probs {
                             let q_swap: Vec<f64> = (0..act_dim)
                                 .map(|a| q_minus_active[ap_j][a] + u.w_swap[a] * xc)
                                 .collect();
                             let pi_swap = greedy_argmax(&q_swap);
-                            let pair_ok = pair_positivity(pi_swap, pi_full, ps);
+                            pair_ok = pair_positivity(pi_swap, pi_full, ps);
                             if pair_ok {
                                 let (dw, which) = disagreement_arms(pi_swap, pi_full, act, act_dim);
                                 u.swap_stat.observe(
@@ -1363,47 +1646,108 @@ impl UnifiedDynAgent {
                                     u.w_swap_n[act] >= 16,
                                 );
                             }
-                            let bg_other = bg_delta - self_bg_term;
-                            let e_mj = reward - (r_minus_active[ap_j] + bg_other);
-                            let zs = u.w_swap[act] * xc;
-                            let lr = 0.06 / (1.0 + xc * xc);
-                            u.w_swap[act] =
-                                (u.w_swap[act] * 0.9995 + lr * (e_mj - zs) * xc).clamp(-5.0, 5.0);
-                            u.w_swap_n[act] += 1;
+                        }
 
-                            if !u.fixed_seed
-                                && pair_ok
-                                && u.x_var >= 1e-4
+                        // Deployable predictive swap `M - j + i` vs `M` on unprotected incumbents ONLY
+                        let bg_other = bg_delta - self_bg_term;
+                        let e_mj = reward - (r_minus_active[ap_j] + bg_other);
+                        let zs = u.w_swap[act] * xc;
+                        if !target_prot {
+                            let mut g_sw = 0.0;
+                            if let Some(sr) = s_r_pre {
+                                let e_cand_r = e_mj - zs;
+                                g_sw +=
+                                    CANON_VAR * (err_r_bg * err_r_bg - e_cand_r * e_cand_r) / sr;
+                            }
+                            if pred_obs_on
+                                && active_obs_var_cnt > 0
+                                && u.w_obs_swap.len() == act_dim
+                            {
+                                for d in 0..obs_dim {
+                                    let Some(so) = s_obs_pre[d] else {
+                                        continue;
+                                    };
+                                    let e_mj_o = next_obs[d] - obs_minus_active[ap_j][d];
+                                    let e_cand_o = e_mj_o - u.w_obs_swap[act][d] * xc;
+                                    g_sw += CANON_VAR
+                                        * ((err_obs[d] * err_obs[d] - e_cand_o * e_cand_o) / so)
+                                        * inv_obs_var_cnt;
+                                }
+                            }
+                            // Strictly unbiased sample inclusion: NEVER filter swap evaluation by
+                            // the incumbent's current-step loss (`Propose != Validate` covers sampling).
+                            let sw_valid = u.w_swap_n[act] >= 16
+                                && (s_r_pre.is_some() || active_obs_var_cnt > 0);
+                            u.pred_swap_stat.observe(g_sw.clamp(-1.0, 1.0), sw_valid);
+                        }
+
+                        // Post-evaluation update of leave-j-out swap weights
+                        u.w_swap[act] =
+                            (u.w_swap[act] * 0.9995 + lr_trial * (e_mj - zs) * xc).clamp(-1e6, 1e6);
+                        if pred_obs_on && u.w_obs_swap.len() == act_dim {
+                            for d in 0..obs_dim {
+                                let e_mj_o = next_obs[d] - obs_minus_active[ap_j][d];
+                                let zso = u.w_obs_swap[act][d] * xc;
+                                u.w_obs_swap[act][d] = (u.w_obs_swap[act][d] * 0.9995
+                                    + lr_trial * (e_mj_o - zso) * xc)
+                                    .clamp(-1e6, 1e6);
+                            }
+                        }
+                        u.w_swap_n[act] += 1;
+
+                        if !u.fixed_seed && u.x_var >= MIN_X_VAR {
+                            if pair_ok
                                 && u.swap_stat.passes_with_prior(
                                     MIN_SWAP_BLOCKS,
                                     MIN_SWAP_EFF,
-                                    ACTIVATE_MIN_GAIN,
+                                    min_act_gain,
                                     ACTIVATE_T_STAT,
                                     var_prior,
                                 )
                             {
                                 let gm = u.swap_stat.total_gain();
-                                if best_swap.as_ref().is_none_or(|b| gm > b.2) {
-                                    best_swap = Some((u.id, tid, gm, u.w_swap.clone(), u.x_mean));
+                                if best_act_swap.as_ref().is_none_or(|b| gm > b.2) {
+                                    best_act_swap =
+                                        Some((u.id, tid, gm, u.w_swap.clone(), u.x_mean));
+                                }
+                            } else if !target_prot {
+                                let t_sw = u.pred_swap_stat.t_stat();
+                                let crit_sw =
+                                    cornish_fisher_t(ACTIVATE_T_STAT, u.pred_swap_stat.eff_df());
+                                if u.pred_swap_stat.blocks() >= ACTIVATE_EVAL_BLOCKS
+                                    && u.pred_swap_stat.gain_mean() > ACTIVATE_MIN_GAIN
+                                    && t_sw >= crit_sw
+                                {
+                                    let gm = u.pred_swap_stat.gain_mean();
+                                    if best_pred_swap.as_ref().is_none_or(|b| gm > b.2) {
+                                        best_pred_swap = Some((
+                                            u.id,
+                                            tid,
+                                            gm,
+                                            u.w_swap.clone(),
+                                            u.w_obs_swap.clone(),
+                                            u.x_mean,
+                                        ));
+                                    }
                                 }
                             }
                         }
                     }
                 }
 
-                // Local 1D scalar trial updates (strictly post-evaluation, zero matrix inversion)
-                let lr = 0.06 / (1.0 + xc * xc);
+                // Local 1D variance-normalized FWL trial updates (strictly post-evaluation)
                 u.w_trial[act] =
-                    (u.w_trial[act] * 0.9995 + lr * (err_r_bg - zr) * xc).clamp(-5.0, 5.0);
+                    (u.w_trial[act] * 0.9995 + lr_perp * (err_r_bg - zr) * x_perp).clamp(-1e6, 1e6);
                 if use_td {
                     u.u_trial[act] =
-                        (u.u_trial[act] * 0.999 + lr * (e_u - zu) * xc).clamp(-5.0, 5.0);
+                        (u.u_trial[act] * 0.999 + lr_perp * (e_u - zu) * x_perp).clamp(-1e6, 1e6);
                 }
                 if pred_obs_on && u.w_obs_trial.len() == act_dim {
                     for (d, &eo) in err_obs.iter().enumerate() {
-                        let zo = u.w_obs_trial[act][d] * xc;
-                        u.w_obs_trial[act][d] =
-                            (u.w_obs_trial[act][d] * 0.9995 + lr * (eo - zo) * xc).clamp(-5.0, 5.0);
+                        let zo = u.w_obs_trial[act][d] * x_perp;
+                        u.w_obs_trial[act][d] = (u.w_obs_trial[act][d] * 0.9995
+                            + lr_perp * (eo - zo) * x_perp)
+                            .clamp(-1e6, 1e6);
                     }
                 }
                 u.w_n[act] += 1;
@@ -1417,7 +1761,14 @@ impl UnifiedDynAgent {
 
             let t_pred = u.stat.t_stat();
             let min_t_pred = cornish_fisher_t(ACTIVATE_T_STAT, u.stat.eff_df());
-            let pred_passed = u.x_var >= 1e-4
+            // Dimensionless condition-number guard (`VIF <= 100`, strictly scale-invariant):
+            // permits genuine derivative/contrast pairs (`p_t` vs `m_t`, `p` vs `p^2`) while
+            // blocking near-degenerate 3rd-copy collinear blowups in closed-loop rollouts.
+            let perp_ok = active_pos.is_some()
+                || bg_pos.is_some()
+                || u.x_perp_var >= 0.01 * u.x_var.max(MIN_X_VAR);
+            let pred_passed = u.x_var >= MIN_X_VAR
+                && perp_ok
                 && u.stat.blocks() >= ACTIVATE_EVAL_BLOCKS
                 && u.stat.gain_mean() > ACTIVATE_MIN_GAIN
                 && t_pred >= min_t_pred;
@@ -1425,33 +1776,53 @@ impl UnifiedDynAgent {
                 pred_valid_inactive[idx] = true;
             }
 
+            // Persistent behavioral protection: earned via validated action evidence; survives
+            // missing IPW / dropped exploration (since `act_stat` freezes when positivity fails),
+            // and revokes cleanly when fresh experience destroys action/predictive contribution.
+            let act_evidence_holds = active_contrib
+                && u.x_var >= MIN_X_VAR
+                && u.act_stat.min_arm_blocks() >= 2
+                && u.act_stat.total_gain() > 0.5 * min_act_gain
+                && u.act_stat.t_stat_with_prior(var_prior) >= 1.5;
+            if c_before > 0.0 && !u.fixed_seed {
+                if u.act_stat
+                    .passes_with_prior(4, 3.0, min_act_gain, 2.5, var_prior)
+                {
+                    u.act_proven = true;
+                } else if (!unit_mastery && !act_evidence_holds)
+                    || (u.stat.blocks() >= 2 && u.stat.gain_mean() < -ACTIVATE_MIN_GAIN)
+                {
+                    u.act_proven = false;
+                }
+            } else if c_before == 0.0 {
+                u.act_proven = false;
+            }
+
             if !u.fixed_seed {
-                let act_stay = full_ipw_mu.is_some()
-                    && c_before > 0.0
-                    && active_contrib
-                    && u.x_var >= 1e-4
-                    && u.act_stat.min_arm_blocks() >= 2
-                    && u.act_stat.total_gain() > 0.5 * ACTIVATE_MIN_GAIN
-                    && u.act_stat.t_stat_with_prior(var_prior) >= 1.5;
+                let act_stay =
+                    c_before > 0.0 && (act_evidence_holds || (unit_mastery && u.act_proven));
                 let act_join = valid_probs.is_some()
                     && c_before == 0.0
                     && !core_full
-                    && u.x_var >= 1e-4
+                    && u.x_var >= MIN_X_VAR
+                    && perp_ok
                     && u.stat.gain_mean() >= -ACTIVATE_MIN_GAIN
                     && u.act_stat.passes_with_prior(
                         MIN_JOIN_BLOCKS,
                         MIN_JOIN_EFF,
-                        ACTIVATE_MIN_GAIN,
+                        min_act_gain,
                         ACTIVATE_T_STAT,
                         var_prior,
                     );
                 let stay_active = (c_before > 0.0
-                    && u.x_var >= 1e-4
+                    && u.x_var >= MIN_X_VAR
                     && u.stat.gain_mean() > 0.5 * ACTIVATE_MIN_GAIN
                     && t_pred >= 1.5)
                     || act_stay
                     || unit_mastery;
-                let can_activate = if act_gated_full && core_full {
+                // Under full capacity, replacements go strictly through validated deployable swaps
+                // (`best_act_swap` or unprotected `best_pred_swap`), never unaligned historical gain.
+                let can_activate = if core_full {
                     false
                 } else {
                     pred_passed || act_join
@@ -1461,15 +1832,26 @@ impl UnifiedDynAgent {
                 } else {
                     1.0
                 };
+                if c_before == 0.0 && u.c > 0.0 && act_join {
+                    u.act_proven = true;
+                }
+                if u.c == 0.0 {
+                    u.act_proven = false;
+                }
                 if (c_before == 0.0) != (u.c == 0.0) {
                     core_dirty = true;
                     if c_before == 0.0 && u.c > 0.0 && (act_gated_full || pred_obs_on) {
+                        let qp = if bg_pos.is_some() {
+                            vec![u.x_mean]
+                        } else {
+                            u.q_proj.clone()
+                        };
                         newly_activated_warm.push((
                             u.id,
                             u.w_trial.clone(),
                             u.u_trial.clone(),
                             u.w_obs_trial.clone(),
-                            u.x_mean,
+                            qp,
                         ));
                     }
                 }
@@ -1485,106 +1867,68 @@ impl UnifiedDynAgent {
             if self.model.cfg.enable_adaptive_alpha
                 && let Some(ap) = active_pos
             {
-                let err_scale = self.model.l_full_bg_ema + self.model.l_obs_ema;
-                if err_scale > 1e-18 {
-                    let v_raw = lookup_state(&v_states_before, u.id);
-                    let sens = x_raw - v_raw;
-                    let wr = self.model.r_core[act].weight(1 + ap);
-                    let mut num = err_r_bg * c_before * wr * sens;
+                let v_raw = lookup_state(&v_states_before, u.id);
+                let grad = Self::adaptive_alpha_grad(
+                    &self.model.r_core[act],
                     if pred_obs_on {
-                        let inv_d = 1.0 / (obs_dim as f64);
-                        for (d, &eo) in err_obs.iter().enumerate() {
-                            let wo = self.model.obs_core[act][d].weight(1 + ap);
-                            num += eo * c_before * wo * sens * inv_d;
-                        }
-                    }
-                    let grad = (num / err_scale).clamp(-2.0, 2.0);
+                        Some(&self.model.obs_core[act])
+                    } else {
+                        None
+                    },
+                    self.model.l_full_bg_ema,
+                    ap,
+                    c_before,
+                    x_raw - v_raw,
+                    err_r_bg,
+                    s_r_pre,
+                    &err_obs,
+                    &s_obs_pre,
+                    active_obs_var_cnt,
+                    inv_obs_var_cnt,
+                );
+                if grad != 0.0 {
                     let log_a = (u.alpha.max(0.002).ln() + 0.005 * grad).clamp(0.002f64.ln(), 0.0);
                     u.alpha = log_a.exp();
                 }
             }
 
-            // Update running centering & variance strictly post-evaluation (for diagnostics & marginal credit only!)
-            u.age += 1;
-            let bm = (1.0 / (u.age as f64)).max(0.005);
-            let dx = x_raw - u.x_mean;
-            u.x_mean += bm * dx;
-            u.x_var = ((1.0 - bm) * u.x_var + bm * dx * (x_raw - u.x_mean)).max(0.0);
+            // Update running centering, FWL projection, & variances strictly post-evaluation!
+            Self::update_unit_post_stats(
+                u,
+                x_raw,
+                x_perp,
+                &k_proj,
+                active_pos.is_none() && bg_pos.is_none(),
+            );
         }
 
-        // 5. Update strictly linear fixed-origin RLS heads (ONLY for executed `act`; zero backprop).
-        self.model.act_n[act] += 1;
-        let base_lr = (1.0 / (self.model.act_n[act] as f64)).max(0.01);
-        self.model.base_r[act] += base_lr * (reward - self.model.base_r[act]);
-        let base_lam = self.model.cfg.readout_lambda.clamp(0.5, 0.9999);
-        self.model.r_core[act].update_with_mode(
-            &phi_before,
+        // 5. Update strictly linear fixed-origin RLS heads & post-evaluation target variances `S_{k, t}`.
+        self.update_readouts_and_variances(
+            act,
             reward,
-            base_lam,
-            self.model.cfg.enable_adaptive_rls,
+            next_obs,
+            terminal,
+            pred_obs_on,
+            &phi_before,
+            &phi_bg,
+            r_pred,
+            l_base_raw,
+            &err_obs,
+            &err_ob_raw,
+            use_td,
+            v_next_obs,
+            u_target,
         );
-        if pred_obs_on {
-            for (d, &yo) in next_obs.iter().take(obs_dim).enumerate() {
-                self.model.obs_base[act][d] += base_lr * (yo - self.model.obs_base[act][d]);
-                self.model.obs_core[act][d].update_with_mode(
-                    &phi_before,
-                    yo,
-                    base_lam,
-                    self.model.cfg.enable_adaptive_rls,
-                );
-            }
-        }
-        if self.model.cfg.enable_predictive_baseline
-            && self.model.has_seen_ipw
-            && !self.model.bg_ids.is_empty()
-        {
-            self.model.v_bg.update(&phi_bg, reward - r_pred, AUX_LAMBDA);
-        }
-        if use_td {
-            if !terminal {
-                self.model
-                    .v_state
-                    .update(&phi_before, v_next_obs, AUX_LAMBDA);
-                self.model.u_core[act].update(&phi_before, u_target, AUX_LAMBDA);
-            } else {
-                self.model.u_core[act].update(&phi_before, 0.0, AUX_LAMBDA);
-            }
-        }
 
-        // Apply validated deployable replacement `M - j + i` or free-slot sync with exact intercept shift.
-        if let Some((cand_id, victim_id, _, w_swap_warm, cand_mu)) = best_swap {
-            if let Some(vu) = self.model.units.iter_mut().find(|u| u.id == victim_id) {
-                vu.c = 0.0;
-                vu.swap_target = None;
-                vu.swap_stat = TwoArmStat::new();
-            }
-            if let Some(cu) = self.model.units.iter_mut().find(|u| u.id == cand_id) {
-                cu.c = 1.0;
-                cu.last_active_step = cur_step;
-                cu.act_stat = cu.swap_stat.clone();
-                cu.swap_target = None;
-                cu.swap_stat = TwoArmStat::new();
-                if cu.c > step_max_c {
-                    step_max_c = cu.c;
-                }
-            }
-            self.model.swaps_total += 1;
-            self.sync_active_core_warm(&[(cand_id, w_swap_warm, cand_mu)], &[], &[]);
-        } else if core_dirty {
-            let wr: Vec<(u64, Vec<f64>, f64)> = newly_activated_warm
-                .iter()
-                .map(|(id, w, _, _, mu)| (*id, w.clone(), *mu))
-                .collect();
-            let wu: Vec<(u64, Vec<f64>, f64)> = newly_activated_warm
-                .iter()
-                .map(|(id, _, u, _, mu)| (*id, u.clone(), *mu))
-                .collect();
-            let wo: Vec<(u64, Vec<Vec<f64>>, f64)> = newly_activated_warm
-                .into_iter()
-                .map(|(id, _, _, o, mu)| (id, o, mu))
-                .collect();
-            self.sync_active_core_warm(&wr, &wu, &wo);
-        }
+        // Apply validated deployable replacement `M - j + i` or free-slot sync.
+        self.apply_membership_updates(
+            cur_step,
+            &mut step_max_c,
+            best_act_swap,
+            best_pred_swap,
+            core_dirty,
+            newly_activated_warm,
+        );
         self.sync_bg_baseline(&pred_valid_inactive);
 
         if step_max_c > self.model.max_c_seen {
@@ -1615,111 +1959,5 @@ impl UnifiedDynAgent {
         {
             self.evolve_step();
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::save_bytes;
-
-    #[test]
-    fn fixed_origin_prevents_cross_action_coordinate_drift() {
-        let mut cfg = UnifiedDynConfig::new(1, 2, 13001);
-        cfg.substeps = 1;
-        cfg.enable_evolution = false;
-        cfg.enable_gating = false;
-        let mut ag = UnifiedDynAgent::new(cfg);
-        ag.add_unit(
-            SignedSrc::new(Src::Obs(0), false),
-            SignedSrc::ONE,
-            SignedSrc::ONE,
-            1.0,
-            true,
-        );
-        // Balanced training of both actions on y = 0.5 + 0.4 * x
-        let xs = [-1.0, -0.5, 0.0, 0.5, 1.0];
-        for rep in 0..40usize {
-            for &x in &xs {
-                for act in 0..2usize {
-                    let y = 0.5 + 0.4 * x;
-                    let nx = xs[(rep + act) % xs.len()];
-                    ag.step_observe(&[x], None);
-                    ag.step_transition(act, y, &[nx], false, true);
-                }
-            }
-        }
-        ag.step_observe(&[0.0], None);
-        let q0_before = ag.query_reward(0);
-        assert!((q0_before - 0.5).abs() < 1e-3, "q0_before={q0_before}");
-
-        // Train ONLY action 1 at x = 1.0 for 160 steps (never touching action 0!)
-        for _ in 0..160 {
-            ag.step_observe(&[1.0], None);
-            ag.step_transition(1, 0.9, &[1.0], false, true);
-        }
-        ag.step_observe(&[0.0], None);
-        let q0_after = ag.query_reward(0);
-        assert_eq!(
-            q0_before.to_bits(),
-            q0_after.to_bits(),
-            "action 0 prediction drifted from {q0_before} to {q0_after}"
-        );
-    }
-
-    #[test]
-    fn rollout_view_is_strictly_readonly_and_exact_on_linear_inertia() {
-        let mut cfg = UnifiedDynConfig::new(2, 2, 13002);
-        cfg.substeps = 1;
-        cfg.predict_obs = true;
-        cfg.enable_evolution = false;
-        cfg.enable_gating = false;
-        let mut ag = UnifiedDynAgent::new(cfg);
-        ag.add_unit(
-            SignedSrc::new(Src::Obs(0), false),
-            SignedSrc::ONE,
-            SignedSrc::ONE,
-            1.0,
-            true,
-        );
-        ag.add_unit(
-            SignedSrc::new(Src::Obs(1), false),
-            SignedSrc::ONE,
-            SignedSrc::ONE,
-            1.0,
-            true,
-        );
-        let mut p = 0.0f64;
-        let mut v = 0.0f64;
-        let mut rng = 13002u64 * 1009 + 1;
-        ag.step_observe(&[p, v], None);
-        for _ in 0..4_000 {
-            rng ^= rng << 13;
-            rng ^= rng >> 7;
-            rng ^= rng << 17;
-            let act = (rng & 1) as usize;
-            let u = if act == 1 { 1.0 } else { -1.0 };
-            v = 0.8 * v + 0.2 * u;
-            p = 0.7 * p + 0.3 * v;
-            ag.step_transition(act, 0.0, &[p, v], false, true);
-        }
-        let snap_full = save_bytes(&ag).unwrap();
-        let snap_model = ag.model_bytes().unwrap();
-        let plan = [1, 1, 1, 0, 0, 1, 0, 0, 1, 1, 0, 1, 0, 0, 0, 1];
-        let steps = ag.rollout_plan(&plan);
-        assert_eq!(snap_full, save_bytes(&ag).unwrap());
-        assert_eq!(snap_model, ag.model_bytes().unwrap());
-
-        let mut tp = p;
-        let mut tv = v;
-        let mut sq = 0.0;
-        for (&a, st) in plan.iter().zip(steps.iter()) {
-            let u = if a == 1 { 1.0 } else { -1.0 };
-            tv = 0.8 * tv + 0.2 * u;
-            tp = 0.7 * tp + 0.3 * tv;
-            sq += (st.pred_obs[0] - tp).powi(2) + (st.pred_obs[1] - tv).powi(2);
-        }
-        let rmse = (sq / (2.0 * plan.len() as f64)).sqrt();
-        assert!(rmse < 1e-4, "16-step rollout rmse={rmse}");
     }
 }

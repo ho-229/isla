@@ -174,8 +174,8 @@ fn dev130_1_coord_drift_and_inertial_rollout() {
                     tv = 0.8 * tv + 0.2 * u;
                     tp = 0.7 * tp + 0.3 * tv;
                     let targ = enc(tp, tv);
-                    let e2 =
-                        (st.pred_obs[0] - targ[0]).powi(2) + (st.pred_obs[1] - targ[1]).powi(2);
+                    let po = st.pred_obs.as_ref().expect("predict_obs enabled");
+                    let e2 = (po[0] - targ[0]).powi(2) + (po[1] - targ[1]).powi(2);
                     if k == 0 {
                         sq1 += e2;
                     }
