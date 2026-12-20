@@ -2,21 +2,318 @@
 //! eviction, and `Propose != Validate` structural evolution.
 
 use super::{
-    ENERGY_DECAY, INIT_ENERGY, MAINT_COST, NOMINATION_CANDIDATES, SURPLUS_DEADZONE, SURPLUS_EMA,
-    UnifiedDynAgent,
+    ACTIVATE_EVAL_BLOCKS, ACTIVATE_MIN_GAIN, ACTIVATE_T_STAT, ENERGY_DECAY, INIT_ENERGY, LIN_RIDGE,
+    MAINT_COST, MIN_JOIN_BLOCKS, MIN_JOIN_EFF, NOMINATION_CANDIDATES, SURPLUS_DEADZONE,
+    SURPLUS_EMA, UnifiedDynAgent,
 };
 use crate::dynamics::unified_nom::{
     NomView, canonical_tuple, coprime_obs_step, next_f64, next_u64, next_usize,
     pick_by_residual_unified, propose_second_order_single,
 };
-use crate::dynamics::unified_stats::{BlockStat, TwoArmStat, UniUnit};
+use crate::dynamics::unified_stats::{BlockStat, ProjCov, TwoArmStat, UniUnit, cornish_fisher_t};
 use crate::dynamics::{SignedSrc, Src};
 
 impl UnifiedDynAgent {
+    pub(super) fn sync_active_core_with_old_means(
+        &mut self,
+        old_means: &[f64],
+        warm_r: &[(u64, Vec<f64>, Vec<f64>)],
+        warm_u: &[(u64, Vec<f64>, Vec<f64>)],
+        warm_obs: &[(u64, Vec<Vec<f64>>, Vec<f64>)],
+    ) {
+        let use_act_rank = self.model.cfg.enable_action_value && self.model.has_seen_ipw;
+        let var_prior = self.arm_var_prior();
+        let s_r = if self.model.r_var_n >= 2 && self.model.r_var_ema > 1e-12 {
+            Some(self.model.r_var_ema)
+        } else {
+            None
+        };
+        let min_act = self.act_min_gain(s_r);
+        let mut desired: Vec<(u64, f64, f64)> = self
+            .model
+            .units
+            .iter()
+            .filter(|u| u.c > 0.0)
+            .map(|u| {
+                let pred = if u.fixed_seed {
+                    1e9
+                } else {
+                    u.stat.gain_mean()
+                };
+                let act_v = if u.fixed_seed {
+                    1e9
+                } else if use_act_rank
+                    && (u.act_proven
+                        || u.act_stat.passes_with_prior(
+                            MIN_JOIN_BLOCKS,
+                            MIN_JOIN_EFF,
+                            min_act,
+                            ACTIVATE_T_STAT,
+                            var_prior,
+                        ))
+                {
+                    u.act_stat.total_gain().max(min_act)
+                } else {
+                    0.0
+                };
+                (u.id, act_v, pred)
+            })
+            .collect();
+        let cap = self.model.cfg.max_active_units.max(1);
+        if desired.len() > cap {
+            desired.sort_by(|a, b| {
+                b.1.partial_cmp(&a.1)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal))
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+            desired.truncate(cap);
+        }
+        let mut new_ids: Vec<u64> = desired.into_iter().map(|(id, _, _)| id).collect();
+        new_ids.sort_unstable();
+        for u in &mut self.model.units {
+            if u.c > 0.0 && !new_ids.contains(&u.id) {
+                u.c = 0.0;
+                u.act_proven = false;
+                u.ext_grounded = false;
+            }
+        }
+        if !self.model.bg_ids.is_empty()
+            && self.model.bg_ids.iter().any(|bid| new_ids.contains(bid))
+        {
+            let old_bg_means = self.unit_means_for(&self.model.bg_ids);
+            let kept_bg: Vec<u64> = self
+                .model
+                .bg_ids
+                .iter()
+                .copied()
+                .filter(|bid| !new_ids.contains(bid))
+                .collect();
+            self.model.v_bg = self.model.v_bg.rebuild_preserving(
+                &self.model.bg_ids,
+                &old_bg_means,
+                &kept_bg,
+                &[],
+            );
+            self.model.bg_ids = kept_bg;
+        }
+        if new_ids == self.model.active_ids {
+            return;
+        }
+        let old_ids = self.model.active_ids.clone();
+        let dirty_channels = self.affected_obs_channels(&old_ids, &new_ids);
+        for (a, r) in self.model.r_core.iter_mut().enumerate() {
+            let wa: Vec<(u64, f64, &[f64])> = warm_r
+                .iter()
+                .filter_map(|(id, ws, qp)| ws.get(a).copied().map(|w| (*id, w, qp.as_slice())))
+                .collect();
+            *r = r.rebuild_preserving(&old_ids, old_means, &new_ids, &wa);
+        }
+        for (a, u) in self.model.u_core.iter_mut().enumerate() {
+            let wa: Vec<(u64, f64, &[f64])> = warm_u
+                .iter()
+                .filter_map(|(id, ws, qp)| ws.get(a).copied().map(|w| (*id, w, qp.as_slice())))
+                .collect();
+            *u = u.rebuild_preserving(&old_ids, old_means, &new_ids, &wa);
+        }
+        if self.model.cfg.gamma > 0.0 {
+            self.model.v_state =
+                self.model
+                    .v_state
+                    .rebuild_preserving(&old_ids, old_means, &new_ids, &[]);
+        }
+        for (a, heads_a) in self.model.obs_core.iter_mut().enumerate() {
+            for (d, h) in heads_a.iter_mut().enumerate() {
+                let wa: Vec<(u64, f64, &[f64])> = warm_obs
+                    .iter()
+                    .filter_map(|(id, wmat, qp)| {
+                        wmat.get(a)
+                            .and_then(|row| row.get(d))
+                            .copied()
+                            .map(|w| (*id, w, qp.as_slice()))
+                    })
+                    .collect();
+                *h = h.rebuild_preserving(&old_ids, old_means, &new_ids, &wa);
+            }
+        }
+        self.model.rebuild_state_core(&old_ids, old_means, &new_ids);
+        // Rebuild shared FWL inverse covariance and preserve per-unit projections onto kept active slots.
+        self.model.phi_proj = ProjCov::new(1 + new_ids.len(), LIN_RIDGE);
+        for u in &mut self.model.units {
+            let mut next_q = vec![0.0; 1 + new_ids.len()];
+            next_q[0] = u.q_proj.first().copied().unwrap_or(u.x_mean);
+            for (oi, &oid) in old_ids.iter().enumerate() {
+                if let Some(&qk) = u.q_proj.get(1 + oi) {
+                    if let Some(ni) = new_ids.iter().position(|&nid| nid == oid) {
+                        next_q[1 + ni] = qk;
+                    } else {
+                        let mu = old_means.get(oi).copied().unwrap_or(0.0);
+                        next_q[0] += qk * mu;
+                    }
+                }
+            }
+            u.q_proj = next_q;
+        }
+        self.model.active_ids = new_ids;
+        self.model.reset_composite_channels(&dirty_channels);
+        self.arbiter_ticket = None;
+        self.composite_ticket = None;
+    }
+
+    /// Identify observation channels whose active 1-step (`obs_core`) or 2-step
+    /// (`state_core -> obs_core`) prediction graph actually depends on units added to or removed
+    /// from `active_ids`, so structural mutations in one subworld NEVER wipe unrelated channels.
+    fn affected_obs_channels(&self, old_ids: &[u64], new_ids: &[u64]) -> Vec<bool> {
+        let obs_dim = self.model.cfg.obs_dim;
+        if !self.model.cfg.predict_obs || obs_dim == 0 {
+            return Vec::new();
+        }
+        if old_ids.is_empty() || new_ids.is_empty() {
+            return vec![true; obs_dim];
+        }
+        let mut dirty = vec![false; obs_dim];
+        let act_dim = self.model.cfg.act_dim;
+        let cur_step = self.model.step;
+        let obs_std = |d: usize| {
+            self.model
+                .obs_var_ema
+                .get(d)
+                .copied()
+                .unwrap_or(1.0)
+                .max(1e-6)
+                .sqrt()
+        };
+        let unit_std = |uid: u64| {
+            self.model
+                .units
+                .iter()
+                .find(|u| u.id == uid)
+                .map_or(1.0, |u| u.x_var.max(1e-6).sqrt())
+        };
+        let stat_ok = |st: &BlockStat, min_g: f64| -> bool {
+            st.blocks() >= ACTIVATE_EVAL_BLOCKS
+                && st.gain_mean() > min_g
+                && st.t_stat() >= cornish_fisher_t(ACTIVATE_T_STAT, st.eff_df())
+        };
+        let unit_predicts_ch = |uid: u64, d: usize| -> bool {
+            self.model
+                .units
+                .iter()
+                .find(|u| u.id == uid)
+                .is_some_and(|u| {
+                    u.obs_stat
+                        .get(d)
+                        .is_some_and(|st| stat_ok(st, ACTIVATE_MIN_GAIN))
+                })
+        };
+
+        // 1. Removed active units: check validated statistical graph links (`obs_stat` /
+        //    `state_trials` including newly-refuted `cooldown_until`) plus noise-safe (`> 0.15*std`)
+        //    1-step/2-step readout weights so unrelated subworld channels stay untouched.
+        for (oi, &oid) in old_ids.iter().enumerate() {
+            if new_ids.contains(&oid) {
+                continue;
+            }
+            let sx = unit_std(oid);
+            let unit_opt = self.model.units.iter().find(|u| u.id == oid);
+            for d in 0..obs_dim {
+                if dirty[d] {
+                    continue;
+                }
+                if unit_predicts_ch(oid, d) {
+                    dirty[d] = true;
+                    continue;
+                }
+                if let Some(u) = unit_opt
+                    && u.state_trials.iter().any(|st| {
+                        (st.cooldown_until > cur_step || stat_ok(&st.stat, ACTIVATE_MIN_GAIN))
+                            && unit_predicts_ch(st.target_id, d)
+                    })
+                {
+                    dirty[d] = true;
+                    continue;
+                }
+                let thresh = 0.15 * obs_std(d);
+                let direct = (0..act_dim)
+                    .filter_map(|a| self.model.obs_core.get(a).and_then(|r| r.get(d)))
+                    .map(|h| h.weight(1 + oi).abs() * sx)
+                    .fold(0.0f64, f64::max);
+                if direct > thresh {
+                    dirty[d] = true;
+                    continue;
+                }
+                let two_step = (0..old_ids.len())
+                    .map(|j| {
+                        let sw = (0..act_dim)
+                            .filter_map(|a| self.model.state_core.get(a).and_then(|r| r.get(j)))
+                            .map(|h| h.weight(1 + oi).abs() * sx)
+                            .fold(0.0f64, f64::max);
+                        let ow = (0..act_dim)
+                            .filter_map(|a| self.model.obs_core.get(a).and_then(|r| r.get(d)))
+                            .map(|h| h.weight(1 + j).abs())
+                            .fold(0.0f64, f64::max);
+                        sw * ow
+                    })
+                    .fold(0.0f64, f64::max);
+                if two_step > thresh {
+                    dirty[d] = true;
+                }
+            }
+        }
+
+        // 2. Added active units: check validated `obs_stat[d]` and `state_trials -> target` links
+        //    (avoiding raw finite-sample RLS trial noise on unrelated channels).
+        for &nid in new_ids {
+            if old_ids.contains(&nid) {
+                continue;
+            }
+            let Some(u) = self.model.units.iter().find(|x| x.id == nid) else {
+                return vec![true; obs_dim];
+            };
+            if u.age < 16 {
+                return vec![true; obs_dim];
+            }
+            for d in 0..obs_dim {
+                if dirty[d] {
+                    continue;
+                }
+                if unit_predicts_ch(nid, d) {
+                    dirty[d] = true;
+                    continue;
+                }
+                let thresh = 0.15 * obs_std(d);
+                for st in &u.state_trials {
+                    if !stat_ok(&st.stat, ACTIVATE_MIN_GAIN) {
+                        continue;
+                    }
+                    if unit_predicts_ch(st.target_id, d) {
+                        dirty[d] = true;
+                        break;
+                    }
+                    if let Some(tpos) = old_ids.iter().position(|&oid| oid == st.target_id) {
+                        let tsx = unit_std(st.target_id);
+                        let tow = (0..act_dim)
+                            .filter_map(|a| self.model.obs_core.get(a).and_then(|r| r.get(d)))
+                            .map(|h| h.weight(1 + tpos).abs() * tsx)
+                            .fold(0.0f64, f64::max);
+                        if tow > thresh {
+                            dirty[d] = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        dirty
+    }
+
     fn reset_unit_swap_trackers(u: &mut UniUnit) {
         u.swap_target = None;
         u.swap_stat = TwoArmStat::new();
         u.pred_swap_stat = BlockStat::new();
+        for s in &mut u.w_swap_sxx {
+            *s = 0.0;
+        }
     }
 
     #[allow(clippy::type_complexity)]
@@ -34,11 +331,13 @@ impl UnifiedDynAgent {
             if let Some(vu) = self.model.units.iter_mut().find(|u| u.id == victim_id) {
                 vu.c = 0.0;
                 vu.act_proven = false;
+                vu.ext_grounded = false;
                 Self::reset_unit_swap_trackers(vu);
             }
             if let Some(cu) = self.model.units.iter_mut().find(|u| u.id == cand_id) {
                 cu.c = 1.0;
                 cu.act_proven = true;
+                cu.ext_grounded = true;
                 cu.last_active_step = cur_step;
                 cu.act_stat = cu.swap_stat.clone();
                 Self::reset_unit_swap_trackers(cu);
@@ -59,10 +358,12 @@ impl UnifiedDynAgent {
             if let Some(vu) = self.model.units.iter_mut().find(|u| u.id == victim_id) {
                 vu.c = 0.0;
                 vu.act_proven = false;
+                vu.ext_grounded = false;
                 Self::reset_unit_swap_trackers(vu);
             }
             if let Some(cu) = self.model.units.iter_mut().find(|u| u.id == cand_id) {
                 cu.c = 1.0;
+                cu.ext_grounded = true;
                 cu.last_active_step = cur_step;
                 Self::reset_unit_swap_trackers(cu);
                 if cu.c > *step_max_c {
@@ -372,6 +673,7 @@ impl UnifiedDynAgent {
         if self.model.units.len() >= self.model.cfg.max_units {
             let grace = self.model.cfg.grace_steps;
             let hard_grace = grace.saturating_mul(3);
+            let extended_grace = grace.saturating_mul(16);
             let retain_dormant = self.model.cfg.enable_dormant_retention;
             let dormant_cap = (self.model.cfg.max_units / 6).max(2);
             let dormant_count = self
@@ -382,8 +684,55 @@ impl UnifiedDynAgent {
                 .count();
 
             let retained = self.retained_cone();
+            // Bounded finite patience: exempt at most 2 top weak-signal promising candidates
+            // (`blocks in 4..128 && t >= 1.0`, age `< 16 * grace`) so weak real signals (`R^2 ~ 3%`)
+            // have enough finite lifetime (~80 blocks) to clear multiplicity-corrected `t >= 3.94`,
+            // while never becoming permanent or blocking pool churn on white noise.
+            let mut weak_promising: Vec<(u64, f64)> = self
+                .model
+                .units
+                .iter()
+                .filter_map(|u| {
+                    if u.c != 0.0 || u.age >= extended_grace {
+                        return None;
+                    }
+                    let ext_t = if u.stat.blocks() >= 4 && u.stat.blocks() < 128 {
+                        u.stat.t_stat()
+                    } else {
+                        0.0
+                    };
+                    let obs_t = u
+                        .obs_stat
+                        .iter()
+                        .filter(|st| st.blocks() >= 4 && st.blocks() < 128)
+                        .map(|st| st.t_stat())
+                        .fold(0.0f64, f64::max);
+                    let st_t = u
+                        .state_trials
+                        .iter()
+                        .filter(|st| st.stat.blocks() >= 4 && st.stat.blocks() < 128)
+                        .map(|st| st.stat.t_stat())
+                        .fold(0.0f64, f64::max);
+                    let best_t = ext_t.max(obs_t).max(st_t);
+                    if best_t >= 1.0 {
+                        Some((u.id, best_t))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            weak_promising.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let top_promising: Vec<u64> = weak_promising
+                .into_iter()
+                .take(2)
+                .map(|(id, _)| id)
+                .collect();
             let is_promising = |u: &UniUnit| -> bool {
-                u.c == 0.0 && u.age < hard_grace && u.stat.blocks() >= 2 && u.stat.t_stat() > 1.6
+                top_promising.contains(&u.id)
+                    || (u.c == 0.0
+                        && u.age < hard_grace
+                        && u.stat.blocks() >= 2
+                        && u.stat.t_stat() > 1.6)
             };
             let is_dead_const =
                 |u: &UniUnit| -> bool { u.c == 0.0 && !u.proven && u.age >= 64 && u.x_var < 1e-14 };

@@ -8,7 +8,10 @@
 //! 4. `check_plasticity_invariants` (bit-exact step-1 plasticity swaps + `1e-3..1e+3` scale invariance).
 
 use super::next_u32;
-use isla_core::{SignedSrc, Src, UnifiedDynAgent, UnifiedDynConfig, load_bytes, save_bytes};
+use isla_core::{
+    CompositePolicy, RolloutMode, SignedSrc, Src, UnifiedDynAgent, UnifiedDynConfig, load_bytes,
+    save_bytes,
+};
 
 #[inline]
 fn u01(r: &mut u64) -> f64 {
@@ -113,6 +116,10 @@ pub(super) fn check_coordinate_and_rollout() -> bool {
         let snap_model = ag.model_bytes().unwrap();
         let plan = [1, 1, 0, 1, 0, 0, 1, 1, 1, 0, 0, 0, 1, 0, 1, 1];
         let roll = ag.rollout_plan(&plan);
+        let _roll_lat = ag.rollout_plan_mode(&plan, RolloutMode::Latent);
+        let _roll_auto = ag.rollout_plan_mode(&plan, RolloutMode::Auto);
+        let _roll_cal = ag.rollout_plan_calibrated(&[0, 1], CompositePolicy::Compete);
+        let _roll_dec = ag.rollout_plan_calibrated(&[0, 1], CompositePolicy::Decision);
         if snap_full != save_bytes(&ag).unwrap()
             || snap_model != ag.model_bytes().unwrap()
             || ag.conservation_error() >= 1e-12

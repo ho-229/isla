@@ -21,8 +21,8 @@ pub use takeover::{
     HandoffMode, PolicyRole, TakeoverConfig, TakeoverController, TakeoverStats, VerifyMode,
 };
 pub use unified::{
-    ProbeOverrides, RolloutStep, RolloutView, UnifiedDynAgent, UnifiedDynConfig, UnifiedDynStats,
-    UnifiedUnitInfo,
+    CompositeCreditSnap, CompositePolicy, CompositeWinner, ProbeOverrides, RolloutMode,
+    RolloutStep, RolloutView, UnifiedDynAgent, UnifiedDynConfig, UnifiedDynStats, UnifiedUnitInfo,
 };
 
 /// Anonymous signal source feeding any of a unit's three ports `(j, k, l)`.

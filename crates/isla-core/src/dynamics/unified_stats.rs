@@ -10,10 +10,83 @@ use serde::{Deserialize, Serialize};
 
 use super::{SignedSrc, Src};
 
-const BLOCK_RHO: f64 = 0.92;
+pub(super) const BLOCK_RHO: f64 = 0.92;
+pub(super) const CAND_BLOCK_RHO: f64 = 0.985;
 const ARM_RHO: f64 = 0.90;
 const RLS_MAX_DIAG: f64 = 1e6;
 pub(super) const IPW_MIN_PROB: f64 = 0.02;
+
+/// Multi-step internal imagination mode for `RolloutView`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RolloutMode {
+    /// Self-fed graph stepping: feeds predicted next observation back into `advance_runtime`.
+    #[default]
+    ObsFed,
+    /// Latent linear transition: advances active unit states via `state_core[act]` directly.
+    Latent,
+    /// Online real-experience multi-step arbiter selecting between `ObsFed` and `Latent`.
+    Auto,
+}
+
+/// Deployment rule over the unified quadratic compositional gain curve
+/// `G(lambda) = 2 * lambda * E[eD] - lambda^2 * E[D^2]`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CompositePolicy {
+    /// Binary full-amplitude gate (`lambda in {0, 1}`): deploys only when `G(1) > 0` passes.
+    BinaryFull,
+    /// Non-negative continuous influence (`lambda >= 0`): scales positive chains, withdraws (`0`) on reversal/null.
+    NonNegContinuous,
+    /// Signed prospective continuous influence (`lambda in [-4, 4]`): requires prospective `G(lambda) > 0`.
+    SignedContinuous,
+    /// Combined: directional existence `G'(0)` + shrinkage `lambda_hat` + prospective `G(lambda)` validation.
+    Combined,
+    /// Epistemic calibration competition: requires strict statistical confirmation against `Zero`,
+    /// then selects the best prospective external MSE candidate among `Raw`, `SignOnly`, `Continuous`.
+    #[default]
+    Compete,
+    /// Risk-minimizing rational action competition: `Zero`, `Raw (+1)`, `SignOnly (±1)`, and
+    /// Empirical-Bayes shrunk `Continuous` compete symmetrically on unbiased prospective external
+    /// MSE with NO artificial 3.5-sigma privilege for `Zero`. Never grants structural credit.
+    Decision,
+}
+
+/// Winning scaling candidate selected by `CompositePolicy`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CompositeWinner {
+    #[default]
+    Zero,
+    Raw,
+    SignOnly,
+    Continuous,
+}
+
+/// Read-only audit snapshot of one `(obs_channel, second_action)` 2-step compositional
+/// `G(lambda) = 2 * lambda * A - lambda^2 * B` interval head `[G_lo, G_hi]`.
+/// Explicitly separates epistemic certification (`certified`, lower bound > 0), refutation
+/// (`refuted`, upper bound < 0), and rational action selection (`decision_winner`, `decision_lambda`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CompositeCreditSnap {
+    pub n_obs: u64,
+    pub lambda_hat: f64,
+    pub dir_pos_t: f64,
+    pub dir_neg_t: f64,
+    pub dir_pos_passed: bool,
+    pub dir_neg_passed: bool,
+    pub full_mse_mean: f64,
+    pub full_mse_hi: f64,
+    pub full_passed: bool,
+    pub sign_mse_mean: f64,
+    pub sign_passed: bool,
+    pub cal_mse_mean: f64,
+    pub cal_mse_hi: f64,
+    pub cal_passed: bool,
+    pub certified: bool,
+    pub refuted: bool,
+    pub winner: CompositeWinner,
+    pub effective_lambda: f64,
+    pub decision_winner: CompositeWinner,
+    pub decision_lambda: f64,
+}
 
 /// Experimental causal-intervention overrides (strictly `false` in normal execution).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,6 +124,12 @@ pub struct UnifiedDynConfig {
     pub enable_predictive_baseline: bool,
     pub enable_adaptive_rls: bool,
     pub enable_adaptive_alpha: bool,
+    /// Enable grounded-target generalized innovation discovery (`i -> innov_j`) when `predict_obs = true`.
+    #[serde(default)]
+    pub enable_latent_discovery: bool,
+    /// Deployment policy over real-experience 2-step compositional credit `G(lambda)`.
+    #[serde(default)]
+    pub composite_policy: CompositePolicy,
     pub readout_lambda: f64,
     pub alpha_pool: Vec<f64>,
     #[serde(default)]
@@ -82,6 +161,8 @@ impl UnifiedDynConfig {
             enable_predictive_baseline: true,
             enable_adaptive_rls: false,
             enable_adaptive_alpha: false,
+            enable_latent_discovery: true,
+            composite_policy: CompositePolicy::Compete,
             readout_lambda: 0.9992,
             alpha_pool: vec![1.0, 0.5, 0.25, 0.125],
             probes: ProbeOverrides::default(),
@@ -110,6 +191,7 @@ pub struct UnifiedUnitInfo {
     pub trophic_in_total: f64,
     pub proven: bool,
     pub act_proven: bool,
+    pub ext_grounded: bool,
     pub age: u64,
 }
 
@@ -134,6 +216,9 @@ pub struct UnifiedDynStats {
     pub evictions_total: u64,
     pub swaps_total: u64,
     pub nomination_ops_total: u64,
+    pub prefer_latent_rollout: bool,
+    pub arbiter_adv_ema: f64,
+    pub arbiter_n: u64,
 }
 
 /// Neumaier compensated summation preventing floating-point drift across tens of thousands of steps.
@@ -374,6 +459,20 @@ impl LinRls {
         }
     }
 
+    /// Exact target-rescaling when a predicted target variable `y` is multiplied by `factor`
+    /// (`w *= factor`, `h *= factor`, covariance inverse `P` unchanged).
+    pub(super) fn scale_target(&mut self, factor: f64) {
+        if !factor.is_finite() || factor <= 0.0 {
+            return;
+        }
+        for w in &mut self.w {
+            *w = (*w * factor).clamp(-1e6, 1e6);
+        }
+        for h in &mut self.h {
+            *h = (*h * factor).clamp(-1e6, 1e6);
+        }
+    }
+
     #[inline]
     pub(super) fn predict(&self, x: &[f64]) -> f64 {
         let mut s = 0.0;
@@ -494,6 +593,22 @@ pub(super) struct BlockStat {
     blk_sum: f64,
     blk_cnt: u64,
     blk_ticks: u64,
+    #[serde(default)]
+    blk_target: u64,
+    #[serde(default)]
+    blk_w2_real: f64,
+    #[serde(default)]
+    blk_w2_floor: f64,
+    #[serde(default)]
+    w2_ema_real: f64,
+    #[serde(default)]
+    w2_ema_floor: f64,
+    #[serde(default)]
+    ess_n: f64,
+    #[serde(default)]
+    ess_w2_real: f64,
+    #[serde(default)]
+    ess_w2_floor: f64,
     w1: f64,
     w2: f64,
     mean: f64,
@@ -507,6 +622,14 @@ impl BlockStat {
             blk_sum: 0.0,
             blk_cnt: 0,
             blk_ticks: 0,
+            blk_target: 32,
+            blk_w2_real: 0.0,
+            blk_w2_floor: 0.0,
+            w2_ema_real: 1.0,
+            w2_ema_floor: 1.0,
+            ess_n: 0.0,
+            ess_w2_real: 0.0,
+            ess_w2_floor: 0.0,
             w1: 0.0,
             w2: 0.0,
             mean: 0.0,
@@ -515,6 +638,10 @@ impl BlockStat {
     }
 
     pub(super) fn observe(&mut self, gain: f64, count_sample: bool) {
+        self.observe_with_rho(gain, count_sample, BLOCK_RHO);
+    }
+
+    pub(super) fn observe_with_rho(&mut self, gain: f64, count_sample: bool, rho: f64) {
         self.blk_ticks += 1;
         if !count_sample {
             return;
@@ -524,15 +651,97 @@ impl BlockStat {
         if self.blk_cnt >= 6 && self.blk_ticks >= 32 {
             let bmean = self.blk_sum / (self.blk_cnt as f64);
             self.eval_n += 1;
-            self.w1 = BLOCK_RHO * self.w1 + 1.0;
-            self.w2 = BLOCK_RHO * BLOCK_RHO * self.w2 + 1.0;
+            self.w1 = rho * self.w1 + 1.0;
+            self.w2 = rho * rho * self.w2 + 1.0;
             let d = bmean - self.mean;
             self.mean += d / self.w1;
             let d2 = bmean - self.mean;
-            self.m2 = (BLOCK_RHO * self.m2 + d * d2).max(0.0);
+            self.m2 = (rho * self.m2 + d * d2).max(0.0);
             self.blk_sum = 0.0;
             self.blk_cnt = 0;
             self.blk_ticks = 0;
+        }
+    }
+
+    /// Unclamped Horvitz-Thompson block update with:
+    /// 1) Strictly `F_{block_start}`-precommitted fixed block size `blk_target` computed BEFORE
+    ///    updating `w2_ema` with the current window (zero step-2 leakage & zero stopping-time bias),
+    /// 2) Exact joint second moment `w2_real = w_0(a_0)^2 * E[w_1^2 | F_{t+1}]` floored at the
+    ///    sum level by `w2_floor = E[w_0^2 | F_t] * E[w_1^2 | F_{t+1}]` for exact harmonic Kish ESS.
+    pub(super) fn observe_ipw(
+        &mut self,
+        weighted_gain: f64,
+        w2_real: f64,
+        w2_floor: f64,
+        count_sample: bool,
+        rho: f64,
+    ) {
+        if !w2_real.is_finite() || !w2_floor.is_finite() {
+            return;
+        }
+        let wr = w2_real.clamp(0.0, 1e6);
+        let wf = w2_floor.clamp(1.0, 1e6);
+        // Strictly pre-commit `blk_target` from STRICTLY PAST `w2_ema` BEFORE ingesting `(wr, wf)`!
+        // Uses 16-ESS blocks (same ~224 total Kish ESS at 14 blocks, with higher `eff_df` and
+        // sharper temporal resolution than 8x32 blocks).
+        if count_sample && weighted_gain.is_finite() && self.blk_cnt == 0 {
+            let prior_w2 = self.w2_ema_real.max(self.w2_ema_floor).max(1.0);
+            self.blk_target = (16.0 * prior_w2).ceil().clamp(16.0, 2048.0) as u64;
+        }
+        self.w2_ema_real = 0.95 * self.w2_ema_real + 0.05 * wr;
+        self.w2_ema_floor = (0.95 * self.w2_ema_floor + 0.05 * wf).max(1.0);
+        if !count_sample || !weighted_gain.is_finite() {
+            return;
+        }
+        self.blk_ticks += 1;
+        self.blk_sum += weighted_gain;
+        self.blk_cnt += 1;
+        self.blk_w2_real += wr;
+        self.blk_w2_floor += wf;
+        if self.blk_cnt >= self.blk_target {
+            let bn = self.blk_cnt as f64;
+            let bmean = self.blk_sum / bn;
+            self.eval_n += 1;
+            self.ess_n = rho * self.ess_n + bn;
+            self.ess_w2_real = rho * self.ess_w2_real + self.blk_w2_real;
+            self.ess_w2_floor = rho * self.ess_w2_floor + self.blk_w2_floor;
+            self.w1 = rho * self.w1 + 1.0;
+            self.w2 = rho * rho * self.w2 + 1.0;
+            let d = bmean - self.mean;
+            self.mean += d / self.w1;
+            let d2 = bmean - self.mean;
+            self.m2 = (rho * self.m2 + d * d2).max(0.0);
+            self.blk_sum = 0.0;
+            self.blk_cnt = 0;
+            self.blk_ticks = 0;
+            self.blk_w2_real = 0.0;
+            self.blk_w2_floor = 0.0;
+        }
+    }
+
+    #[inline]
+    pub(super) fn ess_blocks(&self) -> f64 {
+        let w2_eff = self.ess_w2_real.max(self.ess_w2_floor);
+        if w2_eff <= 1e-12 {
+            0.0
+        } else {
+            (self.ess_n * self.ess_n) / (16.0 * w2_eff)
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn current_blk_target(&self) -> u64 {
+        self.blk_target
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn mean_w2_real(&self) -> f64 {
+        if self.ess_n <= 1e-12 {
+            self.w2_ema_real
+        } else {
+            self.ess_w2_real / self.ess_n
         }
     }
 
@@ -548,7 +757,13 @@ impl BlockStat {
         let n_eff = (self.w1 * self.w1) / self.w2;
         let se = (var / n_eff).sqrt();
         if se <= 1e-12 {
-            if self.mean > 1e-6 { 10.0 } else { 0.0 }
+            if self.mean > 1e-6 {
+                10.0
+            } else if self.mean < -1e-6 {
+                -10.0
+            } else {
+                0.0
+            }
         } else {
             self.mean / se
         }
@@ -571,6 +786,71 @@ impl BlockStat {
         } else {
             ((self.w1 * self.w1) / self.w2 - 1.0).max(1.0)
         }
+    }
+}
+
+/// Exact interval-valued prospective evidence `[G_lo, G_hi]` backed by two `BlockStat`s:
+/// - Certification strictly tests the LOWER bound `lo > +min_gain`;
+/// - Refutation strictly tests the UPPER bound `hi < -min_loss`;
+/// - An interval straddling zero (`lo <= 0 <= hi`, e.g. from missing exploration coverage)
+///   remains honestly UNKNOWN without ever certifying OR falsely refuting valid structure.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct IntervalStat {
+    pub(super) lo: BlockStat,
+    pub(super) hi: BlockStat,
+}
+
+impl IntervalStat {
+    pub(super) fn new() -> Self {
+        Self {
+            lo: BlockStat::new(),
+            hi: BlockStat::new(),
+        }
+    }
+
+    pub(super) fn observe(
+        &mut self,
+        val_lo: f64,
+        val_hi: f64,
+        w2_real: f64,
+        w2_floor: f64,
+        count_sample: bool,
+        rho: f64,
+    ) {
+        self.lo
+            .observe_ipw(val_lo, w2_real, w2_floor, count_sample, rho);
+        self.hi
+            .observe_ipw(val_hi, w2_real, w2_floor, count_sample, rho);
+    }
+
+    pub(super) fn certifies_positive(
+        &self,
+        min_blocks: u64,
+        min_ess: f64,
+        min_gain: f64,
+        z_crit: f64,
+    ) -> bool {
+        let ess = self.lo.ess_blocks();
+        let df = self.lo.eff_df().min((ess - 1.0).max(1.0));
+        self.lo.blocks() >= min_blocks
+            && ess >= min_ess
+            && self.lo.gain_mean() > min_gain
+            && self.lo.t_stat() >= cornish_fisher_t(z_crit, df)
+    }
+
+    pub(super) fn refutes_negative(
+        &self,
+        min_blocks: u64,
+        min_ess: f64,
+        min_loss: f64,
+        z_crit: f64,
+    ) -> bool {
+        let ess = self.hi.ess_blocks();
+        let df = self.hi.eff_df().min((ess - 1.0).max(1.0));
+        self.hi.blocks() >= min_blocks
+            && ess >= min_ess
+            && self.hi.gain_mean() < -min_loss
+            && self.hi.t_stat() <= -cornish_fisher_t(z_crit, df)
     }
 }
 
@@ -872,6 +1152,33 @@ pub(super) fn disagreement_arms(
     }
 }
 
+/// Per-target 1D per-action RLS trial tracker auditing an inactive unit `i` predicting an
+/// externally-grounded active unit `j`'s generalized external innovation `innov_j(t+1)`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct StateTrial {
+    pub(super) target_id: u64,
+    pub(super) w: Vec<f64>,
+    pub(super) sxx: Vec<f64>,
+    pub(super) n: Vec<u64>,
+    pub(super) stat: BlockStat,
+    pub(super) refutations: u32,
+    pub(super) cooldown_until: u64,
+}
+
+impl StateTrial {
+    pub(super) fn new(target_id: u64, act_dim: usize) -> Self {
+        Self {
+            target_id,
+            w: vec![0.0; act_dim],
+            sxx: vec![0.0; act_dim],
+            n: vec![0; act_dim],
+            stat: BlockStat::new(),
+            refutations: 0,
+            cooldown_until: 0,
+        }
+    }
+}
+
 /// Internal state of one dynamical unit in `UnifiedDynAgent`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct UniUnit {
@@ -886,19 +1193,32 @@ pub(super) struct UniUnit {
     pub(super) q_proj: Vec<f64>,
     pub(super) x_perp_var: f64,
     pub(super) w_trial: Vec<f64>,
+    pub(super) w_sxx: Vec<f64>,
     pub(super) w_n: Vec<u64>,
     pub(super) u_trial: Vec<f64>,
     pub(super) w_obs_trial: Vec<Vec<f64>>,
     pub(super) c: f64,
     pub(super) stat: BlockStat,
+    /// Per-channel prospective observation stats (allocated only when `predict_obs = true`),
+    /// evaluated symmetrically with multiplicity-corrected threshold `sqrt(z^2 + 2 ln D)`.
+    pub(super) obs_stat: Vec<BlockStat>,
     pub(super) act_stat: TwoArmStat,
     pub(super) act_surplus_ema: f64,
     pub(super) swap_target: Option<u64>,
     pub(super) w_swap: Vec<f64>,
+    pub(super) w_swap_sxx: Vec<f64>,
     pub(super) w_obs_swap: Vec<Vec<f64>>,
     pub(super) w_swap_n: Vec<u64>,
     pub(super) swap_stat: TwoArmStat,
     pub(super) pred_swap_stat: BlockStat,
+    /// True ONLY when this unit earned activation via external reward/obs evidence (or `fixed_seed`).
+    pub(super) ext_grounded: bool,
+    /// Strictly post-evaluation running mean & variance of generalized innovation `(x_{t+1} - rho*x_t)/(1-rho)`.
+    pub(super) innov_mean: f64,
+    pub(super) innov_var: f64,
+    pub(super) innov_n: u64,
+    /// Prospective 1D per-action RLS predictors from this unit onto externally-grounded active targets.
+    pub(super) state_trials: Vec<StateTrial>,
     pub(super) surplus_ema: f64,
     pub(super) energy: f64,
     pub(super) pass_buf: f64,
@@ -938,6 +1258,7 @@ impl UniUnit {
             q_proj: vec![0.0; 1 + active_dim],
             x_perp_var: 0.0,
             w_trial: vec![0.0; act_dim],
+            w_sxx: vec![0.0; act_dim],
             w_n: vec![0; act_dim],
             u_trial: if use_td {
                 vec![0.0; act_dim]
@@ -951,10 +1272,16 @@ impl UniUnit {
             },
             c: if fixed_seed { 1.0 } else { 0.0 },
             stat: BlockStat::new(),
+            obs_stat: if predict_obs {
+                (0..obs_dim).map(|_| BlockStat::new()).collect()
+            } else {
+                Vec::new()
+            },
             act_stat: TwoArmStat::new(),
             act_surplus_ema: 0.0,
             swap_target: None,
             w_swap: vec![0.0; act_dim],
+            w_swap_sxx: vec![0.0; act_dim],
             w_obs_swap: if predict_obs {
                 vec![vec![0.0; obs_dim]; act_dim]
             } else {
@@ -963,6 +1290,11 @@ impl UniUnit {
             w_swap_n: vec![0; act_dim],
             swap_stat: TwoArmStat::new(),
             pred_swap_stat: BlockStat::new(),
+            ext_grounded: fixed_seed,
+            innov_mean: 0.0,
+            innov_var: 0.0,
+            innov_n: 0,
+            state_trials: Vec::new(),
             surplus_ema: 0.0,
             energy: init_e,
             pass_buf: 0.0,
