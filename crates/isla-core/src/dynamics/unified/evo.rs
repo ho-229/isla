@@ -156,6 +156,7 @@ impl UnifiedDynAgent {
         }
         self.model.active_ids = new_ids;
         self.model.reset_composite_channels(&dirty_channels);
+        self.model.shadow_cohort = None;
         self.arbiter_ticket = None;
         self.composite_ticket = None;
     }

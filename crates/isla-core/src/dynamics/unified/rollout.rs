@@ -294,6 +294,9 @@ impl UnifiedDynAgent {
             prefer_latent_rollout: self.model.prefer_latent_rollout(),
             arbiter_adv_ema: self.model.arbiter_adv_ema,
             arbiter_n: self.model.arbiter_n,
+            shadow_evals_total: self.model.shadow_evals_total,
+            shadow_candidates_tested: self.model.shadow_candidates_tested,
+            shadow_wins_total: self.model.shadow_wins_total,
         }
     }
 

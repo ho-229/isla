@@ -88,12 +88,21 @@ pub struct CompositeCreditSnap {
     pub decision_lambda: f64,
 }
 
-/// Experimental causal-intervention overrides (strictly `false` in normal execution).
+/// Experimental causal-intervention overrides (strictly `false` / `0` in normal execution).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProbeOverrides {
     pub shuffle_trophic_recipient: bool,
     pub shuffle_nomination_residual: bool,
     pub shuffle_second_order_time: bool,
+    /// Stage 13.3 Probe P1: exact Schur-complement refitted leave-one-out + sequential 1-drop.
+    #[serde(default)]
+    pub p1_refit_loo: bool,
+    /// Stage 13.3 Probe P1b: Codex's joint-share credit `z_i (2e + Z)` ablation.
+    #[serde(default)]
+    pub p1_joint_share: bool,
+    /// Stage 13.3 Probe P2b: bounded matched-experience online shadow cohort (`0` = disabled).
+    #[serde(default)]
+    pub p2_shadow_slots: usize,
 }
 
 /// Configuration for the Stage 13.0+ unified 4-pillar dynamical learner.
@@ -219,6 +228,12 @@ pub struct UnifiedDynStats {
     pub prefer_latent_rollout: bool,
     pub arbiter_adv_ema: f64,
     pub arbiter_n: u64,
+    #[serde(default)]
+    pub shadow_evals_total: u64,
+    #[serde(default)]
+    pub shadow_candidates_tested: u64,
+    #[serde(default)]
+    pub shadow_wins_total: u64,
 }
 
 /// Neumaier compensated summation preventing floating-point drift across tens of thousands of steps.
@@ -426,6 +441,30 @@ impl LinRls {
         next.e2_ema = self.e2_ema;
         next.n = self.n;
         next
+    }
+
+    /// Exact Schur-complement refitted leave-column-`col`-out prediction:
+    /// `w^{(-col)} = argmin_{w': w'[col]=0} (w' - w)^T P^{-1} (w' - w) = w - (w[col]/P[col,col]) P[:,col]`.
+    /// Strictly read-only, O(dim), scale-invariant to both `P -> s*P` and covariant column rescaling,
+    /// and exact for forgetting-factor RLS (`lambda < 1`).
+    #[inline]
+    pub(super) fn predict_without(&self, col: usize, x: &[f64]) -> f64 {
+        let y_full = self.predict(x);
+        let d = self.dim;
+        if col == 0 || col >= d || x.len() != d {
+            return y_full;
+        }
+        let p_cc = self.p[col * d + col];
+        if !p_cc.is_finite() || p_cc <= 1e-18 {
+            return y_full;
+        }
+        let row = col * d;
+        let mut x_dot_pc = 0.0;
+        for j in 0..d {
+            x_dot_pc += x[j] * self.p[row + j];
+        }
+        let out = y_full - (self.w[col] / p_cc) * x_dot_pc;
+        if out.is_finite() { out } else { y_full }
     }
 
     #[inline]
@@ -1228,6 +1267,8 @@ pub(super) struct UniUnit {
     pub(super) act_proven: bool,
     pub(super) last_active_step: u64,
     pub(super) age: u64,
+    #[serde(default)]
+    pub(super) shadow_cooldown_until: u64,
 }
 
 impl UniUnit {
@@ -1304,6 +1345,7 @@ impl UniUnit {
             act_proven: false,
             last_active_step: 0,
             age: 0,
+            shadow_cooldown_until: 0,
         }
     }
 

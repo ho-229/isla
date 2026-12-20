@@ -17,13 +17,14 @@
 mod evo;
 mod latent;
 mod rollout;
+mod shadow;
 
 use serde::{Deserialize, Serialize};
 
 use super::unified_nom::{HIST_LEN, HistFrame, eval_signed, lookup_state};
 use super::unified_stats::{
-    BLOCK_RHO, CAND_BLOCK_RHO, IPW_MIN_PROB, KahanSum, LinRls, ProjCov, TwoArmStat, UniUnit,
-    cornish_fisher_t, disagreement_arms, greedy_argmax, pair_positivity, policy_prob,
+    BLOCK_RHO, BlockStat, CAND_BLOCK_RHO, IPW_MIN_PROB, KahanSum, LinRls, ProjCov, TwoArmStat,
+    UniUnit, cornish_fisher_t, disagreement_arms, greedy_argmax, pair_positivity, policy_prob,
 };
 pub use super::unified_stats::{
     CompositeCreditSnap, CompositePolicy, CompositeWinner, ProbeOverrides, RolloutMode,
@@ -32,6 +33,7 @@ pub use super::unified_stats::{
 use super::{SignedSrc, Src};
 use latent::{ArbiterTicket, CompositeTicket, CompositeUsageHead, TRIAL_RLS_LAMBDA};
 pub use rollout::{RolloutStep, RolloutView};
+use shadow::ShadowCohort;
 
 const LIN_RIDGE: f64 = 0.04;
 const AUX_LAMBDA: f64 = 0.9985;
@@ -110,6 +112,16 @@ struct UnifiedModel {
     rr_cursor: usize,
     obs_cursor: usize,
     rng: u64,
+    #[serde(default)]
+    shadow_cohort: Option<ShadowCohort>,
+    #[serde(default)]
+    shadow_evals_total: u64,
+    #[serde(default)]
+    shadow_candidates_tested: u64,
+    #[serde(default)]
+    shadow_wins_total: u64,
+    #[serde(default)]
+    shadow_rr_cursor: usize,
 }
 
 /// Lightweight fast dynamical runtime state cloned for read-only internal rollouts (`RolloutView`).
@@ -317,6 +329,11 @@ impl UnifiedDynAgent {
                 rr_cursor: 0,
                 obs_cursor: 0,
                 rng,
+                shadow_cohort: None,
+                shadow_evals_total: 0,
+                shadow_candidates_tested: 0,
+                shadow_wins_total: 0,
+                shadow_rr_cursor: 0,
             },
             rt: DynRuntime {
                 states: Vec::new(),
@@ -566,6 +583,7 @@ impl UnifiedDynAgent {
         }
         if expanded {
             self.model.reset_multistep_trackers();
+            self.model.shadow_cohort = None;
             self.arbiter_ticket = None;
             self.composite_ticket = None;
         }
@@ -733,6 +751,7 @@ impl UnifiedDynAgent {
     fn leave_one_active_out(
         &self,
         states_before: &[(u64, f64)],
+        phi_before: &[f64],
         q_full: &[f64],
         r_pred: f64,
         obs_preds: &[f64],
@@ -750,6 +769,7 @@ impl UnifiedDynAgent {
         let act_dim = self.model.cfg.act_dim;
         let obs_dim = self.model.cfg.obs_dim;
         let n_active = self.model.active_ids.len();
+        let refit_loo = self.model.cfg.probes.p1_refit_loo;
         let mut q_minus_active: Vec<Vec<f64>> = Vec::with_capacity(n_active);
         let mut r_minus_active: Vec<f64> = Vec::with_capacity(n_active);
         let mut obs_minus_active: Vec<Vec<f64>> = Vec::with_capacity(n_active);
@@ -769,24 +789,48 @@ impl UnifiedDynAgent {
                         )
                     },
                 );
-            let qm: Vec<f64> = (0..act_dim)
-                .map(|a| {
-                    let wr = self.model.r_core[a].weight(1 + ap);
-                    let wu = if use_td {
-                        self.model.u_core[a].weight(1 + ap)
-                    } else {
-                        0.0
-                    };
-                    q_full[a] - c_b * (wr + gamma * wu) * xc
-                })
-                .collect();
-            let rm = r_pred - c_b * self.model.r_core[act].weight(1 + ap) * xc;
-            let om: Vec<f64> = if pred_obs_on {
-                (0..obs_dim)
-                    .map(|d| obs_preds[d] - c_b * self.model.obs_core[act][d].weight(1 + ap) * xc)
-                    .collect()
+            let (qm, rm, om) = if refit_loo && c_b > 0.0 {
+                let qm = (0..act_dim)
+                    .map(|a| {
+                        let r_m = self.model.r_core[a].predict_without(1 + ap, phi_before);
+                        let u_m = if use_td {
+                            self.model.u_core[a].predict_without(1 + ap, phi_before)
+                        } else {
+                            0.0
+                        };
+                        r_m + gamma * u_m
+                    })
+                    .collect();
+                let rm = self.model.r_core[act].predict_without(1 + ap, phi_before);
+                let om = if pred_obs_on {
+                    (0..obs_dim)
+                        .map(|d| self.model.obs_core[act][d].predict_without(1 + ap, phi_before))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                (qm, rm, om)
             } else {
-                Vec::new()
+                let qm = (0..act_dim)
+                    .map(|a| {
+                        let wr = self.model.r_core[a].weight(1 + ap);
+                        let wu = if use_td {
+                            self.model.u_core[a].weight(1 + ap)
+                        } else {
+                            0.0
+                        };
+                        q_full[a] - c_b * (wr + gamma * wu) * xc
+                    })
+                    .collect();
+                let rm = r_pred - c_b * self.model.r_core[act].weight(1 + ap) * xc;
+                let om = if pred_obs_on {
+                    (0..obs_dim)
+                        .map(|d| obs_preds[d] - c_b * self.model.obs_core[act][d].weight(1 + ap) * xc)
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                (qm, rm, om)
             };
             q_minus_active.push(qm);
             r_minus_active.push(rm);
@@ -1297,6 +1341,7 @@ impl UnifiedDynAgent {
         let (q_minus_active, r_minus_active, obs_minus_active, active_protected, active_nonfixed) =
             self.leave_one_active_out(
                 &states_before,
+                &phi_before,
                 &q_full,
                 r_pred,
                 &obs_preds,
@@ -1305,6 +1350,33 @@ impl UnifiedDynAgent {
                 use_td,
                 gamma,
             );
+
+        let refit_loo = self.model.cfg.probes.p1_refit_loo;
+        let joint_share = !refit_loo && self.model.cfg.probes.p1_joint_share;
+        let (z_r_sum, z_o_sum) = if joint_share {
+            let mut zrs = 0.0;
+            let mut zos = if pred_obs_on {
+                vec![0.0; obs_dim]
+            } else {
+                Vec::new()
+            };
+            for (ap, &aid) in self.model.active_ids.iter().enumerate() {
+                let Some(u) = self.model.units.iter().find(|x| x.id == aid) else {
+                    continue;
+                };
+                let xc_a = lookup_state(&states_before, aid) - u.x_mean;
+                zrs += u.c * self.model.r_core[act].weight(1 + ap) * xc_a;
+                if pred_obs_on {
+                    for (d, zos_d) in zos.iter_mut().enumerate().take(obs_dim) {
+                        *zos_d += u.c * self.model.obs_core[act][d].weight(1 + ap) * xc_a;
+                    }
+                }
+            }
+            (zrs, zos)
+        } else {
+            (0.0, Vec::new())
+        };
+        let mut deferred_drops: Vec<(usize, u64, f64)> = Vec::new();
 
         // 4. Unified prospective evaluation for ALL units (dimensionless pred + IPW + deployable swaps).
         let g2 = gamma * gamma;
@@ -1392,16 +1464,48 @@ impl UnifiedDynAgent {
                 let zu = wu * xc;
                 let e_mr = reward - (r_pred + bg_delta - c_before * zr);
                 let e_mu = u_target - (u_pred - c_before * zu);
-                let (grp, gra, l_mr_norm) = if let Some(sr) = s_r_pre {
+                let (grp, gra, l_mr_norm, rel_zr) = if refit_loo {
+                    let e_mr_rf = reward - (r_minus_active[ap] + bg_delta);
+                    let dz = q_full
+                        .iter()
+                        .zip(q_minus_active[ap].iter())
+                        .map(|(qf, qm)| (qf - qm).abs())
+                        .fold((r_pred - r_minus_active[ap]).abs(), f64::max);
+                    if let Some(sr) = s_r_pre {
+                        let gp =
+                            CANON_VAR * (e_mr_rf * e_mr_rf - err_r_bg * err_r_bg) / sr;
+                        (
+                            gp.clamp(-1.0, 1.0),
+                            gp.clamp(-1.0, 1.0),
+                            CANON_VAR * e_mr_rf * e_mr_rf / sr,
+                            dz / sr.sqrt(),
+                        )
+                    } else {
+                        (0.0, 0.0, 0.0, dz / CANON_VAR.sqrt())
+                    }
+                } else if joint_share {
+                    if let Some(sr) = s_r_pre {
+                        let gp = CANON_VAR * (zr * (2.0 * err_r_bg + z_r_sum)) / sr;
+                        (
+                            gp.clamp(-1.0, 1.0),
+                            gp.clamp(-1.0, 1.0),
+                            CANON_VAR * e_mr * e_mr / sr,
+                            zr.abs() / sr.sqrt(),
+                        )
+                    } else {
+                        (0.0, 0.0, 0.0, zr.abs() / CANON_VAR.sqrt())
+                    }
+                } else if let Some(sr) = s_r_pre {
                     let gp = CANON_VAR * (e_mr * e_mr - (e_mr - zr).powi(2)) / sr;
                     let ga = CANON_VAR * (e_mr * e_mr - (e_mr - c_before * zr).powi(2)) / sr;
                     (
                         gp.clamp(-1.0, 1.0),
                         ga.clamp(-1.0, 1.0),
                         CANON_VAR * e_mr * e_mr / sr,
+                        zr.abs() / sr.sqrt(),
                     )
                 } else {
-                    (0.0, 0.0, 0.0)
+                    (0.0, 0.0, 0.0, zr.abs() / CANON_VAR.sqrt())
                 };
                 let gup = if use_td {
                     (e_mu * e_mu - (e_mu - zu).powi(2)).clamp(-1.0, 1.0)
@@ -1426,23 +1530,51 @@ impl UnifiedDynAgent {
                             continue;
                         };
                         let s_res = s_obs_res_pre[d].unwrap_or(so);
-                        let wo = self.model.obs_core[act][d].weight(1 + ap);
-                        let zo = wo * xc;
-                        max_rel_zo = max_rel_zo.max(zo.abs() / so.sqrt());
-                        let e_mo = next_obs[d] - (obs_preds[d] - c_before * zo);
-                        l_mo_norm += CANON_VAR * (e_mo * e_mo / so) * inv_obs_var_cnt;
-                        let gd = (CANON_VAR * (e_mo * e_mo - (e_mo - zo).powi(2)) / s_res)
-                            .clamp(-1.0, 1.0);
+                        let (gd, goa_d, e_mo_d, dz_o) = if refit_loo {
+                            let e_mo_rf = next_obs[d] - obs_minus_active[ap][d];
+                            let eo = err_obs[d];
+                            let dl = e_mo_rf * e_mo_rf - eo * eo;
+                            (
+                                (CANON_VAR * dl / s_res).clamp(-1.0, 1.0),
+                                CANON_VAR * (dl / so) * inv_obs_var_cnt,
+                                e_mo_rf,
+                                (obs_preds[d] - obs_minus_active[ap][d]).abs(),
+                            )
+                        } else if joint_share {
+                            let wo = self.model.obs_core[act][d].weight(1 + ap);
+                            let zo = wo * xc;
+                            let eo = err_obs[d];
+                            let dl = zo * (2.0 * eo + z_o_sum[d]);
+                            let e_mo = next_obs[d] - (obs_preds[d] - c_before * zo);
+                            (
+                                (CANON_VAR * dl / s_res).clamp(-1.0, 1.0),
+                                CANON_VAR * (dl / so) * inv_obs_var_cnt,
+                                e_mo,
+                                zo.abs(),
+                            )
+                        } else {
+                            let wo = self.model.obs_core[act][d].weight(1 + ap);
+                            let zo = wo * xc;
+                            let e_mo = next_obs[d] - (obs_preds[d] - c_before * zo);
+                            (
+                                (CANON_VAR * (e_mo * e_mo - (e_mo - zo).powi(2)) / s_res)
+                                    .clamp(-1.0, 1.0),
+                                CANON_VAR
+                                    * ((e_mo * e_mo - (e_mo - c_before * zo).powi(2)) / so)
+                                    * inv_obs_var_cnt,
+                                e_mo,
+                                zo.abs(),
+                            )
+                        };
+                        max_rel_zo = max_rel_zo.max(dz_o / so.sqrt());
+                        l_mo_norm += CANON_VAR * (e_mo_d * e_mo_d / so) * inv_obs_var_cnt;
                         obs_ch_g.push(Some(gd));
                         gop += gd * inv_obs_var_cnt;
-                        goa += CANON_VAR
-                            * ((e_mo * e_mo - (e_mo - c_before * zo).powi(2)) / so)
-                            * inv_obs_var_cnt;
+                        goa += goa_d;
                     }
                     gop = gop.clamp(-1.0, 1.0);
                     goa = goa.clamp(-1.0, 1.0);
                 }
-                let rel_zr = zr.abs() / s_r_pre.unwrap_or(CANON_VAR).sqrt();
                 let ac = rel_zr > 0.04 || zu.abs() > 0.02 || max_rel_zo > 0.04;
                 let um = mastery_silence && u.proven && ac;
                 let valid = !um
@@ -1786,12 +1918,15 @@ impl UnifiedDynAgent {
                 && u.act_stat.total_gain() > 0.5 * min_act_gain
                 && u.act_stat.t_stat_with_prior(var_prior) >= 1.5;
             if c_before > 0.0 && !u.fixed_seed {
+                let pred_can_revoke = !refit_loo || valid_probs.is_none() || full_ipw_mu.is_some();
                 if u.act_stat
                     .passes_with_prior(4, 3.0, min_act_gain, 2.5, var_prior)
                 {
                     u.act_proven = true;
                 } else if (!unit_mastery && !act_evidence_holds)
-                    || (u.stat.blocks() >= 2 && u.stat.gain_mean() < -ACTIVATE_MIN_GAIN)
+                    || (pred_can_revoke
+                        && u.stat.blocks() >= 2
+                        && u.stat.gain_mean() < -ACTIVATE_MIN_GAIN)
                 {
                     u.act_proven = false;
                 }
@@ -1815,23 +1950,40 @@ impl UnifiedDynAgent {
                         ACTIVATE_T_STAT,
                         var_prior,
                     );
+                let refit_grace = refit_loo
+                    && c_before > 0.0
+                    && u.stat.blocks() < 12
+                    && u.obs_stat.iter().all(|s| s.blocks() < 12);
                 let stay_active = (c_before > 0.0
                     && u.x_var >= MIN_X_VAR
                     && ((u.stat.gain_mean() > 0.5 * ACTIVATE_MIN_GAIN && t_pred >= 1.5)
                         || obs_ch_stay))
                     || act_stay
                     || unit_mastery
-                    || state_stay[idx];
+                    || state_stay[idx]
+                    || refit_grace;
                 // Under full capacity, replacements go strictly through validated deployable swaps
                 // (`best_act_swap` or unprotected `best_pred_swap`), never unaligned historical gain.
                 let ext_join = !core_full && (pred_passed || act_join);
                 let latent_join = !core_full && c_before == 0.0 && state_promo[idx];
                 let can_activate = ext_join || latent_join;
-                u.c = if !can_activate && !stay_active {
-                    0.0
+                if refit_loo && c_before > 0.0 && !can_activate && !stay_active {
+                    // Defer active drops to enforce at-most-1 sequential drop per step (prevents
+                    // simultaneous double-drop of redundant true copies).
+                    let obs_best = u
+                        .obs_stat
+                        .iter()
+                        .map(BlockStat::gain_mean)
+                        .fold(u.stat.gain_mean(), f64::max);
+                    deferred_drops.push((idx, u.id, obs_best));
+                    u.c = 1.0;
                 } else {
-                    1.0
-                };
+                    u.c = if !can_activate && !stay_active {
+                        0.0
+                    } else {
+                        1.0
+                    };
+                }
                 if c_before == 0.0 && u.c > 0.0 {
                     if ext_join {
                         u.ext_grounded = true;
@@ -1912,6 +2064,64 @@ impl UnifiedDynAgent {
             );
         }
 
+        // Sequential symmetry-breaking active drop for Probe P1 (`p1_refit_loo`):
+        // deactivate at most ONE unit (lowest gain, tie-break newest id) and refresh surviving
+        // active peers' LOO stats so a non-redundant twin is never killed by stale collinear EMA.
+        if refit_loo && !deferred_drops.is_empty() {
+            deferred_drops.sort_by(|a, b| {
+                a.2.partial_cmp(&b.2)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| b.1.cmp(&a.1))
+            });
+            let (drop_idx, drop_id, _) = deferred_drops[0];
+            if let Some(du) = self.model.units.get_mut(drop_idx)
+                && du.id == drop_id
+            {
+                du.c = 0.0;
+                du.act_proven = false;
+                du.ext_grounded = false;
+                core_dirty = true;
+            }
+            for u in &mut self.model.units {
+                if u.c > 0.0 && u.id != drop_id {
+                    u.stat = BlockStat::new();
+                    for st in &mut u.obs_stat {
+                        *st = BlockStat::new();
+                    }
+                }
+            }
+            step_max_c = self
+                .model
+                .units
+                .iter()
+                .map(|u| u.c)
+                .fold(0.0f64, f64::max);
+        }
+
+        // Evaluate & advance bounded matched-experience shadow cohort BEFORE `M(S)` updates!
+        let shadow_dec = if self.model.cfg.probes.p2_shadow_slots > 0 {
+            self.step_shadow_competitors(
+                &states_before,
+                act,
+                reward,
+                next_obs,
+                pred_obs_on,
+                err_r_bg,
+                &err_obs,
+                s_r_pre,
+                &s_obs_res_pre,
+                active_obs_var_cnt,
+                inv_obs_var_cnt,
+                bg_delta,
+                b_state_bg,
+                valid_probs,
+                min_act_gain,
+                var_prior,
+            )
+        } else {
+            None
+        };
+
         // 5. Update strictly linear fixed-origin RLS heads & post-evaluation target variances `S_{k, t}`.
         self.update_readouts_and_variances(
             act,
@@ -1930,15 +2140,19 @@ impl UnifiedDynAgent {
             u_target,
         );
 
-        // Apply validated deployable replacement `M - j + i` or free-slot sync.
-        self.apply_membership_updates(
-            cur_step,
-            &mut step_max_c,
-            best_act_swap,
-            best_pred_swap,
-            core_dirty,
-            newly_activated_warm,
-        );
+        // Apply validated deployable replacement (`ShadowDecision` or `M - j + i` / free-slot sync).
+        if let Some(dec) = shadow_dec {
+            self.apply_shadow_decision(dec, &mut step_max_c);
+        } else {
+            self.apply_membership_updates(
+                cur_step,
+                &mut step_max_c,
+                best_act_swap,
+                best_pred_swap,
+                core_dirty,
+                newly_activated_warm,
+            );
+        }
         self.sync_bg_baseline(&pred_valid_inactive);
         if pred_obs_on {
             self.maybe_spawn_arbiter_ticket();
