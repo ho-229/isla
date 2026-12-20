@@ -17,13 +17,13 @@ ISLA v2 Dynamics is a backpropagation-free online learning prototype built aroun
 
 - **`crates/isla-core`** (only `serde` + `serde_json` dependencies; zero `HashSet`/`VecDeque`):
   - `src/dynamics/mod.rs`: anonymous signed ports (`Src`, `SignedSrc`) and public re-exports.
-  - `src/dynamics/unified/mod.rs` & `unified/evo.rs`: `UnifiedDynAgent`, `RolloutView<'a>`, `RolloutStep`, fixed-origin multi-target prediction (`r_core`, opt-in `u_core`, `obs_core`), conserved Kahan trophic economy, and atomic cone evolution.
-  - `src/dynamics/unified_stats.rs`: `UnifiedDynConfig` (24 clean fields + isolated `ProbeOverrides`), fixed-origin `LinRls` with exact one-time intercept shift on membership change, `BlockStat`, shared `WeightedArmStat`, and `TwoArmStat`.
-  - `src/dynamics/unified_nom.rs`: multi-channel residual & 2nd-order `Propose != Validate` nomination (`err_vec`).
+  - `src/dynamics/unified/mod.rs`, `unified/evo.rs`, & `unified/rollout.rs`: `UnifiedDynAgent`, `RolloutView<'a>`, `RolloutStep` (`pred_obs: Option<Vec<f64>>`), fixed-origin dimensionless multi-target prediction (`r_core`, opt-in `u_core`, `obs_core`), monotonic power-of-two `obs_scale`, FWL orthogonalized trial evaluation, persistent behavioral protection (`act_proven`), unbiased `pred_swap_stat` sampling, conserved Kahan trophic economy, and intercept-preserving atomic cone eviction.
+  - `src/dynamics/unified_stats.rs`: `UnifiedDynConfig`, fixed-origin `LinRls` with covariant column rescaling and exact one-time intercept shift on membership change, `ProjCov`, `BlockStat`, shared `WeightedArmStat`, and `TwoArmStat`.
+  - `src/dynamics/unified_nom.rs`: ring-rotation-invariant dimensionless Pearson residual & 2nd-order `Propose != Validate` nomination (`err_vec`).
   - `src/dynamics/takeover.rs`: `TakeoverController` reusing shared `WeightedArmStat` (contemporaneous randomized AB/BA paired trials/probation, `fb_step` clock, non-escalating `Incomplete` exit).
   - `src/dynamics/credit_cal.rs`: `CreditCalibrator` composing two native `UnifiedDynAgent(act_dim = 1)` instances over split-half unbiased gross Value of Verification.
 - **`crates/isla-lab`**:
-  - CLI subcommands: `verify` (6 hard architectural invariant suites), `stage13_0` (`31200..=31223`), and `all`.
+  - CLI subcommands: `verify` (6 hard architectural invariant suites), `stage13_0` (`31200..=31223`), `stage13_1` (`31300..=31323`), and `all`.
 
 ## Quick Run
 
@@ -32,7 +32,40 @@ RUSTFLAGS="-D warnings" cargo test --release --workspace --offline -j 2 -- --tes
 RUSTFLAGS="-D warnings" cargo build --release --offline -j 2 -p isla-lab
 ./target/release/isla-lab verify
 ./target/release/isla-lab stage13_0
+./target/release/isla-lab stage13_1
 ```
+
+## Stage 13.1 Confirmatory Status (`docs/SPEC-STAGE13.1.md`, Frozen at `1afee2b`, 24 Unseen Seeds `31300..=31323`)
+
+Zero edits to `crates/isla-core/`, `crates/isla-lab/`, or `docs/SPEC-STAGE13.1.md` after freeze commit `1afee2b` (`verify` **`6/6` PASS**; Stage 13.1 confirmatory summary: **`FAIL (3/4)`**, recorded verbatim without post-hoc threshold edits):
+
+- `R131-1` (Bug Fixes `P0-A/P0-B/P1` & 7-Condition Full-Scale + Sparse White-Noise Silence): **PASS** (`max_cons = 1.14e-13`)
+  - `1a [P0-A Evict Intercept Comp]`: `Trophic-OFF Strong` (`evicted = 22/24`, **`max_comp_err = 0.000e0`**), `Default Weak SNR` (`evicted = 14/24`, **`max_comp_err = 0.000e0`**);
+  - `1b [P0-B Periodic-Term Sens, every 16 steps]`: **`rmse_1step = 0.002045`** (`<= 0.020`);
+  - `1c [P1 Explicit RolloutStep::pred_obs == None]`: **`24/24`**;
+  - `1d [7-Condition WN Silence, 4,000 steps, 168 runs]`: **`24/24` (`max_c = 0.000`) on ALL SEVEN conditions** (`Cont WN 0.01x/0.1x/1x/4x/100x`, `Disc 5ch-2a Fair`, `Disc 5ch-3a 5%Sp`).
+- `R131-2` (Cross-Encoding Continuous Inertial Discovery & Self-Fed Rollout — 9 Encodings × 24 Seeds = 216 Runs): **PASS** (`max_cons = 2.27e-13`)
+  - All 9 encodings pass `1s <= 0.025`, `16s med <= 0.030`, and `iso = 24/24` (`216/216` total):
+    - `1x [-1,1]`: `1s=0.00057 | 16s mean=0.00105 med=0.00062 max=0.00933 (>0.1:0/24) | sust=0.00095`;
+    - `0.5x [-0.5,0.5]`: `1s=0.00082 | 16s mean=0.13182 med=0.00032 max=3.13585 (>0.1:1/24) | sust=0.22404`;
+    - `0.1x [-0.1,0.1]`: `1s=0.00170 | 16s mean=0.03678 med=0.00206 max=0.60801 (>0.1:2/24) | sust=0.13233`;
+    - `4x [-4,4]`: `1s=0.00046 | 16s mean=0.13137 med=0.00028 max=2.95799 (>0.1:2/24) | sust=0.05441`;
+    - `[0, 1] shifted`: `1s=0.00135 | 16s mean=0.01132 med=0.00079 max=0.22927 (>0.1:1/24) | sust=0.03086`;
+    - `[+4,+5] shifted`: `1s=0.00616 | 16s mean=0.00815 med=0.00733 max=0.02043 (>0.1:0/24) | sust=0.04624`;
+    - `45-deg refl(-1)`: `1s=0.00051 | 16s mean=0.01277 med=0.00050 max=0.28508 (>0.1:1/24) | sust=0.08726`;
+    - `45-deg rot (+1)`: `1s=0.00020 | 16s mean=0.04851 med=0.00013 max=0.57539 (>0.1:2/24) | sust=0.25727`;
+    - `1x + 4 distract`: `1s=0.00103 | 16s mean=0.00123 med=0.00116 max=0.00303 (>0.1:0/24) | sust=0.00105`.
+  - Explicit non-gating `ObsFed` long-tail boundary (handed off to Stage 13.2): **`>0.1 = 9/216` (4.2%)**, `worst_16s = 3.13585`.
+  - `2b [Diag Jump 1x -> 4x]`: `pre16 = 0.05341 | imm32_1s = 0.12916 | +1k_16s = 0.06870 | +4k_16s = 0.02987 | avg_sc = 4.00`.
+- `R131-3` (Finite-Capacity `cap = 1` Competition, Persistent Protection, & Unbiased Swap): **FAIL** (`max_cons = 4.55e-13`)
+  - `3a [Reliability 36%->81%]`: `p1_s0 = 23/24 (p1_mse0 = 0.643) -> p2_s1 = 22/24 (p2_mse1 = 0.198)`, `s0_alive = 24/24`, `swaps = 1.33` -> sub-gate PASS;
+  - `3a' [Ruler Swap 0.4 vs 1]`: `ArmA = (s0:14, s1:9)`, `ArmB = (s0:14, s1:9)`, **`diff = 0`, `invariant = 24/24`** -> sub-gate PASS;
+  - `3c [P0 Unbiased Swap Sampling, 80% vs 20%]`: `80% Inc vs 20% Cand` **`swapped_to_cand = 0/24 (avg_swaps = 0.00)`**; `20% Inc vs 80% Cand` **`swapped_to_cand = 24/24 (avg_swaps = 1.00)`** -> sub-gate PASS;
+  - `3b [Persist Act vs Bg]`: `p1_prot = 20/24`, **`p2_same_id_4k = 20/20`**, `p2_acc = 0.9955 (prot = 0.9955)`, `p2_B_c0 = 24/24`, **`p3_prot = 0/24`**, **`p3_B = 13/24`** (FAILED pre-registered `>= 20/24` threshold, reproducing dev's `9/16` rate; kept verbatim `FAIL`).
+- `R131-4` (Zero-Reward Position-Only Embodied Discovery & Frozen Closed-Loop MPC): **PASS** (`max_cons = 2.27e-13`)
+  - `4a [Counterfactual Braking Pairs]`: `Pair-A (act-gen)` **`hits = 48/48 (both_ok = 24/24)`**; `Pair-B (same-act exogenous)` **`hits = 43/48 (both_ok = 19/24)`** vs. `mem_ablated = 24/48` (`+19` hits);
+  - `4b [256-Step Closed-Loop Goal-Switching]`: `MAE rand = 1.0810 | sign = 0.0725 | H1 = 0.0406 | MPC(H=6) = 0.0391 | oracle = 0.0388`; `Settling MAE sign = 0.0224 | MPC(H=6) = 0.0126 | oracle = 0.0128`; **`frozen_exact = 24/24`**.
+- **Stage 13.0 Regression Check on `1afee2b` (`31200..=31223`)**: **`FAIL (5/6)`** — `R130-1` PASS (`[-1,1] 16s = 0.001322`, `[0,1] 16s = 0.003698`), `R130-2` PASS (`acc = 0.9124, sol = 19/24, zero_c_fed = 21/24`), `R130-4` PASS (`+0.01182, 24/24`, `48/48`), **`R130-5` flipped from FAIL to PASS** (`M127 +0.02296/+0.02726`, `Xor-M63 +0.04108/+0.02662`), `R130-6` PASS (`0/24`, `+10.84 pp`, `24/24`), while **`R130-3` regressed to FAIL** (`3a` WN silence `72/72`, `3b same_id = 24/24` vs `6/24`, `p3_600 = 1.0000`, but `p2_zero = 21/24 < 23/24`, matching dev `10/12`).
 
 ## Stage 13.0 Confirmatory Status (`docs/SPEC-STAGE13.0.md`, Frozen at `6b71534`, 24 Unseen Seeds `31200..=31223`)
 
@@ -65,5 +98,6 @@ Zero edits to `crates/isla-core/`, `crates/isla-lab/src/verify/`, `crates/isla-l
 
 Active specifications on `master`:
 - [docs/SPEC-STAGE13.0.md](docs/SPEC-STAGE13.0.md) (Stage 13.0 Frozen Pre-Registration)
+- [docs/SPEC-STAGE13.1.md](docs/SPEC-STAGE13.1.md) (Stage 13.1 Frozen Pre-Registration)
 
 Archived specifications (`SPEC.md`..`SPEC-STAGE12.8.md`) are preserved verbatim on `archive/v2-symbolic` (`496e244`) and `archive/v2-stage12` (`16b6d66`).
