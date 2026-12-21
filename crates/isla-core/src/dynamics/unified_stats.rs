@@ -124,6 +124,13 @@ pub struct UnifiedDynConfig {
     pub enable_predictive_baseline: bool,
     pub enable_adaptive_rls: bool,
     pub enable_adaptive_alpha: bool,
+    /// Opt-in Stage 13.4 directional forgetting in `LinRls` (default `false`): forgets strictly
+    /// along the excited direction `x_t` with fixed-coordinate prior cap `diag(P) <= 1 / ridge`.
+    /// Exact zero-drift invariance holds on the `P`-orthogonal subspace (`P x_t` orthogonal);
+    /// under covariant `obs_scale` expansions `diag(P)` rescales with coordinates and contracts
+    /// back smoothly via standard RLS (`tilde_lam = 1`).
+    #[serde(default)]
+    pub enable_directional_forgetting: bool,
     /// Enable grounded-target generalized innovation discovery (`i -> innov_j`) when `predict_obs = true`.
     #[serde(default)]
     pub enable_latent_discovery: bool,
@@ -161,6 +168,7 @@ impl UnifiedDynConfig {
             enable_predictive_baseline: true,
             enable_adaptive_rls: false,
             enable_adaptive_alpha: false,
+            enable_directional_forgetting: false,
             enable_latent_discovery: true,
             composite_policy: CompositePolicy::Compete,
             readout_lambda: 0.9992,
@@ -487,16 +495,17 @@ impl LinRls {
         self.w[idx]
     }
 
-    pub(super) fn update(&mut self, x: &[f64], target: f64, lambda: f64) {
-        self.update_with_mode(x, target, lambda, false);
+    pub(super) fn update_dir(&mut self, x: &[f64], target: f64, lambda: f64, directional: bool) {
+        self.update_with_mode_ex(x, target, lambda, false, directional);
     }
 
-    pub(super) fn update_with_mode(
+    pub(super) fn update_with_mode_ex(
         &mut self,
         x: &[f64],
         target: f64,
         base_lambda: f64,
         adaptive: bool,
+        directional: bool,
     ) {
         let d = self.dim;
         if d == 0 || x.len() != d {
@@ -524,8 +533,10 @@ impl LinRls {
             base_lambda
         };
 
+        let mut x2 = 0.0;
         let mut px = vec![0.0; d];
         for i in 0..d {
+            x2 += x[i] * x[i];
             let row = i * d;
             let mut sum = 0.0;
             for j in 0..d {
@@ -537,7 +548,90 @@ impl LinRls {
         for i in 0..d {
             xpx += x[i] * px[i];
         }
-        let denom = eff_lambda + xpx;
+
+        if !directional {
+            let denom = eff_lambda + xpx;
+            if denom <= 1e-12 || !denom.is_finite() {
+                return;
+            }
+            let inv_denom = 1.0 / denom;
+            if adaptive {
+                let mut x_dot_h = 0.0;
+                for i in 0..d {
+                    x_dot_h += x[i] * self.h[i];
+                }
+                let dh_err = err - x_dot_h;
+                for i in 0..d {
+                    self.h[i] = (self.h[i] + px[i] * inv_denom * dh_err).clamp(-1e6, 1e6);
+                }
+            }
+            for i in 0..d {
+                self.w[i] = (self.w[i] + px[i] * inv_denom * err).clamp(-1e6, 1e6);
+            }
+            let inv_lam = 1.0 / eff_lambda;
+            for i in 0..d {
+                let row = i * d;
+                let pxi = px[i] * inv_denom;
+                for j in i..d {
+                    let v = (self.p[row + j] - pxi * px[j]) * inv_lam;
+                    self.p[row + j] = v;
+                    self.p[j * d + i] = v;
+                }
+            }
+            let mut max_diag = 0.0f64;
+            for i in 0..d {
+                max_diag = max_diag.max(self.p[i * d + i]);
+            }
+            if max_diag > RLS_MAX_DIAG {
+                let s = RLS_MAX_DIAG / max_diag;
+                for v in &mut self.p {
+                    *v *= s;
+                }
+            }
+            self.n += 1;
+            return;
+        }
+
+        // Prior-capped Kulhavy directional forgetting:
+        //   R_t = R_perp + tilde_lam * R_par + x x^T
+        //   P_t = P - c * px * px^T,  c = (r - (1 - tilde_lam)) / (r * (tilde_lam + r))
+        //   P_t x = px / (tilde_lam + r)
+        // Exact boundaries:
+        //   - Guarantees SPD and zero forgetting/drift on the `P`-orthogonal subspace (`P x_t`
+        //     orthogonal); when `P` has nonzero off-diagonals, a zero input coordinate can still
+        //     move via `(P x_t)_i`.
+        //   - Enforces `diag(P_t) <= 1 / ridge` in fixed coordinates; after a covariant `obs_scale`
+        //     expansion raises `diag_i > p_cap`, setting `tilde_lam = 1.0` smoothly contracts it back.
+        if xpx <= 1e-12 || x2 <= 1e-12 || !xpx.is_finite() {
+            return;
+        }
+        let p_cap = 1.0 / self.ridge.max(1e-6);
+        let lam_floor = eff_lambda.clamp(0.5, 1.0);
+        let mut tilde_lam = lam_floor;
+        if xpx < 1.0 - lam_floor {
+            let lam_dir = xpx / (p_cap * x2) - xpx;
+            if lam_dir > tilde_lam {
+                tilde_lam = lam_dir;
+            }
+            for i in 0..d {
+                let px2 = px[i] * px[i];
+                if px2 <= 1e-24 {
+                    continue;
+                }
+                let diag_i = self.p[i * d + i];
+                if diag_i > p_cap {
+                    tilde_lam = 1.0;
+                    break;
+                }
+                let m_i = (p_cap - diag_i) / px2;
+                let lam_i = (1.0 - xpx - m_i * xpx * xpx) / (1.0 + m_i * xpx);
+                if lam_i > tilde_lam {
+                    tilde_lam = lam_i;
+                }
+            }
+            tilde_lam = tilde_lam.clamp(lam_floor, 1.0);
+        }
+        let denom = tilde_lam + xpx;
         if denom <= 1e-12 || !denom.is_finite() {
             return;
         }
@@ -555,24 +649,27 @@ impl LinRls {
         for i in 0..d {
             self.w[i] = (self.w[i] + px[i] * inv_denom * err).clamp(-1e6, 1e6);
         }
-        let inv_lam = 1.0 / eff_lambda;
+        let c_rank1 = (xpx - (1.0 - tilde_lam)) / (xpx * denom);
+        let mut bad = false;
         for i in 0..d {
             let row = i * d;
-            let pxi = px[i] * inv_denom;
+            let c_pxi = c_rank1 * px[i];
             for j in i..d {
-                let v = (self.p[row + j] - pxi * px[j]) * inv_lam;
+                let v = self.p[row + j] - c_pxi * px[j];
                 self.p[row + j] = v;
                 self.p[j * d + i] = v;
             }
+            let dv = self.p[row + i];
+            if !dv.is_finite() || dv < 0.0 {
+                bad = true;
+            }
         }
-        let mut max_diag = 0.0f64;
-        for i in 0..d {
-            max_diag = max_diag.max(self.p[i * d + i]);
-        }
-        if max_diag > RLS_MAX_DIAG {
-            let s = RLS_MAX_DIAG / max_diag;
+        if bad {
             for v in &mut self.p {
-                *v *= s;
+                *v = 0.0;
+            }
+            for i in 0..d {
+                self.p[i * d + i] = p_cap;
             }
         }
         self.n += 1;
@@ -1319,5 +1416,95 @@ impl UniUnit {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn directional_forgetting_eliminates_windup_preserves_orthogonal_and_scales_exactly() {
+        // 1. Exact equivalence to standard RLS at lambda = 1.0
+        let mut rls_std = LinRls::new(3, 0.02);
+        let mut rls_dir1 = LinRls::new(3, 0.02);
+        for t in 0..100usize {
+            let a = if t % 2 == 0 { 1.0 } else { -1.0 };
+            let b = if (t / 2) % 2 == 0 { 0.7 } else { -0.7 };
+            let x = [1.0, a, b];
+            let y = 0.2 + 0.8 * a - 0.6 * b;
+            rls_std.update_with_mode_ex(&x, y, 1.0, false, false);
+            rls_dir1.update_with_mode_ex(&x, y, 1.0, false, true);
+        }
+        for i in 0..3 {
+            assert!((rls_std.w[i] - rls_dir1.w[i]).abs() < 1e-12);
+        }
+
+        // 2a. Strictly orthogonal unexcited subspace: Phase 1 balanced (lambda=1.0 -> diagonal P),
+        //     then Phase 2 flips w_1 with x_2 == 0 at lambda = 0.94 -> exact zero drift on w_2 & P[2,2]
+        let mut sc = LinRls::new(3, 0.02);
+        let mut df = LinRls::new(3, 0.02);
+        for t in 0..200usize {
+            let a = if t % 2 == 0 { 1.0 } else { -1.0 };
+            let b = if (t / 2) % 2 == 0 { 1.0 } else { -1.0 };
+            let x = [1.0, a, b];
+            let y = 0.2 + 0.8 * a - 0.6 * b;
+            sc.update_with_mode_ex(&x, y, 1.0, false, false);
+            df.update_with_mode_ex(&x, y, 1.0, false, true);
+        }
+        let p22_before = df.p[2 * 3 + 2];
+        let w2_before = df.w[2];
+        // Now excite ONLY x_1 (with x_2 == 0) while flipping w_1: +0.8 -> -0.8 for 600 steps
+        for t in 0..600usize {
+            let a = if t % 2 == 0 { 1.0 } else { -1.0 };
+            let x = [1.0, a, 0.0];
+            let y = 0.2 - 0.8 * a;
+            sc.update_with_mode_ex(&x, y, 0.94, false, false);
+            df.update_with_mode_ex(&x, y, 0.94, false, true);
+        }
+        // Scalar RLS explodes P[2,2] all the way to RLS_MAX_DIAG = 10_000
+        assert!(sc.p[2 * 3 + 2] > 5_000.0);
+        // Directional forgetting flips w_1 cleanly, leaves w_2 & P[2,2] untouched!
+        assert!((df.w[1] - (-0.8)).abs() < 1e-3);
+        assert!((df.w[2] - w2_before).abs() < 1e-12);
+        assert!((df.p[2 * 3 + 2] - p22_before).abs() < 1e-12);
+
+        // 2b. Non-orthogonal Phase 1 (lambda=0.94) + tiny 1e-5 residual noise on x_2:
+        //     diag(P) stays strictly <= 1/ridge = 50.0 and never winds up!
+        let mut df_no = LinRls::new(3, 0.02);
+        for t in 0..200usize {
+            let a = if t % 2 == 0 { 1.0 } else { -1.0 };
+            let b = if (t / 2) % 2 == 0 { 1.0 } else { -1.0 };
+            df_no.update_with_mode_ex(&[1.0, a, b], 0.2 + 0.8 * a - 0.6 * b, 0.94, false, true);
+        }
+        for t in 0..600usize {
+            let a = if t % 2 == 0 { 1.0 } else { -1.0 };
+            let eps = if t % 3 == 0 { 1e-5 } else { -1e-5 };
+            let x = [1.0, a, eps];
+            let y = 0.2 - 0.8 * a;
+            df_no.update_with_mode_ex(&x, y, 0.94, false, true);
+            for i in 0..3 {
+                assert!(df_no.p[i * 3 + i] <= 50.0 + 1e-9);
+                assert!(df_no.p[i * 3 + i] >= 0.0);
+            }
+        }
+        assert!(df_no.p[2 * 3 + 2] < 1.0);
+        assert!((df_no.w[1] - (-0.8)).abs() < 1e-3);
+
+        // 3. Target scale invariance (1e-3 .. 1e+3) with adaptive + directional
+        let mut d_lo = LinRls::new(3, 0.02);
+        let mut d_hi = LinRls::new(3, 0.02);
+        for t in 0..256usize {
+            let a = if t % 2 == 0 { 1.0 } else { -1.0 };
+            let b = if (t / 3) % 2 == 0 { 0.5 } else { -0.5 };
+            let sgn = if t < 128 { 1.0 } else { -1.0 };
+            let x = [1.0, a, b];
+            let y = sgn * (0.4 * a - 0.3 * b);
+            d_lo.update_with_mode_ex(&x, y * 1e-3, 0.99, true, true);
+            d_hi.update_with_mode_ex(&x, y * 1e3, 0.99, true, true);
+        }
+        assert!((d_lo.beta - d_hi.beta).abs() < 1e-12);
+        let qx = [1.0, 0.7, -0.4];
+        assert!((d_lo.predict(&qx) * 1e6 - d_hi.predict(&qx)).abs() < 1e-9);
     }
 }

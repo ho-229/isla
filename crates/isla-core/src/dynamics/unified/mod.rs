@@ -896,11 +896,13 @@ impl UnifiedDynAgent {
         }
 
         let base_lam = self.model.cfg.readout_lambda.clamp(0.5, 0.9999);
-        self.model.r_core[act].update_with_mode(
+        let dir_f = self.model.cfg.enable_directional_forgetting;
+        self.model.r_core[act].update_with_mode_ex(
             phi_before,
             reward,
             base_lam,
             self.model.cfg.enable_adaptive_rls,
+            dir_f,
         );
         if pred_obs_on {
             for (d, &yo) in next_obs.iter().take(obs_dim).enumerate() {
@@ -921,21 +923,23 @@ impl UnifiedDynAgent {
                         None => (yo, yo),
                     });
                 }
-                self.model.obs_core[act][d].update_with_mode(
+                self.model.obs_core[act][d].update_with_mode_ex(
                     phi_before,
                     yo,
                     base_lam,
                     self.model.cfg.enable_adaptive_rls,
+                    dir_f,
                 );
             }
             if let Some(state_heads) = self.model.state_core.get_mut(act) {
                 for (&aid, sh) in self.model.active_ids.iter().zip(state_heads.iter_mut()) {
                     let next_x = lookup_state(&self.rt.states, aid);
-                    sh.update_with_mode(
+                    sh.update_with_mode_ex(
                         phi_before,
                         next_x,
                         base_lam,
                         self.model.cfg.enable_adaptive_rls,
+                        dir_f,
                     );
                 }
             }
@@ -944,16 +948,18 @@ impl UnifiedDynAgent {
             && self.model.has_seen_ipw
             && !self.model.bg_ids.is_empty()
         {
-            self.model.v_bg.update(phi_bg, reward - r_pred, AUX_LAMBDA);
+            self.model
+                .v_bg
+                .update_dir(phi_bg, reward - r_pred, AUX_LAMBDA, dir_f);
         }
         if use_td {
             if !terminal {
                 self.model
                     .v_state
-                    .update(phi_before, v_next_obs, AUX_LAMBDA);
-                self.model.u_core[act].update(phi_before, u_target, AUX_LAMBDA);
+                    .update_dir(phi_before, v_next_obs, AUX_LAMBDA, dir_f);
+                self.model.u_core[act].update_dir(phi_before, u_target, AUX_LAMBDA, dir_f);
             } else {
-                self.model.u_core[act].update(phi_before, 0.0, AUX_LAMBDA);
+                self.model.u_core[act].update_dir(phi_before, 0.0, AUX_LAMBDA, dir_f);
             }
         }
     }
@@ -1719,7 +1725,9 @@ impl UnifiedDynAgent {
                     }
                 }
                 u.w_n[act] += 1;
-                (grp, gup, gop, 0.0, 0.0, 0.0, valid, false, false, obs_ch_g)
+                let rel_zr = zr.abs() / s_r_pre.unwrap_or(CANON_VAR).sqrt();
+                let tc = rel_zr > 0.04 || zu.abs() > 0.02;
+                (grp, gup, gop, 0.0, 0.0, 0.0, valid, false, tc, obs_ch_g)
             };
 
             unit_mastery_flags[idx] = unit_mastery;
@@ -1805,6 +1813,7 @@ impl UnifiedDynAgent {
                 let act_join = valid_probs.is_some()
                     && c_before == 0.0
                     && !core_full
+                    && active_contrib
                     && u.x_var >= MIN_X_VAR
                     && perp_ok
                     && u.stat.gain_mean() >= -ACTIVATE_MIN_GAIN
@@ -1847,6 +1856,9 @@ impl UnifiedDynAgent {
                 if u.c == 0.0 {
                     u.act_proven = false;
                     u.ext_grounded = false;
+                    if c_before > 0.0 {
+                        u.act_stat = TwoArmStat::new();
+                    }
                 }
                 if (c_before == 0.0) != (u.c == 0.0) {
                     core_dirty = true;

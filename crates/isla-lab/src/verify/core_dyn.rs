@@ -440,77 +440,258 @@ pub(super) fn check_epistemic_and_wn_silence() -> bool {
         }
     }
 
+    // Zero-evidence absent-channel non-chattering invariant (seed 9097, Scalar & DirFrg):
+    // when Obs(1) is strictly 0.0 for 2,048 steps after prior training, Obs(1) units must never
+    // oscillate `c: 0 -> 1` in the absence of new Obs(1) evidence.
+    for dir_f in [false, true] {
+        let mut cfg = UnifiedDynConfig::new(2, 2, 9097);
+        cfg.substeps = 2;
+        cfg.max_units = 24;
+        cfg.max_active_units = 6;
+        cfg.predict_obs = false;
+        cfg.enable_gating = false;
+        cfg.enable_adaptive_rls = true;
+        cfg.enable_directional_forgetting = dir_f;
+        cfg.alpha_pool = vec![1.0, 0.5];
+        let mut ag = UnifiedDynAgent::new(cfg);
+        let mut er = 9097u64 * 65537 + 3;
+        for t in 0..4096usize {
+            let sv = sign(&mut er);
+            let obs = if (t & 1) == 0 { [sv, 0.0] } else { [0.0, sv] };
+            ag.step_observe(&obs, None);
+            let q = ag.query_q_values();
+            let best = if (q[1] - q[0]).abs() <= 1e-12 {
+                (next_u32(&mut er) & 1) as usize
+            } else {
+                usize::from(q[1] > q[0])
+            };
+            let act = if (next_u32(&mut er) & 3) == 0 {
+                (next_u32(&mut er) & 1) as usize
+            } else {
+                best
+            };
+            let mu = if (q[1] - q[0]).abs() <= 1e-12 {
+                0.5
+            } else if act == best {
+                0.875
+            } else {
+                0.125
+            };
+            let u = if act == 1 { 1.0 } else { -1.0 };
+            ag.step_transition_with_prob(act, Some(mu), u * sv, &obs, false, true);
+        }
+        let us0 = ag.units();
+        let mut c1_ids: Vec<u64> = us0
+            .iter()
+            .filter(|u| {
+                [u.j.src, u.k.src, u.l.src]
+                    .iter()
+                    .any(|s| matches!(s, Src::Obs(1)))
+            })
+            .map(|u| u.id)
+            .collect();
+        for _ in 0..4 {
+            for u in &us0 {
+                if !c1_ids.contains(&u.id)
+                    && [u.j.src, u.k.src, u.l.src]
+                        .iter()
+                        .any(|s| matches!(s, Src::Unit(pid) if c1_ids.contains(pid)))
+                {
+                    c1_ids.push(u.id);
+                }
+            }
+        }
+        let mut prev_c: Vec<(u64, bool)> = us0
+            .iter()
+            .filter(|u| c1_ids.contains(&u.id))
+            .map(|u| (u.id, u.c > 0.0))
+            .collect();
+        let mut reactivations = 0usize;
+        for _ in 0..2048usize {
+            let sv = sign(&mut er);
+            let obs = [sv, 0.0];
+            ag.step_observe(&obs, None);
+            let q = ag.query_q_values();
+            let best = if (q[1] - q[0]).abs() <= 1e-12 {
+                (next_u32(&mut er) & 1) as usize
+            } else {
+                usize::from(q[1] > q[0])
+            };
+            let act = if (next_u32(&mut er) & 3) == 0 {
+                (next_u32(&mut er) & 1) as usize
+            } else {
+                best
+            };
+            let mu = if (q[1] - q[0]).abs() <= 1e-12 {
+                0.5
+            } else if act == best {
+                0.875
+            } else {
+                0.125
+            };
+            let u = if act == 1 { 1.0 } else { -1.0 };
+            ag.step_transition_with_prob(act, Some(mu), -u * sv, &obs, false, true);
+            let now_us = ag.units();
+            for (id, was_on) in &mut prev_c {
+                let is_on = now_us
+                    .iter()
+                    .find(|u| u.id == *id)
+                    .is_some_and(|u| u.c > 0.0);
+                if !*was_on && is_on {
+                    reactivations += 1;
+                }
+                *was_on = is_on;
+            }
+        }
+        if reactivations > 0
+            || ag.conservation_error() >= 1e-12
+            || !ag.active_set_consistent()
+            || ag.dangling_ref_count() != 0
+        {
+            println!(
+                "  [FAIL] Zero-evidence absent-channel chattering detected dir_f={dir_f} reactivations={reactivations}"
+            );
+            return false;
+        }
+    }
+
     println!(
-        "  [PASS] Epistemic & white-noise silence (3-act positivity / fair + 5%-sparse + continuous predict_obs WN silence)"
+        "  [PASS] Epistemic & white-noise silence (3-act positivity / fair + 5%-sparse + continuous predict_obs WN / zero-evidence non-chattering)"
     );
     true
 }
 
 pub(super) fn check_plasticity_invariants() -> bool {
-    // Bit-exact step-1 Q identity across plasticity swaps + 1e-3..1e+3 reward-scale invariance (seed 9098).
+    // Bit-exact step-1 Q identity across plasticity swaps + 1e-3..1e+3 reward-scale invariance
+    // under both Scalar and opt-in Directional Forgetting (seed 9098), plus rollout/checkpoint
+    // bit-exactness and covariant `obs_scale` expansion hygiene.
     let scales = [1e-3f64, 1.0, 1e3];
-    let mut lams = Vec::new();
-    let mut alphas = Vec::new();
-    for &sc in &scales {
-        let mut cfg = UnifiedDynConfig::new(1, 2, 9098);
-        cfg.substeps = 1;
-        cfg.enable_evolution = false;
-        cfg.enable_gating = false;
-        cfg.enable_adaptive_rls = true;
-        cfg.enable_adaptive_alpha = true;
-        let mut ag = UnifiedDynAgent::new(cfg);
-        let u0 = ag.add_unit(
-            SignedSrc::new(Src::Obs(0), false),
-            SignedSrc::ONE,
-            SignedSrc::ONE,
-            0.25,
-            true,
-        );
-        let mut er = 9098u64 * 7001 + 1;
-        let mut x = [sign(&mut er)];
-        ag.step_observe(&x, None);
-        for t in 0..800usize {
-            let a = (t & 1) as usize;
-            let flip = if t >= 400 { -1.0 } else { 1.0 };
-            let r = sc
-                * if (a == 1) == (x[0] * flip > 0.0) {
-                    1.0
-                } else {
-                    0.0
-                };
-            x = [sign(&mut er)];
-            ag.step_transition_with_policy(a, Some(&[0.5, 0.5]), r, &x, false, true);
-        }
-        lams.push(ag.readout_lambdas()[0]);
-        alphas.push(ag.unit_alpha(u0).unwrap());
+    for dir_f in [false, true] {
+        let mut lams = Vec::new();
+        let mut alphas = Vec::new();
+        for &sc in &scales {
+            let mut cfg = UnifiedDynConfig::new(1, 2, 9098);
+            cfg.substeps = 1;
+            cfg.enable_evolution = false;
+            cfg.enable_gating = false;
+            cfg.enable_adaptive_rls = true;
+            cfg.enable_adaptive_alpha = true;
+            cfg.enable_directional_forgetting = dir_f;
+            let mut ag = UnifiedDynAgent::new(cfg);
+            let u0 = ag.add_unit(
+                SignedSrc::new(Src::Obs(0), false),
+                SignedSrc::ONE,
+                SignedSrc::ONE,
+                0.25,
+                true,
+            );
+            let mut er = 9098u64 * 7001 + 1;
+            let mut x = [sign(&mut er)];
+            ag.step_observe(&x, None);
+            for t in 0..800usize {
+                let a = (t & 1) as usize;
+                let flip = if t >= 400 { -1.0 } else { 1.0 };
+                let r = sc
+                    * if (a == 1) == (x[0] * flip > 0.0) {
+                        1.0
+                    } else {
+                        0.0
+                    };
+                x = [sign(&mut er)];
+                ag.step_transition_with_policy(a, Some(&[0.5, 0.5]), r, &x, false, true);
+            }
+            lams.push(ag.readout_lambdas()[0]);
+            alphas.push(ag.unit_alpha(u0).unwrap());
 
-        // Bit-exact step-1 Q invariance under plasticity swap
-        let mut other = ag.clone();
-        for _ in 0..100 {
-            let x2 = [sign(&mut er)];
-            other.step_transition_with_policy(0, Some(&[0.5, 0.5]), sc, &x2, false, true);
+            // Bit-exact step-1 Q invariance under plasticity swap
+            let mut other = ag.clone();
+            for _ in 0..100 {
+                let x2 = [sign(&mut er)];
+                other.step_transition_with_policy(0, Some(&[0.5, 0.5]), sc, &x2, false, true);
+            }
+            let q_before = ag.query_q_values();
+            let mut swapped = ag.clone();
+            swapped.swap_readout_plasticity_from(&other);
+            if swapped.query_q_values() != q_before {
+                println!("  [FAIL] Plasticity swap mutated step-1 Q values dir_f={dir_f}");
+                return false;
+            }
         }
-        let q_before = ag.query_q_values();
-        let mut swapped = ag.clone();
-        swapped.swap_readout_plasticity_from(&other);
-        if swapped.query_q_values() != q_before {
-            println!("  [FAIL] Plasticity swap mutated step-1 Q values");
+        let lam_spread = (lams[0] - lams[1]).abs().max((lams[1] - lams[2]).abs());
+        let alpha_spread = (alphas[0] - alphas[1])
+            .abs()
+            .max((alphas[1] - alphas[2]).abs());
+        if lam_spread >= 1e-12 || alpha_spread >= 1e-12 {
+            println!(
+                "  [FAIL] Plasticity scale invariance violated dir_f={dir_f} lam_spread={lam_spread:.3e} alpha_spread={alpha_spread:.3e}"
+            );
             return false;
         }
     }
-    let lam_spread = (lams[0] - lams[1]).abs().max((lams[1] - lams[2]).abs());
-    let alpha_spread = (alphas[0] - alphas[1])
-        .abs()
-        .max((alphas[1] - alphas[2]).abs());
-    if lam_spread >= 1e-12 || alpha_spread >= 1e-12 {
-        println!(
-            "  [FAIL] Plasticity scale invariance violated lam_spread={lam_spread:.3e} alpha_spread={alpha_spread:.3e}"
-        );
-        return false;
+
+    // Directional forgetting + predict_obs + obs_scale expansion (1 -> 4): read-only rollout,
+    // mid-run save_bytes/load_bytes bit-exactness, and finite non-exploding continuation.
+    {
+        let mut cfg = UnifiedDynConfig::new(2, 2, 9099);
+        cfg.substeps = 2;
+        cfg.max_units = 20;
+        cfg.max_active_units = 6;
+        cfg.predict_obs = true;
+        cfg.enable_adaptive_rls = true;
+        cfg.enable_adaptive_alpha = true;
+        cfg.enable_directional_forgetting = true;
+        let mut ag = UnifiedDynAgent::new(cfg);
+        let mut er = 9099u64 * 4099 + 7;
+        let mut p = 0.0f64;
+        let mut v = 0.0f64;
+        ag.step_observe(&[p, 0.5], None);
+        for t in 0..600usize {
+            let a = (next_u32(&mut er) & 1) as usize;
+            let u = if a == 1 { 1.0 } else { -1.0 };
+            v = (0.85 * v + 0.12 * u).clamp(-1.0, 1.0);
+            p = (0.88 * p + 0.12 * v).clamp(-0.9, 0.9);
+            let scale = if t < 300 { 1.0 } else { 4.0 };
+            let obs = [scale * p, scale * 0.5];
+            ag.step_transition_with_policy(a, Some(&[0.5, 0.5]), 1.0 - p * p, &obs, false, true);
+        }
+        let snap = save_bytes(&ag).expect("save dir_f");
+        let ro = ag.rollout_plan(&[0, 1, 0, 1]);
+        if save_bytes(&ag).expect("save post ro") != snap
+            || ro.iter().any(|s| !s.pred_reward.is_finite())
+        {
+            println!(
+                "  [FAIL] Directional forgetting rollout mutated state or produced non-finite"
+            );
+            return false;
+        }
+        let mut restored: UnifiedDynAgent = load_bytes(&snap).expect("load dir_f");
+        for _ in 0..100 {
+            let a = (next_u32(&mut er) & 1) as usize;
+            let u = if a == 1 { 1.0 } else { -1.0 };
+            v = (0.85 * v + 0.12 * u).clamp(-1.0, 1.0);
+            p = (0.88 * p + 0.12 * v).clamp(-0.9, 0.9);
+            let obs = [4.0 * p, 2.0];
+            ag.step_transition_with_policy(a, Some(&[0.5, 0.5]), 1.0 - p * p, &obs, false, true);
+            restored.step_transition_with_policy(
+                a,
+                Some(&[0.5, 0.5]),
+                1.0 - p * p,
+                &obs,
+                false,
+                true,
+            );
+        }
+        if save_bytes(&ag).expect("s1") != save_bytes(&restored).expect("s2")
+            || ag.conservation_error() >= 1e-12
+            || !ag.active_set_consistent()
+        {
+            println!("  [FAIL] Directional forgetting checkpoint continuation or ledger mismatch");
+            return false;
+        }
     }
 
     println!(
-        "  [PASS] Plasticity invariants (bit-exact step-1 swap / 1e-3..1e+3 scale invariance <1e-12)"
+        "  [PASS] Plasticity invariants (Scalar & DirFrg bit-exact swap / 1e-3..1e+3 scale <1e-12 / obs_scale+ckpt exact)"
     );
     true
 }

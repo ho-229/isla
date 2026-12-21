@@ -1,4 +1,4 @@
-//! ISLA v2 Dynamics (Stage 13.0+) laboratory runner: `verify`, `stage13_0`, `stage13_1`, `stage13_2`, or `all`.
+//! ISLA v2 Dynamics (Stage 13.0+) laboratory runner: `verify`, `stage13_0`, `stage13_1`, `stage13_2`, `stage13_4`, or `all`.
 
 mod dynamics;
 mod verify;
@@ -10,15 +10,19 @@ fn main() {
         "stage13_0" => dynamics::s13_0::run_stage13_0(),
         "stage13_1" => dynamics::s13_1::run_stage13_1(),
         "stage13_2" => dynamics::s13_2::run_stage13_2(),
+        "stage13_4" => dynamics::s13_4::run_stage13_4(),
         "all" => {
             let v = verify::run_verify();
             let s130 = dynamics::s13_0::run_stage13_0();
             let s131 = dynamics::s13_1::run_stage13_1();
             let s132 = dynamics::s13_2::run_stage13_2();
-            v && s130 && s131 && s132
+            let s134 = dynamics::s13_4::run_stage13_4();
+            v && s130 && s131 && s132 && s134
         }
         other => {
-            eprintln!("Usage: isla-lab [verify|stage13_0|stage13_1|stage13_2|all] (got `{other}`)");
+            eprintln!(
+                "Usage: isla-lab [verify|stage13_0|stage13_1|stage13_2|stage13_4|all] (got `{other}`)"
+            );
             std::process::exit(2);
         }
     };

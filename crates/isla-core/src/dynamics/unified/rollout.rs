@@ -663,4 +663,142 @@ mod tests {
             "Joint w2 estimator drifted from exact {true_joint_w2:.4}: got {est:.4}"
         );
     }
+
+    #[test]
+    fn absent_channel_never_chatters_zero_to_one_p0() {
+        for dir_f in [false, true] {
+            let mut cfg = UnifiedDynConfig::new(2, 2, 794_200);
+            cfg.substeps = 2;
+            cfg.max_units = 24;
+            cfg.max_active_units = 6;
+            cfg.predict_obs = false;
+            cfg.enable_gating = false;
+            cfg.enable_adaptive_rls = true;
+            cfg.enable_directional_forgetting = dir_f;
+            cfg.alpha_pool = vec![1.0, 0.5];
+            let mut ag = UnifiedDynAgent::new(cfg);
+
+            let mut rng = 794_200u64 * 65537 + 3;
+            let next_u64 = |s: &mut u64| -> u64 {
+                let mut x = *s;
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                *s = x;
+                x
+            };
+            let next_sign =
+                |s: &mut u64| -> f64 { if (next_u64(s) & 1) == 0 { -1.0 } else { 1.0 } };
+
+            // Phase 1: train both C0=[s0, 0] and C1=[0, s1] for 4,096 steps
+            for t in 0..4096usize {
+                let sv = next_sign(&mut rng);
+                let obs = if (t & 1) == 0 { [sv, 0.0] } else { [0.0, sv] };
+                ag.step_observe(&obs, None);
+                let q = ag.query_q_values();
+                let best = if (q[1] - q[0]).abs() <= 1e-12 {
+                    (next_u64(&mut rng) & 1) as usize
+                } else {
+                    usize::from(q[1] > q[0])
+                };
+                let explore = (next_u64(&mut rng) & 3) == 0;
+                let act = if explore {
+                    (next_u64(&mut rng) & 1) as usize
+                } else {
+                    best
+                };
+                let mu = if (q[1] - q[0]).abs() <= 1e-12 {
+                    0.5
+                } else if act == best {
+                    0.875
+                } else {
+                    0.125
+                };
+                let u = if act == 1 { 1.0 } else { -1.0 };
+                ag.step_transition_with_prob(act, Some(mu), u * sv, &obs, false, true);
+            }
+
+            // Record every existing unit that touches Obs(1) (directly or via parent)
+            let touches_obs1 = |ag: &UnifiedDynAgent| -> Vec<u64> {
+                let us = ag.units();
+                let mut hit: Vec<u64> = us
+                    .iter()
+                    .filter(|u| {
+                        [u.j.src, u.k.src, u.l.src]
+                            .iter()
+                            .any(|s| matches!(s, Src::Obs(1)))
+                    })
+                    .map(|u| u.id)
+                    .collect();
+                for _ in 0..4 {
+                    for u in &us {
+                        if !hit.contains(&u.id)
+                            && [u.j.src, u.k.src, u.l.src]
+                                .iter()
+                                .any(|s| matches!(s, Src::Unit(pid) if hit.contains(pid)))
+                        {
+                            hit.push(u.id);
+                        }
+                    }
+                }
+                hit
+            };
+
+            let c1_ids = touches_obs1(&ag);
+            let mut prev_c: Vec<(u64, bool)> = ag
+                .units()
+                .into_iter()
+                .filter(|u| c1_ids.contains(&u.id))
+                .map(|u| (u.id, u.c > 0.0))
+                .collect();
+            let mut reactivations = 0usize;
+
+            // Phase 2: 2,048 steps of ONLY C0 (s1 == 0 identically!) with flipped sign
+            for _ in 0..2048usize {
+                let sv = next_sign(&mut rng);
+                let obs = [sv, 0.0];
+                ag.step_observe(&obs, None);
+                let q = ag.query_q_values();
+                let best = if (q[1] - q[0]).abs() <= 1e-12 {
+                    (next_u64(&mut rng) & 1) as usize
+                } else {
+                    usize::from(q[1] > q[0])
+                };
+                let explore = (next_u64(&mut rng) & 3) == 0;
+                let act = if explore {
+                    (next_u64(&mut rng) & 1) as usize
+                } else {
+                    best
+                };
+                let mu = if (q[1] - q[0]).abs() <= 1e-12 {
+                    0.5
+                } else if act == best {
+                    0.875
+                } else {
+                    0.125
+                };
+                let u = if act == 1 { 1.0 } else { -1.0 };
+                ag.step_transition_with_prob(act, Some(mu), -u * sv, &obs, false, true);
+
+                let now_us = ag.units();
+                for (id, was_on) in &mut prev_c {
+                    let is_on = now_us
+                        .iter()
+                        .find(|u| u.id == *id)
+                        .is_some_and(|u| u.c > 0.0);
+                    if !*was_on && is_on {
+                        reactivations += 1;
+                    }
+                    *was_on = is_on;
+                }
+            }
+
+            assert_eq!(
+                reactivations, 0,
+                "Absent Obs(1) units chattered 0->1 {reactivations} times during zero-evidence absence (dir_f={dir_f})"
+            );
+            assert!(ag.conservation_error() < 1e-12);
+            assert!(ag.active_set_consistent());
+        }
+    }
 }

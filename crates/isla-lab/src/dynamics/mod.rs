@@ -5,6 +5,7 @@
 pub mod s13_0;
 pub mod s13_1;
 pub mod s13_2;
+pub mod s13_4;
 
 #[allow(dead_code)]
 #[inline]
