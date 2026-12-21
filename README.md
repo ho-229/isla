@@ -18,13 +18,14 @@ ISLA v2 Dynamics is a backpropagation-free online learning prototype built aroun
 
 - **`crates/isla-core`** (only `serde` + `serde_json` dependencies; zero `HashSet`/`VecDeque`):
   - `src/dynamics/mod.rs`: anonymous signed ports (`Src`, `SignedSrc`) and public re-exports.
-  - `src/dynamics/unified/mod.rs`, `unified/evo.rs`, `unified/rollout.rs`, & `unified/latent.rs`: `UnifiedDynAgent`, `RolloutView<'a>`, `RolloutMode` (`ObsFed`, `Latent`, origin-frozen `Auto`), `RolloutStep` (`pred_obs: Option<Vec<f64>>`), fixed-origin dimensionless multi-target prediction (`r_core`, opt-in `u_core`, `obs_core`, `state_core`), grounded-target innovation discovery, per-usage-mode `(obs_channel, second_action)` interval compositional credit $G(\lambda) = 2\lambda A - \lambda^2 B$ ($\underline{G} \le G \le \overline{G}$) separating epistemic certification (`Compete`) from rational action (`Decision`), monotonic power-of-two `obs_scale`, FWL orthogonalized trial evaluation, persistent behavioral protection (`act_proven`), unbiased `pred_swap_stat` sampling, conserved Kahan trophic economy, and intercept-preserving atomic cone eviction.
-  - `src/dynamics/unified_stats.rs`: `UnifiedDynConfig` (including opt-in `enable_directional_forgetting`), fixed-origin `LinRls` with covariant column rescaling, exact one-time intercept shift on membership change, and opt-in prior-capped Kulhavý directional forgetting, `ProjCov`, `BlockStat` (pre-committed fixed-ESS block target + exact coupled joint second moment), `IntervalStat`, `CompositePolicy` (`Compete`, `Decision`, `RawLatent`, `NonNegContinuous`, `SignOnly`, `Continuous`), `CompositeCreditSnap`, shared `WeightedArmStat`, and `TwoArmStat`.
+  - `src/dynamics/unified/mod.rs`, `unified/evo.rs`, `unified/rollout.rs`, `unified/latent.rs`, & `unified/dormant.rs`: `UnifiedDynAgent`, `RolloutView<'a>`, `RolloutMode` (`ObsFed`, `Latent`, origin-frozen `Auto`), `RolloutStep` (`pred_obs: Option<Vec<f64>>`), fixed-origin dimensionless multi-target prediction (`r_core`, opt-in `u_core`, `obs_core`, `state_core`), opt-in consolidated dormant-memory learning geometry `M_u = (mu_0, P_0(eta))` (`DormantMode`: `Off`, `Rank1G`, `Isotropic`, `Anisotropic`, `MetaLearned`; zero-origin dormant feature, strictly pre-update prequential CUSUM, interface-independent return certification), grounded-target innovation discovery, per-usage-mode `(obs_channel, second_action)` interval compositional credit $G(\lambda) = 2\lambda A - \lambda^2 B$ ($\underline{G} \le G \le \overline{G}$) separating epistemic certification (`Compete`) from rational action (`Decision`), monotonic power-of-two `obs_scale`, FWL orthogonalized trial evaluation, persistent behavioral protection (`act_proven`), unbiased `pred_swap_stat` sampling, Knuth `TwoSum` + Kahan exact-conserved trophic economy, and intercept-preserving atomic cone eviction.
+  - `src/dynamics/unified_stats.rs`: `UnifiedDynConfig` (including opt-in `enable_directional_forgetting` and `dormant_mode`), fixed-origin `LinRls` with covariant column rescaling, exact one-time intercept shift on membership change, and opt-in prior-capped Kulhavý directional forgetting, `KahanSum` (with exact `split_residual`), `ProjCov`, `BlockStat` (pre-committed fixed-ESS block target + exact coupled joint second moment), `IntervalStat`, `CompositePolicy` (`Compete`, `Decision`, `RawLatent`, `NonNegContinuous`, `SignOnly`, `Continuous`), `CompositeCreditSnap`, shared `WeightedArmStat`, and `TwoArmStat`.
   - `src/dynamics/unified_nom.rs`: ring-rotation-invariant dimensionless Pearson residual & 2nd-order `Propose != Validate` nomination (`err_vec`).
   - `src/dynamics/takeover.rs`: `TakeoverController` reusing shared `WeightedArmStat` (contemporaneous randomized AB/BA paired trials/probation, `fb_step` clock, non-escalating `Incomplete` exit).
   - `src/dynamics/credit_cal.rs`: `CreditCalibrator` composing two native `UnifiedDynAgent(act_dim = 1)` instances over split-half unbiased gross Value of Verification.
 - **`crates/isla-lab`**:
-  - CLI subcommands: `verify` (6 hard architectural invariant suites), `stage13_0` (`31200..=31223`), `stage13_1` (`31300..=31323`), `stage13_2` (`31400..=31423`), `stage13_4` (`31600..=31647`), and `all`.
+  - `src/lib.rs`: pure-stdlib deterministic parallel seed mapper `par_map_seeds` (`std::thread::scope`, `ISLA_THREADS` override, exact `0..N` bit-identical aggregation).
+  - CLI subcommands: `verify` (6 hard architectural invariant suites), `stage13_0` (`31200..=31223`), `stage13_1` (`31300..=31323`), `stage13_2` (`31400..=31423`), `stage13_4` (`31600..=31647`), `stage13_5` (`31700..=31747`), and `all`.
 
 ## Quick Run
 
@@ -36,7 +37,51 @@ RUSTFLAGS="-D warnings" cargo build --release --offline -j 2 -p isla-lab
 ./target/release/isla-lab stage13_1
 ./target/release/isla-lab stage13_2
 ./target/release/isla-lab stage13_4
+./target/release/isla-lab stage13_5
 ```
+
+## Stage 13.5 Confirmatory Status (`docs/SPEC-STAGE13.5.md`, Frozen at `1aa474b`, 48 Unseen Seeds `31700..=31747`)
+
+Zero edits to `crates/isla-core/`, `crates/isla-lab/`, or `docs/SPEC-STAGE13.5.md` after freeze commit `1aa474b` (`57/57` release workspace tests PASS in `8m26s` wall / `59m52s` user via `par_map_seeds`, `ISLA_THREADS=1` bit-exact verified; `verify` **`6/6` PASS** including real non-zero-mean awake dormant-return fixed-origin invariance; Stage 13.5 confirmatory summary: **`FAIL (5/6)`**, recorded verbatim without post-hoc threshold edits):
+
+> **Exact Root Cause of `R135-5` `FAIL` (Kept Verbatim)**: All 4 history parameter-differentiation gates (`M_intact`, `M_flip`, `M_perm`, `M_drift`), causal cleanliness (`first_step_greedy_changed = 0/576`), diagonal donor dominance across all 3 futures (`M_intact` `+0.025..+0.077`, `M_flip` `+0.050..+0.083`, `M_perm` `+0.080..+0.082` vs. every other donor), and `matched - mismatched = +0.0630 >= +0.050` passed. **However**, on `Future Permuted (Pv)`, `M_perm` (`m32 = +0.3951`, having converged to `gamma0 = +0.116, eta = 0.481`) came in **`-0.0021` below the already-isotropic Untransplanted default** (`+0.3973`, `gamma0 = 0.000, eta = 0.500`), failing `> 0.0` vs. Untransplanted and pulling the 3-future matched mean gain to **`+0.0329`** (`0.0021` shy of the pre-registered `>= +0.035` gate). Per strict pre-registration discipline, Commit 1 and all thresholds remain untouched and **`FAIL (5/6)`** is recorded verbatim.
+
+- `R135-1` (Consolidated Template Retention Under 8,192 Steps Always-Excited `±1`): **PASS** (`max_cons = 8.890e-18`)
+  - `Phase A`: `discovered = 47/48` (`|w_mem| mean = 1.0000, med = 1.0000, p10 = 1.0000`);
+  - `Active-Exit`: `exits = 47/47`, `r_core med|w| = 0.06701 (flipped = 0/47)`, `w_trial med|w| = 0.0000`;
+  - `End-of-B (8,192 steps)`: **`survived = 47/47`**, `w_trial med|w| = 0.00000` (washed out), **`w_mem med|w| = 0.9283 (p10 = 0.8717, sign_ok = 47/47)`**.
+- `R135-2` (4-Action 10-Channel Closed-Loop Learning Geometry, `eps = 0.25`, optimal `0.750`): **PASS** (`max_cons = 1.288e-16`)
+  - `Intact (+v)` `m32`: `Off = -0.0032` | `Rank1G = +0.4187` | `Isotropic = +0.3491` | **`Anisotropic = +0.3940 (med = +0.3797, p10 = +0.2531, m128 = +0.6331, m256 = +0.6880)`** | `ShufPrior = +0.3212` (paired `W-T-L`: vs `Off = 48-0-0`, vs `Iso = 29-16-3`, vs `Shuf = 35-8-5`);
+  - `Reversed (-v)` `m32`: `Off = -0.0033` | `Rank1G = +0.4558` | `Isotropic = +0.3649` | **`Anisotropic = +0.4274 (med = +0.4195, p10 = +0.2922, m128 = +0.6438, m256 = +0.6899)`** | `ShufPrior = +0.3587` (paired `W-T-L`: vs `Off = 47-0-1`, vs `Iso = 35-11-2`, vs `Shuf = 33-9-6`);
+  - `Permuted (Pv)` `m128`: `Off = +0.0126` | `Rank1G = +0.1028` | `Isotropic = +0.6697` | **`Anisotropic = +0.6324 (m32 = +0.4144, med = +0.4078, p10 = +0.2313, m256 = +0.6897)`** | `ShufPrior = +0.6892` (paired `W-T-L`: vs `Rank1G = 42-6-0`, vs `Off = 48-0-0`).
+- `R135-3` (Varying-Price + 20% Noise 10-Channel 4-World Fork, `512` Steps): **PASS** (`max_cons = 3.634e-17`)
+  - `Intact (o0*o1)`: `m128` `Aniso = +0.2253` vs `Off = +0.0134` (`+0.2119`); `512-step Aniso - Off`: **`mean = +0.1538, med = +0.1577, p10 = +0.1006, p95 = +0.2286, min = +0.0561, max = +0.2724`**;
+  - `Reversed (-o0*o1)`: `m128` `Aniso = +0.2152` vs `Off = +0.0202` (`+0.1950`); `512-step Aniso - Off`: **`mean = +0.1555, med = +0.1571, p10 = +0.0952, p95 = +0.2310, min = +0.0429, max = +0.2539`**;
+  - `1-Input (o0*o4)`: `512-step Aniso - Off`: **`mean = +0.0381, med = +0.0395, p10 = -0.0051, p95 = +0.0856, min = -0.0238, max = +0.0986`**;
+  - `2-Input (o4*o5)`: `512-step Aniso - Off`: **`mean = +0.0365, med = +0.0356, p10 = -0.0122, p95 = +0.1094, min = -0.0479, max = +0.1437`**.
+- `R135-4` (Tight-Capacity Never-Return `24/4`, `L1->L2->L3->L4`, & Empty-Pool 10-ch 4-act WN Silence): **PASS** (`max_cons = 1.122e-16`)
+  - `Off`: `life = +0.6900 (med = +0.6940, p10 = +0.6774), L4_late = +0.7795`;
+  - `Anisotropic`: **`life = +0.6942 (med = +0.6963, p10 = +0.6812), L4_late = +0.7915, dorm_evals/step = 1.35`**, WN silence **`48/48`**;
+  - `MetaLearned`: **`life = +0.6963 (med = +0.6972, p10 = +0.6836), L4_late = +0.7960, dorm_evals/step = 1.36`**, WN silence **`48/48`**.
+- `R135-5` (Multi-Episode Unannounced Silent Returns & Strict Parameter-Only Behavioral Transplant): **FAIL** (`max_cons = 2.043e-16`, `first_step_greedy_changed = 0/576`)
+  - Learned meta-geometry: `M_intact (gamma0 = +0.681 med +0.743, eta = 0.808 med 0.832, ap = 1.134)`, `M_flip (gamma0 = -0.574 med -0.765, eta = 0.800 med 0.840, ap = 1.146)`, `M_perm (gamma0 = +0.116 med +0.138, eta = 0.481 med 0.500, ap = 1.072)`, `M_drift (gamma0 = +0.000, eta = 0.500, ap = 0.261)`;
+  - Same-checkpoint parameter-only transplant `m8 / m32` (delta vs. Untransplanted):
+    - `Future Intact (+v)` (`Untransplanted: +0.0510 / +0.3574`): **`M_intact +0.1020 (+0.0509) / +0.4086 (+0.0512)`**, `M_flip +0.0529 (+0.0018) / +0.3484 (-0.0090)`, `M_perm +0.0793 (+0.0283) / +0.3835 (+0.0261)`, `M_drift +0.0458 (-0.0052) / +0.3321 (-0.0252)`;
+    - `Future Reversed (-v)` (`Untransplanted: +0.0983 / +0.4103`): `M_intact +0.1158 (+0.0174) / +0.3812 (-0.0292)`, **`M_flip +0.1370 (+0.0387) / +0.4599 (+0.0495)`**, `M_perm +0.1246 (+0.0263) / +0.4103 (-0.0001)`, `M_drift +0.0913 (-0.0070) / +0.3767 (-0.0336)`;
+    - `Future Permuted (Pv)` (`Untransplanted: +0.0536 / +0.3973`): `M_intact +0.0535 (-0.0001) / +0.3127 (-0.0846)`, `M_flip +0.0618 (+0.0082) / +0.3133 (-0.0840)`, **`M_perm +0.0587 (+0.0051) / +0.3951 (-0.0021)`** *(failed `> 0.0` vs. Untransplanted while dominating all 3 other donors by `+0.080..+0.082`)*, `M_drift +0.0383 (-0.0154) / +0.3151 (-0.0821)`;
+  - Aggregate disclosure: **Matched** `m8 = +0.0316, m32 = +0.0329` *(failed `>= +0.035`)* | **Mismatched** `m8 = +0.0137, m32 = -0.0301` | **9-Cell Equal-Weight** `m8 = +0.0196, m32 = -0.0091`.
+- `R135-6` (Experienced Agent `A -> B` Into 4,096 Steps Continuous-Excitation White Noise): **PASS** (`max_cons = 5.795e-17`)
+  - `Anisotropic`: Epistemic silence **`false_certs = 0/48, reactivated_A = 0/48, rewritten = 0/44, sign_flipped = 0/44`**; Behavioral probing (disclosed): `seeds_changed = 45/48, steps_changed = 4.44%`; Post-noise Intact `m32 = +0.4081 (med = +0.5320, p10 = +0.0219)`;
+  - `MetaLearned`: Epistemic silence **`false_certs = 0/48, reactivated_A = 0/48, rewritten = 0/44, sign_flipped = 0/44`**; Behavioral probing (disclosed): `seeds_changed = 45/48, steps_changed = 3.97%`; Post-noise Intact `m32 = +0.3736 (med = +0.4055, p10 = -0.0219)`.
+- **Honest Scope Boundaries**:
+  1. Experience-shaped meta-geometry creates genuine **directional bias with mismatch cost** (`Matched m32 = +0.0329` vs. `Mismatched m32 = -0.0301`, `9-Cell Equal-Weight = -0.0091`), and `M_perm`'s residual `gamma0 = +0.116` leaves it slightly (`-0.0021`) below the isotropic untransplanted default on `Permuted (Pv)`;
+  2. Experienced agents in white noise maintain strict epistemic & template silence (`0/48` false certs, `0/44` rewrites) while still exhibiting `~4.0%–4.4%` transient behavioral probing steps (`45/48` seeds);
+  3. `dormant.rs` remains explicit ~1,335-line scaffolding, handed off directly to **Stage 13.6** scaffolding teardown alongside `unified_nom.rs`.
+- **Historical Confirmatory Regression Checks on `1aa474b` (Recorded Verbatim, All via `par_map_seeds`)**:
+  - **Stage 13.4 (`31600..=31647`)**: **`PASS (4/4)`** (`max_cons = 1.181e-15`, recovered from `0/4 FAIL` at `6fa9a6b` after TwoSum + Kahan exact trophic split fix; `AdaptRLS DirFrg MeanR = 0.8381 / MaxPk = 3.11`, `AdaptBth DirFrg MeanR = 0.8308 / MaxPk = 1.87`, `R134-3 Chatter = 0/48`, `R134-4 S3>S2 = 47/48 (+0.3621)`);
+  - **Stage 13.2 (`31400..=31423`)**: **`PASS (4/4)`** (`max_cons = 2.589e-16`, down from `2.274e-13`; all behavioral metrics unchanged);
+  - **Stage 13.1 (`31300..=31323`)**: **`FAIL (2/4)`** (`max_cons <= 1.24e-16`; unchanged verdict vs. `6fa9a6b` & `6142cb8`: `R131-1/2` PASS, `R131-3` FAIL `p2_s1 = 19/24, p3_B = 17/24`, `R131-4` FAIL `Pair-B = 38/48, both_ok = 15/24`);
+  - **Stage 13.0 (`31200..=31223`)**: **`FAIL (4/6)`** (`max_cons <= 4.60e-16`; unchanged verdict vs. `6fa9a6b` & `6142cb8`: `R130-1/2/4/6` PASS, `R130-3` FAIL `p2_zero = 15/24`, `R130-5` FAIL `M127 +0.01162/+0.00341, Xor-M63 +0.03045/+0.00520`).
 
 ## Stage 13.4 Confirmatory Status (`docs/SPEC-STAGE13.4.md`, Frozen at `6fa9a6b`, 48 Unseen Seeds `31600..=31647`)
 
@@ -195,5 +240,6 @@ Active specifications on `master`:
 - [docs/SPEC-STAGE13.1.md](docs/SPEC-STAGE13.1.md) (Stage 13.1 Frozen Pre-Registration)
 - [docs/SPEC-STAGE13.2.md](docs/SPEC-STAGE13.2.md) (Stage 13.2 Frozen Pre-Registration)
 - [docs/SPEC-STAGE13.4.md](docs/SPEC-STAGE13.4.md) (Stage 13.4 Frozen Pre-Registration)
+- [docs/SPEC-STAGE13.5.md](docs/SPEC-STAGE13.5.md) (Stage 13.5 Frozen Pre-Registration)
 
 Archived specifications (`SPEC.md`..`SPEC-STAGE12.8.md`) are preserved verbatim on `archive/v2-symbolic` (`496e244`) and `archive/v2-stage12` (`16b6d66`).
