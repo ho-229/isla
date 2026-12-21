@@ -4,7 +4,7 @@
 //!
 //! Strictly implements `docs/SPEC-STAGE13.1.md`.
 
-use super::{rng_f64, rng_sign, rng_u64};
+use super::{par_map_seeds, rng_f64, rng_sign, rng_u64};
 use isla_core::{SignedSrc, Src, UnifiedDynAgent, UnifiedDynConfig, save_bytes};
 
 const N_SEEDS: usize = 24;
@@ -31,7 +31,7 @@ fn run_r131_1_eviction_and_terminal(max_cons: &mut f64) -> bool {
     ] {
         let mut evicted_cases = 0usize;
         let mut max_comp_err = 0.0f64;
-        for s in 0..N_SEEDS {
+        let rows = par_map_seeds(N_SEEDS, |s| {
             let seed = BASE_SEED + (s as u64);
             let mut cfg = UnifiedDynConfig::new(2, 2, seed);
             cfg.substeps = 2;
@@ -67,6 +67,7 @@ fn run_r131_1_eviction_and_terminal(max_cons: &mut f64) -> bool {
             let mut o = [rng_sign(&mut er), rng_sign(&mut er)];
             ag.step_observe(&o, None);
             let mut child_ever_active = false;
+            let mut comp_err = None;
             for _ in 0..4_000usize {
                 let a = (rng_u64(&mut er) & 1) as usize;
                 let prod = o[0] * o[1];
@@ -107,12 +108,18 @@ fn run_r131_1_eviction_and_terminal(max_cons: &mut f64) -> bool {
                     let other_a = 1 - a;
                     let ref_q = if other_a == 0 { q0_ref } else { q1_ref };
                     let now_q = ag.query_reward(other_a);
-                    max_comp_err = max_comp_err.max((now_q - ref_q).abs());
-                    evicted_cases += 1;
+                    comp_err = Some((now_q - ref_q).abs());
                     break;
                 }
             }
-            *max_cons = max_cons.max(ag.conservation_error());
+            (comp_err, ag.conservation_error())
+        });
+        for (comp_err, cons) in rows {
+            if let Some(err) = comp_err {
+                max_comp_err = max_comp_err.max(err);
+                evicted_cases += 1;
+            }
+            *max_cons = max_cons.max(cons);
         }
         println!(
             "  1a [P0-A Evict {label}]: evicted={evicted_cases}/{N_SEEDS} | max_comp_err={max_comp_err:.3e}"
@@ -122,7 +129,7 @@ fn run_r131_1_eviction_and_terminal(max_cons: &mut f64) -> bool {
 
     // 1b: P0-B periodic terminal sensory discovery
     let mut rmse_sum = 0.0;
-    for s in 0..N_SEEDS {
+    let rows_1b = par_map_seeds(N_SEEDS, |s| {
         let seed = BASE_SEED + (s as u64);
         let mut cfg = UnifiedDynConfig::new(2, 2, seed);
         cfg.substeps = 2;
@@ -158,15 +165,18 @@ fn run_r131_1_eviction_and_terminal(max_cons: &mut f64) -> bool {
             sq += (po[0] - p).powi(2) + (po[1] - v).powi(2);
             ag.step_transition(a, 0.0, &[p, v], false, false);
         }
-        rmse_sum += (sq / 128.0).sqrt() / (N_SEEDS as f64);
-        *max_cons = max_cons.max(ag.conservation_error());
+        ((sq / 128.0).sqrt(), ag.conservation_error())
+    });
+    for (r, cons) in rows_1b {
+        rmse_sum += r / (N_SEEDS as f64);
+        *max_cons = max_cons.max(cons);
     }
     println!("  1b [P0-B Periodic-Term Sens]: rmse_1step={rmse_sum:.6}");
     ok &= rmse_sum <= 0.020;
 
     // 1c: P1 explicit RolloutStep::pred_obs == None
     let mut p1_ok_cnt = 0usize;
-    for s in 0..N_SEEDS {
+    let rows_1c = par_map_seeds(N_SEEDS, |s| {
         let seed = BASE_SEED + (s as u64);
         let mut cfg_off = UnifiedDynConfig::new(2, 2, seed);
         cfg_off.predict_obs = false;
@@ -186,7 +196,10 @@ fn run_r131_1_eviction_and_terminal(max_cons: &mut f64) -> bool {
         let oob_none = ag_on.start_rollout().step(99).pred_obs.is_none();
         let iso_on = snap_on == save_bytes(&ag_on).unwrap();
 
-        if off_none && iso_off && oob_none && iso_on {
+        off_none && iso_off && oob_none && iso_on
+    });
+    for ok_s in rows_1c {
+        if ok_s {
             p1_ok_cnt += 1;
         }
     }
@@ -213,7 +226,7 @@ fn run_r131_1() -> bool {
     ] {
         let mut silent = 0usize;
         let mut max_c = 0.0f64;
-        for s in 0..N_SEEDS {
+        let rows = par_map_seeds(N_SEEDS, |s| {
             let seed = BASE_SEED + (s as u64);
             let mut cfg = UnifiedDynConfig::new(obs_dim, act_dim, seed);
             cfg.substeps = 2;
@@ -252,11 +265,18 @@ fn run_r131_1() -> bool {
                 ag.step_transition_with_policy(a, Some(&ps), r, &no, false, true);
             }
             let st = ag.stats();
-            max_c = max_c.max(st.max_c_seen);
-            if st.max_c_seen == 0.0 && st.active_steps_total == 0 {
+            (
+                st.max_c_seen,
+                st.max_c_seen == 0.0 && st.active_steps_total == 0,
+                ag.conservation_error(),
+            )
+        });
+        for (mc, is_sil, cons) in rows {
+            max_c = max_c.max(mc);
+            if is_sil {
                 silent += 1;
             }
-            max_cons = max_cons.max(ag.conservation_error());
+            max_cons = max_cons.max(cons);
         }
         println!("  1d [{label}]: silent={silent}/{N_SEEDS} | max_c={max_c:.3}");
         ok &= silent >= 22;
@@ -333,7 +353,7 @@ fn run_r131_2() -> bool {
         let mut sust_sum = 0.0;
         let mut isolated = 0usize;
         let mut sc0_last = 1.0f64;
-        for s in 0..N_SEEDS {
+        let rows = par_map_seeds(N_SEEDS, |s| {
             let seed = BASE_SEED + (s as u64);
             let mut cfg = UnifiedDynConfig::new(obs_dim, 2, seed);
             cfg.substeps = 2;
@@ -354,8 +374,8 @@ fn run_r131_2() -> bool {
                 p = 0.7 * p + 0.3 * v;
                 ag.step_transition(a, 0.0, &encode(enc, p, v, &mut dr), false, true);
             }
-            sc0_last = ag.obs_scales()[0];
-            max_cons = max_cons.max(ag.conservation_error());
+            let sc0 = ag.obs_scales()[0];
+            let cons = ag.conservation_error();
             let mut eval_ag = ag.clone();
             let snap_mb = eval_ag.model_bytes().unwrap();
             let mut ok_iso = true;
@@ -409,13 +429,24 @@ fn run_r131_2() -> bool {
             if snap_mb != eval_ag.model_bytes().unwrap() {
                 ok_iso = false;
             }
+            (
+                sc0,
+                cons,
+                ok_iso,
+                (sq1 / (2.0 * 64.0)).sqrt(),
+                (sq16 / (2.0 * 64.0 * 16.0)).sqrt(),
+                (sq_s / 4.0).sqrt(),
+            )
+        });
+        for (sc0, cons, ok_iso, r1, seed_r16, sust) in rows {
+            sc0_last = sc0;
+            max_cons = max_cons.max(cons);
             if ok_iso {
                 isolated += 1;
             }
-            let seed_r16 = (sq16 / (2.0 * 64.0 * 16.0)).sqrt();
-            r1_sum += (sq1 / (2.0 * 64.0)).sqrt() / (N_SEEDS as f64);
+            r1_sum += r1 / (N_SEEDS as f64);
             r16_vals.push(seed_r16);
-            sust_sum += (sq_s / 4.0).sqrt() / (N_SEEDS as f64);
+            sust_sum += sust / (N_SEEDS as f64);
         }
         r16_vals.sort_by(|a, b| a.total_cmp(b));
         let r16_mean = r16_vals.iter().sum::<f64>() / (N_SEEDS as f64);
@@ -440,7 +471,7 @@ fn run_r131_2() -> bool {
     let mut post_1k = 0.0;
     let mut post_4k = 0.0;
     let mut final_sc = 0.0;
-    for s in 0..N_SEEDS {
+    let rows_2b = par_map_seeds(N_SEEDS, |s| {
         let seed = BASE_SEED + (s as u64);
         let mut cfg = UnifiedDynConfig::new(2, 2, seed);
         cfg.substeps = 2;
@@ -474,6 +505,7 @@ fn run_r131_2() -> bool {
             (sq / (2.0 * 16.0 * 16.0)).sqrt()
         };
         let mut sq_imm = 0.0;
+        let (mut s_pre, mut s_p1k, mut s_p4k) = (0.0, 0.0, 0.0);
         for t in 0..8_192usize {
             let sc = if t < 4_096 { 1.0 } else { 4.0 };
             let a = (rng_u64(&mut er) & 1) as usize;
@@ -487,18 +519,31 @@ fn run_r131_2() -> bool {
             ag.step_transition(a, 0.0, &[sc * p, sc * v], false, true);
             if t == 4_095 {
                 let mut ee = er ^ 0x111;
-                pre_r16 += eval_16(&ag, p, v, 1.0, &mut ee) / (N_SEEDS as f64);
+                s_pre = eval_16(&ag, p, v, 1.0, &mut ee);
             } else if t == 5_119 {
                 let mut ee = er ^ 0x222;
-                post_1k += eval_16(&ag, p, v, 4.0, &mut ee) / (N_SEEDS as f64);
+                s_p1k = eval_16(&ag, p, v, 4.0, &mut ee);
             } else if t == 8_191 {
                 let mut ee = er ^ 0x333;
-                post_4k += eval_16(&ag, p, v, 4.0, &mut ee) / (N_SEEDS as f64);
+                s_p4k = eval_16(&ag, p, v, 4.0, &mut ee);
             }
         }
-        jump_imm += (sq_imm / 64.0).sqrt() / (N_SEEDS as f64);
-        final_sc += ag.obs_scales()[0] / (N_SEEDS as f64);
-        max_cons = max_cons.max(ag.conservation_error());
+        (
+            s_pre,
+            s_p1k,
+            s_p4k,
+            (sq_imm / 64.0).sqrt(),
+            ag.obs_scales()[0],
+            ag.conservation_error(),
+        )
+    });
+    for (s_pre, s_p1k, s_p4k, s_imm, sc0, cons) in rows_2b {
+        pre_r16 += s_pre / (N_SEEDS as f64);
+        post_1k += s_p1k / (N_SEEDS as f64);
+        post_4k += s_p4k / (N_SEEDS as f64);
+        jump_imm += s_imm / (N_SEEDS as f64);
+        final_sc += sc0 / (N_SEEDS as f64);
+        max_cons = max_cons.max(cons);
     }
     println!(
         "  2b [Diag Jump 1x->4x ]: pre16={pre_r16:.5} | imm32_1s={jump_imm:.5} | +1k_16s={post_1k:.5} | +4k_16s={post_4k:.5} | avg_sc={final_sc:.2}"
@@ -522,7 +567,7 @@ fn run_r131_3_reliability_and_ruler(max_cons: &mut f64) -> bool {
     let mut swaps_sum = 0.0;
     let mut p1_mse0 = 0.0;
     let mut p2_mse1 = 0.0;
-    for s in 0..N_SEEDS {
+    let rows_3a = par_map_seeds(N_SEEDS, |s| {
         let seed = BASE_SEED + (s as u64);
         let mut cfg = UnifiedDynConfig::new(2, 2, seed);
         cfg.substeps = 2;
@@ -536,6 +581,9 @@ fn run_r131_3_reliability_and_ruler(max_cons: &mut f64) -> bool {
         let mut o = [rng_sign(&mut er), rng_sign(&mut er)];
         ag.step_observe(&o, None);
         let ps = [0.5, 0.5];
+        let mut s_p1_s0 = false;
+        let mut s_p1 = Vec::with_capacity(500);
+        let mut s_p2 = Vec::with_capacity(500);
         for t in 0..12_000usize {
             let a = (rng_u64(&mut er) & 1) as usize;
             let no0 = if rng_f64(&mut er) < 0.80 { o[0] } else { -o[0] };
@@ -549,11 +597,11 @@ fn run_r131_3_reliability_and_ruler(max_cons: &mut f64) -> bool {
             let no = [no0, no1];
             if (3_500..4_000).contains(&t) {
                 let po = ag.query_next_obs(a).unwrap();
-                p1_mse0 += (po[0] - no[0]).powi(2) / (500.0 * (N_SEEDS as f64));
+                s_p1.push((po[0] - no[0]).powi(2));
             }
             if (11_500..12_000).contains(&t) {
                 let po = ag.query_next_obs(a).unwrap();
-                p2_mse1 += (po[1] - no[1]).powi(2) / (500.0 * (N_SEEDS as f64));
+                s_p2.push((po[1] - no[1]).powi(2));
             }
             ag.step_transition_with_policy(a, Some(&ps), 0.0, &no, false, true);
             o = no;
@@ -563,24 +611,44 @@ fn run_r131_3_reliability_and_ruler(max_cons: &mut f64) -> bool {
                     .iter()
                     .any(|u| u.c > 0.0 && (u.j.src == Src::Obs(0) || u.k.src == Src::Obs(0)))
             {
-                p1_s0 += 1;
+                s_p1_s0 = true;
             }
         }
         let units = ag.units();
-        if units
+        let s_p2_s1 = units
             .iter()
-            .any(|u| u.c > 0.0 && (u.j.src == Src::Obs(1) || u.k.src == Src::Obs(1)))
-        {
+            .any(|u| u.c > 0.0 && (u.j.src == Src::Obs(1) || u.k.src == Src::Obs(1)));
+        let s_p2_s0_alive = units
+            .iter()
+            .any(|u| u.j.src == Src::Obs(0) || u.k.src == Src::Obs(0));
+        (
+            s_p1_s0,
+            s_p2_s1,
+            s_p2_s0_alive,
+            ag.stats().swaps_total,
+            s_p1,
+            s_p2,
+            ag.conservation_error(),
+        )
+    });
+    for (s_p1_s0, s_p2_s1, s_p2_s0_alive, swaps, s_p1, s_p2, cons) in rows_3a {
+        for e in s_p1 {
+            p1_mse0 += e / (500.0 * (N_SEEDS as f64));
+        }
+        for e in s_p2 {
+            p2_mse1 += e / (500.0 * (N_SEEDS as f64));
+        }
+        if s_p1_s0 {
+            p1_s0 += 1;
+        }
+        if s_p2_s1 {
             p2_s1 += 1;
         }
-        if units
-            .iter()
-            .any(|u| u.j.src == Src::Obs(0) || u.k.src == Src::Obs(0))
-        {
+        if s_p2_s0_alive {
             p2_s0_alive += 1;
         }
-        swaps_sum += (ag.stats().swaps_total as f64) / (N_SEEDS as f64);
-        *max_cons = max_cons.max(ag.conservation_error());
+        swaps_sum += (swaps as f64) / (N_SEEDS as f64);
+        *max_cons = max_cons.max(cons);
     }
     println!(
         "  3a  [Reliability 36%->81%]: p1_s0={p1_s0}/{N_SEEDS} | p2_s1={p2_s1}/{N_SEEDS} | s0_alive={p2_s0_alive}/{N_SEEDS} | swaps={swaps_sum:.2} | p1_mse0={p1_mse0:.3} | p2_mse1={p2_mse1:.3}"
@@ -593,9 +661,9 @@ fn run_r131_3_reliability_and_ruler(max_cons: &mut f64) -> bool {
     let mut win_s0_b = 0usize;
     let mut win_s1_b = 0usize;
     let mut same_choice = 0usize;
-    for s in 0..N_SEEDS {
+    let rows_3ap = par_map_seeds(N_SEEDS, |s| {
         let seed = BASE_SEED + (s as u64);
-        let mut run_arm = |amp0: f64, amp1: f64| -> Option<usize> {
+        let run_arm = |amp0: f64, amp1: f64| -> (Option<usize>, f64) {
             let mut cfg = UnifiedDynConfig::new(2, 2, seed);
             cfg.substeps = 2;
             cfg.max_units = 24;
@@ -622,18 +690,28 @@ fn run_r131_3_reliability_and_ruler(max_cons: &mut f64) -> bool {
                     true,
                 );
             }
-            *max_cons = max_cons.max(ag.conservation_error());
-            let act_u = ag.units().into_iter().find(|u| u.c > 0.0)?;
-            if act_u.j.src == Src::Obs(0) || act_u.k.src == Src::Obs(0) {
-                Some(0)
-            } else if act_u.j.src == Src::Obs(1) || act_u.k.src == Src::Obs(1) {
-                Some(1)
-            } else {
-                None
-            }
+            let cons = ag.conservation_error();
+            let choice = ag
+                .units()
+                .into_iter()
+                .find(|u| u.c > 0.0)
+                .and_then(|act_u| {
+                    if act_u.j.src == Src::Obs(0) || act_u.k.src == Src::Obs(0) {
+                        Some(0)
+                    } else if act_u.j.src == Src::Obs(1) || act_u.k.src == Src::Obs(1) {
+                        Some(1)
+                    } else {
+                        None
+                    }
+                });
+            (choice, cons)
         };
-        let ca = run_arm(0.4, 1.0);
-        let cb = run_arm(1.0, 0.4);
+        let (ca, cons_a) = run_arm(0.4, 1.0);
+        let (cb, cons_b) = run_arm(1.0, 0.4);
+        (ca, cb, cons_a.max(cons_b))
+    });
+    for (ca, cb, cons) in rows_3ap {
+        *max_cons = max_cons.max(cons);
         if ca == Some(0) {
             win_s0_a += 1;
         } else if ca == Some(1) {
@@ -672,110 +750,126 @@ fn run_r131_3() -> bool {
     let mut p2_acc_prot_sum = 0.0;
     let mut p3_still_prot = 0usize;
     let mut p3_b = 0usize;
-    for s in 0..N_SEEDS {
-        let seed = BASE_SEED + (s as u64);
-        let mut cfg = UnifiedDynConfig::new(2, 2, seed);
-        cfg.substeps = 2;
-        cfg.max_units = 24;
-        cfg.max_active_units = 1;
-        cfg.predict_obs = true;
-        cfg.enable_action_value = true;
-        cfg.enable_gating = false;
-        let mut ag = UnifiedDynAgent::new(cfg);
-        let mut er = seed * 3167 + 1;
-        let mut pr = seed * 3167 + 2;
-        let mut d_sig = rng_sign(&mut er);
-        let mut b_sig = rng_sign(&mut er);
-        ag.step_observe(&[d_sig, b_sig], None);
-        let mut hits_p2 = 0.0;
-        let mut cnt_p2 = 0.0;
-        let mut p1_prot_id: Option<u64> = None;
-        let mut p2_held_continuous = true;
-        for t in 0..15_000usize {
-            let eps = if (5_000..9_000).contains(&t) {
-                0.01
-            } else {
-                0.20
-            };
-            let (ps, _) = ag.query_action_policy(eps);
-            let a = sample_p(&ps, &mut pr);
-            let want = usize::from(d_sig > 0.0);
-            if (5_000..9_000).contains(&t) {
-                if a == want {
-                    hits_p2 += 1.0;
-                }
-                cnt_p2 += 1.0;
-            }
-            let r = if t < 9_000 {
-                let good = a == want;
-                let noisy = rng_f64(&mut er) < 0.25;
-                f64::from(good ^ noisy)
-            } else {
-                (rng_u64(&mut er) & 1) as f64
-            };
-            d_sig = rng_sign(&mut er);
-            b_sig = -b_sig;
-            ag.step_transition_with_policy(a, Some(&ps), r, &[d_sig, b_sig], false, true);
-            if t == 4_999 {
-                p1_prot_id = ag
-                    .units()
-                    .into_iter()
-                    .find(|u| {
-                        u.c > 0.0
-                            && u.act_proven
-                            && (u.j.src == Src::Obs(0) || u.k.src == Src::Obs(0))
-                    })
-                    .map(|u| u.id);
-                if p1_prot_id.is_some() {
-                    p1_d += 1;
-                }
-            } else if (5_000..9_000).contains(&t)
-                && let Some(pid) = p1_prot_id
-            {
-                let still_ok = ag
-                    .units()
-                    .iter()
-                    .any(|u| u.id == pid && u.c > 0.0 && u.act_proven);
-                if !still_ok {
-                    p2_held_continuous = false;
-                }
-                if t == 8_999 {
-                    if p2_held_continuous {
-                        p2_same_id_all_steps += 1;
+    let rows_3b =
+        par_map_seeds(N_SEEDS, |s| {
+            let seed = BASE_SEED + (s as u64);
+            let mut cfg = UnifiedDynConfig::new(2, 2, seed);
+            cfg.substeps = 2;
+            cfg.max_units = 24;
+            cfg.max_active_units = 1;
+            cfg.predict_obs = true;
+            cfg.enable_action_value = true;
+            cfg.enable_gating = false;
+            let mut ag = UnifiedDynAgent::new(cfg);
+            let mut er = seed * 3167 + 1;
+            let mut pr = seed * 3167 + 2;
+            let mut d_sig = rng_sign(&mut er);
+            let mut b_sig = rng_sign(&mut er);
+            ag.step_observe(&[d_sig, b_sig], None);
+            let mut hits_p2 = 0.0;
+            let mut cnt_p2 = 0.0;
+            let mut p1_prot_id: Option<u64> = None;
+            let mut p2_held_continuous = true;
+            let mut s_p2_same = false;
+            let mut s_p2_b_alive = false;
+            for t in 0..15_000usize {
+                let eps = if (5_000..9_000).contains(&t) {
+                    0.01
+                } else {
+                    0.20
+                };
+                let (ps, _) = ag.query_action_policy(eps);
+                let a = sample_p(&ps, &mut pr);
+                let want = usize::from(d_sig > 0.0);
+                if (5_000..9_000).contains(&t) {
+                    if a == want {
+                        hits_p2 += 1.0;
                     }
-                    if ag
+                    cnt_p2 += 1.0;
+                }
+                let r = if t < 9_000 {
+                    let good = a == want;
+                    let noisy = rng_f64(&mut er) < 0.25;
+                    f64::from(good ^ noisy)
+                } else {
+                    (rng_u64(&mut er) & 1) as f64
+                };
+                d_sig = rng_sign(&mut er);
+                b_sig = -b_sig;
+                ag.step_transition_with_policy(a, Some(&ps), r, &[d_sig, b_sig], false, true);
+                if t == 4_999 {
+                    p1_prot_id = ag
+                        .units()
+                        .into_iter()
+                        .find(|u| {
+                            u.c > 0.0
+                                && u.act_proven
+                                && (u.j.src == Src::Obs(0) || u.k.src == Src::Obs(0))
+                        })
+                        .map(|u| u.id);
+                } else if (5_000..9_000).contains(&t)
+                    && let Some(pid) = p1_prot_id
+                {
+                    let still_ok = ag
+                        .units()
+                        .iter()
+                        .any(|u| u.id == pid && u.c > 0.0 && u.act_proven);
+                    if !still_ok {
+                        p2_held_continuous = false;
+                    }
+                    if t == 8_999 {
+                        if p2_held_continuous {
+                            s_p2_same = true;
+                        }
+                        if ag.units().iter().any(|u| {
+                            u.c == 0.0 && (u.j.src == Src::Obs(1) || u.k.src == Src::Obs(1))
+                        }) {
+                            s_p2_b_alive = true;
+                        }
+                    }
+                } else if t == 8_999
+                    && ag
                         .units()
                         .iter()
                         .any(|u| u.c == 0.0 && (u.j.src == Src::Obs(1) || u.k.src == Src::Obs(1)))
-                    {
-                        p2_b_alive += 1;
-                    }
+                {
+                    s_p2_b_alive = true;
                 }
-            } else if t == 8_999
-                && ag
-                    .units()
-                    .iter()
-                    .any(|u| u.c == 0.0 && (u.j.src == Src::Obs(1) || u.k.src == Src::Obs(1)))
-            {
-                p2_b_alive += 1;
             }
-        }
-        let end_u = ag.units();
-        if end_u.iter().any(|u| u.c > 0.0 && u.act_proven) {
-            p3_still_prot += 1;
-        }
-        if end_u
-            .iter()
-            .any(|u| u.c > 0.0 && (u.j.src == Src::Obs(1) || u.k.src == Src::Obs(1)))
-        {
-            p3_b += 1;
-        }
-        let acc_seed = hits_p2 / cnt_p2;
-        p2_acc += acc_seed / (N_SEEDS as f64);
-        if p1_prot_id.is_some() {
+            let end_u = ag.units();
+            let s_p3_prot = end_u.iter().any(|u| u.c > 0.0 && u.act_proven);
+            let s_p3_b = end_u
+                .iter()
+                .any(|u| u.c > 0.0 && (u.j.src == Src::Obs(1) || u.k.src == Src::Obs(1)));
+            (
+                p1_prot_id.is_some(),
+                s_p2_same,
+                s_p2_b_alive,
+                s_p3_prot,
+                s_p3_b,
+                hits_p2 / cnt_p2,
+                ag.conservation_error(),
+            )
+        });
+    for (has_p1, s_same, s_b_alive, s_p3_prot, s_p3_b, acc_seed, cons) in rows_3b {
+        if has_p1 {
+            p1_d += 1;
             p2_acc_prot_sum += acc_seed;
         }
-        max_cons = max_cons.max(ag.conservation_error());
+        if s_same {
+            p2_same_id_all_steps += 1;
+        }
+        if s_b_alive {
+            p2_b_alive += 1;
+        }
+        if s_p3_prot {
+            p3_still_prot += 1;
+        }
+        if s_p3_b {
+            p3_b += 1;
+        }
+        p2_acc += acc_seed / (N_SEEDS as f64);
+        max_cons = max_cons.max(cons);
     }
     let p2_acc_prot = if p1_d > 0 {
         p2_acc_prot_sum / (p1_d as f64)
@@ -799,7 +893,7 @@ fn run_r131_3() -> bool {
     ] {
         let mut swapped_to_cand = 0usize;
         let mut swaps_tot = 0.0;
-        for s in 0..N_SEEDS {
+        let rows = par_map_seeds(N_SEEDS, |s| {
             let seed = BASE_SEED + (s as u64);
             let mut cfg = UnifiedDynConfig::new(2, 1, seed);
             cfg.substeps = 1;
@@ -849,14 +943,22 @@ fn run_r131_3() -> bool {
                 cur_r = nr;
             }
             let active_id = ag.units().into_iter().find(|u| u.c > 0.0).map(|u| u.id);
-            if active_id == Some(cand_id) {
+            (
+                active_id == Some(cand_id),
+                active_id == Some(inc_id) || active_id == Some(cand_id),
+                ag.stats().swaps_total,
+                ag.conservation_error(),
+            )
+        });
+        for (is_cand, valid_id, swaps, cons) in rows {
+            if is_cand {
                 swapped_to_cand += 1;
             }
-            if active_id != Some(inc_id) && active_id != Some(cand_id) {
+            if !valid_id {
                 ok = false;
             }
-            swaps_tot += (ag.stats().swaps_total as f64) / (N_SEEDS as f64);
-            max_cons = max_cons.max(ag.conservation_error());
+            swaps_tot += (swaps as f64) / (N_SEEDS as f64);
+            max_cons = max_cons.max(cons);
         }
         println!(
             "  3c  [{label}]: swapped_to_cand={swapped_to_cand}/{N_SEEDS} | avg_swaps={swaps_tot:.2}"
@@ -969,7 +1071,7 @@ fn run_r131_4() -> bool {
     let mut frozen_exact = 0usize;
     let mut max_cons = 0.0f64;
 
-    for s in 0..N_SEEDS {
+    let rows_4 = par_map_seeds(N_SEEDS, |s| {
         let seed = BASE_SEED + (s as u64);
         let mut cfg = UnifiedDynConfig::new(1, 2, seed);
         cfg.substeps = 2;
@@ -993,7 +1095,7 @@ fn run_r131_4() -> bool {
                 ag.step_observe(&[p], None);
             }
         }
-        max_cons = max_cons.max(ag.conservation_error());
+        let cons = ag.conservation_error();
         let snap_mb = ag.model_bytes().unwrap();
 
         let eval_pref = |pref: &[(f64, usize)], ablate: bool| -> usize {
@@ -1011,36 +1113,17 @@ fn run_r131_4() -> bool {
         };
         let aa_pos = eval_pref(&pref_a_pos, false);
         let aa_neg = eval_pref(&pref_a_neg, false);
-        if aa_pos == 0 {
-            brake_a_hits += 1;
-        }
-        if aa_neg == 1 {
-            brake_a_hits += 1;
-        }
-        if aa_pos == 0 && aa_neg == 1 {
-            brake_a_both += 1;
-        }
+        let ba_h = usize::from(aa_pos == 0) + usize::from(aa_neg == 1);
+        let ba_b = usize::from(aa_pos == 0 && aa_neg == 1);
 
         let ab_pos = eval_pref(&pref_b_pos, false);
         let ab_neg = eval_pref(&pref_b_neg, false);
-        if ab_pos == 0 {
-            brake_b_hits += 1;
-        }
-        if ab_neg == 1 {
-            brake_b_hits += 1;
-        }
-        if ab_pos == 0 && ab_neg == 1 {
-            brake_b_both += 1;
-        }
+        let bb_h = usize::from(ab_pos == 0) + usize::from(ab_neg == 1);
+        let bb_b = usize::from(ab_pos == 0 && ab_neg == 1);
 
         let abl_pos = eval_pref(&pref_b_pos, true);
         let abl_neg = eval_pref(&pref_b_neg, true);
-        if abl_pos == 0 {
-            ablate_hits += 1;
-        }
-        if abl_neg == 1 {
-            ablate_hits += 1;
-        }
+        let abl_h = usize::from(abl_pos == 0) + usize::from(abl_neg == 1);
 
         let run_closed_loop = |mode: usize| -> (f64, f64, bool) {
             let mut ev = ag.clone();
@@ -1078,17 +1161,30 @@ fn run_r131_4() -> bool {
         let (e_1, _, _) = run_closed_loop(2);
         let (e_m, s_m, ok_mb) = run_closed_loop(3);
         let (e_o, s_o, _) = run_closed_loop(4);
+        (
+            (ba_h, ba_b, bb_h, bb_b, abl_h, ok_mb),
+            [e_r, e_s, e_1, e_m, e_o, s_s, s_m, s_o],
+            cons,
+        )
+    });
+    for ((ba_h, ba_b, bb_h, bb_b, abl_h, ok_mb), m, cons) in rows_4 {
+        max_cons = max_cons.max(cons);
+        brake_a_hits += ba_h;
+        brake_a_both += ba_b;
+        brake_b_hits += bb_h;
+        brake_b_both += bb_b;
+        ablate_hits += abl_h;
         if ok_mb {
             frozen_exact += 1;
         }
-        mae_rand += e_r / (N_SEEDS as f64);
-        mae_sign += e_s / (N_SEEDS as f64);
-        mae_h1 += e_1 / (N_SEEDS as f64);
-        mae_mpc += e_m / (N_SEEDS as f64);
-        mae_oracle += e_o / (N_SEEDS as f64);
-        settle_sign += s_s / (N_SEEDS as f64);
-        settle_mpc += s_m / (N_SEEDS as f64);
-        settle_oracle += s_o / (N_SEEDS as f64);
+        mae_rand += m[0] / (N_SEEDS as f64);
+        mae_sign += m[1] / (N_SEEDS as f64);
+        mae_h1 += m[2] / (N_SEEDS as f64);
+        mae_mpc += m[3] / (N_SEEDS as f64);
+        mae_oracle += m[4] / (N_SEEDS as f64);
+        settle_sign += m[5] / (N_SEEDS as f64);
+        settle_mpc += m[6] / (N_SEEDS as f64);
+        settle_oracle += m[7] / (N_SEEDS as f64);
     }
 
     println!(

@@ -1,16 +1,19 @@
 //! Pillar 3 of `UnifiedDynAgent`: conserved trophic economy, dependency cones, atomic cone
 //! eviction, and `Propose != Validate` structural evolution.
 
+use super::dormant::DormantMemoryState;
 use super::{
     ACTIVATE_EVAL_BLOCKS, ACTIVATE_MIN_GAIN, ACTIVATE_T_STAT, ENERGY_DECAY, INIT_ENERGY, LIN_RIDGE,
     MAINT_COST, MIN_JOIN_BLOCKS, MIN_JOIN_EFF, NOMINATION_CANDIDATES, SURPLUS_DEADZONE,
     SURPLUS_EMA, UnifiedDynAgent,
 };
 use crate::dynamics::unified_nom::{
-    NomView, canonical_tuple, coprime_obs_step, next_f64, next_u64, next_usize,
+    NomView, canonical_tuple, coprime_obs_step, lookup_state, next_f64, next_u64, next_usize,
     pick_by_residual_unified, propose_second_order_single,
 };
-use crate::dynamics::unified_stats::{BlockStat, ProjCov, TwoArmStat, UniUnit, cornish_fisher_t};
+use crate::dynamics::unified_stats::{
+    BlockStat, KahanSum, LinRls, ProjCov, TwoArmStat, UniUnit, cornish_fisher_t,
+};
 use crate::dynamics::{SignedSrc, Src};
 
 impl UnifiedDynAgent {
@@ -307,6 +310,121 @@ impl UnifiedDynAgent {
         dirty
     }
 
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
+    pub(super) fn leave_one_active_out(
+        &self,
+        states_before: &[(u64, f64)],
+        q_full: &[f64],
+        r_pred: f64,
+        obs_preds: &[f64],
+        pred_obs_on: bool,
+        act: usize,
+        use_td: bool,
+        gamma: f64,
+    ) -> (
+        Vec<Vec<f64>>,
+        Vec<f64>,
+        Vec<Vec<f64>>,
+        Vec<bool>,
+        Vec<(u64, f64, bool)>,
+    ) {
+        let act_dim = self.model.cfg.act_dim;
+        let obs_dim = self.model.cfg.obs_dim;
+        let n_active = self.model.active_ids.len();
+        let mut q_minus_active: Vec<Vec<f64>> = Vec::with_capacity(n_active);
+        let mut r_minus_active: Vec<f64> = Vec::with_capacity(n_active);
+        let mut obs_minus_active: Vec<Vec<f64>> = Vec::with_capacity(n_active);
+        let mut active_protected: Vec<bool> = Vec::with_capacity(n_active);
+        let mut active_nonfixed: Vec<(u64, f64, bool)> = Vec::new();
+        for (ap, &aid) in self.model.active_ids.iter().enumerate() {
+            let (xc, c_b, fixed, act_prot, ag) =
+                self.model.units.iter().find(|u| u.id == aid).map_or(
+                    (0.0, 0.0, true, true, 0.0),
+                    |u| {
+                        (
+                            lookup_state(states_before, u.id) - u.x_mean,
+                            u.c,
+                            u.fixed_seed,
+                            u.fixed_seed || u.act_proven,
+                            u.act_stat.total_gain(),
+                        )
+                    },
+                );
+            let qm: Vec<f64> = (0..act_dim)
+                .map(|a| {
+                    let wr = self.model.r_core[a].weight(1 + ap);
+                    let wu = if use_td {
+                        self.model.u_core[a].weight(1 + ap)
+                    } else {
+                        0.0
+                    };
+                    q_full[a] - c_b * (wr + gamma * wu) * xc
+                })
+                .collect();
+            let rm = r_pred - c_b * self.model.r_core[act].weight(1 + ap) * xc;
+            let om: Vec<f64> = if pred_obs_on {
+                (0..obs_dim)
+                    .map(|d| obs_preds[d] - c_b * self.model.obs_core[act][d].weight(1 + ap) * xc)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            q_minus_active.push(qm);
+            r_minus_active.push(rm);
+            obs_minus_active.push(om);
+            active_protected.push(act_prot);
+            if !fixed {
+                active_nonfixed.push((aid, ag, act_prot));
+            }
+        }
+        active_nonfixed.sort_by(|a, b| {
+            a.2.cmp(&b.2)
+                .then_with(|| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        (
+            q_minus_active,
+            r_minus_active,
+            obs_minus_active,
+            active_protected,
+            active_nonfixed,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn adaptive_alpha_grad(
+        r_core_act: &LinRls,
+        obs_core_act: Option<&[LinRls]>,
+        l_full_bg_ema: f64,
+        ap: usize,
+        c_before: f64,
+        sens: f64,
+        err_r_bg: f64,
+        s_r_pre: Option<f64>,
+        err_obs: &[f64],
+        s_obs_pre: &[Option<f64>],
+        active_obs_var_cnt: usize,
+        inv_obs_var_cnt: f64,
+    ) -> f64 {
+        let mut grad_sum = 0.0;
+        if let Some(sr) = s_r_pre {
+            let wr = r_core_act.weight(1 + ap);
+            grad_sum += err_r_bg * c_before * wr * sens / l_full_bg_ema.max(sr * 1e-6);
+        }
+        if let Some(obs_heads) = obs_core_act
+            && active_obs_var_cnt > 0
+        {
+            for (d, &eo) in err_obs.iter().enumerate() {
+                let Some(so) = s_obs_pre[d] else {
+                    continue;
+                };
+                let wo = obs_heads[d].weight(1 + ap);
+                grad_sum += (eo * c_before * wo * sens / so) * inv_obs_var_cnt;
+            }
+        }
+        grad_sum.clamp(-2.0, 2.0)
+    }
+
     fn reset_unit_swap_trackers(u: &mut UniUnit) {
         u.swap_target = None;
         u.swap_stat = TwoArmStat::new();
@@ -326,15 +444,44 @@ impl UnifiedDynAgent {
         core_dirty: bool,
         newly_activated_warm: Vec<(u64, Vec<f64>, Vec<f64>, Vec<Vec<f64>>, Vec<f64>)>,
     ) {
-        let old_active_means = self.unit_means_for(&self.model.active_ids);
-        if let Some((cand_id, victim_id, _, w_swap_warm, cand_mu)) = best_act_swap {
+        let old_active_ids = self.model.active_ids.clone();
+        let old_active_means = self.unit_means_for(&old_active_ids);
+        let had_dormant = self.model.units.iter().any(|u| u.c == 0.0 && u.proven);
+        let d_mode = self.model.cfg.dormant_mode;
+        let dorm_on = d_mode != crate::dynamics::unified_stats::DormantMode::Off;
+        let zero_origin_qp = |q_proj: &[f64]| -> Vec<f64> {
+            let mut qp = vec![0.0; 1 + old_active_ids.len()];
+            for (k, slot) in qp.iter_mut().enumerate().skip(1) {
+                *slot = q_proj.get(k).copied().unwrap_or(0.0);
+            }
+            qp
+        };
+        let mut pre_promo_meta: Vec<(u64, bool, Vec<f64>)> = Vec::new();
+        if let Some((cand_id, victim_id, _, mut w_swap_warm, cand_mu)) = best_act_swap {
+            let mut warm_qp = vec![cand_mu];
+            if dorm_on && let Some(dw) = self.model.dormant.peek_promoted_warm_weights(cand_id) {
+                w_swap_warm = dw;
+                warm_qp = self
+                    .model
+                    .units
+                    .iter()
+                    .find(|u| u.id == cand_id)
+                    .map_or_else(|| vec![0.0], |u| zero_origin_qp(&u.q_proj));
+            }
             if let Some(vu) = self.model.units.iter_mut().find(|u| u.id == victim_id) {
                 vu.c = 0.0;
                 vu.act_proven = false;
                 vu.ext_grounded = false;
+                if dorm_on {
+                    vu.w_trial.fill(0.0);
+                    vu.w_sxx.fill(0.0);
+                    vu.w_swap.fill(0.0);
+                    vu.stat = BlockStat::new();
+                }
                 Self::reset_unit_swap_trackers(vu);
             }
             if let Some(cu) = self.model.units.iter_mut().find(|u| u.id == cand_id) {
+                pre_promo_meta.push((cand_id, cu.proven, cu.w_mem.clone()));
                 cu.c = 1.0;
                 cu.act_proven = true;
                 cu.ext_grounded = true;
@@ -348,20 +495,37 @@ impl UnifiedDynAgent {
             self.model.swaps_total += 1;
             self.sync_active_core_with_old_means(
                 &old_active_means,
-                &[(cand_id, w_swap_warm, vec![cand_mu])],
+                &[(cand_id, w_swap_warm, warm_qp)],
                 &[],
                 &[],
             );
-        } else if let Some((cand_id, victim_id, _, w_swap_warm, w_obs_warm, cand_mu)) =
+        } else if let Some((cand_id, victim_id, _, mut w_swap_warm, w_obs_warm, cand_mu)) =
             best_pred_swap
         {
+            let mut warm_qp = vec![cand_mu];
+            if dorm_on && let Some(dw) = self.model.dormant.peek_promoted_warm_weights(cand_id) {
+                w_swap_warm = dw;
+                warm_qp = self
+                    .model
+                    .units
+                    .iter()
+                    .find(|u| u.id == cand_id)
+                    .map_or_else(|| vec![0.0], |u| zero_origin_qp(&u.q_proj));
+            }
             if let Some(vu) = self.model.units.iter_mut().find(|u| u.id == victim_id) {
                 vu.c = 0.0;
                 vu.act_proven = false;
                 vu.ext_grounded = false;
+                if dorm_on {
+                    vu.w_trial.fill(0.0);
+                    vu.w_sxx.fill(0.0);
+                    vu.w_swap.fill(0.0);
+                    vu.stat = BlockStat::new();
+                }
                 Self::reset_unit_swap_trackers(vu);
             }
             if let Some(cu) = self.model.units.iter_mut().find(|u| u.id == cand_id) {
+                pre_promo_meta.push((cand_id, cu.proven, cu.w_mem.clone()));
                 cu.c = 1.0;
                 cu.ext_grounded = true;
                 cu.last_active_step = cur_step;
@@ -373,15 +537,38 @@ impl UnifiedDynAgent {
             self.model.swaps_total += 1;
             self.sync_active_core_with_old_means(
                 &old_active_means,
-                &[(cand_id, w_swap_warm, vec![cand_mu])],
+                &[(cand_id, w_swap_warm, warm_qp)],
                 &[],
                 &[(cand_id, w_obs_warm, vec![cand_mu])],
             );
         } else if core_dirty {
-            let wr: Vec<(u64, Vec<f64>, Vec<f64>)> = newly_activated_warm
+            for u in &self.model.units {
+                if u.c > 0.0 && !old_active_ids.contains(&u.id) {
+                    pre_promo_meta.push((u.id, u.proven, u.w_mem.clone()));
+                }
+            }
+            let mut wr: Vec<(u64, Vec<f64>, Vec<f64>)> = newly_activated_warm
                 .iter()
                 .map(|(id, w, _, _, qp)| (*id, w.clone(), qp.clone()))
                 .collect();
+            if dorm_on {
+                for &(id, _, _) in &pre_promo_meta {
+                    if let Some(dw) = self.model.dormant.peek_promoted_warm_weights(id) {
+                        let qp_zero = self
+                            .model
+                            .units
+                            .iter()
+                            .find(|u| u.id == id)
+                            .map_or_else(|| vec![0.0], |u| zero_origin_qp(&u.q_proj));
+                        if let Some(entry) = wr.iter_mut().find(|(eid, _, _)| *eid == id) {
+                            entry.1 = dw;
+                            entry.2 = qp_zero;
+                        } else {
+                            wr.push((id, dw, qp_zero));
+                        }
+                    }
+                }
+            }
             let wu: Vec<(u64, Vec<f64>, Vec<f64>)> = newly_activated_warm
                 .iter()
                 .map(|(id, _, u, _, qp)| (*id, u.clone(), qp.clone()))
@@ -391,6 +578,54 @@ impl UnifiedDynAgent {
                 .map(|(id, _, _, o, qp)| (id, o, qp))
                 .collect();
             self.sync_active_core_with_old_means(&old_active_means, &wr, &wu, &wo);
+        }
+
+        // Interface-independent promotion accounting driven strictly by final effective membership!
+        let mut any_fresh_non_dormant = false;
+        let final_active = self.model.active_ids.clone();
+        for (ap, &pid) in final_active.iter().enumerate() {
+            if old_active_ids.contains(&pid) {
+                continue;
+            }
+            let (was_proven, old_wm) = pre_promo_meta
+                .iter()
+                .find(|(id, _, _)| *id == pid)
+                .map_or_else(
+                    || {
+                        self.model
+                            .units
+                            .iter()
+                            .find(|u| u.id == pid)
+                            .map_or((false, Vec::new()), |u| (u.proven, u.w_mem.clone()))
+                    },
+                    |(_, p, wm)| (*p, wm.clone()),
+                );
+            if dorm_on {
+                self.model
+                    .dormant
+                    .commit_effective_promotion(d_mode, pid, &old_wm);
+            }
+            let installed_w: Vec<f64> =
+                self.model.r_core.iter().map(|h| h.weight(1 + ap)).collect();
+            if let Some(cu) = self.model.units.iter_mut().find(|u| u.id == pid) {
+                let seed_w = if installed_w.iter().any(|w| w.abs() > 1e-12) {
+                    installed_w
+                } else {
+                    cu.w_trial.clone()
+                };
+                DormantMemoryState::seed_template_on_activation(cu, &seed_w);
+            }
+            if !was_proven {
+                any_fresh_non_dormant = true;
+            }
+        }
+        if dorm_on {
+            if any_fresh_non_dormant {
+                self.model
+                    .dormant
+                    .on_non_dormant_promotion(d_mode, had_dormant);
+            }
+            self.model.dormant.prune_active(&self.model.units);
         }
     }
 
@@ -490,13 +725,11 @@ impl UnifiedDynAgent {
         };
 
         let mut g_inj = vec![0.0; n];
-        let mut step_injected = 0.0;
         for i in 0..n {
             g_inj[i] =
                 raw_pred[i] * scale_pred + raw_act[i] * scale_act + raw_inact_pred[i] * scale_inact;
-            step_injected += g_inj[i];
+            self.model.ext_injected_total.add(g_inj[i]);
         }
-        self.model.ext_injected_total.add(step_injected);
 
         let beta = self.model.cfg.trophic_share.clamp(0.0, 0.9);
         let mut kept = vec![0.0; n];
@@ -504,10 +737,14 @@ impl UnifiedDynAgent {
         let mut trophic_in = vec![0.0; n];
 
         for i in 0..n {
-            let f_i = g_inj[i] + self.model.units[i].pass_buf;
+            let pb = self.model.units[i].pass_buf;
+            let f_i = g_inj[i] + pb;
             if f_i <= 0.0 {
                 continue;
             }
+            // Exact Knuth TwoSum remainder of `g_inj[i] + pb` so sub-ULP pass_buf tails conserve.
+            let v_f = f_i - g_inj[i];
+            let f_rem = (g_inj[i] - (f_i - v_f)) + (pb - v_f);
             let parents = if beta > 0.0 {
                 self.model.units[i].distinct_unit_parents(&self.model.units)
             } else {
@@ -515,9 +752,10 @@ impl UnifiedDynAgent {
             };
             if parents.is_empty() {
                 kept[i] = f_i;
+                self.model.energy_gained_total.add(f_rem);
             } else {
-                kept[i] = (1.0 - beta) * f_i;
                 let share = (beta * f_i) / (parents.len() as f64);
+                let mut passed = KahanSum::default();
                 if self.model.cfg.probes.shuffle_trophic_recipient && n > 1 {
                     let src_id = self.model.units[i].id;
                     for pid in parents {
@@ -532,17 +770,28 @@ impl UnifiedDynAgent {
                         } else {
                             (i + 1) % n
                         };
-                        next_pass[ridx] += share;
-                        trophic_in[ridx] += share;
+                        let prev = next_pass[ridx];
+                        let next = prev + share;
+                        next_pass[ridx] = next;
+                        let actual = next - prev;
+                        trophic_in[ridx] += actual;
+                        passed.add(actual);
                     }
                 } else {
                     for pid in parents {
                         if let Some(pidx) = self.model.units.iter().position(|u| u.id == pid) {
-                            next_pass[pidx] += share;
-                            trophic_in[pidx] += share;
+                            let prev = next_pass[pidx];
+                            let next = prev + share;
+                            next_pass[pidx] = next;
+                            let actual = next - prev;
+                            trophic_in[pidx] += actual;
+                            passed.add(actual);
                         }
                     }
                 }
+                kept[i] = (f_i - passed.total()).max(0.0);
+                let k_rem = passed.split_residual(f_i, kept[i]);
+                self.model.energy_gained_total.add(f_rem + k_rem);
             }
         }
 
@@ -636,6 +885,7 @@ impl UnifiedDynAgent {
         self.rt.states.retain(|(uid, _)| !cone.contains(uid));
         self.rt.v_states.retain(|(uid, _)| !cone.contains(uid));
         self.model.retained_roots.retain(|id| !cone.contains(id));
+        self.model.dormant.prune_units(cone);
         for u in &mut self.model.units {
             if let Some(tid) = u.swap_target
                 && cone.contains(&tid)
@@ -683,7 +933,31 @@ impl UnifiedDynAgent {
                 .filter(|u| u.c == 0.0 && u.proven)
                 .count();
 
-            let retained = self.retained_cone();
+            let mut retained = self.retained_cone();
+            if retain_dormant
+                && self.model.cfg.dormant_mode != crate::dynamics::unified_stats::DormantMode::Off
+            {
+                let mut cons_roots: Vec<(u64, u64)> = self
+                    .model
+                    .units
+                    .iter()
+                    .filter(|u| u.c == 0.0 && u.proven && u.w_mem.iter().any(|w| w.abs() > 1e-4))
+                    .map(|u| (u.id, u.last_active_step))
+                    .collect();
+                cons_roots.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                let protected_roots: Vec<u64> = cons_roots
+                    .into_iter()
+                    .take(dormant_cap)
+                    .map(|(id, _)| id)
+                    .collect();
+                if !protected_roots.is_empty() {
+                    for pid in self.ancestor_cone(&protected_roots) {
+                        if !retained.contains(&pid) {
+                            retained.push(pid);
+                        }
+                    }
+                }
+            }
             // Bounded finite patience: exempt at most 2 top weak-signal promising candidates
             // (`blocks in 4..128 && t >= 1.0`, age `< 16 * grace`) so weak real signals (`R^2 ~ 3%`)
             // have enough finite lifetime (~80 blocks) to clear multiplicity-corrected `t >= 3.94`,

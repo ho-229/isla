@@ -3,7 +3,7 @@
 //! `31400..=31423`.
 
 use super::{BASE_SEED, ConfoundedWorld, N_SEEDS, add_obs_unit, pred2_cal, pred2_obs};
-use crate::dynamics::{rng_f64, rng_sign, rng_u64};
+use crate::dynamics::{par_map_seeds, rng_f64, rng_sign, rng_u64};
 use isla_core::{CompositePolicy, RolloutMode, SignedSrc, Src, UnifiedDynAgent, UnifiedDynConfig};
 
 struct LatentSubworld {
@@ -77,7 +77,7 @@ pub(super) fn run_r132_2(max_cons: &mut f64) -> bool {
         ("Uncentered Null-Act Jensen ", 4),
     ] {
         let (mut any_act, mut bc_act, mut comp_cert) = (0usize, 0usize, 0usize);
-        for s in 0..N_SEEDS {
+        let rows = par_map_seeds(N_SEEDS, |s| {
             let seed = BASE_SEED + (s as u64);
             let mut cfg = UnifiedDynConfig::new(3, 2, seed);
             cfg.substeps = if mode == 2 { 2 } else { 1 };
@@ -161,18 +161,25 @@ pub(super) fn run_r132_2(max_cons: &mut f64) -> bool {
                 ag.step_transition(a, 0.0, &[nx, nb, nc], false, true);
                 x = nx;
             }
-            *max_cons = max_cons.max(ag.conservation_error());
+            let cons = ag.conservation_error();
             let units = ag.units();
-            if units.iter().any(|u| u.c > 0.0) {
-                any_act += 1;
-            }
-            if units.iter().any(|u| u.c > 0.0 && is_bc(u.j, u.k, u.l)) {
-                bc_act += 1;
-            }
-            if (0..3).any(|d| {
+            let has_any = units.iter().any(|u| u.c > 0.0);
+            let has_bc = units.iter().any(|u| u.c > 0.0 && is_bc(u.j, u.k, u.l));
+            let has_cert = (0..3).any(|d| {
                 ag.composite_credit(d, CompositePolicy::Compete)
                     .is_some_and(|cs| cs.certified)
-            }) {
+            });
+            (cons, has_any, has_bc, has_cert)
+        });
+        for (cons, has_any, has_bc, has_cert) in rows {
+            *max_cons = max_cons.max(cons);
+            if has_any {
+                any_act += 1;
+            }
+            if has_bc {
+                bc_act += 1;
+            }
+            if has_cert {
                 comp_cert += 1;
             }
         }
@@ -197,7 +204,7 @@ pub(super) fn run_r132_2(max_cons: &mut f64) -> bool {
     ] {
         let (mut final_cert, mut ever_cert) = (0usize, 0usize);
         let (mut reg_raw, mut reg_dec) = (0.0, 0.0);
-        for s in 0..N_SEEDS {
+        let rows = par_map_seeds(N_SEEDS, |s| {
             let seed = BASE_SEED + (s as u64);
             let mut cfg = UnifiedDynConfig::new(3, 2, seed);
             cfg.substeps = 1;
@@ -251,16 +258,10 @@ pub(super) fn run_r132_2(max_cons: &mut f64) -> bool {
                     seen = true;
                 }
             }
-            *max_cons = max_cons.max(ag.conservation_error());
-            if seen {
-                ever_cert += 1;
-            }
-            if ag
+            let cons = ag.conservation_error();
+            let is_final = ag
                 .composite_credit(0, CompositePolicy::Compete)
-                .is_some_and(|cs| cs.certified)
-            {
-                final_cert += 1;
-            }
+                .is_some_and(|cs| cs.certified);
             let mut lr = er ^ 0x777;
             let (mut rr, mut rd) = (0.0, 0.0);
             for _ in 0..128 {
@@ -275,8 +276,18 @@ pub(super) fn run_r132_2(max_cons: &mut f64) -> bool {
                 rr += best_u - if raw_d > price { u1 } else { u0 };
                 rd += best_u - if dec_d > price { u1 } else { u0 };
             }
-            reg_raw += (rr / 128.0) / (N_SEEDS as f64);
-            reg_dec += (rd / 128.0) / (N_SEEDS as f64);
+            (cons, seen, is_final, rr / 128.0, rd / 128.0)
+        });
+        for (cons, seen, is_final, rr, rd) in rows {
+            *max_cons = max_cons.max(cons);
+            if seen {
+                ever_cert += 1;
+            }
+            if is_final {
+                final_cert += 1;
+            }
+            reg_raw += rr / (N_SEEDS as f64);
+            reg_dec += rd / (N_SEEDS as f64);
         }
         println!(
             "  2b [Collider | {label}]: final={final_cert:2}/{N_SEEDS} ever={ever_cert:2}/{N_SEEDS} | reg(Raw={reg_raw:.4}, Dec={reg_dec:.4})"
@@ -306,7 +317,7 @@ pub(super) fn run_r132_2(max_cons: &mut f64) -> bool {
         ("Bern(0.05) | Rare |z|<0.25 p=0.0", BernMode::RareZeroGap),
     ] {
         let (mut ever_cert, mut final_cert, mut reg_raw, mut reg_dec) = (0usize, 0usize, 0.0, 0.0);
-        for s in 0..N_SEEDS {
+        let rows = par_map_seeds(N_SEEDS, |s| {
             let seed = BASE_SEED + (s as u64);
             let mut cfg = UnifiedDynConfig::new(3, 2, seed);
             cfg.substeps = 1;
@@ -376,15 +387,9 @@ pub(super) fn run_r132_2(max_cons: &mut f64) -> bool {
                     seen = true;
                 }
             }
-            if seen {
-                ever_cert += 1;
-            }
-            if ag
+            let is_final = ag
                 .composite_credit(0, CompositePolicy::Compete)
-                .is_some_and(|cs| cs.certified)
-            {
-                final_cert += 1;
-            }
+                .is_some_and(|cs| cs.certified);
             let mut lr = er ^ 0x333;
             let (mut rr, mut rd) = (0.0, 0.0);
             for _ in 0..128 {
@@ -398,8 +403,17 @@ pub(super) fn run_r132_2(max_cons: &mut f64) -> bool {
                 rr += best_u - if raw_d > price { u1 } else { u0 };
                 rd += best_u - if dec_d > price { u1 } else { u0 };
             }
-            reg_raw += (rr / 128.0) / (N_SEEDS as f64);
-            reg_dec += (rd / 128.0) / (N_SEEDS as f64);
+            (seen, is_final, rr / 128.0, rd / 128.0)
+        });
+        for (seen, is_final, rr, rd) in rows {
+            if seen {
+                ever_cert += 1;
+            }
+            if is_final {
+                final_cert += 1;
+            }
+            reg_raw += rr / (N_SEEDS as f64);
+            reg_dec += rd / (N_SEEDS as f64);
         }
         println!(
             "  2c [{label}]: ever={ever_cert:2}/{N_SEEDS} final={final_cert:2}/{N_SEEDS} | reg(Raw={reg_raw:.4}, Dec={reg_dec:.4})"
@@ -416,7 +430,7 @@ pub(super) fn run_r132_2(max_cons: &mut f64) -> bool {
         ("NullEff | Uniform 50/50", 0.0, 0.50),
     ] {
         let (mut cert_cnt, mut dec_acc) = (0usize, 0.0f64);
-        for s in 0..N_SEEDS {
+        let rows = par_map_seeds(N_SEEDS, |s| {
             let seed = BASE_SEED + (s as u64);
             let mut cfg = UnifiedDynConfig::new(4, 2, seed);
             cfg.substeps = 1;
@@ -459,12 +473,9 @@ pub(super) fn run_r132_2(max_cons: &mut f64) -> bool {
                 h = rng_sign(&mut er);
                 ag.step_transition_with_policy(a1, Some(&ps1), 0.0, &[y, z, bg, h], false, true);
             }
-            if ag
+            let is_cert = ag
                 .composite_credit(0, CompositePolicy::Compete)
-                .is_some_and(|cs| cs.certified && cs.effective_lambda > 0.0)
-            {
-                cert_cnt += 1;
-            }
+                .is_some_and(|cs| cs.certified && cs.effective_lambda > 0.0);
             let mut hits = 0.0;
             for _ in 0..64 {
                 let opt = usize::from(h > 0.0);
@@ -486,7 +497,13 @@ pub(super) fn run_r132_2(max_cons: &mut f64) -> bool {
                 h = rng_sign(&mut er);
                 ag.step_transition(a, 0.0, &[y, z, bg, h], false, false);
             }
-            dec_acc += (hits / 64.0) / (N_SEEDS as f64);
+            (is_cert, hits / 64.0)
+        });
+        for (is_cert, acc) in rows {
+            if is_cert {
+                cert_cnt += 1;
+            }
+            dec_acc += acc / (N_SEEDS as f64);
         }
         println!(
             "  2d [UnifiedBase | {label}]: certified={cert_cnt:2}/{N_SEEDS} | Dec_acc={:.2}%",
@@ -520,7 +537,7 @@ pub(super) fn run_r132_3(max_cons: &mut f64) -> bool {
     ] {
         let (mut dir_pos, mut dir_neg, mut cert_cnt) = (0usize, 0usize, 0usize);
         let (mut y_raw, mut y_nn, mut y_comb, mut acc_comb) = (0.0, 0.0, 0.0, 0.0);
-        for s in 0..N_SEEDS {
+        let rows = par_map_seeds(N_SEEDS, |s| {
             let seed = BASE_SEED + (s as u64);
             let mut cfg = UnifiedDynConfig::new(3, 2, seed);
             cfg.substeps = 1;
@@ -542,18 +559,12 @@ pub(super) fn run_r132_3(max_cons: &mut f64) -> bool {
                 let no = w.step(a, &mut er);
                 ag.step_transition(a, 0.0, &no, false, true);
             }
-            *max_cons = max_cons.max(ag.conservation_error());
-            if let Some(cs) = ag.composite_credit_for(0, 1, CompositePolicy::Compete) {
-                if cs.dir_pos_passed {
-                    dir_pos += 1;
-                }
-                if cs.dir_neg_passed {
-                    dir_neg += 1;
-                }
-                if cs.certified {
-                    cert_cnt += 1;
-                }
-            }
+            let cons = ag.conservation_error();
+            let flags = ag
+                .composite_credit_for(0, 1, CompositePolicy::Compete)
+                .map_or([false; 3], |cs| {
+                    [cs.dir_pos_passed, cs.dir_neg_passed, cs.certified]
+                });
             let eval_pol = |pol_opt: Option<CompositePolicy>, s0: u64| -> (f64, f64) {
                 let mut ev = ag.clone();
                 let mut lr = s0;
@@ -589,10 +600,23 @@ pub(super) fn run_r132_3(max_cons: &mut f64) -> bool {
             let (yr, _) = eval_pol(None, er ^ 0x101);
             let (yn, _) = eval_pol(Some(CompositePolicy::NonNegContinuous), er ^ 0x101);
             let (yc, ac) = eval_pol(Some(CompositePolicy::Combined), er ^ 0x101);
-            y_raw += yr / (N_SEEDS as f64);
-            y_nn += yn / (N_SEEDS as f64);
-            y_comb += yc / (N_SEEDS as f64);
-            acc_comb += ac / (N_SEEDS as f64);
+            (cons, flags, [yr, yn, yc, ac])
+        });
+        for (cons, flags, v) in rows {
+            *max_cons = max_cons.max(cons);
+            if flags[0] {
+                dir_pos += 1;
+            }
+            if flags[1] {
+                dir_neg += 1;
+            }
+            if flags[2] {
+                cert_cnt += 1;
+            }
+            y_raw += v[0] / (N_SEEDS as f64);
+            y_nn += v[1] / (N_SEEDS as f64);
+            y_comb += v[2] / (N_SEEDS as f64);
+            acc_comb += v[3] / (N_SEEDS as f64);
         }
         println!(
             "  3a [Confound {label}]: dir+={dir_pos:2} dir-={dir_neg:2} cert={cert_cnt:2} | y(raw={y_raw:+.4} nn={y_nn:+.4} comb={y_comb:+.4}) acc={:.1}%",
@@ -614,7 +638,7 @@ pub(super) fn run_r132_3(max_cons: &mut f64) -> bool {
     // 3b-i: 8-Channel Latent-Only Cross-Channel Refutation Isolation (`NonNegContinuous`)
     {
         let (mut demoted, mut survived, mut ch4_valid, mut ch4_acc) = (0usize, 0usize, 0usize, 0.0);
-        for s in 0..N_SEEDS {
+        let rows = par_map_seeds(N_SEEDS, |s| {
             let seed = BASE_SEED + (s as u64);
             let mut cfg = UnifiedDynConfig::new(8, 2, seed);
             cfg.substeps = 1;
@@ -650,18 +674,11 @@ pub(super) fn run_r132_3(max_cons: &mut f64) -> bool {
                 }
             }
             let units = ag.units();
-            if ever_a && !units.iter().any(|u| u.id == u_bca && u.c > 0.0) {
-                demoted += 1;
-            }
-            if units.iter().any(|u| u.id == u_bcb && u.c > 0.0) {
-                survived += 1;
-            }
-            if ag
+            let is_dem = ever_a && !units.iter().any(|u| u.id == u_bca && u.c > 0.0);
+            let is_surv = units.iter().any(|u| u.id == u_bcb && u.c > 0.0);
+            let is_ch4 = ag
                 .composite_credit(4, CompositePolicy::NonNegContinuous)
-                .is_some_and(|cs| cs.effective_lambda > 0.0)
-            {
-                ch4_valid += 1;
-            }
+                .is_some_and(|cs| cs.effective_lambda > 0.0);
             let mut ev = ag.clone();
             let (mut lr1, mut lr2) = (er1 ^ 0x555, er2 ^ 0x555);
             let mut ewa = LatentSubworld::new(-1.0, &mut lr1);
@@ -687,7 +704,19 @@ pub(super) fn run_r132_3(max_cons: &mut f64) -> bool {
                 ewb.step(1, &mut lr2);
                 ev.step_transition(1, 0.0, &obs8(&ewa, &ewb), false, false);
             }
-            ch4_acc += (hits / 256.0) / (N_SEEDS as f64);
+            (is_dem, is_surv, is_ch4, hits / 256.0)
+        });
+        for (is_dem, is_surv, is_ch4, acc) in rows {
+            if is_dem {
+                demoted += 1;
+            }
+            if is_surv {
+                survived += 1;
+            }
+            if is_ch4 {
+                ch4_valid += 1;
+            }
+            ch4_acc += acc / (N_SEEDS as f64);
         }
         println!(
             "  3b-i [8ch Refut Isol]: bc_rev_demoted={demoted}/{N_SEEDS} | bc_con_survived={survived}/{N_SEEDS} | ch4_valid={ch4_valid}/{N_SEEDS} | ch4_acc={:.2}%",
@@ -702,7 +731,7 @@ pub(super) fn run_r132_3(max_cons: &mut f64) -> bool {
         ("Decision", CompositePolicy::Decision),
     ] {
         let (mut b_lost_seeds, mut b_lost_steps, mut b_acc, mut a_acc) = (0usize, 0.0, 0.0, 0.0);
-        for s in 0..N_SEEDS {
+        let rows = par_map_seeds(N_SEEDS, |s| {
             let seed = BASE_SEED + (s as u64);
             let mut cfg = UnifiedDynConfig::new(8, 2, seed);
             cfg.substeps = 1;
@@ -767,12 +796,15 @@ pub(super) fn run_r132_3(max_cons: &mut f64) -> bool {
                 wb.step(a, &mut er2);
                 ag.step_transition(a, 0.0, &obs8(&wa, &wb), false, true);
             }
+            (lost_this, bh / q, ah / q)
+        });
+        for (lost_this, ba, aa) in rows {
             if lost_this > 0 {
                 b_lost_seeds += 1;
             }
             b_lost_steps += (lost_this as f64) / (N_SEEDS as f64);
-            b_acc += (bh / q) / (N_SEEDS as f64);
-            a_acc += (ah / q) / (N_SEEDS as f64);
+            b_acc += ba / (N_SEEDS as f64);
+            a_acc += aa / (N_SEEDS as f64);
         }
         println!(
             "  3b-ii [MidRev {label}]: B_ever_lost={b_lost_seeds}/{N_SEEDS} B_lost_steps={b_lost_steps:.1} | late(B={:.2}%, A={:.2}%)",
@@ -801,7 +833,7 @@ pub(super) fn run_r132_3(max_cons: &mut f64) -> bool {
     ] {
         let (mut bc_p2, mut a1_cert_p2) = (0usize, 0usize);
         let (mut a0_p2, mut a1_1k, mut a1_6k, mut a0_6k) = (0.0, 0.0, 0.0, 0.0);
-        for s in 0..N_SEEDS {
+        let rows = par_map_seeds(N_SEEDS, |s| {
             let seed = BASE_SEED + (s as u64);
             let mut cfg = UnifiedDynConfig::new(4, 2, seed);
             cfg.substeps = 1;
@@ -822,6 +854,7 @@ pub(super) fn run_r132_3(max_cons: &mut f64) -> bool {
             ag.step_observe(&[y, x, b, c], None);
             let (mut h0p2, mut q0p2, mut h1k, mut q1k, mut h6a1, mut h6a0, mut q6) =
                 (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+            let (mut s_bc_p2, mut s_a1_cert_p2) = (false, false);
             for win in 0..9_000usize {
                 let step = win * 2;
                 if step == 6_000 {
@@ -833,13 +866,13 @@ pub(super) fn run_r132_3(max_cons: &mut f64) -> bool {
                 }
                 if step == 12_000 {
                     if ag.units().iter().any(|u| u.id == u_bc && u.c > 0.0) {
-                        bc_p2 += 1;
+                        s_bc_p2 = true;
                     }
                     if ag
                         .composite_credit_for(0, 1, CompositePolicy::Compete)
                         .is_some_and(|cs| cs.certified)
                     {
-                        a1_cert_p2 += 1;
+                        s_a1_cert_p2 = true;
                     }
                 }
                 if (10_000..12_000).contains(&step) && win % 8 == 0 {
@@ -913,11 +946,25 @@ pub(super) fn run_r132_3(max_cons: &mut f64) -> bool {
                 c = rng_sign(&mut er);
                 ag.step_transition_with_policy(a1, Some(&ps1), 0.0, &[y, x, b, c], false, true);
             }
-            *max_cons = max_cons.max(ag.conservation_error());
-            a0_p2 += (h0p2 / q0p2) / (N_SEEDS as f64);
-            a1_1k += (h1k / q1k) / (N_SEEDS as f64);
-            a1_6k += (h6a1 / q6) / (N_SEEDS as f64);
-            a0_6k += (h6a0 / q6) / (N_SEEDS as f64);
+            (
+                s_bc_p2,
+                s_a1_cert_p2,
+                ag.conservation_error(),
+                [h0p2 / q0p2, h1k / q1k, h6a1 / q6, h6a0 / q6],
+            )
+        });
+        for (s_bc, s_a1, cons, v) in rows {
+            if s_bc {
+                bc_p2 += 1;
+            }
+            if s_a1 {
+                a1_cert_p2 += 1;
+            }
+            *max_cons = max_cons.max(cons);
+            a0_p2 += v[0] / (N_SEEDS as f64);
+            a1_1k += v[1] / (N_SEEDS as f64);
+            a1_6k += v[2] / (N_SEEDS as f64);
+            a0_6k += v[3] / (N_SEEDS as f64);
         }
         println!(
             "  3c [Paused {label}]: bc_p2={bc_p2}/{N_SEEDS} a1_cert_p2={a1_cert_p2}/{N_SEEDS} a0_p2={:.2}% | p3_Dec(a1_1k={:.2}%, a1_6k={:.2}%, a0_6k={:.2}%)",

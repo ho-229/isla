@@ -6,6 +6,9 @@ pub mod s13_0;
 pub mod s13_1;
 pub mod s13_2;
 pub mod s13_4;
+pub mod s13_5;
+
+pub(super) use isla_lab::par_map_seeds;
 
 #[allow(dead_code)]
 #[inline]

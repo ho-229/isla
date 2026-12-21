@@ -5,7 +5,7 @@
 //!   - `R134-3`: Zero-Evidence Absent-Channel Non-Chattering + Read-Only Dormant Audit
 //!   - `R134-4`: Axis 5 — Zero-Deletion Symmetric Cross-Transfer Frontier Preservation
 
-use super::{rng_f64, rng_u64};
+use super::{par_map_seeds, rng_f64, rng_u64};
 use isla_core::{RolloutMode, Src, UnifiedDynAgent, UnifiedDynConfig, save_bytes};
 use serde_json::Value;
 
@@ -324,7 +324,7 @@ fn run_r134_1(max_cons: &mut f64) -> bool {
         let mut c_pk1 = 0usize;
         let mut c_pk10 = 0usize;
 
-        for s in 0..N_SEEDS {
+        let rows = par_map_seeds(N_SEEDS, |s| {
             let seed = BASE_SEED + s as u64;
             let mut trng = seed * 99991 + 7;
             let base_gv = 0.80 + 0.08 * rng_f64(&mut trng);
@@ -405,16 +405,24 @@ fn run_r134_1(max_cons: &mut f64) -> bool {
                 n_ph += 1.0;
                 seed_pk = seed_pk.max(pm.peak_roll3_mse);
             }
+            (
+                sum_r / total_t,
+                sum_r3 / n_ph,
+                seed_pk,
+                ag.conservation_error(),
+            )
+        });
+        for (lr, mr3, seed_pk, cons) in rows {
             if seed_pk > 1.0 {
                 c_pk1 += 1;
             }
             if seed_pk > 10.0 {
                 c_pk10 += 1;
             }
-            life_rs.push(sum_r / total_t);
-            m_rol3s.push(sum_r3 / n_ph);
+            life_rs.push(lr);
+            m_rol3s.push(mr3);
             p_rol3s.push(seed_pk);
-            *max_cons = max_cons.max(ag.conservation_error());
+            *max_cons = max_cons.max(cons);
         }
 
         let dr = summarize_dist(&life_rs);
@@ -517,31 +525,38 @@ fn run_r134_2(max_cons: &mut f64) -> bool {
         let mut life_r = Vec::with_capacity(N_SEEDS);
         let mut life_pk = Vec::with_capacity(N_SEEDS);
 
-        for s in 0..N_SEEDS {
+        let rows = par_map_seeds(N_SEEDS, |s| {
             let seed = BASE_SEED + s as u64;
             let mut ag = UnifiedDynAgent::new(make_embodied_cfg(seed, arls, aalpha, dir_f));
             let mut w = EmbodiedWorld::new(seed);
             let mut prng = seed * 31337 + 11;
             ag.step_observe(&w.obs(&schedule[0].1), None);
 
+            let mut pms = Vec::with_capacity(schedule.len());
             let mut sr = 0.0;
             let mut st = 0.0;
             let mut spk = 0.0f64;
-            for (pi, (_, wp, steps)) in schedule.iter().enumerate() {
+            for (_, wp, steps) in &schedule {
                 let pm = run_phase_stepwise(&mut ag, &mut w, wp, *steps, &mut prng);
+                sr += pm.all_r * (*steps as f64);
+                st += *steps as f64;
+                spk = spk.max(pm.peak_roll3_mse);
+                pms.push(pm);
+            }
+            (pms, sr / st, spk, ag.conservation_error())
+        });
+        for (pms, lr, spk, cons) in rows {
+            for (pi, pm) in pms.into_iter().enumerate() {
                 ph_lr[pi].push(pm.late_r);
                 ph_r3[pi].push(pm.mean_roll3_mse);
                 ph_rec[pi].push(pm.recovery_steps as f64);
                 if !pm.recovered {
                     ph_unrec[pi] += 1;
                 }
-                sr += pm.all_r * (*steps as f64);
-                st += *steps as f64;
-                spk = spk.max(pm.peak_roll3_mse);
             }
-            life_r.push(sr / st);
+            life_r.push(lr);
             life_pk.push(spk);
-            *max_cons = max_cons.max(ag.conservation_error());
+            *max_cons = max_cons.max(cons);
         }
 
         let dl = summarize_dist(&life_r);
@@ -699,7 +714,7 @@ fn run_r134_3(max_cons: &mut f64) -> bool {
         let mut chat_max = 0usize;
         let mut cons_ok = 0usize;
 
-        for s in 0..N_SEEDS {
+        let rows = par_map_seeds(N_SEEDS, |s| {
             let seed = BASE_SEED + s as u64;
             let mut cfg = UnifiedDynConfig::new(2, 2, seed);
             cfg.substeps = 2;
@@ -802,14 +817,8 @@ fn run_r134_3(max_cons: &mut f64) -> bool {
                     *was_on = is_on;
                 }
             }
-            if seed_chat > 0 {
-                chat_seeds += 1;
-                chat_max = chat_max.max(seed_chat);
-            }
-            *max_cons = max_cons.max(ag.conservation_error());
-            if ag.active_set_consistent() && ag.dangling_ref_count() == 0 {
-                cons_ok += 1;
-            }
+            let cons = ag.conservation_error();
+            let is_cons_ok = ag.active_set_consistent() && ag.dangling_ref_count() == 0;
 
             // Frozen evaluations (C0 reversed, C1 native, C1 blind intact, C1 blind reversed)
             let snap_mb = ag.model_bytes().expect("mb");
@@ -826,13 +835,31 @@ fn run_r134_3(max_cons: &mut f64) -> bool {
                 hbi += step_ctx(&mut f_bi, 1, 1.0, false, true, &mut r_e2.clone());
                 hbr += step_ctx(&mut f_br, 1, -1.0, false, true, &mut r_e2);
             }
-            if f_bi.model_bytes().expect("mb2") != snap_mb {
+            let mb_ok = f_bi.model_bytes().expect("mb2") == snap_mb;
+            (
+                seed_chat,
+                cons,
+                is_cons_ok,
+                mb_ok,
+                [h0 / 256.0, h1 / 256.0, hbi / 256.0, hbr / 256.0],
+            )
+        });
+        for (seed_chat, cons, is_cons_ok, mb_ok, h) in rows {
+            if seed_chat > 0 {
+                chat_seeds += 1;
+                chat_max = chat_max.max(seed_chat);
+            }
+            *max_cons = max_cons.max(cons);
+            if is_cons_ok {
+                cons_ok += 1;
+            }
+            if !mb_ok {
                 all_ok = false;
             }
-            c0_acc += h0 / 256.0;
-            c1_nat += h1 / 256.0;
-            c1_blind_int += hbi / 256.0;
-            c1_blind_rev += hbr / 256.0;
+            c0_acc += h[0];
+            c1_nat += h[1];
+            c1_blind_int += h[2];
+            c1_blind_rev += h[3];
         }
 
         let n = N_SEEDS as f64;
@@ -949,7 +976,7 @@ fn run_r134_4(max_cons: &mut f64) -> bool {
         let (mut dja, mut djr) = (Vec::new(), Vec::new());
         let mut wins = 0usize;
 
-        for s in 0..N_SEEDS {
+        let rows = par_map_seeds(N_SEEDS, |s| {
             let seed = BASE_SEED + s as u64;
             let mut cfg = UnifiedDynConfig::new(10, 2, seed);
             cfg.substeps = 3;
@@ -985,23 +1012,38 @@ fn run_r134_4(max_cons: &mut f64) -> bool {
             let b_dj =
                 run_parity_mask(&mut br_b.clone(), &[6, 7, 8, 9], 4096, &mut p3_seed.clone());
 
-            *max_cons = max_cons
-                .max(a3.conservation_error())
-                .max(b3.conservation_error());
+            let cons = a3.conservation_error().max(b3.conservation_error());
             let r3 = 0.5 * (a_s3.full_net_r + b_s3.full_net_r);
             let r2 = 0.5 * (a_s2.full_net_r + b_s2.full_net_r);
-            if r3 > r2 {
+            (
+                cons,
+                [
+                    0.5 * (a_s3.first1024_acc + b_s3.first1024_acc),
+                    0.5 * (a_s3.full_acc + b_s3.full_acc),
+                    0.5 * (a_s3.late1024_acc + b_s3.late1024_acc),
+                    r3,
+                    0.5 * (a_s2.full_acc + b_s2.full_acc),
+                    0.5 * (a_s2.late1024_acc + b_s2.late1024_acc),
+                    r2,
+                    0.5 * (a_dj.full_acc + b_dj.full_acc),
+                    0.5 * (a_dj.full_net_r + b_dj.full_net_r),
+                ],
+            )
+        });
+        for (cons, v) in rows {
+            *max_cons = max_cons.max(cons);
+            if v[3] > v[6] {
                 wins += 1;
             }
-            s3f.push(0.5 * (a_s3.first1024_acc + b_s3.first1024_acc));
-            s3a.push(0.5 * (a_s3.full_acc + b_s3.full_acc));
-            s3l.push(0.5 * (a_s3.late1024_acc + b_s3.late1024_acc));
-            s3r.push(r3);
-            s2a.push(0.5 * (a_s2.full_acc + b_s2.full_acc));
-            s2l.push(0.5 * (a_s2.late1024_acc + b_s2.late1024_acc));
-            s2r.push(r2);
-            dja.push(0.5 * (a_dj.full_acc + b_dj.full_acc));
-            djr.push(0.5 * (a_dj.full_net_r + b_dj.full_net_r));
+            s3f.push(v[0]);
+            s3a.push(v[1]);
+            s3l.push(v[2]);
+            s3r.push(v[3]);
+            s2a.push(v[4]);
+            s2l.push(v[5]);
+            s2r.push(v[6]);
+            dja.push(v[7]);
+            djr.push(v[8]);
         }
 
         let d3r = summarize_dist(&s3r);

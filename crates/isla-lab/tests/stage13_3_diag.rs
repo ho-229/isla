@@ -7,6 +7,7 @@
 //!             flipping vs calm-stationary vs noisy-stationary worlds).
 
 use isla_core::{RolloutMode, Src, UnifiedDynAgent, UnifiedDynConfig, load_bytes, save_bytes};
+use isla_lab::par_map_seeds;
 use serde_json::{Value, json};
 
 #[inline]
@@ -239,7 +240,7 @@ fn s133_diag_a_aging_ossification() {
         let mut p_cue_hits = 0usize;
         let mut r_lam_sum = 0.0;
 
-        for s in 0..N_SEEDS {
+        let rows = par_map_seeds(N_SEEDS, |s| {
             let seed = BASE + s as u64;
             let mut cfg = UnifiedDynConfig::new(2, 2, seed);
             cfg.substeps = 2;
@@ -262,10 +263,11 @@ fn s133_diag_a_aging_ossification() {
                 ag.step_transition_with_prob(a, Some(mu), r, &no, false, true);
             }
 
+            let mut seed0_lines = Vec::new();
             if s == 0 && pre_steps > 0 && cap == 6 && pred_obs && pre_cue_per == 32 {
-                println!("  [Seed 0 active units at end of 8k BaseA (cap=6)]:");
+                seed0_lines.push("  [Seed 0 active units at end of 8k BaseA (cap=6)]:".to_string());
                 for u in ag.units().into_iter().filter(|u| u.c > 0.0) {
-                    println!(
+                    seed0_lines.push(format!(
                         "    id={:>3} j={:?} k={:?} l={:?} alpha={:.3} act_pr={} pred_g={:.4} act_g={:.4}",
                         u.id,
                         u.j,
@@ -275,7 +277,7 @@ fn s133_diag_a_aging_ossification() {
                         u.act_proven,
                         u.pred_gain_mean,
                         u.act_gain_mean
-                    );
+                    ));
                 }
             }
 
@@ -299,13 +301,28 @@ fn s133_diag_a_aging_ossification() {
                 }
                 ag.step_transition_with_prob(a, Some(mu), r, &no, false, true);
             }
-            early_r += er / 512.0;
-            late_r += lr / 1024.0;
-            late_rmse += lrm / 1024.0;
-            end_act += ag.stats().active_unit_count as f64;
-            swaps_cue += (ag.stats().swaps_total - sw0) as f64;
-            p_cue_hits += usize::from(active_has_cross_p_cue(&ag));
-            r_lam_sum += eff_lambdas(&ag).0;
+            (
+                er / 512.0,
+                lr / 1024.0,
+                lrm / 1024.0,
+                ag.stats().active_unit_count as f64,
+                (ag.stats().swaps_total - sw0) as f64,
+                usize::from(active_has_cross_p_cue(&ag)),
+                eff_lambdas(&ag).0,
+                seed0_lines,
+            )
+        });
+        for (er, lr, lrm, act, sw, p_cue, rl, lines) in rows {
+            for line in lines {
+                println!("{line}");
+            }
+            early_r += er;
+            late_r += lr;
+            late_rmse += lrm;
+            end_act += act;
+            swaps_cue += sw;
+            p_cue_hits += p_cue;
+            r_lam_sum += rl;
         }
         let n = N_SEEDS as f64;
         println!(
@@ -584,7 +601,7 @@ fn s133_diag_b_true_frontier_10ch() {
         let mut dun_ok = 0usize;
         let mut b_ok = 0usize;
 
-        for s in 0..N_SEEDS {
+        let rows = par_map_seeds(N_SEEDS, |s| {
             let seed = BASE + s as u64;
             let mut cfg = UnifiedDynConfig::new(10, 2, seed);
             cfg.substeps = 3;
@@ -596,12 +613,8 @@ fn s133_diag_b_true_frontier_10ch() {
 
             let mut ag = UnifiedDynAgent::new(cfg.clone());
             let mut r = seed * 91117 + 1;
-            aa += run_10ch_stage(&mut ag, 0, cum, 4096, &mut r, true);
+            let a_acc = run_10ch_stage(&mut ag, 0, cum, 4096, &mut r, true);
             let b_acc = run_10ch_stage(&mut ag, 1, cum, 4096, &mut r, true);
-            ab += b_acc;
-            if b_acc >= 0.85 {
-                b_ok += 1;
-            }
 
             let end_b = ag.clone();
             let depths_b = unit_depths(&end_b);
@@ -665,7 +678,14 @@ fn s133_diag_b_true_frontier_10ch() {
                 &mut c_seed.clone(),
                 true,
             );
-
+            (a_acc, b_acc, c_sc, c_nb, c_ns, c_dl2, c_dun)
+        });
+        for (a_acc, b_acc, c_sc, c_nb, c_ns, c_dl2, c_dun) in rows {
+            aa += a_acc;
+            ab += b_acc;
+            if b_acc >= 0.85 {
+                b_ok += 1;
+            }
             sc += c_sc;
             nb += c_nb;
             ns += c_ns;
@@ -713,7 +733,7 @@ fn s133_diag_c_beta_trajectory() {
     for (ri, rname) in regimes.iter().enumerate() {
         let mut r_tr = [0.0f64; 8];
         let mut o_tr = [0.0f64; 8];
-        for s in 0..N_SEEDS {
+        let rows = par_map_seeds(N_SEEDS, |s| {
             let seed = BASE + s as u64;
             let mut cfg = UnifiedDynConfig::new(2, 2, seed);
             cfg.substeps = 2;
@@ -741,6 +761,8 @@ fn s133_diag_c_beta_trajectory() {
                 _ => {}
             }
             ag.step_observe(&env.obs(), None);
+            let mut sr = [0.0f64; 8];
+            let mut so = [0.0f64; 8];
             for blk in 0..8usize {
                 for t in 0..2048usize {
                     if ri == 3 {
@@ -753,8 +775,15 @@ fn s133_diag_c_beta_trajectory() {
                     ag.step_transition_with_prob(a, Some(mu), r, &no, false, true);
                 }
                 let (rl, ol) = eff_lambdas(&ag);
-                r_tr[blk] += rl;
-                o_tr[blk] += ol;
+                sr[blk] = rl;
+                so[blk] = ol;
+            }
+            (sr, so)
+        });
+        for (sr, so) in rows {
+            for blk in 0..8usize {
+                r_tr[blk] += sr[blk];
+                o_tr[blk] += so[blk];
             }
         }
         let n = N_SEEDS as f64;
@@ -880,7 +909,7 @@ fn s133_exp3b_parity_frontier_4ch_and_frozen_ablation() {
         let mut f1 = 0.0;
         let mut f2 = 0.0;
         let mut fu = 0.0;
-        for s in 0..N_SEEDS {
+        let rows = par_map_seeds(N_SEEDS, |s| {
             let seed = BASE + 100 + s as u64;
             let mut cfg = UnifiedDynConfig::new(4, 2, seed);
             cfg.substeps = 3;
@@ -905,8 +934,7 @@ fn s133_exp3b_parity_frontier_4ch_and_frozen_ablation() {
             let c_seed = seed * 93337 + 17;
             let mut ag_c = end_b.clone();
             let ac = run_4ch_stage(&mut ag_c, 2, false, 4096, &mut c_seed.clone(), true);
-            sc += ac;
-            nb += run_4ch_stage(
+            let nb_v = run_4ch_stage(
                 &mut UnifiedDynAgent::new(cfg.clone()),
                 2,
                 false,
@@ -916,8 +944,8 @@ fn s133_exp3b_parity_frontier_4ch_and_frozen_ablation() {
             );
             let mut ag_ns = UnifiedDynAgent::new(cfg.clone());
             let _ = run_4ch_stage(&mut ag_ns, 9, false, 8192, &mut (seed * 95557 + 23), true);
-            ns += run_4ch_stage(&mut ag_ns, 2, false, 4096, &mut c_seed.clone(), true);
-            dl2 += run_4ch_stage(
+            let ns_v = run_4ch_stage(&mut ag_ns, 2, false, 4096, &mut c_seed.clone(), true);
+            let dl2_v = run_4ch_stage(
                 &mut remove_units_cone(&end_b, &l2_ids),
                 2,
                 false,
@@ -925,8 +953,7 @@ fn s133_exp3b_parity_frontier_4ch_and_frozen_ablation() {
                 &mut c_seed.clone(),
                 true,
             );
-            if ac >= 0.85 {
-                frz_n += 1;
+            let frz = if ac >= 0.85 {
                 let dc = unit_depths(&ag_c);
                 let uc = ag_c.units();
                 let mut anc: Vec<u64> = uc.iter().filter(|u| u.c > 0.0).map(|u| u.id).collect();
@@ -960,31 +987,49 @@ fn s133_exp3b_parity_frontier_4ch_and_frozen_ablation() {
                     .map(|u| u.id)
                     .collect();
                 let fs = seed * 97777 + 31;
-                fi += run_4ch_stage(&mut ag_c.clone(), 2, false, 1024, &mut fs.clone(), false);
-                f1 += run_4ch_stage(
-                    &mut ablate_frozen_units(&ag_c, &l1),
-                    2,
-                    false,
-                    1024,
-                    &mut fs.clone(),
-                    false,
-                );
-                f2 += run_4ch_stage(
-                    &mut ablate_frozen_units(&ag_c, &l2),
-                    2,
-                    false,
-                    1024,
-                    &mut fs.clone(),
-                    false,
-                );
-                fu += run_4ch_stage(
-                    &mut ablate_frozen_units(&ag_c, &un),
-                    2,
-                    false,
-                    1024,
-                    &mut fs.clone(),
-                    false,
-                );
+                Some((
+                    run_4ch_stage(&mut ag_c.clone(), 2, false, 1024, &mut fs.clone(), false),
+                    run_4ch_stage(
+                        &mut ablate_frozen_units(&ag_c, &l1),
+                        2,
+                        false,
+                        1024,
+                        &mut fs.clone(),
+                        false,
+                    ),
+                    run_4ch_stage(
+                        &mut ablate_frozen_units(&ag_c, &l2),
+                        2,
+                        false,
+                        1024,
+                        &mut fs.clone(),
+                        false,
+                    ),
+                    run_4ch_stage(
+                        &mut ablate_frozen_units(&ag_c, &un),
+                        2,
+                        false,
+                        1024,
+                        &mut fs.clone(),
+                        false,
+                    ),
+                ))
+            } else {
+                None
+            };
+            (ac, nb_v, ns_v, dl2_v, frz)
+        });
+        for (ac, nb_v, ns_v, dl2_v, frz) in rows {
+            sc += ac;
+            nb += nb_v;
+            ns += ns_v;
+            dl2 += dl2_v;
+            if let Some((v_fi, v_f1, v_f2, v_fu)) = frz {
+                frz_n += 1;
+                fi += v_fi;
+                f1 += v_f1;
+                f2 += v_f2;
+                fu += v_fu;
             }
         }
         let n = N_SEEDS as f64;

@@ -88,12 +88,44 @@ pub struct CompositeCreditSnap {
     pub decision_lambda: f64,
 }
 
+/// Dormant memory learning-geometry policy `M_u = (mu_0, P_0)` for previously proven
+/// inactive units (`c == 0 && proven`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DormantMode {
+    /// Disabled (default): bit-identical to Stage 13.4.
+    #[default]
+    Off,
+    /// Rank-1 scalar `G(lambda)` along consolidated usage direction `v_hat` (`eta = 1`).
+    Rank1G,
+    /// Trace-matched per-action isotropic fast re-learning (`P_0 = c_0 I_A`, `eta = 0`).
+    Isotropic,
+    /// Trace-matched cross-action anisotropic covariance prior (`eta = 0.5`, `kappa = A`).
+    Anisotropic,
+    /// Experience-shaped `(gamma_0, eta, c_struct)` across unannounced silent returns.
+    MetaLearned,
+}
+
+/// Read-only snapshot of dormant memory geometry and meta-plasticity state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct DormantMetaSnap {
+    pub gamma0: f64,
+    pub eta: f64,
+    pub aperture: f64,
+    pub min_inc_gamma: f64,
+    pub active_dormant_id: Option<u64>,
+    pub active_dormant_gate: f64,
+    pub tracked_dormant_units: usize,
+    pub certified_returns: u64,
+}
+
 /// Experimental causal-intervention overrides (strictly `false` in normal execution).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProbeOverrides {
     pub shuffle_trophic_recipient: bool,
     pub shuffle_nomination_residual: bool,
     pub shuffle_second_order_time: bool,
+    #[serde(default)]
+    pub shuffle_dormant_prior: bool,
 }
 
 /// Configuration for the Stage 13.0+ unified 4-pillar dynamical learner.
@@ -137,6 +169,9 @@ pub struct UnifiedDynConfig {
     /// Deployment policy over real-experience 2-step compositional credit `G(lambda)`.
     #[serde(default)]
     pub composite_policy: CompositePolicy,
+    /// Opt-in Stage 13.5 dormant memory geometry `M_u = (mu_0, P_0)` (default `DormantMode::Off`).
+    #[serde(default)]
+    pub dormant_mode: DormantMode,
     pub readout_lambda: f64,
     pub alpha_pool: Vec<f64>,
     #[serde(default)]
@@ -171,6 +206,7 @@ impl UnifiedDynConfig {
             enable_directional_forgetting: false,
             enable_latent_discovery: true,
             composite_policy: CompositePolicy::Compete,
+            dormant_mode: DormantMode::Off,
             readout_lambda: 0.9992,
             alpha_pool: vec![1.0, 0.5, 0.25, 0.125],
             probes: ProbeOverrides::default(),
@@ -224,6 +260,7 @@ pub struct UnifiedDynStats {
     pub evictions_total: u64,
     pub swaps_total: u64,
     pub nomination_ops_total: u64,
+    pub dormant_evals_total: u64,
     pub prefer_latent_rollout: bool,
     pub arbiter_adv_ema: f64,
     pub arbiter_n: u64,
@@ -249,8 +286,26 @@ impl KahanSum {
     }
 
     #[inline]
+    pub(super) fn add_kahan(&mut self, other: Self) {
+        self.add(other.sum);
+        self.add(other.comp);
+    }
+
+    #[inline]
+    pub(super) fn sub_kahan(&mut self, other: Self) {
+        self.add(-other.sum);
+        self.add(-other.comp);
+    }
+
+    #[inline]
     pub(super) fn total(self) -> f64 {
         self.sum + self.comp
+    }
+
+    /// Exact sub-ULP residual `(f_i - kept) - passed` when splitting `f_i` into `kept + passed`.
+    #[inline]
+    pub(super) fn split_residual(self, f_i: f64, kept: f64) -> f64 {
+        ((f_i - kept) - self.sum) - self.comp
     }
 }
 
@@ -1290,6 +1345,10 @@ pub(super) struct UniUnit {
     pub(super) q_proj: Vec<f64>,
     pub(super) x_perp_var: f64,
     pub(super) w_trial: Vec<f64>,
+    #[serde(default)]
+    pub(super) w_mem: Vec<f64>,
+    #[serde(default)]
+    pub(super) g_r_fast_ema: f64,
     pub(super) w_sxx: Vec<f64>,
     pub(super) w_n: Vec<u64>,
     pub(super) u_trial: Vec<f64>,
@@ -1355,6 +1414,8 @@ impl UniUnit {
             q_proj: vec![0.0; 1 + active_dim],
             x_perp_var: 0.0,
             w_trial: vec![0.0; act_dim],
+            w_mem: vec![0.0; act_dim],
+            g_r_fast_ema: 0.0,
             w_sxx: vec![0.0; act_dim],
             w_n: vec![0; act_dim],
             u_trial: if use_td {

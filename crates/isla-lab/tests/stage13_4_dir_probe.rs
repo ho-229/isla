@@ -10,6 +10,7 @@
 //! (`probes.directional_forgetting = false`) remains bit-identical to frozen Stage 13.2 (`1792bd4`).
 
 use isla_core::{RolloutMode, Src, UnifiedDynAgent, UnifiedDynConfig};
+use isla_lab::par_map_seeds;
 
 #[inline]
 fn rng_u64(state: &mut u64) -> u64 {
@@ -424,7 +425,7 @@ fn s134_p0_randomized_lives_48seeds_5axis() {
         let mut s793057_r = 0.0;
         let mut max_cons = 0.0f64;
 
-        for s in 0..N_SEEDS {
+        let rows = par_map_seeds(N_SEEDS, |s| {
             let seed = BASE_SEED + s as u64;
             let mut trng = seed * 99991 + 7;
             let base_gv = 0.80 + 0.08 * rng_f64(&mut trng);
@@ -456,6 +457,8 @@ fn s134_p0_randomized_lives_48seeds_5axis() {
             let mut sum_rol3 = 0.0;
             let mut n_ph = 0.0;
             let mut seed_pk = 0.0f64;
+            let mut seed_bad = 0usize;
+            let mut seed_tot = 0usize;
 
             let pm0 = run_phase_aligned(
                 &mut ag, &mut w, &mut ow, &mut rw, &cur_wp, warm_len, &mut prng, &mut rrng,
@@ -507,9 +510,9 @@ fn s134_p0_randomized_lives_48seeds_5axis() {
                         sum_rol3 += pmn.mean_roll3_mse;
                         seed_pk = seed_pk.max(pmn.peak_roll3_mse);
                         if pmn.late_r < pmn.rand_r {
-                            bad_phases += 1;
+                            seed_bad += 1;
                         }
-                        tot_phases += 1;
+                        seed_tot += 1;
                         total_steps += dur as f64;
                         n_ph += 1.0;
                         continue;
@@ -526,14 +529,25 @@ fn s134_p0_randomized_lives_48seeds_5axis() {
                 sum_rol3 += pm.mean_roll3_mse;
                 seed_pk = seed_pk.max(pm.peak_roll3_mse);
                 if pm.late_r < pm.rand_r {
-                    bad_phases += 1;
+                    seed_bad += 1;
                 }
-                tot_phases += 1;
+                seed_tot += 1;
                 total_steps += dur as f64;
                 n_ph += 1.0;
             }
-            let lr = sum_r / total_steps;
-            let mr3 = sum_rol3 / n_ph;
+            (
+                seed,
+                sum_r / total_steps,
+                sum_rol3 / n_ph,
+                seed_pk,
+                seed_bad,
+                seed_tot,
+                ag.conservation_error(),
+            )
+        });
+        for (seed, lr, mr3, seed_pk, seed_bad, seed_tot, cons) in rows {
+            bad_phases += seed_bad;
+            tot_phases += seed_tot;
             if seed == 793_057 {
                 s793057_pk = seed_pk;
                 s793057_r = lr;
@@ -547,7 +561,7 @@ fn s134_p0_randomized_lives_48seeds_5axis() {
             life_rs.push(lr);
             mean_rol3s.push(mr3);
             peak_rol3s.push(seed_pk);
-            max_cons = max_cons.max(ag.conservation_error());
+            max_cons = max_cons.max(cons);
         }
 
         let dr = summarize_dist(&life_rs);
@@ -650,7 +664,7 @@ fn s134_p1_fixed_life_48seeds_recovery_and_exog() {
         let mut life_r_all = Vec::with_capacity(N_SEEDS);
         let mut life_pk_rol3 = Vec::with_capacity(N_SEEDS);
 
-        for s in 0..N_SEEDS {
+        let rows = par_map_seeds(N_SEEDS, |s| {
             let seed = BASE_SEED + s as u64;
             let mut ag = UnifiedDynAgent::new(make_cfg(seed, arls, aalpha, dir_f));
             let mut w = EmbodiedWorld::new(seed);
@@ -660,24 +674,36 @@ fn s134_p1_fixed_life_48seeds_recovery_and_exog() {
             let mut rrng = seed * 19937 + 29;
             ag.step_observe(&w.obs(&schedule[0].1), None);
 
+            let mut ph_rows = Vec::with_capacity(schedule.len());
             let mut s_r = 0.0;
             let mut s_t = 0.0;
             let mut s_pk = 0.0f64;
-            for (pi, (_, wp, steps)) in schedule.iter().enumerate() {
+            for (_, wp, steps) in &schedule {
                 let pm = run_phase_aligned(
                     &mut ag, &mut w, &mut ow, &mut rw, wp, *steps, &mut prng, &mut rrng,
                 );
-                ph_late_r[pi].push(pm.late_r);
-                ph_rol3[pi].push(pm.mean_roll3_mse);
-                ph_rec[pi].push(pm.recovery_steps as f64);
-                if !pm.recovered {
-                    ph_unrec[pi] += 1;
-                }
+                ph_rows.push((
+                    pm.late_r,
+                    pm.mean_roll3_mse,
+                    pm.recovery_steps as f64,
+                    pm.recovered,
+                ));
                 s_r += pm.all_r * (*steps as f64);
                 s_t += *steps as f64;
                 s_pk = s_pk.max(pm.peak_roll3_mse);
             }
-            life_r_all.push(s_r / s_t);
+            (ph_rows, s_r / s_t, s_pk)
+        });
+        for (ph_rows, life_r, s_pk) in rows {
+            for (pi, (lr, mr3, rec, recovered)) in ph_rows.into_iter().enumerate() {
+                ph_late_r[pi].push(lr);
+                ph_rol3[pi].push(mr3);
+                ph_rec[pi].push(rec);
+                if !recovered {
+                    ph_unrec[pi] += 1;
+                }
+            }
+            life_r_all.push(life_r);
             life_pk_rol3.push(s_pk);
         }
 
@@ -837,7 +863,7 @@ fn s134_p2_axis5_zero_deletion_cross_transfer_48seeds() {
         let mut dj_r = Vec::with_capacity(N_SEEDS);
         let mut s3_beats_s2 = 0usize;
 
-        for s in 0..N_SEEDS {
+        let rows = par_map_seeds(N_SEEDS, |s| {
             let seed = BASE_SEED + s as u64;
             let mut cfg = UnifiedDynConfig::new(10, 2, seed);
             cfg.substeps = 3;
@@ -876,7 +902,9 @@ fn s134_p2_axis5_zero_deletion_cross_transfer_48seeds() {
                 run_parity_mask(&mut br_b.clone(), &[0, 1, 2, 4], 4096, &mut p3_seed.clone());
             let b_dj =
                 run_parity_mask(&mut br_b.clone(), &[6, 7, 8, 9], 4096, &mut p3_seed.clone());
-
+            (a_s3, b_s3, a_s2, b_s2, a_dj, b_dj)
+        });
+        for (a_s3, b_s3, a_s2, b_s2, a_dj, b_dj) in rows {
             let r3 = 0.5 * (a_s3.full_net_r + b_s3.full_net_r);
             let r2 = 0.5 * (a_s2.full_net_r + b_s2.full_net_r);
             if r3 > r2 {
@@ -975,7 +1003,7 @@ fn s134_p3_unexcited_context_preservation_48seeds() {
         let mut chat_seeds = 0usize;
         let mut chat_max = 0usize;
 
-        for s in 0..N_SEEDS {
+        let rows = par_map_seeds(N_SEEDS, |s| {
             let seed = BASE_SEED + s as u64;
             let mut cfg = UnifiedDynConfig::new(2, 2, seed);
             cfg.substeps = 2;
@@ -1039,8 +1067,6 @@ fn s134_p3_unexcited_context_preservation_48seeds() {
                 c0_1 += step_ctx(&mut f_ag1, 0, 1.0, false, &mut rng);
                 c1_1 += step_ctx(&mut f_ag1, 1, 1.0, false, &mut rng);
             }
-            p1_c0 += c0_1 / 256.0;
-            p1_c1 += c1_1 / 256.0;
 
             // Phase 2: 2,048 steps ONLY C0 with FLIPPED sign (-1.0), C1 completely absent!
             // Monitor every Obs(1) unit for zero-evidence `c: 0 -> 1` chattering!
@@ -1085,10 +1111,6 @@ fn s134_p3_unexcited_context_preservation_48seeds() {
                     *was_on = is_on;
                 }
             }
-            if seed_chat > 0 {
-                chat_seeds += 1;
-                chat_max = chat_max.max(seed_chat);
-            }
 
             // Phase 3: Frozen probe on C0 (flipped = -1.0) and C1 (original = +1.0)
             let mut f_ag3 = ag.clone();
@@ -1098,8 +1120,23 @@ fn s134_p3_unexcited_context_preservation_48seeds() {
                 c0_3 += step_ctx(&mut f_ag3, 0, -1.0, false, &mut rng);
                 c1_3 += step_ctx(&mut f_ag3, 1, 1.0, false, &mut rng);
             }
-            p3_c0.push(c0_3 / 256.0);
-            p3_c1.push(c1_3 / 256.0);
+            (
+                c0_1 / 256.0,
+                c1_1 / 256.0,
+                c0_3 / 256.0,
+                c1_3 / 256.0,
+                seed_chat,
+            )
+        });
+        for (v_p1_c0, v_p1_c1, v_p3_c0, v_p3_c1, seed_chat) in rows {
+            p1_c0 += v_p1_c0;
+            p1_c1 += v_p1_c1;
+            if seed_chat > 0 {
+                chat_seeds += 1;
+                chat_max = chat_max.max(seed_chat);
+            }
+            p3_c0.push(v_p3_c0);
+            p3_c1.push(v_p3_c1);
         }
 
         let n = N_SEEDS as f64;

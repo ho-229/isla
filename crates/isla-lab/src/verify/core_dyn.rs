@@ -9,8 +9,8 @@
 
 use super::next_u32;
 use isla_core::{
-    CompositePolicy, RolloutMode, SignedSrc, Src, UnifiedDynAgent, UnifiedDynConfig, load_bytes,
-    save_bytes,
+    CompositePolicy, DormantMode, RolloutMode, SignedSrc, Src, UnifiedDynAgent, UnifiedDynConfig,
+    load_bytes, save_bytes,
 };
 
 #[inline]
@@ -38,12 +38,14 @@ fn sample_p(ps: &[f64], r: &mut u64) -> usize {
 pub(super) fn check_coordinate_and_rollout() -> bool {
     // 1. Cross-action fixed-origin coordinate invariance (seed 9090):
     //    Balanced training of actions 0 & 1 on y = 0.5 + 0.4x, then train ONLY action 1 at x = 1.0
-    //    for 160 steps. Action 0's prediction at x = 0.0 MUST stay bit-exact!
-    {
+    //    for 160 steps. Action 0's prediction at x = 0.0 MUST stay bit-exact ON EVERY SINGLE STEP
+    //    (both with `DormantMode::Off` and `DormantMode::Anisotropic`)!
+    for d_mode in [DormantMode::Off, DormantMode::Anisotropic] {
         let mut cfg = UnifiedDynConfig::new(1, 2, 9090);
         cfg.substeps = 1;
         cfg.enable_evolution = false;
         cfg.enable_gating = false;
+        cfg.dormant_mode = d_mode;
         let mut ag = UnifiedDynAgent::new(cfg);
         ag.add_unit(
             SignedSrc::new(Src::Obs(0), false),
@@ -65,15 +67,110 @@ pub(super) fn check_coordinate_and_rollout() -> bool {
         }
         ag.step_observe(&[0.0], None);
         let q0_before = ag.query_reward(0);
-        for _ in 0..160 {
-            ag.step_observe(&[1.0], None);
-            ag.step_transition(1, 0.9, &[1.0], false, true);
+        if (q0_before - 0.5).abs() > 1e-3 {
+            println!("  [FAIL] Initial fixed-origin q0_before={q0_before:.6}");
+            return false;
         }
-        ag.step_observe(&[0.0], None);
-        let q0_after = ag.query_reward(0);
-        if (q0_before - 0.5).abs() > 1e-3 || q0_before.to_bits() != q0_after.to_bits() {
+        for step in 0..160usize {
+            let target = if step < 80 { 0.9 } else { -0.3 };
+            ag.step_observe(&[1.0], None);
+            ag.step_transition(1, target, &[1.0], false, true);
+            let mut probe = ag.clone();
+            probe.step_observe(&[0.0], None);
+            let q0_step = probe.query_reward(0);
+            if q0_before.to_bits() != q0_step.to_bits() {
+                println!(
+                    "  [FAIL] Step-by-step coordinate drift at step={step} mode={d_mode:?}: q0_before={q0_before:.6} q0_step={q0_step:.6}"
+                );
+                return false;
+            }
+        }
+    }
+
+    // 1b. Non-zero-mean real dormant-return fixed-origin invariance (all unit states == 0):
+    //     even when dormant unit has non-zero `q_proj[0]` and open gate `g_eff > 0`, updating
+    //     executed action `act` must NEVER drift unexecuted action `1 - act` at `states == 0`.
+    for d_mode in [DormantMode::Anisotropic, DormantMode::MetaLearned] {
+        let mut cfg = UnifiedDynConfig::new(2, 2, 9095);
+        cfg.substeps = 1;
+        cfg.max_units = 4;
+        cfg.max_active_units = 1;
+        cfg.enable_evolution = false;
+        cfg.enable_gating = false;
+        cfg.enable_directional_forgetting = true;
+        cfg.dormant_mode = d_mode;
+        let mut ag = UnifiedDynAgent::new(cfg);
+        let u_a = ag.add_unit(
+            SignedSrc::new(Src::Obs(0), false),
+            SignedSrc::ONE,
+            SignedSrc::ONE,
+            1.0,
+            false,
+        );
+        let u_b = ag.add_unit(
+            SignedSrc::new(Src::Obs(1), false),
+            SignedSrc::ONE,
+            SignedSrc::ONE,
+            1.0,
+            false,
+        );
+        let mut er = 9095u64 * 1009 + 7;
+        let mut obs = [
+            f64::from(next_u32(&mut er) & 1),
+            f64::from(next_u32(&mut er) & 1),
+        ];
+        ag.step_observe(&obs, None);
+        let ps = [0.5, 0.5];
+        let mut awake_checked = 0usize;
+        for t in 0..3_200usize {
+            let act = t & 1;
+            let sgn = if act == 1 { 1.0 } else { -1.0 };
+            let r = if t < 1_000 || t >= 2_400 {
+                0.5 + sgn * (2.0 * obs[0] - 1.0)
+            } else {
+                0.5 + sgn * (2.0 * obs[1] - 1.0)
+            };
+            let act_before: Vec<u64> = ag
+                .units()
+                .into_iter()
+                .filter(|u| u.c > 0.0)
+                .map(|u| u.id)
+                .collect();
+            let mut z_before = ag.clone();
+            z_before.set_unit_state(u_a, 0.0);
+            z_before.set_unit_state(u_b, 0.0);
+            let q_un_before = z_before.query_reward(1 - act);
+            let next_obs = [
+                f64::from(next_u32(&mut er) & 1),
+                f64::from(next_u32(&mut er) & 1),
+            ];
+            ag.step_transition_with_policy(act, Some(&ps), r, &next_obs, false, true);
+            obs = next_obs;
+            let act_after: Vec<u64> = ag
+                .units()
+                .into_iter()
+                .filter(|u| u.c > 0.0)
+                .map(|u| u.id)
+                .collect();
+            if t >= 2_400 && act_before == act_after {
+                if ag.dormant_meta().active_dormant_gate > 0.0 {
+                    awake_checked += 1;
+                }
+                let mut z_after = ag.clone();
+                z_after.set_unit_state(u_a, 0.0);
+                z_after.set_unit_state(u_b, 0.0);
+                let q_un_after = z_after.query_reward(1 - act);
+                if q_un_before.to_bits() != q_un_after.to_bits() {
+                    println!(
+                        "  [FAIL] Dormant-return fixed-origin drift at t={t} mode={d_mode:?}: {q_un_before:.6} -> {q_un_after:.6}"
+                    );
+                    return false;
+                }
+            }
+        }
+        if awake_checked < 20 {
             println!(
-                "  [FAIL] Coordinate drift detected: q0_before={q0_before:.6} q0_after={q0_after:.6}"
+                "  [FAIL] Dormant-return verify check vacuous for mode={d_mode:?} (awake_checked={awake_checked})"
             );
             return false;
         }
@@ -392,6 +489,11 @@ pub(super) fn check_epistemic_and_wn_silence() -> bool {
         cfg.predict_obs = pred_obs;
         cfg.enable_adaptive_rls = mode == 1;
         cfg.enable_adaptive_alpha = mode == 1;
+        cfg.dormant_mode = match mode {
+            0 => DormantMode::Anisotropic,
+            1 => DormantMode::MetaLearned,
+            _ => DormantMode::Off,
+        };
         let mut ag = UnifiedDynAgent::new(cfg);
         let mut er = seed * 5003 + 1;
         let mut pr = seed * 5003 + 2;
@@ -428,6 +530,7 @@ pub(super) fn check_epistemic_and_wn_silence() -> bool {
         let st = ag.stats();
         if st.max_c_seen > 0.0
             || st.active_steps_total != 0
+            || st.dormant_evals_total != 0
             || ag.conservation_error() >= 1e-12
             || !ag.active_set_consistent()
             || ag.dangling_ref_count() != 0
@@ -687,6 +790,121 @@ pub(super) fn check_plasticity_invariants() -> bool {
         {
             println!("  [FAIL] Directional forgetting checkpoint continuation or ledger mismatch");
             return false;
+        }
+    }
+
+    // Dormant memory geometry (`Anisotropic` & `MetaLearned`): 1e-3..1e+3 reward-scale invariance,
+    // read-only query/rollout byte-identity, frozen model_bytes identity, and mid-return ckpt parity.
+    for d_mode in [DormantMode::Anisotropic, DormantMode::MetaLearned] {
+        let mut metas = Vec::new();
+        let mut norm_qs = Vec::new();
+        for &sc in &scales {
+            let mut cfg = UnifiedDynConfig::new(4, 4, 9098);
+            cfg.substeps = 1;
+            cfg.max_units = 16;
+            cfg.max_active_units = 1;
+            cfg.predict_obs = true;
+            cfg.enable_gating = false;
+            cfg.enable_directional_forgetting = true;
+            cfg.dormant_mode = d_mode;
+            let mut ag = UnifiedDynAgent::new(cfg);
+            let mut er = 9098u64 * 4099 + 17;
+            let mut obs = [sign(&mut er), sign(&mut er), sign(&mut er), sign(&mut er)];
+            ag.step_observe(&obs, None);
+            for t in 0..2_200usize {
+                let act = t % 4;
+                let ps = [0.25, 0.25, 0.25, 0.25];
+                let r_raw = if !(750..1_650).contains(&t) {
+                    let z = obs[0] * obs[1];
+                    match act {
+                        0 => z,
+                        1 => -z,
+                        _ => 0.0,
+                    }
+                } else {
+                    let z = obs[2] * obs[3];
+                    match act {
+                        2 => z,
+                        3 => -z,
+                        _ => 0.0,
+                    }
+                };
+                let no = [sign(&mut er), sign(&mut er), sign(&mut er), sign(&mut er)];
+                ag.step_transition_with_policy(act, Some(&ps), sc * r_raw, &no, false, true);
+                obs = no;
+                if (sc - 1.0).abs() < 1e-12 && t == 1_670 {
+                    let snap = save_bytes(&ag).expect("dormant save");
+                    let mb = ag.model_bytes().expect("dormant mb");
+                    let _ = ag.query_q_values();
+                    let _ = ag.dormant_meta();
+                    let _ = ag.rollout_plan(&[0, 1, 2, 3]);
+                    if save_bytes(&ag).expect("post query") != snap
+                        || ag.model_bytes().expect("post mb") != mb
+                    {
+                        println!("  [FAIL] Dormant read-only query/rollout mutated state");
+                        return false;
+                    }
+                    let mut fz = ag.clone();
+                    fz.step_transition(0, 1.0, &obs, false, false);
+                    if fz.model_bytes().expect("fz mb") != mb {
+                        println!("  [FAIL] Dormant frozen step mutated model_bytes");
+                        return false;
+                    }
+                    let mut restored: UnifiedDynAgent = load_bytes(&snap).expect("dormant load");
+                    let mut c1 = ag.clone();
+                    let mut er_c = er;
+                    let mut o_c = obs;
+                    for k in 0..24usize {
+                        let ak = k % 4;
+                        let nok = [
+                            sign(&mut er_c),
+                            sign(&mut er_c),
+                            sign(&mut er_c),
+                            sign(&mut er_c),
+                        ];
+                        let z = o_c[0] * o_c[1];
+                        let rk = match ak {
+                            0 => z,
+                            1 => -z,
+                            _ => 0.0,
+                        };
+                        c1.step_transition_with_policy(ak, Some(&ps), rk, &nok, false, true);
+                        restored.step_transition_with_policy(ak, Some(&ps), rk, &nok, false, true);
+                        o_c = nok;
+                    }
+                    if save_bytes(&c1).expect("c1") != save_bytes(&restored).expect("rest") {
+                        println!("  [FAIL] Dormant mid-return checkpoint continuation diverged");
+                        return false;
+                    }
+                }
+            }
+            if ag.conservation_error() >= 1e-12 || !ag.active_set_consistent() {
+                println!("  [FAIL] Dormant conservation or active_set invariant failed");
+                return false;
+            }
+            metas.push(ag.dormant_meta());
+            norm_qs.push(
+                ag.query_q_values()
+                    .into_iter()
+                    .map(|q| q / sc)
+                    .collect::<Vec<_>>(),
+            );
+        }
+        for i in 1..scales.len() {
+            let dm = (metas[0].gamma0 - metas[i].gamma0)
+                .abs()
+                .max((metas[0].eta - metas[i].eta).abs())
+                .max((metas[0].aperture - metas[i].aperture).abs())
+                .max((metas[0].active_dormant_gate - metas[i].active_dormant_gate).abs());
+            let dq = (0..4)
+                .map(|a| (norm_qs[0][a] - norm_qs[i][a]).abs())
+                .fold(0.0f64, f64::max);
+            if dm >= 1e-12 || dq >= 1e-10 {
+                println!(
+                    "  [FAIL] Dormant scale invariance violated mode={d_mode:?} dm={dm:.3e} dq={dq:.3e}"
+                );
+                return false;
+            }
         }
     }
 

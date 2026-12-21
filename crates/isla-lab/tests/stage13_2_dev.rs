@@ -24,6 +24,7 @@ use isla_core::{
     CompositePolicy, CompositeWinner, RolloutMode, SignedSrc, Src, UnifiedDynAgent,
     UnifiedDynConfig, save_bytes,
 };
+use isla_lab::par_map_seeds;
 
 const N_SEEDS: usize = 24;
 
@@ -238,21 +239,12 @@ fn dev132_1_compositional_generalization_and_arbiter() {
     }
 
     for &(h0, h1) in &[(1usize, 1usize), (1, 0), (0, 1), (0, 0)] {
-        let mut hit_obs = 0.0;
-        let mut hit_d4 = 0.0;
-        let mut hit_add = 0.0;
-        let mut hit_bil = 0.0;
-        let mut hit_sp55 = 0.0;
-        let mut hit_lat = 0.0;
-        let mut rmse_d4 = 0.0;
-        let mut rmse_add = 0.0;
-        let mut rmse_sp55 = 0.0;
-        let mut rmse_lat = 0.0;
-        let mut reg_d4 = 0.0;
-        let mut reg_sp55 = 0.0;
-        let mut reg_lat = 0.0;
+        let (mut hit_obs, mut hit_d4, mut hit_add, mut hit_bil, mut hit_sp55, mut hit_lat) =
+            (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        let (mut rmse_d4, mut rmse_add, mut rmse_sp55, mut rmse_lat) = (0.0, 0.0, 0.0, 0.0);
+        let (mut reg_d4, mut reg_sp55, mut reg_lat) = (0.0, 0.0, 0.0);
 
-        for s in 0..N_SEEDS {
+        let rows = par_map_seeds(N_SEEDS, |s| {
             let seed = 9200 + (s as u64);
             let pol = if s % 2 == 0 { 1.0 } else { -1.0 };
             let mut cfg = UnifiedDynConfig::new(3, 2, seed);
@@ -354,19 +346,9 @@ fn dev132_1_compositional_generalization_and_arbiter() {
 
             // Frozen evaluation strictly testing unseen `(h0, h1)` vs seen `(1 - h0, h1)`
             let mut ev = ag.clone();
-            let mut ho = 0.0;
-            let mut hd4 = 0.0;
-            let mut ha = 0.0;
-            let mut hb = 0.0;
-            let mut hsp = 0.0;
-            let mut hl = 0.0;
-            let mut sq_d4 = 0.0;
-            let mut sq_add = 0.0;
-            let mut sq_sp = 0.0;
-            let mut sq_lat = 0.0;
-            let mut rg_d4 = 0.0;
-            let mut rg_sp = 0.0;
-            let mut rg_lat = 0.0;
+            let (mut ho, mut hd4, mut ha, mut hb, mut hsp, mut hl) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+            let (mut sq_d4, mut sq_add, mut sq_sp, mut sq_lat) = (0.0, 0.0, 0.0, 0.0);
+            let (mut rg_d4, mut rg_sp, mut rg_lat) = (0.0, 0.0, 0.0);
             let u1 = act_u(h1);
             for _ in 0..256 {
                 let z_now = ev.unit_state(u_z).unwrap_or(0.0);
@@ -445,20 +427,25 @@ fn dev132_1_compositional_generalization_and_arbiter() {
                 b = nb;
                 c = nc;
             }
-            let inv = 1.0 / (256.0 * (N_SEEDS as f64));
-            hit_obs += ho * inv;
-            hit_d4 += hd4 * inv;
-            hit_add += ha * inv;
-            hit_bil += hb * inv;
-            hit_sp55 += hsp * inv;
-            hit_lat += hl * inv;
-            rmse_d4 += (sq_d4 / 256.0).sqrt() / (N_SEEDS as f64);
-            rmse_add += (sq_add / 256.0).sqrt() / (N_SEEDS as f64);
-            rmse_sp55 += (sq_sp / 256.0).sqrt() / (N_SEEDS as f64);
-            rmse_lat += (sq_lat / 256.0).sqrt() / (N_SEEDS as f64);
-            reg_d4 += rg_d4 * inv;
-            reg_sp55 += rg_sp * inv;
-            reg_lat += rg_lat * inv;
+            [
+                ho, hd4, ha, hb, hsp, hl, sq_d4, sq_add, sq_sp, sq_lat, rg_d4, rg_sp, rg_lat,
+            ]
+        });
+        let inv = 1.0 / (256.0 * (N_SEEDS as f64));
+        for r in rows {
+            hit_obs += r[0] * inv;
+            hit_d4 += r[1] * inv;
+            hit_add += r[2] * inv;
+            hit_bil += r[3] * inv;
+            hit_sp55 += r[4] * inv;
+            hit_lat += r[5] * inv;
+            rmse_d4 += (r[6] / 256.0).sqrt() / (N_SEEDS as f64);
+            rmse_add += (r[7] / 256.0).sqrt() / (N_SEEDS as f64);
+            rmse_sp55 += (r[8] / 256.0).sqrt() / (N_SEEDS as f64);
+            rmse_lat += (r[9] / 256.0).sqrt() / (N_SEEDS as f64);
+            reg_d4 += r[10] * inv;
+            reg_sp55 += r[11] * inv;
+            reg_lat += r[12] * inv;
         }
         eprintln!(
             "  dev132_1a [Holdout ({h0},{h1})]: ObsFed={:.2}% | Dir4={:.2}%(rmse={rmse_d4:.4},reg={reg_d4:.4}) | DirAdd={:.2}%(rmse={rmse_add:.4}) | DirBilin={:.2}% | Sparse55={:.2}%(rmse={rmse_sp55:.4},reg={reg_sp55:.4}) | Latent={:.2}%(rmse={rmse_lat:.4},reg={reg_lat:.4})",
@@ -528,7 +515,7 @@ fn dev132_1_compositional_generalization_and_arbiter() {
         let mut r_lat = Vec::with_capacity(N_SEEDS);
         let mut r_auto = Vec::with_capacity(N_SEEDS);
         let mut lat_picked = 0usize;
-        for s in 0..N_SEEDS {
+        let rows = par_map_seeds(N_SEEDS, |s| {
             let seed = 9200 + (s as u64);
             let mut cfg = UnifiedDynConfig::new(obs_dim, 2, seed);
             cfg.substeps = 2;
@@ -549,9 +536,7 @@ fn dev132_1_compositional_generalization_and_arbiter() {
                 p = 0.7 * p + 0.3 * v;
                 ag.step_transition(a, 0.0, &encode(enc, p, v, &mut dr), false, true);
             }
-            if ag.stats().prefer_latent_rollout {
-                lat_picked += 1;
-            }
+            let pref_lat = ag.stats().prefer_latent_rollout;
             let mut eval_ag = ag.clone();
             let mut sq_of = 0.0;
             let mut sq_lat = 0.0;
@@ -584,9 +569,13 @@ fn dev132_1_compositional_generalization_and_arbiter() {
                 eval_ag.step_transition(a0, 0.0, &encode(enc, p, v, &mut dr), false, false);
             }
             let den = 2.0 * 64.0 * 16.0;
-            r_of.push((sq_of / den).sqrt());
-            r_lat.push((sq_lat / den).sqrt());
-            r_auto.push((sq_auto / den).sqrt());
+            (pref_lat, [sq_of, sq_lat, sq_auto].map(|q| (q / den).sqrt()))
+        });
+        for (pref_lat, [v_of, v_lat, v_auto]) in rows {
+            lat_picked += usize::from(pref_lat);
+            r_of.push(v_of);
+            r_lat.push(v_lat);
+            r_auto.push(v_auto);
         }
         r_of.sort_by(|a, b| a.total_cmp(b));
         r_lat.sort_by(|a, b| a.total_cmp(b));
@@ -619,7 +608,7 @@ fn dev132_1_compositional_generalization_and_arbiter() {
     let mut nl_lat = 0.0;
     let mut nl_auto = 0.0;
     let mut nl_chose_of = 0usize;
-    for s in 0..N_SEEDS {
+    let rows = par_map_seeds(N_SEEDS, |s| {
         let seed = 9200 + (s as u64);
         let mut cfg = UnifiedDynConfig::new(1, 2, seed);
         cfg.substeps = 1;
@@ -643,9 +632,7 @@ fn dev132_1_compositional_generalization_and_arbiter() {
             p = (0.75 * p * p - 0.35 + 0.35 * u).clamp(-1.0, 1.0);
             ag.step_transition(a, 0.0, &[p], false, true);
         }
-        if !ag.stats().prefer_latent_rollout {
-            nl_chose_of += 1;
-        }
+        let chose_of = !ag.stats().prefer_latent_rollout;
         let mut ev = ag.clone();
         let (mut so, mut sl, mut sa) = (0.0, 0.0, 0.0);
         for _ in 0..64 {
@@ -669,6 +656,10 @@ fn dev132_1_compositional_generalization_and_arbiter() {
             p = (0.75 * p * p - 0.35 + 0.35 * u0).clamp(-1.0, 1.0);
             ev.step_transition(a0, 0.0, &[p], false, false);
         }
+        (chose_of, so, sl, sa)
+    });
+    for (chose_of, so, sl, sa) in rows {
+        nl_chose_of += usize::from(chose_of);
         nl_of += (so / 512.0).sqrt() / (N_SEEDS as f64);
         nl_lat += (sl / 512.0).sqrt() / (N_SEEDS as f64);
         nl_auto += (sa / 512.0).sqrt() / (N_SEEDS as f64);
@@ -706,7 +697,7 @@ fn dev132_1_compositional_generalization_and_arbiter() {
     };
     let (mut mpc_of, mut mpc_lat, mut mpc_au) = (0.0, 0.0, 0.0);
     let mut mpc_lat_cnt = 0usize;
-    for s in 0..N_SEEDS {
+    let rows = par_map_seeds(N_SEEDS, |s| {
         let seed = 9200 + (s as u64);
         let mut cfg = UnifiedDynConfig::new(1, 2, seed);
         cfg.substeps = 2;
@@ -730,9 +721,7 @@ fn dev132_1_compositional_generalization_and_arbiter() {
                 ag.step_observe(&[p], None);
             }
         }
-        if ag.stats().prefer_latent_rollout {
-            mpc_lat_cnt += 1;
-        }
+        let pref_lat = ag.stats().prefer_latent_rollout;
         let run_cl = |mode: RolloutMode| -> f64 {
             let mut ev = ag.clone();
             ev.reset_episode();
@@ -748,9 +737,16 @@ fn dev132_1_compositional_generalization_and_arbiter() {
             }
             err / 256.0
         };
-        mpc_of += run_cl(RolloutMode::ObsFed) / (N_SEEDS as f64);
-        mpc_lat += run_cl(RolloutMode::Latent) / (N_SEEDS as f64);
-        mpc_au += run_cl(RolloutMode::Auto) / (N_SEEDS as f64);
+        (
+            pref_lat,
+            [RolloutMode::ObsFed, RolloutMode::Latent, RolloutMode::Auto].map(run_cl),
+        )
+    });
+    for (pref_lat, [v_of, v_lat, v_au]) in rows {
+        mpc_lat_cnt += usize::from(pref_lat);
+        mpc_of += v_of / (N_SEEDS as f64);
+        mpc_lat += v_lat / (N_SEEDS as f64);
+        mpc_au += v_au / (N_SEEDS as f64);
     }
     eprintln!(
         "  dev132_1b [Pos-Only MPC H=6]: ObsFed={mpc_of:.4} | Latent={mpc_lat:.4} | Auto={mpc_au:.4} (lat={mpc_lat_cnt}/{N_SEEDS})"
@@ -776,21 +772,13 @@ fn dev132_2_weak_relation_discovery_and_traps() {
         ("2B Act2-Mod(+1)[Full] ", 1.0, true, true),
         ("2B Act2-Mod(+1)[NoLD] ", 1.0, true, false),
     ] {
-        let mut z_grnd_cnt = 0usize;
-        let mut bc_act_cnt = 0usize;
-        let mut z_step_sum = 0.0;
-        let mut bc_step_sum = 0.0;
-        let mut muts_sum = 0.0;
-        let mut evic_sum = 0.0;
-        let mut acc_raw = 0.0;
-        let mut acc_cal = 0.0;
-        let mut acc_comp = 0.0;
-        let mut dir_pos_cnt = 0usize;
-        let mut full_pass_cnt = 0usize;
-        let mut cal_ok_cnt = 0usize;
-        let mut eff_pos_cnt = 0usize;
+        let (mut z_grnd_cnt, mut bc_act_cnt, mut dir_pos_cnt, mut full_pass_cnt) =
+            (0usize, 0, 0, 0);
+        let (mut cal_ok_cnt, mut eff_pos_cnt) = (0usize, 0);
+        let (mut z_step_sum, mut bc_step_sum, mut muts_sum, mut evic_sum) = (0.0, 0.0, 0.0, 0.0);
+        let (mut acc_raw, mut acc_cal, mut acc_comp) = (0.0, 0.0, 0.0);
 
-        for s in 0..N_SEEDS {
+        let rows = par_map_seeds(N_SEEDS, |s| {
             let seed = 9224 + (s as u64);
             let mut cfg = UnifiedDynConfig::new(3, 2, seed);
             cfg.substeps = 1;
@@ -832,34 +820,25 @@ fn dev132_2_weak_relation_discovery_and_traps() {
                 c = nc;
             }
             let units = ag.units();
-            if units
+            let z_res = units
                 .iter()
                 .any(|u| u.c > 0.0 && u.ext_grounded && is_z_unit(u.j, u.k, u.l))
-            {
-                z_grnd_cnt += 1;
-                z_step_sum += first_z_step.unwrap_or(12_000) as f64;
-            }
-            if units.iter().any(|u| u.c > 0.0 && is_bc_unit(u.j, u.k, u.l)) {
-                bc_act_cnt += 1;
-                bc_step_sum += first_bc_step.unwrap_or(12_000) as f64;
-            }
+                .then_some(first_z_step.unwrap_or(12_000));
+            let bc_res = units
+                .iter()
+                .any(|u| u.c > 0.0 && is_bc_unit(u.j, u.k, u.l))
+                .then_some(first_bc_step.unwrap_or(12_000));
             let st = ag.stats();
-            muts_sum += (st.mutations_total as f64) / (N_SEEDS as f64);
-            evic_sum += (st.evictions_total as f64) / (N_SEEDS as f64);
-            if let Some(cs) = ag.composite_credit(0, CompositePolicy::Combined) {
-                if cs.dir_pos_passed {
-                    dir_pos_cnt += 1;
-                }
-                if cs.full_passed {
-                    full_pass_cnt += 1;
-                }
-                if cs.cal_passed {
-                    cal_ok_cnt += 1;
-                }
-                if cs.effective_lambda > 0.0 {
-                    eff_pos_cnt += 1;
-                }
-            }
+            let cf = ag
+                .composite_credit(0, CompositePolicy::Combined)
+                .map_or([false; 4], |cs| {
+                    [
+                        cs.dir_pos_passed,
+                        cs.full_passed,
+                        cs.cal_passed,
+                        cs.effective_lambda > 0.0,
+                    ]
+                });
 
             // Frozen 2-step planning evaluation (`Latent` raw vs `Combined` vs `Compete`)
             let mut ev = ag.clone();
@@ -905,6 +884,24 @@ fn dev132_2_weak_relation_discovery_and_traps() {
                 b = nb;
                 c = nc;
             }
+            let cnts = [st.mutations_total, st.evictions_total];
+            (z_res, bc_res, cnts, cf, [hr, hc, hcp])
+        });
+        for (z_res, bc_res, [muts, evic], cf, [hr, hc, hcp]) in rows {
+            if let Some(t) = z_res {
+                z_grnd_cnt += 1;
+                z_step_sum += t as f64;
+            }
+            if let Some(t) = bc_res {
+                bc_act_cnt += 1;
+                bc_step_sum += t as f64;
+            }
+            muts_sum += (muts as f64) / (N_SEEDS as f64);
+            evic_sum += (evic as f64) / (N_SEEDS as f64);
+            dir_pos_cnt += usize::from(cf[0]);
+            full_pass_cnt += usize::from(cf[1]);
+            cal_ok_cnt += usize::from(cf[2]);
+            eff_pos_cnt += usize::from(cf[3]);
             acc_raw += (hr / 256.0) / (N_SEEDS as f64);
             acc_cal += (hc / 256.0) / (N_SEEDS as f64);
             acc_comp += (hcp / 256.0) / (N_SEEDS as f64);
@@ -938,7 +935,7 @@ fn dev132_2_weak_relation_discovery_and_traps() {
         let mut any_active = 0usize;
         let mut bc_active = 0usize;
         let mut comp_approved = 0usize;
-        for s in 0..N_SEEDS {
+        let rows = par_map_seeds(N_SEEDS, |s| {
             let seed = 9248 + (s as u64);
             let mut cfg = UnifiedDynConfig::new(3, 2, seed);
             cfg.substeps = if mode == 2 { 2 } else { 1 };
@@ -1013,8 +1010,8 @@ fn dev132_2_weak_relation_discovery_and_traps() {
 
             let mut er = seed * 5711 + 1;
             let mut x = 0.0f64;
-            let mut b = rng_sign(&mut er);
-            let mut c = rng_sign(&mut er);
+            let b = rng_sign(&mut er);
+            let c = rng_sign(&mut er);
             ag.step_observe(&[x, b, c], None);
             if mode == 1 {
                 ag.set_unit_state(5, 1.0);
@@ -1043,8 +1040,6 @@ fn dev132_2_weak_relation_discovery_and_traps() {
                 };
                 ag.step_transition(a, 0.0, &[nx, nb, nc], false, true);
                 x = nx;
-                b = nb;
-                c = nc;
             }
             let units = ag.units();
             // Sanity-check that our oscillator in mode 1 ACTUALLY oscillated (`|state| == 1.0`!)
@@ -1052,18 +1047,18 @@ fn dev132_2_weak_relation_discovery_and_traps() {
                 let osc_st = ag.unit_state(5).unwrap_or(0.0);
                 assert!(osc_st.abs() > 0.99 || !units.iter().any(|u| u.id == 5));
             }
-            if units.iter().any(|u| u.c > 0.0) {
-                any_active += 1;
-            }
-            if units.iter().any(|u| u.c > 0.0 && is_bc_unit(u.j, u.k, u.l)) {
-                bc_active += 1;
-            }
-            if (0..3).any(|d| {
+            let a_act = units.iter().any(|u| u.c > 0.0);
+            let b_act = units.iter().any(|u| u.c > 0.0 && is_bc_unit(u.j, u.k, u.l));
+            let c_app = (0..3).any(|d| {
                 ag.composite_credit(d, CompositePolicy::Combined)
                     .is_some_and(|cs| cs.effective_lambda != 0.0)
-            }) {
-                comp_approved += 1;
-            }
+            });
+            (a_act, b_act, c_app)
+        });
+        for (a_act, b_act, c_app) in rows {
+            any_active += usize::from(a_act);
+            bc_active += usize::from(b_act);
+            comp_approved += usize::from(c_app);
         }
         eprintln!(
             "  dev132_2b [{label}]: active={any_active}/{N_SEEDS} | bc_act={bc_active}/{N_SEEDS} | comp_approved={comp_approved}/{N_SEEDS}"
@@ -1093,19 +1088,11 @@ fn dev132_3_confounded_composition_falsifiability() {
             ("Reversal(d=+0.5)", 0.5),
             ("Consist (d=-0.5)", -0.5),
         ] {
-            let mut dir_pos_cnt = 0usize;
-            let mut dir_neg_cnt = 0usize;
-            let mut lam_sum = 0.0;
-            let mut y_raw = 0.0;
-            let mut y_bin = 0.0;
-            let mut y_nn = 0.0;
-            let mut y_sig = 0.0;
-            let mut y_comb = 0.0;
-            let mut acc_raw = 0.0;
-            let mut acc_comb = 0.0;
-            let mut cal_pass_cnt = 0usize;
+            let (mut dir_pos_cnt, mut dir_neg_cnt, mut cal_pass_cnt) = (0usize, 0, 0);
+            let (mut lam_sum, mut y_raw, mut y_bin, mut y_nn) = (0.0, 0.0, 0.0, 0.0);
+            let (mut y_sig, mut y_comb, mut acc_raw, mut acc_comb) = (0.0, 0.0, 0.0, 0.0);
 
-            for s in 0..N_SEEDS {
+            let rows = par_map_seeds(N_SEEDS, |s| {
                 let seed = 9272 + (s as u64);
                 let mut cfg = UnifiedDynConfig::new(3, 2, seed);
                 cfg.substeps = 1;
@@ -1115,11 +1102,7 @@ fn dev132_3_confounded_composition_falsifiability() {
                 cfg.enable_evolution = empty_pool;
                 cfg.enable_gating = false;
                 cfg.enable_latent_discovery = true;
-                cfg.composite_policy = if empty_pool {
-                    CompositePolicy::Combined
-                } else {
-                    CompositePolicy::Combined
-                };
+                cfg.composite_policy = CompositePolicy::Combined;
                 let mut ag = UnifiedDynAgent::new(cfg);
                 if !empty_pool {
                     add_prod_unit(&mut ag, 1, None, false);
@@ -1134,18 +1117,12 @@ fn dev132_3_confounded_composition_falsifiability() {
                     ag.step_transition(a, 0.0, &no, false, true);
                 }
 
-                if let Some(cs) = ag.composite_credit(0, CompositePolicy::Combined) {
-                    if cs.dir_pos_passed {
-                        dir_pos_cnt += 1;
-                    }
-                    if cs.dir_neg_passed {
-                        dir_neg_cnt += 1;
-                    }
-                    if cs.cal_passed {
-                        cal_pass_cnt += 1;
-                    }
-                    lam_sum += cs.lambda_hat / (N_SEEDS as f64);
-                }
+                let cs_info = ag.composite_credit(0, CompositePolicy::Combined).map(|cs| {
+                    (
+                        [cs.dir_pos_passed, cs.dir_neg_passed, cs.cal_passed],
+                        cs.lambda_hat,
+                    )
+                });
 
                 // Evaluate frozen 2-step deployment over 512 non-overlapping windows (a1 fixed = 1)
                 let eval_pol = |pol_opt: Option<CompositePolicy>, er_seed: u64| -> (f64, f64) {
@@ -1198,13 +1175,22 @@ fn dev132_3_confounded_composition_falsifiability() {
                 let (yn, _) = eval_pol(Some(CompositePolicy::NonNegContinuous), er ^ 0x101);
                 let (ys, _) = eval_pol(Some(CompositePolicy::SignedContinuous), er ^ 0x101);
                 let (yc, ac) = eval_pol(Some(CompositePolicy::Combined), er ^ 0x101);
-                y_raw += yr / (N_SEEDS as f64);
-                y_bin += yb / (N_SEEDS as f64);
-                y_nn += yn / (N_SEEDS as f64);
-                y_sig += ys / (N_SEEDS as f64);
-                y_comb += yc / (N_SEEDS as f64);
-                acc_raw += ar / (N_SEEDS as f64);
-                acc_comb += ac / (N_SEEDS as f64);
+                (cs_info, [yr, yb, yn, ys, yc, ar, ac])
+            });
+            for (cs_info, r) in rows {
+                if let Some((cf, lam)) = cs_info {
+                    dir_pos_cnt += usize::from(cf[0]);
+                    dir_neg_cnt += usize::from(cf[1]);
+                    cal_pass_cnt += usize::from(cf[2]);
+                    lam_sum += lam / (N_SEEDS as f64);
+                }
+                y_raw += r[0] / (N_SEEDS as f64);
+                y_bin += r[1] / (N_SEEDS as f64);
+                y_nn += r[2] / (N_SEEDS as f64);
+                y_sig += r[3] / (N_SEEDS as f64);
+                y_comb += r[4] / (N_SEEDS as f64);
+                acc_raw += r[5] / (N_SEEDS as f64);
+                acc_comb += r[6] / (N_SEEDS as f64);
             }
             eprintln!(
                 "  dev132_3 [{world_tag} | {label}]: dir+={dir_pos_cnt:2} dir-={dir_neg_cnt:2} cal={cal_pass_cnt:2} lam={lam_sum:+.3} | y(raw={y_raw:+.4} bin={y_bin:+.4} nn={y_nn:+.4} sig={y_sig:+.4} comb={y_comb:+.4}) | acc(raw={:.1}% comb={:.1}%)",
@@ -1260,7 +1246,8 @@ fn dev132_4_continuous_credit_budget_matched_online() {
             let mut late_ret_sum = 0.0;
             let mut act_win_sum = 0.0;
             let mut snap_ok = 0usize;
-            for s in 0..N_SEEDS {
+            let n_win = 5_000usize;
+            let rows = par_map_seeds(N_SEEDS, |s| {
                 let seed = 9272 + (s as u64);
                 let mut cfg = UnifiedDynConfig::new(3, 2, seed);
                 cfg.substeps = 1;
@@ -1295,7 +1282,6 @@ fn dev132_4_continuous_credit_budget_matched_online() {
                 let mut ret_all = 0.0;
                 let mut ret_late = 0.0;
                 let mut act_wins = 0.0;
-                let n_win = 5_000usize;
                 for w in 0..n_win {
                     // Choose first action `a0` using current frozen policy with `eps = 0.30` exploration
                     // (exact behavioral distribution `ps` passed to `step_transition_with_policy` for IPW!).
@@ -1369,9 +1355,11 @@ fn dev132_4_continuous_credit_budget_matched_online() {
                 let snap = save_bytes(&ag).unwrap();
                 let _ = ag
                     .rollout_plan_calibrated(&[0, 1], pol_opt.unwrap_or(CompositePolicy::Combined));
-                if snap == save_bytes(&ag).unwrap() {
-                    snap_ok += 1;
-                }
+                let ok_s = snap == save_bytes(&ag).unwrap();
+                (ok_s, ret_all, ret_late, act_wins)
+            });
+            for (ok_s, ret_all, ret_late, act_wins) in rows {
+                snap_ok += usize::from(ok_s);
                 online_ret_sum += ret_all / (N_SEEDS as f64);
                 late_ret_sum += ret_late / (N_SEEDS as f64);
                 act_win_sum += (act_wins / (n_win as f64)) / (N_SEEDS as f64);
@@ -1413,7 +1401,7 @@ fn dev132_5_p0b_collider_and_channel_isolation() {
         let mut max_abs_t = 0.0f64;
         let mut mean_nobs = 0.0f64;
 
-        for s in 0..n_col {
+        let rows = par_map_seeds(n_col, |s| {
             let seed = 9300 + (s as u64);
             let mut cfg = UnifiedDynConfig::new(3, 2, seed);
             cfg.substeps = 1;
@@ -1490,24 +1478,27 @@ fn dev132_5_p0b_collider_and_channel_isolation() {
                 }
             }
 
-            if seen_comb {
-                ever_comb += 1;
+            let comb_opt = ag.composite_credit(0, CompositePolicy::Combined).map(|cs| {
+                (
+                    cs.effective_lambda != 0.0,
+                    cs.dir_pos_t.abs().max(cs.dir_neg_t.abs()),
+                    cs.n_obs,
+                )
+            });
+            let f_comp = ag
+                .composite_credit(0, CompositePolicy::Compete)
+                .is_some_and(|cs| cs.effective_lambda != 0.0);
+            (seen_comb, seen_comp, comb_opt, f_comp)
+        });
+        for (seen_comb, seen_comp, comb_opt, f_comp) in rows {
+            ever_comb += usize::from(seen_comb);
+            ever_comp += usize::from(seen_comp);
+            if let Some((fc, mt, n_obs)) = comb_opt {
+                final_comb += usize::from(fc);
+                max_abs_t = max_abs_t.max(mt);
+                mean_nobs += (n_obs as f64) / (n_col as f64);
             }
-            if seen_comp {
-                ever_comp += 1;
-            }
-            if let Some(cs) = ag.composite_credit(0, CompositePolicy::Combined) {
-                if cs.effective_lambda != 0.0 {
-                    final_comb += 1;
-                }
-                max_abs_t = max_abs_t.max(cs.dir_pos_t.abs().max(cs.dir_neg_t.abs()));
-                mean_nobs += (cs.n_obs as f64) / (n_col as f64);
-            }
-            if let Some(cs) = ag.composite_credit(0, CompositePolicy::Compete)
-                && cs.effective_lambda != 0.0
-            {
-                final_comp += 1;
-            }
+            final_comp += usize::from(f_comp);
         }
         eprintln!(
             "  dev132_5a [P0-B | {label}]: final(comb={final_comb}/{n_col}, comp={final_comp}/{n_col}) | ever(comb={ever_comb}/{n_col}, comp={ever_comp}/{n_col}) | max|t|={max_abs_t:.2} n_obs={mean_nobs:.0}"
@@ -1587,7 +1578,7 @@ fn dev132_5_p0b_collider_and_channel_isolation() {
     let mut ch4_valid_cnt = 0usize;
     let mut ch4_acc_sum = 0.0f64;
 
-    for s in 0..N_SEEDS {
+    let rows = par_map_seeds(N_SEEDS, |s| {
         let seed = 9350 + (s as u64);
         let mut cfg = UnifiedDynConfig::new(8, 2, seed);
         cfg.substeps = 1;
@@ -1627,24 +1618,12 @@ fn dev132_5_p0b_collider_and_channel_isolation() {
                 bca_ever_active = true;
             }
         }
-        if bca_ever_active {
-            ch0_bc_promoted_first += 1;
-        }
-
         let units = ag.units();
         let bca_active = units.iter().any(|u| u.id == u_bca && u.c > 0.0);
         let bcb_active = units.iter().any(|u| u.id == u_bcb && u.c > 0.0);
-        if bca_ever_active && !bca_active {
-            ch0_bc_demoted += 1;
-        }
-        if bcb_active {
-            ch4_bc_survived += 1;
-        }
-        if let Some(cs4) = ag.composite_credit(4, CompositePolicy::NonNegContinuous)
-            && cs4.effective_lambda > 0.0
-        {
-            ch4_valid_cnt += 1;
-        }
+        let ch4_valid = ag
+            .composite_credit(4, CompositePolicy::NonNegContinuous)
+            .is_some_and(|cs4| cs4.effective_lambda > 0.0);
 
         // Frozen evaluation on channel 4 (Consistent)
         let mut ev = ag.clone();
@@ -1674,6 +1653,13 @@ fn dev132_5_p0b_collider_and_channel_isolation() {
             ew_con.step(1, &mut lr2);
             ev.step_transition(1, 0.0, &obs8(&ew_rev, &ew_con), false, false);
         }
+        (bca_ever_active, bca_active, bcb_active, ch4_valid, hits)
+    });
+    for (bca_ever, bca_act, bcb_act, ch4_valid, hits) in rows {
+        ch0_bc_promoted_first += usize::from(bca_ever);
+        ch0_bc_demoted += usize::from(bca_ever && !bca_act);
+        ch4_bc_survived += usize::from(bcb_act);
+        ch4_valid_cnt += usize::from(ch4_valid);
         ch4_acc_sum += (hits / 256.0) / (N_SEEDS as f64);
     }
     eprintln!(
@@ -1739,19 +1725,11 @@ fn dev132_6_varying_price_regret_and_competition() {
             WorldSpec::Jensen2BSeeded,
         ),
     ] {
-        let mut reg_zero = 0.0;
-        let mut reg_raw = 0.0;
-        let mut reg_sign = 0.0;
-        let mut reg_cont = 0.0;
-        let mut reg_comp = 0.0;
-        let mut reg_dec = 0.0;
-        let mut lam_mean = 0.0;
-        let mut win_z = 0usize;
-        let mut win_r = 0usize;
-        let mut win_s = 0usize;
-        let mut win_c = 0usize;
+        let (mut reg_zero, mut reg_raw, mut reg_sign, mut reg_cont) = (0.0, 0.0, 0.0, 0.0);
+        let (mut reg_comp, mut reg_dec, mut lam_mean) = (0.0, 0.0, 0.0);
+        let (mut win_z, mut win_r, mut win_s, mut win_c) = (0usize, 0, 0, 0);
 
-        for s in 0..N_SEEDS {
+        let rows = par_map_seeds(N_SEEDS, |s| {
             let seed = 9374 + (s as u64);
             let empty_pool = matches!(
                 spec,
@@ -1815,14 +1793,8 @@ fn dev132_6_varying_price_regret_and_competition() {
             }
 
             let cs = ag.composite_credit(0, CompositePolicy::Compete);
+            let cs_info = cs.as_ref().map(|snap| (snap.lambda_hat, snap.winner));
             let sign_lam = if let Some(ref snap) = cs {
-                lam_mean += snap.lambda_hat / (N_SEEDS as f64);
-                match snap.winner {
-                    CompositeWinner::Zero => win_z += 1,
-                    CompositeWinner::Raw => win_r += 1,
-                    CompositeWinner::SignOnly => win_s += 1,
-                    CompositeWinner::Continuous => win_c += 1,
-                }
                 if snap.lambda_hat > 0.0
                     && (snap.sign_passed || (snap.dir_pos_passed && snap.sign_mse_mean > 0.0))
                 {
@@ -1833,7 +1805,6 @@ fn dev132_6_varying_price_regret_and_competition() {
                     0.0
                 }
             } else {
-                win_z += 1;
                 0.0
             };
 
@@ -1918,13 +1889,26 @@ fn dev132_6_varying_price_regret_and_competition() {
                     }
                 }
             }
-            let inv = 1.0 / (512.0 * (N_SEEDS as f64));
-            reg_zero += rz * inv;
-            reg_raw += rr * inv;
-            reg_sign += rs * inv;
-            reg_cont += rc * inv;
-            reg_comp += rp * inv;
-            reg_dec += rd * inv;
+            (cs_info, [rz, rr, rs, rc, rp, rd])
+        });
+        let inv = 1.0 / (512.0 * (N_SEEDS as f64));
+        for (cs_info, r) in rows {
+            let w = cs_info.map_or(CompositeWinner::Zero, |(lam, w)| {
+                lam_mean += lam / (N_SEEDS as f64);
+                w
+            });
+            match w {
+                CompositeWinner::Zero => win_z += 1,
+                CompositeWinner::Raw => win_r += 1,
+                CompositeWinner::SignOnly => win_s += 1,
+                CompositeWinner::Continuous => win_c += 1,
+            }
+            reg_zero += r[0] * inv;
+            reg_raw += r[1] * inv;
+            reg_sign += r[2] * inv;
+            reg_cont += r[3] * inv;
+            reg_comp += r[4] * inv;
+            reg_dec += r[5] * inv;
         }
         eprintln!(
             "  dev132_6 [{label}]: lam={lam_mean:+.3} win(Z/R/S/C)={win_z}/{win_r}/{win_s}/{win_c} | regret: Zero={reg_zero:.4} Raw={reg_raw:.4} Sign={reg_sign:.4} Cont={reg_cont:.4} Comp={reg_comp:.4} Dec={reg_dec:.4}"

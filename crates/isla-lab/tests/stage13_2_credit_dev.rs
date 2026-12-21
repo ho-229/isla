@@ -13,6 +13,7 @@
 //!   on Null, Reversal, Consistent, and Jensen 2B.
 
 use isla_core::{CompositePolicy, RolloutMode, SignedSrc, Src, UnifiedDynAgent, UnifiedDynConfig};
+use isla_lab::par_map_seeds;
 
 #[inline]
 fn rng_u64(state: &mut u64) -> u64 {
@@ -94,7 +95,7 @@ fn dev132_c1_post_intermediate_positivity_spectrum() {
         let mut reg_dec = 0.0f64;
         let mut mean_nobs = 0.0f64;
 
-        for s in 0..n_seeds {
+        let rows = par_map_seeds(n_seeds, |s| {
             let seed = 9400 + (s as u64);
             let mut cfg = UnifiedDynConfig::new(3, 2, seed);
             cfg.substeps = 1;
@@ -155,15 +156,9 @@ fn dev132_c1_post_intermediate_positivity_spectrum() {
                     seen_cert = true;
                 }
             }
-            if seen_cert {
-                ever_cert += 1;
-            }
-            if let Some(cs) = ag.composite_credit(0, CompositePolicy::Compete) {
-                if cs.certified {
-                    final_cert += 1;
-                }
-                mean_nobs += (cs.n_obs as f64) / (n_seeds as f64);
-            }
+            let cs_opt = ag
+                .composite_credit(0, CompositePolicy::Compete)
+                .map(|cs| (cs.certified, cs.n_obs));
 
             // Varying-price regret check on frozen model (`price ~ Uniform[-0.5, 0.5]`)
             let mut lr = er ^ 0x777;
@@ -180,6 +175,18 @@ fn dev132_c1_post_intermediate_positivity_spectrum() {
                 let dec1 = pred2_cal(&ag, 1, 1, 0, CompositePolicy::Decision);
                 rr += best_u - if raw1 - raw0 > price { u1 } else { u0 };
                 rd += best_u - if dec1 - dec0 > price { u1 } else { u0 };
+            }
+            (seen_cert, cs_opt, rr, rd)
+        });
+        for (seen_cert, cs_opt, rr, rd) in rows {
+            if seen_cert {
+                ever_cert += 1;
+            }
+            if let Some((certified, n_obs)) = cs_opt {
+                if certified {
+                    final_cert += 1;
+                }
+                mean_nobs += (n_obs as f64) / (n_seeds as f64);
             }
             reg_raw += (rr / 128.0) / (n_seeds as f64);
             reg_dec += (rd / 128.0) / (n_seeds as f64);
@@ -262,7 +269,7 @@ fn dev132_c2_midrun_reversal_channel_isolation() {
         let mut b_late_acc = 0.0f64;
         let mut a_late_acc = 0.0f64;
 
-        for s in 0..n_seeds {
+        let rows = par_map_seeds(n_seeds, |s| {
             let seed = 9500 + (s as u64);
             let mut cfg = UnifiedDynConfig::new(8, 2, seed);
             cfg.substeps = 1;
@@ -335,21 +342,25 @@ fn dev132_c2_midrun_reversal_channel_isolation() {
                 wb.step(a, &mut er2);
                 ag.step_transition(a, 0.0, &obs8(&wa, &wb), false, true);
             }
-            if ag.units().iter().any(|u| u.id == u_bcb && u.c > 0.0) {
+            let s_ok = ag.units().iter().any(|u| u.id == u_bcb && u.c > 0.0);
+            let f_ok = ag
+                .composite_credit(4, pol)
+                .is_some_and(|cs| cs.effective_lambda > 0.0);
+            (s_ok, f_ok, b_lost_this, b_hits / late_q, a_hits / late_q)
+        });
+        for (s_ok, f_ok, b_lost_this, b_acc, a_acc) in rows {
+            if s_ok {
                 b_struct_ok += 1;
             }
-            if ag
-                .composite_credit(4, pol)
-                .is_some_and(|cs| cs.effective_lambda > 0.0)
-            {
+            if f_ok {
                 b_final_ok += 1;
             }
             if b_lost_this > 0 {
                 b_ever_lost += 1;
             }
             b_lost_steps_sum += (b_lost_this as f64) / (n_seeds as f64);
-            b_late_acc += (b_hits / late_q) / (n_seeds as f64);
-            a_late_acc += (a_hits / late_q) / (n_seeds as f64);
+            b_late_acc += b_acc / (n_seeds as f64);
+            a_late_acc += a_acc / (n_seeds as f64);
         }
         eprintln!(
             "  dev132_c2 [MidRun Rev | {label}]: B_struct={b_struct_ok}/{n_seeds} B_final={b_final_ok}/{n_seeds} B_ever_lost={b_ever_lost}/{n_seeds} B_lost_steps={b_lost_steps_sum:.1} | late_acc(B={:.2}%, A={:.2}%)",
@@ -380,7 +391,7 @@ fn dev132_c3_unified_baseline_strong_background() {
     ] {
         let mut cert_cnt = 0usize;
         let mut dec_acc = 0.0f64;
-        for s in 0..n_seeds {
+        let rows = par_map_seeds(n_seeds, |s| {
             let seed = 9530 + (s as u64);
             let mut cfg = UnifiedDynConfig::new(4, 2, seed);
             cfg.substeps = 1;
@@ -433,12 +444,9 @@ fn dev132_c3_unified_baseline_strong_background() {
                 h = rng_sign(&mut er);
                 ag.step_transition_with_policy(a1, Some(&ps1), 0.0, &[y, z, bg, h], false, true);
             }
-            if ag
+            let is_cert = ag
                 .composite_credit(0, CompositePolicy::Compete)
-                .is_some_and(|cs| cs.certified && cs.effective_lambda > 0.0)
-            {
-                cert_cnt += 1;
-            }
+                .is_some_and(|cs| cs.certified && cs.effective_lambda > 0.0);
             // Frozen direction check
             let mut hits = 0.0;
             for _ in 0..64 {
@@ -463,7 +471,13 @@ fn dev132_c3_unified_baseline_strong_background() {
                 h = rng_sign(&mut er);
                 ag.step_transition(a, 0.0, &[y, z, bg, h], false, false);
             }
-            dec_acc += (hits / 64.0) / (n_seeds as f64);
+            (is_cert, hits / 64.0)
+        });
+        for (is_cert, acc) in rows {
+            if is_cert {
+                cert_cnt += 1;
+            }
+            dec_acc += acc / (n_seeds as f64);
         }
         eprintln!(
             "  dev132_c3 [UnifiedBase | {label}]: certified={cert_cnt:2}/{n_seeds} | Dec_acc={:.2}%",
@@ -506,7 +520,8 @@ fn dev132_c4_epistemic_vs_decision_jensen() {
             let mut ret_sum = 0.0;
             let mut late_sum = 0.0;
             let mut act_frac = 0.0;
-            for s in 0..n_seeds {
+            let n_win = 5_000usize;
+            let rows = par_map_seeds(n_seeds, |s| {
                 let seed = 9560 + (s as u64);
                 let mut cfg = UnifiedDynConfig::new(3, 2, seed);
                 cfg.substeps = 1;
@@ -527,7 +542,6 @@ fn dev132_c4_epistemic_vs_decision_jensen() {
                 let (mut x, mut b, mut c) = (0.0f64, rng_sign(&mut er), rng_sign(&mut er));
                 ag.step_observe(&[x, b, c], None);
 
-                let n_win = 5_000usize;
                 let mut r_all = 0.0;
                 let mut r_late = 0.0;
                 let mut active_w = 0.0;
@@ -578,6 +592,9 @@ fn dev132_c4_epistemic_vs_decision_jensen() {
                         r_late += nx2 / ((n_win / 2) as f64);
                     }
                 }
+                (r_all, r_late, active_w)
+            });
+            for (r_all, r_late, active_w) in rows {
                 ret_sum += r_all / (n_seeds as f64);
                 late_sum += r_late / (n_seeds as f64);
                 act_frac += (active_w / (n_win as f64)) / (n_seeds as f64);
@@ -634,7 +651,7 @@ fn dev132_c5_bernoulli_rare_counterexample() {
         let mut reg_raw = 0.0f64;
         let mut reg_dec = 0.0f64;
 
-        for s in 0..n_seeds {
+        let rows = par_map_seeds(n_seeds, |s| {
             let seed = 9600 + (s as u64);
             let mut cfg = UnifiedDynConfig::new(3, 2, seed);
             cfg.substeps = 1;
@@ -709,15 +726,9 @@ fn dev132_c5_bernoulli_rare_counterexample() {
                     seen_cert = true;
                 }
             }
-            if seen_cert {
-                ever_cert += 1;
-            }
-            if ag
+            let f_cert = ag
                 .composite_credit(0, CompositePolicy::Compete)
-                .is_some_and(|cs| cs.certified)
-            {
-                final_cert += 1;
-            }
+                .is_some_and(|cs| cs.certified);
             // Varying-price behavioral regret on `a1 = 1` (true causal effect is strictly 0.0)
             let mut lr = er ^ 0x333;
             let (mut rr, mut rd) = (0.0, 0.0);
@@ -732,6 +743,15 @@ fn dev132_c5_bernoulli_rare_counterexample() {
                 let dec1 = pred2_cal(&ag, 1, 1, 0, CompositePolicy::Decision);
                 rr += best_u - if raw1 - raw0 > price { u1 } else { u0 };
                 rd += best_u - if dec1 - dec0 > price { u1 } else { u0 };
+            }
+            (seen_cert, f_cert, rr, rd)
+        });
+        for (seen_cert, f_cert, rr, rd) in rows {
+            if seen_cert {
+                ever_cert += 1;
+            }
+            if f_cert {
+                final_cert += 1;
             }
             reg_raw += (rr / 128.0) / (n_seeds as f64);
             reg_dec += (rd / 128.0) / (n_seeds as f64);
@@ -789,7 +809,7 @@ fn dev132_c6_paused_exploration_and_double_world() {
         let mut a1_dec_full6k = 0.0f64;
         let mut a0_dec_full6k = 0.0f64;
 
-        for s in 0..n_seeds {
+        let rows = par_map_seeds(n_seeds, |s| {
             let seed = 9660 + (s as u64);
             let mut cfg = UnifiedDynConfig::new(4, 2, seed);
             cfg.substeps = 1;
@@ -822,13 +842,14 @@ fn dev132_c6_paused_exploration_and_double_world() {
             let mut p3_6k_a1_hits = 0.0;
             let mut p3_6k_a0_hits = 0.0;
             let mut p3_6k_q = 0.0;
+            let mut p1_bc = false;
+            let mut p2_bc = false;
+            let mut p2_a1_cert = false;
 
             for win in 0..9_000usize {
                 let step = win * 2;
                 if step == 6_000 {
-                    if ag.units().iter().any(|u| u.id == u_bc && u.c > 0.0) {
-                        bc_p1 += 1;
-                    }
+                    p1_bc = ag.units().iter().any(|u| u.id == u_bc && u.c > 0.0);
                     match mode {
                         RevMode::Stable => {}
                         RevMode::HiddenRevA1 => signs[1] = -1.0,
@@ -836,15 +857,10 @@ fn dev132_c6_paused_exploration_and_double_world() {
                     }
                 }
                 if step == 12_000 {
-                    if ag.units().iter().any(|u| u.id == u_bc && u.c > 0.0) {
-                        bc_p2 += 1;
-                    }
-                    if ag
+                    p2_bc = ag.units().iter().any(|u| u.id == u_bc && u.c > 0.0);
+                    p2_a1_cert = ag
                         .composite_credit_for(0, 1, CompositePolicy::Compete)
-                        .is_some_and(|cs| cs.certified)
-                    {
-                        a1_cert_p2 += 1;
-                    }
+                        .is_some_and(|cs| cs.certified);
                 }
 
                 // Query read-only Decision accuracy during Phase 2 end (steps 10k..12k) and Phase 3
@@ -926,10 +942,30 @@ fn dev132_c6_paused_exploration_and_double_world() {
                 c = rng_sign(&mut er);
                 ag.step_transition_with_policy(a1, Some(&ps1), 0.0, &[y, x, b, c], false, true);
             }
-            a0_acc_p2 += (p2_a0_hits / p2_q) / (n_seeds as f64);
-            a1_dec_first1k += (p3_1k_hits / p3_1k_q) / (n_seeds as f64);
-            a1_dec_full6k += (p3_6k_a1_hits / p3_6k_q) / (n_seeds as f64);
-            a0_dec_full6k += (p3_6k_a0_hits / p3_6k_q) / (n_seeds as f64);
+            (
+                p1_bc,
+                p2_bc,
+                p2_a1_cert,
+                p2_a0_hits / p2_q,
+                p3_1k_hits / p3_1k_q,
+                p3_6k_a1_hits / p3_6k_q,
+                p3_6k_a0_hits / p3_6k_q,
+            )
+        });
+        for (p1_bc, p2_bc, p2_a1_cert, a0_p2, a1_1k, a1_6k, a0_6k) in rows {
+            if p1_bc {
+                bc_p1 += 1;
+            }
+            if p2_bc {
+                bc_p2 += 1;
+            }
+            if p2_a1_cert {
+                a1_cert_p2 += 1;
+            }
+            a0_acc_p2 += a0_p2 / (n_seeds as f64);
+            a1_dec_first1k += a1_1k / (n_seeds as f64);
+            a1_dec_full6k += a1_6k / (n_seeds as f64);
+            a0_dec_full6k += a0_6k / (n_seeds as f64);
         }
         eprintln!(
             "  dev132_c6 [{label}]: bc(p1={bc_p1}/{n_seeds}, p2={bc_p2}/{n_seeds}) | p2(a1_cert={a1_cert_p2}/{n_seeds}, a0_acc={:.2}%) | p3_Dec(a1_1k={:.2}%, a1_6k={:.2}%, a0_6k={:.2}%)",

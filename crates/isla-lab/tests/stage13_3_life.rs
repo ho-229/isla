@@ -14,6 +14,7 @@
 //!            layer-by-layer causal ablations.
 
 use isla_core::{RolloutMode, Src, UnifiedDynAgent, UnifiedDynConfig, load_bytes, save_bytes};
+use isla_lab::par_map_seeds;
 use serde_json::{Value, json};
 
 // ============================================================================
@@ -1017,7 +1018,7 @@ fn s133_exp1_long_life_six_causes() {
             .collect();
         let mut max_cons = 0.0f64;
 
-        for s in 0..N_SEEDS {
+        let rows = par_map_seeds(N_SEEDS, |s| {
             let seed = BASE_SEED + s as u64;
             let cfg = make_embodied_cfg(seed, arls, aalpha);
             let mut ag = UnifiedDynAgent::new(cfg);
@@ -1028,13 +1029,19 @@ fn s133_exp1_long_life_six_causes() {
             let mut rrng = seed * 19937 + 29;
             ag.step_observe(&w.obs(&schedule[0].1), None);
 
-            for (pi, (_, wp, steps)) in schedule.iter().enumerate() {
-                let pm = run_embodied_phase(
+            let mut pms = Vec::with_capacity(schedule.len());
+            for (_, wp, steps) in &schedule {
+                pms.push(run_embodied_phase(
                     &mut ag, &mut w, &mut ow, &mut rw, wp, *steps, &mut prng, &mut rrng,
-                );
-                accum_phase(&mut agg[pi], &pm);
+                ));
             }
-            max_cons = max_cons.max(ag.conservation_error());
+            (pms, ag.conservation_error())
+        });
+        for (pms, cons) in rows {
+            for (pi, pm) in pms.iter().enumerate() {
+                accum_phase(&mut agg[pi], pm);
+            }
+            max_cons = max_cons.max(cons);
         }
 
         let n = N_SEEDS as f64;
@@ -1119,7 +1126,7 @@ fn s133_exp1_long_life_six_causes() {
         let mut end_ol = 0.0;
         let mut cue_hits = 0usize;
 
-        for s in 0..N_SEEDS {
+        let rows = par_map_seeds(N_SEEDS, |s| {
             let seed = BASE_SEED + 50 + s as u64;
             let mut trng = seed * 99991 + 7;
             let base_gv = 0.80 + 0.08 * rng_f64(&mut trng);
@@ -1240,16 +1247,29 @@ fn s133_exp1_long_life_six_causes() {
                 total_steps += dur as f64;
                 n_ph += 1.0;
             }
-            life_r += s_r / total_steps;
-            orc_r += s_or / total_steps;
-            rnd_r += s_rr / total_steps;
-            obs_mse += s_om / n_ph;
-            roll3 += s_r3 / n_ph;
-            end_act += ag.stats().active_unit_count as f64;
             let (rl, ol, _) = inspect_plasticity_summary(&ag);
+            (
+                s_r / total_steps,
+                s_or / total_steps,
+                s_rr / total_steps,
+                s_om / n_ph,
+                s_r3 / n_ph,
+                ag.stats().active_unit_count as f64,
+                rl,
+                ol,
+                seed_cue_hit,
+            )
+        });
+        for (lr_s, or_s, rr_s, om_s, r3_s, act_s, rl, ol, cue_h) in rows {
+            life_r += lr_s;
+            orc_r += or_s;
+            rnd_r += rr_s;
+            obs_mse += om_s;
+            roll3 += r3_s;
+            end_act += act_s;
             end_rl += rl;
             end_ol += ol;
-            cue_hits += seed_cue_hit;
+            cue_hits += cue_h;
         }
         let n = N_SEEDS as f64;
         let lr = life_r / n;
@@ -1405,7 +1425,7 @@ fn s133_exp2_equal_age_spiral_and_forks() {
         let mut h1_beats_h2_plast = 0usize;
         let mut h1_ret_beats_first = 0usize;
 
-        for s in 0..N_SEEDS {
+        let rows = par_map_seeds(N_SEEDS, |s| {
             let seed = BASE_SEED + s as u64;
             let cfg = make_embodied_cfg(seed, arls, aalpha);
 
@@ -1429,12 +1449,6 @@ fn s133_exp2_equal_age_spiral_and_forks() {
             let m_a2 = run_embodied_phase(
                 &mut h1, &mut w1, &mut ow1, &mut rw1, &wp_a, PHASE_LEN, &mut p1, &mut r1,
             );
-            h1_first_a_early += m_a1.early_r;
-            h1_ret_a_early += m_a2.early_r;
-            h1_ret_a_all += m_a2.all_r;
-            if m_a2.early_r > m_a1.early_r {
-                h1_ret_beats_first += 1;
-            }
 
             // Run H2: A -> A -> A -> A (identical total age & compute!)
             let mut h2 = UnifiedDynAgent::new(cfg.clone());
@@ -1450,23 +1464,25 @@ fn s133_exp2_equal_age_spiral_and_forks() {
                     &mut h2, &mut w2, &mut ow2, &mut rw2, &wp_a, PHASE_LEN, &mut p2, &mut r2,
                 );
             }
-            h2_last_a_all += m_h2_last.all_r;
 
             let (rl1, ol1, a1) = inspect_plasticity_summary(&h1);
             let st1 = h1.stats();
-            h1_pl.0 += rl1;
-            h1_pl.1 += ol1;
-            h1_pl.2 += a1;
-            h1_pl.3 += st1.active_unit_count as f64;
-            h1_pl.4 += st1.proven_dormant_count as f64;
-
+            let h1_p = (
+                rl1,
+                ol1,
+                a1,
+                st1.active_unit_count as f64,
+                st1.proven_dormant_count as f64,
+            );
             let (rl2, ol2, a2) = inspect_plasticity_summary(&h2);
             let st2 = h2.stats();
-            h2_pl.0 += rl2;
-            h2_pl.1 += ol2;
-            h2_pl.2 += a2;
-            h2_pl.3 += st2.active_unit_count as f64;
-            h2_pl.4 += st2.proven_dormant_count as f64;
+            let h2_p = (
+                rl2,
+                ol2,
+                a2,
+                st2.active_unit_count as f64,
+                st2.proven_dormant_count as f64,
+            );
 
             // Build all 13 checkpoint forks at step 16,384
             let mut srng = seed * 77773 + 13;
@@ -1487,9 +1503,40 @@ fn s133_exp2_equal_age_spiral_and_forks() {
             ];
             let mut s_ev = Vec::with_capacity(forks.len());
             let mut p_ev = Vec::with_capacity(forks.len());
-            for (fi, fk) in forks.iter().enumerate() {
-                let es = eval_future_stab(fk, seed, FUT_LEN);
-                let ep = eval_future_plast(fk, seed, FUT_LEN);
+            for fk in &forks {
+                s_ev.push(eval_future_stab(fk, seed, FUT_LEN));
+                p_ev.push(eval_future_plast(fk, seed, FUT_LEN));
+            }
+            (
+                m_a1.early_r,
+                m_a2.early_r,
+                m_a2.all_r,
+                m_h2_last.all_r,
+                h1_p,
+                h2_p,
+                s_ev,
+                p_ev,
+            )
+        });
+        for (a1_early, a2_early, a2_all, h2_all, h1_p, h2_p, s_ev, p_ev) in rows {
+            h1_first_a_early += a1_early;
+            h1_ret_a_early += a2_early;
+            h1_ret_a_all += a2_all;
+            if a2_early > a1_early {
+                h1_ret_beats_first += 1;
+            }
+            h2_last_a_all += h2_all;
+            h1_pl.0 += h1_p.0;
+            h1_pl.1 += h1_p.1;
+            h1_pl.2 += h1_p.2;
+            h1_pl.3 += h1_p.3;
+            h1_pl.4 += h1_p.4;
+            h2_pl.0 += h2_p.0;
+            h2_pl.1 += h2_p.1;
+            h2_pl.2 += h2_p.2;
+            h2_pl.3 += h2_p.3;
+            h2_pl.4 += h2_p.4;
+            for (fi, (es, ep)) in s_ev.iter().zip(p_ev.iter()).enumerate() {
                 stab_acc[fi].early_r += es.early_r;
                 stab_acc[fi].all_r += es.all_r;
                 stab_acc[fi].late_r += es.late_r;
@@ -1498,8 +1545,6 @@ fn s133_exp2_equal_age_spiral_and_forks() {
                 plast_acc[fi].all_r += ep.all_r;
                 plast_acc[fi].late_r += ep.late_r;
                 plast_acc[fi].obs_mse += ep.obs_mse;
-                s_ev.push(es);
-                p_ev.push(ep);
             }
             if s_ev[1].all_r > s_ev[2].all_r {
                 h1_beats_h2_stab += 1;
@@ -1595,7 +1640,7 @@ fn s133_exp3a_embodied_scaffolding() {
         let mut scaf_beats_newb = 0usize;
         let mut scaf_beats_nois = 0usize;
 
-        for s in 0..N_SEEDS {
+        let rows = par_map_seeds(N_SEEDS, |s| {
             let seed = BASE_SEED + s as u64;
             let cfg = make_embodied_cfg(seed, arls, aalpha);
 
@@ -1648,7 +1693,9 @@ fn s133_exp3a_embodied_scaffolding() {
             let mc_z = run_embodied_phase(
                 &mut ag_z, &mut wz, &mut owz, &mut rwz, &wp_c, 4096, &mut pz, &mut rz,
             );
-
+            (mc_s, mc_n, mc_z)
+        });
+        for (mc_s, mc_n, mc_z) in rows {
             if mc_s.all_r > mc_n.all_r {
                 scaf_beats_newb += 1;
             }

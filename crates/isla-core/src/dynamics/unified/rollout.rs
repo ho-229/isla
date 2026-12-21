@@ -6,7 +6,9 @@ use super::{
 };
 use crate::dynamics::Src;
 use crate::dynamics::unified_nom::lookup_state;
-use crate::dynamics::unified_stats::{CompositeCreditSnap, CompositePolicy, RolloutMode};
+use crate::dynamics::unified_stats::{
+    CompositeCreditSnap, CompositePolicy, DormantMetaSnap, KahanSum, RolloutMode,
+};
 
 /// Output of one strictly read-only imagined step inside `RolloutView`.
 /// `pred_obs` is `None` whenever `predict_obs` is disabled or `act` is out of bounds
@@ -227,6 +229,49 @@ impl UnifiedDynAgent {
         }
     }
 
+    /// Experimental causal-intervention helper: transplant learned dormant meta-geometry
+    /// `(gamma_0, eta, c_struct)` onto a common checkpoint while keeping units, weights, and
+    /// consolidated templates `w_mem` fixed.
+    pub fn transplant_dormant_meta_from(&mut self, other: &Self) {
+        self.model.dormant.copy_meta_from(&other.model.dormant);
+    }
+
+    /// Read-only snapshot of dormant memory geometry and meta-plasticity state.
+    pub fn dormant_meta(&self) -> DormantMetaSnap {
+        let phi = self.model.linear_features(&self.rt.states);
+        let qref = self.model.dormant_query_ref();
+        self.model.dormant.snapshot(&qref, &self.rt.states, &phi)
+    }
+
+    /// Read-only incumbent-only Q-values (same-state counterfactual removing dormant contribution).
+    pub fn query_q_values_without_dormant(&self) -> Vec<f64> {
+        let phi = self.model.linear_features(&self.rt.states);
+        if self.model.cfg.dormant_mode == crate::dynamics::unified_stats::DormantMode::Off {
+            self.model.query_q_values_from(&self.rt.states)
+        } else {
+            let qref = self.model.dormant_query_ref();
+            self.model.dormant.query_incumbent_only_q(&qref, &phi)
+        }
+    }
+
+    /// Read-only consolidated reward usage template `w_mem` of unit `id`.
+    pub fn unit_consolidated_weights(&self, id: u64) -> Option<Vec<f64>> {
+        self.model
+            .units
+            .iter()
+            .find(|u| u.id == id)
+            .map(|u| u.w_mem.clone())
+    }
+
+    /// Read-only FWL trial reward weights `w_trial` of unit `id` (for auditing dormant washout).
+    pub fn unit_trial_weights(&self, id: u64) -> Option<Vec<f64>> {
+        self.model
+            .units
+            .iter()
+            .find(|u| u.id == id)
+            .map(|u| u.w_trial.clone())
+    }
+
     pub fn units(&self) -> Vec<UnifiedUnitInfo> {
         self.model
             .units
@@ -291,6 +336,7 @@ impl UnifiedDynAgent {
             evictions_total: self.model.evictions_total,
             swaps_total: self.model.swaps_total,
             nomination_ops_total: self.model.nomination_ops_total,
+            dormant_evals_total: self.model.dormant.evals_total,
             prefer_latent_rollout: self.model.prefer_latent_rollout(),
             arbiter_adv_ema: self.model.arbiter_adv_ema,
             arbiter_n: self.model.arbiter_n,
@@ -328,10 +374,14 @@ impl UnifiedDynAgent {
     }
 
     pub fn conservation_error(&self) -> f64 {
-        let st = self.stats();
-        (st.energy_gained_total + st.pass_buf_total + st.evicted_pass_buf_total
-            - st.ext_injected_total)
-            .abs()
+        let mut acc = KahanSum::default();
+        acc.add_kahan(self.model.energy_gained_total);
+        for u in &self.model.units {
+            acc.add(u.pass_buf);
+        }
+        acc.add_kahan(self.model.evicted_pass_buf_total);
+        acc.sub_kahan(self.model.ext_injected_total);
+        acc.total().abs()
     }
 }
 

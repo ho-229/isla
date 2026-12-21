@@ -6,7 +6,7 @@
 
 mod credit;
 
-use super::{rng_f64, rng_sign, rng_u64};
+use super::{par_map_seeds, rng_f64, rng_sign, rng_u64};
 use isla_core::{
     CompositePolicy, CompositeWinner, RolloutMode, SignedSrc, Src, UnifiedDynAgent,
     UnifiedDynConfig, save_bytes,
@@ -206,7 +206,7 @@ fn run_r132_1(max_cons: &mut f64) -> bool {
         let (mut hit_obs, mut hit_d4, mut hit_add, mut hit_bil, mut hit_sp55, mut hit_lat) =
             (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
         let (mut rmse_sp55, mut rmse_lat) = (0.0, 0.0);
-        for s in 0..N_SEEDS {
+        let rows = par_map_seeds(N_SEEDS, |s| {
             let seed = BASE_SEED + (s as u64);
             let pol = if s % 2 == 0 { 1.0 } else { -1.0 };
             let mut cfg = UnifiedDynConfig::new(3, 2, seed);
@@ -274,7 +274,7 @@ fn run_r132_1(max_cons: &mut f64) -> bool {
                     c = nc;
                 }
             }
-            *max_cons = max_cons.max(ag.conservation_error());
+            let cons = ag.conservation_error();
             let best_sp = sp55_err
                 .iter()
                 .enumerate()
@@ -339,15 +339,31 @@ fn run_r132_1(max_cons: &mut f64) -> bool {
                 b = nb;
                 c = nc;
             }
-            let inv = 1.0 / (256.0 * (N_SEEDS as f64));
-            hit_obs += ho * inv;
-            hit_d4 += hd4 * inv;
-            hit_add += ha * inv;
-            hit_bil += hb * inv;
-            hit_sp55 += hsp * inv;
-            hit_lat += hl * inv;
-            rmse_sp55 += (sq_sp / 256.0).sqrt() / (N_SEEDS as f64);
-            rmse_lat += (sq_lat / 256.0).sqrt() / (N_SEEDS as f64);
+            (
+                cons,
+                [
+                    ho,
+                    hd4,
+                    ha,
+                    hb,
+                    hsp,
+                    hl,
+                    (sq_sp / 256.0).sqrt(),
+                    (sq_lat / 256.0).sqrt(),
+                ],
+            )
+        });
+        let inv = 1.0 / (256.0 * (N_SEEDS as f64));
+        for (cons, m) in rows {
+            *max_cons = max_cons.max(cons);
+            hit_obs += m[0] * inv;
+            hit_d4 += m[1] * inv;
+            hit_add += m[2] * inv;
+            hit_bil += m[3] * inv;
+            hit_sp55 += m[4] * inv;
+            hit_lat += m[5] * inv;
+            rmse_sp55 += m[6] / (N_SEEDS as f64);
+            rmse_lat += m[7] / (N_SEEDS as f64);
         }
         println!(
             "  1a [Holdout ({h0},{h1})]: ObsFed={:.2}% | Dir4={:.2}% | DirAdd={:.2}% | DirBilin={:.2}% | Sparse55={:.2}%(rmse={rmse_sp55:.4}) | Latent={:.2}%(rmse={rmse_lat:.4})",
@@ -408,7 +424,7 @@ fn run_r132_1(max_cons: &mut f64) -> bool {
     ] {
         let (mut r_of, mut r_lat, mut r_auto) = (Vec::new(), Vec::new(), Vec::new());
         let mut lat_picked = 0usize;
-        for s in 0..N_SEEDS {
+        let rows = par_map_seeds(N_SEEDS, |s| {
             let seed = BASE_SEED + (s as u64);
             let mut cfg = UnifiedDynConfig::new(obs_dim, 2, seed);
             cfg.substeps = 2;
@@ -428,10 +444,8 @@ fn run_r132_1(max_cons: &mut f64) -> bool {
                 p = 0.7 * p + 0.3 * v;
                 ag.step_transition(a, 0.0, &encode(enc, p, v, &mut dr), false, true);
             }
-            *max_cons = max_cons.max(ag.conservation_error());
-            if ag.stats().prefer_latent_rollout {
-                lat_picked += 1;
-            }
+            let cons = ag.conservation_error();
+            let pref_lat = ag.stats().prefer_latent_rollout;
             let mut eval_ag = ag.clone();
             let (mut sq_of, mut sq_lat, mut sq_auto) = (0.0, 0.0, 0.0);
             for _ in 0..64 {
@@ -461,9 +475,22 @@ fn run_r132_1(max_cons: &mut f64) -> bool {
                 eval_ag.step_transition(a0, 0.0, &encode(enc, p, v, &mut dr), false, false);
             }
             let den = 2.0 * 64.0 * 16.0;
-            r_of.push((sq_of / den).sqrt());
-            r_lat.push((sq_lat / den).sqrt());
-            r_auto.push((sq_auto / den).sqrt());
+            (
+                cons,
+                pref_lat,
+                (sq_of / den).sqrt(),
+                (sq_lat / den).sqrt(),
+                (sq_auto / den).sqrt(),
+            )
+        });
+        for (cons, pref_lat, vof, vlat, vauto) in rows {
+            *max_cons = max_cons.max(cons);
+            if pref_lat {
+                lat_picked += 1;
+            }
+            r_of.push(vof);
+            r_lat.push(vlat);
+            r_auto.push(vauto);
         }
         r_of.sort_by(|a, b| a.total_cmp(b));
         r_lat.sort_by(|a, b| a.total_cmp(b));
@@ -491,7 +518,7 @@ fn run_r132_1(max_cons: &mut f64) -> bool {
 
     // Nonlinear 8-step map
     let (mut nl_of, mut nl_lat, mut nl_auto, mut nl_chose_of) = (0.0, 0.0, 0.0, 0usize);
-    for s in 0..N_SEEDS {
+    let rows_nl = par_map_seeds(N_SEEDS, |s| {
         let seed = BASE_SEED + (s as u64);
         let mut cfg = UnifiedDynConfig::new(1, 2, seed);
         cfg.substeps = 1;
@@ -509,9 +536,7 @@ fn run_r132_1(max_cons: &mut f64) -> bool {
             p = (0.75 * p * p - 0.35 + 0.35 * u).clamp(-1.0, 1.0);
             ag.step_transition(a, 0.0, &[p], false, true);
         }
-        if !ag.stats().prefer_latent_rollout {
-            nl_chose_of += 1;
-        }
+        let chose_of = !ag.stats().prefer_latent_rollout;
         let mut ev = ag.clone();
         let (mut so, mut sl, mut sa) = (0.0, 0.0, 0.0);
         for _ in 0..64 {
@@ -534,9 +559,20 @@ fn run_r132_1(max_cons: &mut f64) -> bool {
             p = (0.75 * p * p - 0.35 + 0.35 * if a0 == 1 { 1.0 } else { -1.0 }).clamp(-1.0, 1.0);
             ev.step_transition(a0, 0.0, &[p], false, false);
         }
-        nl_of += (so / 512.0).sqrt() / (N_SEEDS as f64);
-        nl_lat += (sl / 512.0).sqrt() / (N_SEEDS as f64);
-        nl_auto += (sa / 512.0).sqrt() / (N_SEEDS as f64);
+        (
+            chose_of,
+            (so / 512.0).sqrt(),
+            (sl / 512.0).sqrt(),
+            (sa / 512.0).sqrt(),
+        )
+    });
+    for (chose_of, ro, rl, ra) in rows_nl {
+        if chose_of {
+            nl_chose_of += 1;
+        }
+        nl_of += ro / (N_SEEDS as f64);
+        nl_lat += rl / (N_SEEDS as f64);
+        nl_auto += ra / (N_SEEDS as f64);
     }
     println!(
         "  1b [Det Nonlin 8s ]: ObsFed={nl_of:.5} | Latent={nl_lat:.5} | Auto={nl_auto:.5} (ObsFed={nl_chose_of}/{N_SEEDS})"
@@ -565,7 +601,7 @@ fn run_r132_1(max_cons: &mut f64) -> bool {
         best_a0
     };
     let (mut mpc_of, mut mpc_lat, mut mpc_au, mut mpc_lat_cnt) = (0.0, 0.0, 0.0, 0usize);
-    for s in 0..N_SEEDS {
+    let rows_mpc = par_map_seeds(N_SEEDS, |s| {
         let seed = BASE_SEED + (s as u64);
         let mut cfg = UnifiedDynConfig::new(1, 2, seed);
         cfg.substeps = 2;
@@ -588,10 +624,8 @@ fn run_r132_1(max_cons: &mut f64) -> bool {
                 ag.step_observe(&[p], None);
             }
         }
-        *max_cons = max_cons.max(ag.conservation_error());
-        if ag.stats().prefer_latent_rollout {
-            mpc_lat_cnt += 1;
-        }
+        let cons = ag.conservation_error();
+        let pref_lat = ag.stats().prefer_latent_rollout;
         let run_cl = |mode: RolloutMode| -> f64 {
             let mut ev = ag.clone();
             ev.reset_episode();
@@ -607,9 +641,22 @@ fn run_r132_1(max_cons: &mut f64) -> bool {
             }
             err / 256.0
         };
-        mpc_of += run_cl(RolloutMode::ObsFed) / (N_SEEDS as f64);
-        mpc_lat += run_cl(RolloutMode::Latent) / (N_SEEDS as f64);
-        mpc_au += run_cl(RolloutMode::Auto) / (N_SEEDS as f64);
+        (
+            cons,
+            pref_lat,
+            run_cl(RolloutMode::ObsFed),
+            run_cl(RolloutMode::Latent),
+            run_cl(RolloutMode::Auto),
+        )
+    });
+    for (cons, pref_lat, vof, vlat, vau) in rows_mpc {
+        *max_cons = max_cons.max(cons);
+        if pref_lat {
+            mpc_lat_cnt += 1;
+        }
+        mpc_of += vof / (N_SEEDS as f64);
+        mpc_lat += vlat / (N_SEEDS as f64);
+        mpc_au += vau / (N_SEEDS as f64);
     }
     println!(
         "  1b [PosOnly MPC 6 ]: ObsFed={mpc_of:.4} | Latent={mpc_lat:.4} | Auto={mpc_au:.4} (lat={mpc_lat_cnt}/{N_SEEDS})"
@@ -630,7 +677,7 @@ fn run_r132_1(max_cons: &mut f64) -> bool {
         ("2B EmptyPool [NoLD]", false),
     ] {
         let (mut z_cnt, mut bc_cnt, mut acc_raw, mut acc_dec) = (0usize, 0usize, 0.0, 0.0);
-        for s in 0..N_SEEDS {
+        let rows = par_map_seeds(N_SEEDS, |s| {
             let seed = BASE_SEED + (s as u64);
             let mut cfg = UnifiedDynConfig::new(3, 2, seed);
             cfg.substeps = 1;
@@ -653,17 +700,12 @@ fn run_r132_1(max_cons: &mut f64) -> bool {
                 b = nb;
                 c = nc;
             }
-            *max_cons = max_cons.max(ag.conservation_error());
+            let cons = ag.conservation_error();
             let units = ag.units();
-            if units
+            let has_z = units
                 .iter()
-                .any(|u| u.c > 0.0 && u.ext_grounded && is_z(u.j, u.k, u.l))
-            {
-                z_cnt += 1;
-            }
-            if units.iter().any(|u| u.c > 0.0 && is_bc(u.j, u.k, u.l)) {
-                bc_cnt += 1;
-            }
+                .any(|u| u.c > 0.0 && u.ext_grounded && is_z(u.j, u.k, u.l));
+            let has_bc = units.iter().any(|u| u.c > 0.0 && is_bc(u.j, u.k, u.l));
             let mut ev = ag.clone();
             let (mut hr, mut hd) = (0.0, 0.0);
             for _ in 0..256 {
@@ -695,8 +737,18 @@ fn run_r132_1(max_cons: &mut f64) -> bool {
                 b = nb;
                 c = nc;
             }
-            acc_raw += (hr / 256.0) / (N_SEEDS as f64);
-            acc_dec += (hd / 256.0) / (N_SEEDS as f64);
+            (cons, has_z, has_bc, hr / 256.0, hd / 256.0)
+        });
+        for (cons, has_z, has_bc, ar, ad) in rows {
+            *max_cons = max_cons.max(cons);
+            if has_z {
+                z_cnt += 1;
+            }
+            if has_bc {
+                bc_cnt += 1;
+            }
+            acc_raw += ar / (N_SEEDS as f64);
+            acc_dec += ad / (N_SEEDS as f64);
         }
         println!(
             "  1c [{label}]: z={z_cnt}/{N_SEEDS} bc={bc_cnt}/{N_SEEDS} | raw={:.2}% dec={:.2}%",
@@ -736,7 +788,7 @@ fn run_r132_4(max_cons: &mut f64) -> bool {
         let mut parts = Vec::new();
         for (pi, &(pname, pol_opt)) in policies.iter().enumerate() {
             let (mut ret_sum, mut late_sum, mut act_sum, mut snap_ok) = (0.0, 0.0, 0.0, 0usize);
-            for s in 0..N_SEEDS {
+            let rows = par_map_seeds(N_SEEDS, |s| {
                 let seed = BASE_SEED + (s as u64);
                 let mut cfg = UnifiedDynConfig::new(3, 2, seed);
                 cfg.substeps = 1;
@@ -823,16 +875,21 @@ fn run_r132_4(max_cons: &mut f64) -> bool {
                         ret_late += y2 / ((n_win / 2) as f64);
                     }
                 }
-                *max_cons = max_cons.max(ag.conservation_error());
+                let cons = ag.conservation_error();
                 let snap = save_bytes(&ag).unwrap();
                 let _ = ag
                     .rollout_plan_calibrated(&[0, 1], pol_opt.unwrap_or(CompositePolicy::Compete));
-                if snap == save_bytes(&ag).unwrap() {
+                let s_ok = snap == save_bytes(&ag).unwrap();
+                (cons, s_ok, ret_all, ret_late, act_w / (n_win as f64))
+            });
+            for (cons, s_ok, ret_all, ret_late, act_frac) in rows {
+                *max_cons = max_cons.max(cons);
+                if s_ok {
                     snap_ok += 1;
                 }
                 ret_sum += ret_all / (N_SEEDS as f64);
                 late_sum += ret_late / (N_SEEDS as f64);
-                act_sum += (act_w / (n_win as f64)) / (N_SEEDS as f64);
+                act_sum += act_frac / (N_SEEDS as f64);
             }
             ok &= snap_ok == N_SEEDS;
             rets[pi] = ret_sum;
@@ -890,7 +947,7 @@ fn run_r132_4(max_cons: &mut f64) -> bool {
         let (mut rz_s, mut rr_s, mut rs_s, mut rc_s, mut rp_s, mut rd_s) =
             (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
         let (mut wz, mut wr, mut ws, mut wc) = (0usize, 0usize, 0usize, 0usize);
-        for s in 0..N_SEEDS {
+        let rows = par_map_seeds(N_SEEDS, |s| {
             let seed = BASE_SEED + (s as u64);
             let empty_pool = matches!(
                 spec,
@@ -946,23 +1003,23 @@ fn run_r132_4(max_cons: &mut f64) -> bool {
                     }
                 }
             }
-            *max_cons = max_cons.max(ag.conservation_error());
+            let cons = ag.conservation_error();
             let cs = ag.composite_credit_for(0, 1, CompositePolicy::Compete);
-            let sign_lam = if let Some(ref snap) = cs {
-                match snap.winner {
-                    CompositeWinner::Zero => wz += 1,
-                    CompositeWinner::Raw => wr += 1,
-                    CompositeWinner::SignOnly => ws += 1,
-                    CompositeWinner::Continuous => wc += 1,
-                }
-                if snap.sign_passed && (snap.lambda_hat > 0.0 || snap.dir_neg_passed) {
+            let (w_tag, sign_lam) = if let Some(ref snap) = cs {
+                let wt = match snap.winner {
+                    CompositeWinner::Zero => 0u8,
+                    CompositeWinner::Raw => 1,
+                    CompositeWinner::SignOnly => 2,
+                    CompositeWinner::Continuous => 3,
+                };
+                let sl = if snap.sign_passed && (snap.lambda_hat > 0.0 || snap.dir_neg_passed) {
                     snap.lambda_hat.signum()
                 } else {
                     0.0
-                }
+                };
+                (wt, sl)
             } else {
-                wz += 1;
-                0.0
+                (0u8, 0.0)
             };
 
             let mut ev = ag.clone();
@@ -1034,13 +1091,23 @@ fn run_r132_4(max_cons: &mut f64) -> bool {
                     }
                 }
             }
-            let inv = 1.0 / (512.0 * (N_SEEDS as f64));
-            rz_s += rz * inv;
-            rr_s += rr * inv;
-            rs_s += rs * inv;
-            rc_s += rc * inv;
-            rp_s += rp * inv;
-            rd_s += rd * inv;
+            (cons, w_tag, [rz, rr, rs, rc, rp, rd])
+        });
+        let inv = 1.0 / (512.0 * (N_SEEDS as f64));
+        for (cons, w_tag, r) in rows {
+            *max_cons = max_cons.max(cons);
+            match w_tag {
+                1 => wr += 1,
+                2 => ws += 1,
+                3 => wc += 1,
+                _ => wz += 1,
+            }
+            rz_s += r[0] * inv;
+            rr_s += r[1] * inv;
+            rs_s += r[2] * inv;
+            rc_s += r[3] * inv;
+            rp_s += r[4] * inv;
+            rd_s += r[5] * inv;
         }
         println!(
             "  4b [{label}]: win(Z/R/S/C)={wz}/{wr}/{ws}/{wc} | reg: Zero={rz_s:.4} Raw={rr_s:.4} Sign={rs_s:.4} Cont={rc_s:.4} Comp={rp_s:.4} Dec={rd_s:.4}"

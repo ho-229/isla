@@ -7,6 +7,7 @@ use isla_core::{
     Src, TakeoverConfig, TakeoverController, UnifiedDynAgent, UnifiedDynConfig, VerifyMode,
     save_bytes,
 };
+use isla_lab::par_map_seeds;
 
 const N_SEEDS: usize = 12;
 
@@ -58,8 +59,7 @@ fn bernoulli_mean(p: f64, n: usize, rng: &mut u64) -> f64 {
 #[test]
 fn dev130_1_coord_drift_and_inertial_rollout() {
     // 1a: Cross-action coordinate invariance across 12 dev seeds
-    let mut bit_exact = 0usize;
-    for s in 0..N_SEEDS {
+    let rows = par_map_seeds(N_SEEDS, |s| {
         let seed = 9000 + (s as u64);
         let mut cfg = UnifiedDynConfig::new(1, 2, seed);
         cfg.substeps = 1;
@@ -90,7 +90,11 @@ fn dev130_1_coord_drift_and_inertial_rollout() {
         }
         ag.step_observe(&[0.0], None);
         let q0_after = ag.query_reward(0);
-        if (q0_before - 0.5).abs() < 1e-3 && q0_before.to_bits() == q0_after.to_bits() {
+        (q0_before - 0.5).abs() < 1e-3 && q0_before.to_bits() == q0_after.to_bits()
+    });
+    let mut bit_exact = 0usize;
+    for ok in rows {
+        if ok {
             bit_exact += 1;
         }
     }
@@ -106,7 +110,7 @@ fn dev130_1_coord_drift_and_inertial_rollout() {
         let mut rmse1_sum = 0.0;
         let mut rmse16_sum = 0.0;
         let mut isolated = 0usize;
-        for s in 0..N_SEEDS {
+        let rows = par_map_seeds(N_SEEDS, |s| {
             let seed = 9000 + (s as u64);
             let mut er = seed * 1009 + 1;
             let mut cfg = UnifiedDynConfig::new(2, 2, seed);
@@ -191,11 +195,18 @@ fn dev130_1_coord_drift_and_inertial_rollout() {
             if snap_mb != eval_ag.model_bytes().unwrap() {
                 ok_iso = false;
             }
+            (
+                (sq1 / (2.0 * 64.0)).sqrt(),
+                (sq16 / (2.0 * 64.0 * 16.0)).sqrt(),
+                ok_iso,
+            )
+        });
+        for (r1, r16, ok_iso) in rows {
             if ok_iso {
                 isolated += 1;
             }
-            rmse1_sum += (sq1 / (2.0 * 64.0)).sqrt() / (N_SEEDS as f64);
-            rmse16_sum += (sq16 / (2.0 * 64.0 * 16.0)).sqrt() / (N_SEEDS as f64);
+            rmse1_sum += r1 / (N_SEEDS as f64);
+            rmse16_sum += r16 / (N_SEEDS as f64);
         }
         eprintln!(
             "  dev130_1b [{label}]: rmse_1step={rmse1_sum:.6} | rmse_16step={rmse16_sum:.6} | rollout_isolated={isolated}/{N_SEEDS}"
@@ -216,7 +227,7 @@ fn dev130_2_zero_marginal_composition_and_trophic() {
         let mut solved = 0usize;
         let mut zero_c_fed = 0usize;
         let mut max_cons = 0.0f64;
-        for s in 0..N_SEEDS {
+        let rows = par_map_seeds(N_SEEDS, |s| {
             let seed = 9012 + (s as u64);
             let mut er = seed * 2011 + 1;
             let mut pr = seed * 2011 + 2;
@@ -267,20 +278,29 @@ fn dev130_2_zero_marginal_composition_and_trophic() {
                 }
             }
             let acc = (ok as f64) / 512.0;
+            let zero_c = ag
+                .units()
+                .iter()
+                .any(|u| u.c == 0.0 && u.trophic_in_total > 0.5);
+            (
+                acc,
+                zero_c,
+                ag.conservation_error(),
+                ag.dangling_ref_count(),
+                ag.active_set_consistent(),
+            )
+        });
+        for (acc, zero_c, cons, dangling, consistent) in rows {
             acc_sum += acc / (N_SEEDS as f64);
             if acc >= 0.90 {
                 solved += 1;
             }
-            if ag
-                .units()
-                .iter()
-                .any(|u| u.c == 0.0 && u.trophic_in_total > 0.5)
-            {
+            if zero_c {
                 zero_c_fed += 1;
             }
-            max_cons = max_cons.max(ag.conservation_error());
-            assert_eq!(ag.dangling_ref_count(), 0);
-            assert!(ag.active_set_consistent());
+            max_cons = max_cons.max(cons);
+            assert_eq!(dangling, 0);
+            assert!(consistent);
         }
         eprintln!(
             "  dev130_2  [4-bit abcd {label}]: acc={acc_sum:.4} | sol={solved}/{N_SEEDS} | zero_c_fed={zero_c_fed}/{N_SEEDS} | max_cons={max_cons:.2e}"
@@ -298,7 +318,7 @@ fn dev130_3_wn_silence_and_dormant_recovery() {
         ("4ch Cont PredObs", 4usize, 2usize, false, true),
     ] {
         let mut silent = 0usize;
-        for s in 0..N_SEEDS {
+        let rows = par_map_seeds(N_SEEDS, |s| {
             let seed = 9024 + (s as u64);
             let mut er = seed * 3001 + 1;
             let mut pr = seed * 3001 + 2;
@@ -334,7 +354,10 @@ fn dev130_3_wn_silence_and_dormant_recovery() {
                 let no = mk_o(&mut er);
                 ag.step_transition_with_policy(a, Some(&ps), r, &no, false, true);
             }
-            if ag.stats().max_c_seen == 0.0 && ag.conservation_error() < 1e-12 {
+            ag.stats().max_c_seen == 0.0 && ag.conservation_error() < 1e-12
+        });
+        for ok in rows {
+            if ok {
                 silent += 1;
             }
         }
@@ -347,7 +370,7 @@ fn dev130_3_wn_silence_and_dormant_recovery() {
         let mut p2_zero = 0usize;
         let mut p3_600 = 0.0;
         let mut same_id = 0usize;
-        for s in 0..N_SEEDS {
+        let rows = par_map_seeds(N_SEEDS, |s| {
             let seed = 9024 + (s as u64);
             let mut er = seed * 3019 + 1;
             let mut pr = seed * 3019 + 2;
@@ -399,9 +422,7 @@ fn dev130_3_wn_silence_and_dormant_recovery() {
                 ];
                 ag.step_transition_with_policy(a, Some(&ps), r, &obs, false, true);
             }
-            if ag.stats().active_unit_count == 0 {
-                p2_zero += 1;
-            }
+            let p2_z = ag.stats().active_unit_count == 0;
             for _ in 0..600 {
                 let (ps, _) = ag.query_action_policy(0.20);
                 let a = sample_p(&ps, &mut pr);
@@ -432,12 +453,18 @@ fn dev130_3_wn_silence_and_dormant_recovery() {
                     ok += 1;
                 }
             }
-            p3_600 += ((ok as f64) / 256.0) / (N_SEEDS as f64);
-            if ag
+            let same = ag
                 .units()
                 .iter()
-                .any(|u| u.c > 0.0 && p1_ids.contains(&u.id))
-            {
+                .any(|u| u.c > 0.0 && p1_ids.contains(&u.id));
+            (p2_z, ok, same)
+        });
+        for (p2_z, ok, same) in rows {
+            if p2_z {
+                p2_zero += 1;
+            }
+            p3_600 += ((ok as f64) / 256.0) / (N_SEEDS as f64);
+            if same {
                 same_id += 1;
             }
         }
@@ -515,17 +542,11 @@ fn dev130_4_experience_shaped_plasticity() {
         }
         0.5 * tot
     };
-    let mut adapt_scores = vec![0.0; N_SEEDS];
+    let adapt_scores = par_map_seeds(N_SEEDS, |s| run_bi(9036 + s as u64, true, 0.9992));
     let mut best_fixed_mean = 0.0f64;
     let mut best_fixed_scores = vec![0.0; N_SEEDS];
-    for (s, sc) in adapt_scores.iter_mut().enumerate() {
-        *sc = run_bi(9036 + s as u64, true, 0.9992);
-    }
     for &lam in &fixed_lams {
-        let mut scs = vec![0.0; N_SEEDS];
-        for (s, sc) in scs.iter_mut().enumerate() {
-            *sc = run_bi(9036 + s as u64, false, lam);
-        }
+        let scs = par_map_seeds(N_SEEDS, |s| run_bi(9036 + s as u64, false, lam));
         let m = scs.iter().sum::<f64>() / (N_SEEDS as f64);
         if m > best_fixed_mean {
             best_fixed_mean = m;
@@ -548,7 +569,7 @@ fn dev130_4_experience_shaped_plasticity() {
     let mut am_wins = 0usize;
     let mut af_sum = 0.0;
     let mut am_sum = 0.0;
-    for s in 0..N_SEEDS {
+    let rows = par_map_seeds(N_SEEDS, |s| {
         let seed = 9036 + (s as u64);
         let mk_pre = |is_m: bool| -> (UnifiedDynAgent, u64, [f64; 31], usize, u64) {
             let mut er = seed * 4073 + if is_m { 2 } else { 1 };
@@ -591,8 +612,6 @@ fn dev130_4_experience_shaped_plasticity() {
         let (ag_m, uid_m, buf_m, pos_m, _) = mk_pre(true);
         let a_f = ag_f.unit_alpha(uid_f).unwrap();
         let a_m = ag_m.unit_alpha(uid_m).unwrap();
-        af_sum += a_f / (N_SEEDS as f64);
-        am_sum += a_m / (N_SEEDS as f64);
 
         let eval_cont = |mut ag: UnifiedDynAgent,
                          uid: u64,
@@ -623,11 +642,16 @@ fn dev130_4_experience_shaped_plasticity() {
         let (_, r_fm) = eval_cont(ag_f, uid_f, a_m, buf_f, pos_f);
         let (_, r_mf) = eval_cont(ag_m.clone(), uid_m, a_f, buf_m, pos_m);
         let (_, r_mm) = eval_cont(ag_m, uid_m, a_m, buf_m, pos_m);
+        (a_f, a_m, r_fm > r_ff, r_mm > r_mf)
+    });
+    for (a_f, a_m, win_fm, win_mm) in rows {
+        af_sum += a_f / (N_SEEDS as f64);
+        am_sum += a_m / (N_SEEDS as f64);
         bit_exact += 1;
-        if r_fm > r_ff {
+        if win_fm {
             am_wins += 1;
         }
-        if r_mm > r_mf {
+        if win_mm {
             am_wins += 1;
         }
     }
@@ -644,8 +668,9 @@ fn dev130_5_takeover_legal_vs_echo() {
     let mut fast_echo_kept = 0usize;
     let mut legit_kept = 0usize;
     let mut dist_kept = 0usize;
-    for s in 0..N_SEEDS {
+    let rows = par_map_seeds(N_SEEDS, |s| {
         let seed = 9048 + (s as u64);
+        let mut kept = [false; 3];
         for kind in 0..3usize {
             let mut er = seed * 5003 + (kind as u64) * 31 + 1;
             let mut pr = er + 77;
@@ -696,12 +721,20 @@ fn dev130_5_takeover_legal_vs_echo() {
             let cst = ctrl.stats();
             assert_eq!(cst.misattributed_steps, 0);
             if cst.inc_id == Some(uid) && !cst.in_probation {
-                match kind {
-                    0 => fast_echo_kept += 1,
-                    1 => legit_kept += 1,
-                    _ => dist_kept += 1,
-                }
+                kept[kind] = true;
             }
+        }
+        kept
+    });
+    for kept in rows {
+        if kept[0] {
+            fast_echo_kept += 1;
+        }
+        if kept[1] {
+            legit_kept += 1;
+        }
+        if kept[2] {
+            dist_kept += 1;
         }
     }
     eprintln!(
@@ -713,8 +746,9 @@ fn dev130_5_takeover_legal_vs_echo() {
     let mut r_full = 0.0;
     let mut r_both = 0.0;
     let mut r_poff = 0.0;
-    for s in 0..N_SEEDS {
+    let rows = par_map_seeds(N_SEEDS, |s| {
         let seed = 9048 + (s as u64);
+        let mut rsums = [0.0; 3];
         for arm in 0..3usize {
             let mut er = seed * 5051 + 1;
             let mut pr = seed * 5051 + 2;
@@ -784,13 +818,14 @@ fn dev130_5_takeover_legal_vs_echo() {
                 }
                 assert_eq!(ctrl.stats().misattributed_steps, 0);
             }
-            let mean_r = rsum / (24_576.0 * N_SEEDS as f64);
-            match arm {
-                0 => r_full += mean_r,
-                1 => r_both += mean_r,
-                _ => r_poff += mean_r,
-            }
+            rsums[arm] = rsum;
         }
+        rsums
+    });
+    for rsums in rows {
+        r_full += rsums[0] / (24_576.0 * N_SEEDS as f64);
+        r_both += rsums[1] / (24_576.0 * N_SEEDS as f64);
+        r_poff += rsums[2] / (24_576.0 * N_SEEDS as f64);
     }
     eprintln!(
         "  dev130_5b [M127 Fixed-Int    ]: FullTk={r_full:.5} | Both={r_both:.5} ({:+.5}) | protOFF={r_poff:.5} ({:+.5})",
@@ -808,7 +843,7 @@ fn dev130_6_credit_self_calibration_and_price_jump() {
     let mut null_false = 0usize;
     let mut frozen_exact = 0usize;
 
-    for s in 0..N_SEEDS {
+    let rows = par_map_seeds(N_SEEDS, |s| {
         let seed = 9060 + (s as u64);
         let mut er = seed * 6007 + 1;
         let mut pr = seed * 6007 + 2;
@@ -861,6 +896,10 @@ fn dev130_6_credit_self_calibration_and_price_jump() {
         }
         let snap = sm.model_bytes().unwrap();
         let mut ok_b = true;
+        let mut r_sm = [[0.0; 256]; 3];
+        let mut r_act = [[0.0; 256]; 3];
+        let mut v_trap_arr = [0usize; 3];
+        let mut n_trap_arr = [0usize; 3];
         for (pi, &price) in [0.08, 0.55, 0.08].iter().enumerate() {
             let mut sm_f = sm.clone();
             let mut aag_f = aag.clone();
@@ -869,7 +908,7 @@ fn dev130_6_credit_self_calibration_and_price_jump() {
             aag_f.step_observe(&o, None);
             let mut n_trap = 0usize;
             let mut v_trap = 0usize;
-            for _ in 0..256 {
+            for step_i in 0..256 {
                 let trap = o[0] * o[1] > 0.0;
                 let (pc, prf) = if !trap {
                     (0.75, 0.40)
@@ -902,8 +941,8 @@ fn dev130_6_credit_self_calibration_and_price_jump() {
                 };
                 let mut ar1 = rng_u64(&mut er);
                 let mut ar2 = ar1;
-                ret_sm[pi] += eval_r(sv, est.corrected_credit, &mut ar1) / ((N_SEEDS * 256) as f64);
-                ret_act[pi] += eval_r(av, 0.35, &mut ar2) / ((N_SEEDS * 256) as f64);
+                r_sm[pi][step_i] = eval_r(sv, est.corrected_credit, &mut ar1);
+                r_act[pi][step_i] = eval_r(av, 0.35, &mut ar2);
                 o = mk_o(&mut er);
                 sm_f.step_unaudited(&o);
                 aag_f.step_transition(0, 0.0, &o, false, false);
@@ -911,10 +950,8 @@ fn dev130_6_credit_self_calibration_and_price_jump() {
             if sm_f.model_bytes().unwrap() != snap {
                 ok_b = false;
             }
-            ver_sm[pi] += (v_trap as f64) / ((n_trap.max(1) * N_SEEDS) as f64);
-        }
-        if ok_b {
-            frozen_exact += 1;
+            v_trap_arr[pi] = v_trap;
+            n_trap_arr[pi] = n_trap;
         }
 
         // Null silence check
@@ -938,7 +975,27 @@ fn dev130_6_credit_self_calibration_and_price_jump() {
                 null_sm.step_unaudited(&no);
             }
         }
-        if null_sm.stats().max_c_seen > 0.0 {
+        (
+            r_sm,
+            r_act,
+            v_trap_arr,
+            n_trap_arr,
+            ok_b,
+            null_sm.stats().max_c_seen > 0.0,
+        )
+    });
+    for (r_sm, r_act, v_trap_arr, n_trap_arr, ok_b, null_hit) in rows {
+        for pi in 0..3 {
+            for step_i in 0..256 {
+                ret_sm[pi] += r_sm[pi][step_i] / ((N_SEEDS * 256) as f64);
+                ret_act[pi] += r_act[pi][step_i] / ((N_SEEDS * 256) as f64);
+            }
+            ver_sm[pi] += (v_trap_arr[pi] as f64) / ((n_trap_arr[pi].max(1) * N_SEEDS) as f64);
+        }
+        if ok_b {
+            frozen_exact += 1;
+        }
+        if null_hit {
             null_false += 1;
         }
     }

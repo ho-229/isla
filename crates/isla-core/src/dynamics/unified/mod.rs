@@ -14,6 +14,7 @@
 //!    exact same state evolution and prediction heads while explicitly returning `Option<Vec<f64>>`
 //!    for `pred_obs` and structurally forbidding self-crediting.
 
+mod dormant;
 mod evo;
 mod latent;
 mod rollout;
@@ -26,10 +27,11 @@ use super::unified_stats::{
     cornish_fisher_t, disagreement_arms, greedy_argmax, pair_positivity, policy_prob,
 };
 pub use super::unified_stats::{
-    CompositeCreditSnap, CompositePolicy, CompositeWinner, ProbeOverrides, RolloutMode,
-    UnifiedDynConfig, UnifiedDynStats, UnifiedUnitInfo,
+    CompositeCreditSnap, CompositePolicy, CompositeWinner, DormantMetaSnap, DormantMode,
+    ProbeOverrides, RolloutMode, UnifiedDynConfig, UnifiedDynStats, UnifiedUnitInfo,
 };
 use super::{SignedSrc, Src};
+use dormant::{DormantMemoryState, DormantQueryRef};
 use latent::{ArbiterTicket, CompositeTicket, CompositeUsageHead, TRIAL_RLS_LAMBDA};
 pub use rollout::{RolloutStep, RolloutView};
 
@@ -110,6 +112,8 @@ struct UnifiedModel {
     rr_cursor: usize,
     obs_cursor: usize,
     rng: u64,
+    #[serde(default)]
+    dormant: DormantMemoryState,
 }
 
 /// Lightweight fast dynamical runtime state cloned for read-only internal rollouts (`RolloutView`).
@@ -138,16 +142,41 @@ impl UnifiedModel {
         phi
     }
 
+    #[inline]
+    pub(super) fn dormant_query_ref(&self) -> DormantQueryRef<'_> {
+        DormantQueryRef {
+            mode: self.cfg.dormant_mode,
+            act_dim: self.cfg.act_dim,
+            gamma: self.cfg.gamma,
+            units: &self.units,
+            active_ids: &self.active_ids,
+            r_core: &self.r_core,
+            u_core: &self.u_core,
+        }
+    }
+
     fn query_reward_from(&self, states: &[(u64, f64)], act: usize) -> f64 {
         let Some(head) = self.r_core.get(act) else {
             return 0.0;
         };
         let phi = self.linear_features(states);
-        head.predict(&phi)
+        if self.cfg.dormant_mode == DormantMode::Off {
+            head.predict(&phi)
+        } else {
+            let qref = self.dormant_query_ref();
+            let (r_inc, d_dorm) = self
+                .dormant
+                .query_calibrated_reward_parts(&qref, states, &phi, act);
+            r_inc + d_dorm
+        }
     }
 
     fn query_q_values_from(&self, states: &[(u64, f64)]) -> Vec<f64> {
         let phi = self.linear_features(states);
+        if self.cfg.dormant_mode != DormantMode::Off {
+            let qref = self.dormant_query_ref();
+            return self.dormant.query_calibrated_q(&qref, states, &phi);
+        }
         let gamma = self.cfg.gamma;
         let use_td = gamma > 0.0 && self.u_core.len() == self.cfg.act_dim;
         (0..self.cfg.act_dim)
@@ -317,6 +346,7 @@ impl UnifiedDynAgent {
                 rr_cursor: 0,
                 obs_cursor: 0,
                 rng,
+                dormant: DormantMemoryState::default(),
             },
             rt: DynRuntime {
                 states: Vec::new(),
@@ -513,6 +543,10 @@ impl UnifiedDynAgent {
                 for w in &mut u.w_trial {
                     *w = (*w * factor).clamp(-1e6, 1e6);
                 }
+                for w in &mut u.w_mem {
+                    *w = (*w * factor).clamp(-1e6, 1e6);
+                }
+                self.model.dormant.rescale_unit_column(u.id, factor);
                 for w in &mut u.w_swap {
                     *w = (*w * factor).clamp(-1e6, 1e6);
                 }
@@ -729,121 +763,6 @@ impl UnifiedDynAgent {
         }
     }
 
-    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
-    fn leave_one_active_out(
-        &self,
-        states_before: &[(u64, f64)],
-        q_full: &[f64],
-        r_pred: f64,
-        obs_preds: &[f64],
-        pred_obs_on: bool,
-        act: usize,
-        use_td: bool,
-        gamma: f64,
-    ) -> (
-        Vec<Vec<f64>>,
-        Vec<f64>,
-        Vec<Vec<f64>>,
-        Vec<bool>,
-        Vec<(u64, f64, bool)>,
-    ) {
-        let act_dim = self.model.cfg.act_dim;
-        let obs_dim = self.model.cfg.obs_dim;
-        let n_active = self.model.active_ids.len();
-        let mut q_minus_active: Vec<Vec<f64>> = Vec::with_capacity(n_active);
-        let mut r_minus_active: Vec<f64> = Vec::with_capacity(n_active);
-        let mut obs_minus_active: Vec<Vec<f64>> = Vec::with_capacity(n_active);
-        let mut active_protected: Vec<bool> = Vec::with_capacity(n_active);
-        let mut active_nonfixed: Vec<(u64, f64, bool)> = Vec::new();
-        for (ap, &aid) in self.model.active_ids.iter().enumerate() {
-            let (xc, c_b, fixed, act_prot, ag) =
-                self.model.units.iter().find(|u| u.id == aid).map_or(
-                    (0.0, 0.0, true, true, 0.0),
-                    |u| {
-                        (
-                            lookup_state(states_before, u.id) - u.x_mean,
-                            u.c,
-                            u.fixed_seed,
-                            u.fixed_seed || u.act_proven,
-                            u.act_stat.total_gain(),
-                        )
-                    },
-                );
-            let qm: Vec<f64> = (0..act_dim)
-                .map(|a| {
-                    let wr = self.model.r_core[a].weight(1 + ap);
-                    let wu = if use_td {
-                        self.model.u_core[a].weight(1 + ap)
-                    } else {
-                        0.0
-                    };
-                    q_full[a] - c_b * (wr + gamma * wu) * xc
-                })
-                .collect();
-            let rm = r_pred - c_b * self.model.r_core[act].weight(1 + ap) * xc;
-            let om: Vec<f64> = if pred_obs_on {
-                (0..obs_dim)
-                    .map(|d| obs_preds[d] - c_b * self.model.obs_core[act][d].weight(1 + ap) * xc)
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            q_minus_active.push(qm);
-            r_minus_active.push(rm);
-            obs_minus_active.push(om);
-            active_protected.push(act_prot);
-            if !fixed {
-                active_nonfixed.push((aid, ag, act_prot));
-            }
-        }
-        active_nonfixed.sort_by(|a, b| {
-            a.2.cmp(&b.2)
-                .then_with(|| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
-                .then_with(|| a.0.cmp(&b.0))
-        });
-        (
-            q_minus_active,
-            r_minus_active,
-            obs_minus_active,
-            active_protected,
-            active_nonfixed,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn adaptive_alpha_grad(
-        r_core_act: &LinRls,
-        obs_core_act: Option<&[LinRls]>,
-        l_full_bg_ema: f64,
-        ap: usize,
-        c_before: f64,
-        sens: f64,
-        err_r_bg: f64,
-        s_r_pre: Option<f64>,
-        err_obs: &[f64],
-        s_obs_pre: &[Option<f64>],
-        active_obs_var_cnt: usize,
-        inv_obs_var_cnt: f64,
-    ) -> f64 {
-        let mut grad_sum = 0.0;
-        if let Some(sr) = s_r_pre {
-            let wr = r_core_act.weight(1 + ap);
-            grad_sum += err_r_bg * c_before * wr * sens / l_full_bg_ema.max(sr * 1e-6);
-        }
-        if let Some(obs_heads) = obs_core_act
-            && active_obs_var_cnt > 0
-        {
-            for (d, &eo) in err_obs.iter().enumerate() {
-                let Some(so) = s_obs_pre[d] else {
-                    continue;
-                };
-                let wo = obs_heads[d].weight(1 + ap);
-                grad_sum += (eo * c_before * wo * sens / so) * inv_obs_var_cnt;
-            }
-        }
-        grad_sum.clamp(-2.0, 2.0)
-    }
-
     fn update_unit_post_stats(
         u: &mut UniUnit,
         x_raw: f64,
@@ -877,6 +796,7 @@ impl UnifiedDynAgent {
         phi_before: &[f64],
         phi_bg: &[f64],
         r_pred: f64,
+        d_dorm_act: f64,
         l_base_raw: f64,
         err_obs: &[f64],
         err_ob_raw: &[f64],
@@ -899,7 +819,7 @@ impl UnifiedDynAgent {
         let dir_f = self.model.cfg.enable_directional_forgetting;
         self.model.r_core[act].update_with_mode_ex(
             phi_before,
-            reward,
+            reward - d_dorm_act,
             base_lam,
             self.model.cfg.enable_adaptive_rls,
             dir_f,
@@ -1173,6 +1093,16 @@ impl UnifiedDynAgent {
         let b_state_bg = b_state + bg_delta;
         let pi_full = greedy_argmax(&q_full);
 
+        let d_dorm_act = if self.model.cfg.dormant_mode == DormantMode::Off {
+            0.0
+        } else {
+            let qref = self.model.dormant_query_ref();
+            self.model
+                .dormant
+                .query_calibrated_reward_parts(&qref, &states_before, &phi_before, act)
+                .1
+        };
+
         let (valid_probs, full_ipw_mu) = self.validate_action_probs(action_probs, act);
 
         // 2. Advance online multi-step rollout arbiter & 2-step compositional `G(lambda)` audit
@@ -1337,6 +1267,11 @@ impl UnifiedDynAgent {
         // Precompute exact FWL orthogonalized features for all units, then audit generalized
         // innovations `i -> innov_j` strictly onto externally-grounded active targets.
         let mut x_perp_by_unit = Vec::with_capacity(self.model.units.len());
+        let mut x_dorm_by_unit = if self.model.cfg.dormant_mode != DormantMode::Off {
+            Vec::with_capacity(self.model.units.len())
+        } else {
+            Vec::new()
+        };
         for u in &mut self.model.units {
             let x_raw = lookup_state(&states_before, u.id);
             let xc = x_raw - u.x_mean;
@@ -1358,6 +1293,13 @@ impl UnifiedDynAgent {
                 x_raw - proj
             };
             x_perp_by_unit.push(x_perp);
+            if self.model.cfg.dormant_mode != DormantMode::Off {
+                x_dorm_by_unit.push(DormantMemoryState::unit_x_zero_origin(
+                    u,
+                    &states_before,
+                    &phi_before,
+                ));
+            }
         }
         let (state_promo, state_stay) = if !terminal && pred_obs_on {
             self.audit_grounded_innovations(&states_before, &direct_carry, &x_perp_by_unit, act)
@@ -1492,7 +1434,7 @@ impl UnifiedDynAgent {
                     err_r_bg
                 };
                 let grp = if let Some(sr) = s_r_pre {
-                    let pred_term = if bg_pos.is_some() { self_bg_term } else { zr };
+                    let pred_term = self_bg_term + zr;
                     let g = CANON_VAR
                         * (e_pred_ref * e_pred_ref - (e_pred_ref - pred_term).powi(2))
                         / sr;
@@ -1858,6 +1800,13 @@ impl UnifiedDynAgent {
                     u.ext_grounded = false;
                     if c_before > 0.0 {
                         u.act_stat = TwoArmStat::new();
+                        if self.model.cfg.dormant_mode != DormantMode::Off {
+                            u.w_trial.fill(0.0);
+                            u.w_sxx.fill(0.0);
+                            u.w_swap.fill(0.0);
+                            u.w_swap_sxx.fill(0.0);
+                            u.stat = super::unified_stats::BlockStat::new();
+                        }
                     }
                 }
                 if (c_before == 0.0) != (u.c == 0.0) {
@@ -1877,6 +1826,22 @@ impl UnifiedDynAgent {
                         ));
                     }
                 }
+            }
+
+            if let Some(ap) = active_pos {
+                let currently_valid = (u.stat.blocks() >= 4
+                    && u.stat.gain_mean() > ACTIVATE_MIN_GAIN
+                    && t_pred >= 2.5)
+                    || u.act_proven
+                    || unit_mastery
+                    || u.fixed_seed;
+                DormantMemoryState::update_active_consolidation(
+                    u,
+                    &self.model.r_core,
+                    ap,
+                    g_r_act,
+                    currently_valid,
+                );
             }
 
             if u.c > step_max_c {
@@ -1924,6 +1889,25 @@ impl UnifiedDynAgent {
             );
         }
 
+        // 4b. Update Stage 13.5 dormant memory geometry & fast prequential calibration (when enabled).
+        if self.model.cfg.dormant_mode != DormantMode::Off {
+            self.model.dormant.step_update(
+                self.model.cfg.dormant_mode,
+                self.model.cfg.probes.shuffle_dormant_prior,
+                act_dim,
+                cur_step,
+                &self.model.active_ids,
+                &self.model.r_core,
+                &mut self.model.units,
+                &phi_before,
+                &x_dorm_by_unit,
+                act,
+                reward,
+                d_dorm_act,
+                s_r_pre,
+            );
+        }
+
         // 5. Update strictly linear fixed-origin RLS heads & post-evaluation target variances `S_{k, t}`.
         self.update_readouts_and_variances(
             act,
@@ -1934,6 +1918,7 @@ impl UnifiedDynAgent {
             &phi_before,
             &phi_bg,
             r_pred,
+            d_dorm_act,
             l_base_raw,
             &err_obs,
             &err_ob_raw,
