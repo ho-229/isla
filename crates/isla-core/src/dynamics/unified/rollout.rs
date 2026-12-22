@@ -240,6 +240,7 @@ impl UnifiedDynAgent {
                     *w = (*w * factor).clamp(-1e6, 1e6);
                 }
                 self.model.dormant.rescale_unit_column(u.id, factor);
+                self.model.org_shadow.rescale_unit_column(u.id, factor);
                 for w in &mut u.w_swap {
                     *w = (*w * factor).clamp(-1e6, 1e6);
                 }

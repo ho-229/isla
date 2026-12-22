@@ -888,7 +888,8 @@ impl UnifiedDynAgent {
         let (valid_probs, full_ipw_mu) = self.validate_action_probs(action_probs, act);
 
         // 2. Advance online multi-step rollout arbiter & 2-step compositional `G(lambda)` audit
-        //    BEFORE updating model weights, then advance fast dynamics to next state.
+        //    BEFORE updating model weights, compute pre-scale prediction errors, and run
+        //    pre-expansion `org_shadow` evaluation BEFORE `maybe_expand_obs_scale(next_obs)`.
         if pred_obs_on {
             self.step_rollout_arbiter(act, next_obs, true);
             self.step_composite_audit(
@@ -900,37 +901,6 @@ impl UnifiedDynAgent {
                 true,
             );
         }
-        if !terminal && self.maybe_expand_obs_scale(next_obs) {
-            states_before = self.rt.states.clone();
-            v_states_before = self.rt.v_states.clone();
-            phi_before = self.linear_features(&states_before);
-            phi_state_before = self.model.state_features(&states_before);
-            phi_bg = self.bg_features(&states_before);
-        }
-        let mut direct_carry = Vec::new();
-        let (v_next_obs, u_target) = if terminal {
-            self.reset_episode();
-            (0.0, 0.0)
-        } else {
-            direct_carry = advance_runtime(
-                &self.model,
-                &mut self.rt,
-                next_obs,
-                Some(act),
-                outcome,
-                None,
-            );
-            if use_td {
-                let qs_next = self.query_q_values();
-                let v_next = qs_next
-                    .into_iter()
-                    .fold(f64::NEG_INFINITY, f64::max)
-                    .clamp(-10.0, 10.0);
-                (v_next, v_next - v_base_pred)
-            } else {
-                (0.0, 0.0)
-            }
-        };
 
         // 3. Organism-level dimensionless prediction surplus (`0.25 * Delta_L / S_{k, t-1}`).
         let err_r = reward - r_pred;
@@ -998,6 +968,55 @@ impl UnifiedDynAgent {
         let mastery_silence = valid_probs.is_some_and(|ps| {
             ps.iter().copied().fold(0.0f64, f64::max) > 0.99 && (l_r_bg_norm + l_obs_norm) <= 0.01
         });
+
+        if self.model.cfg.enable_org_shadow {
+            self.eval_org_shadow_pre_update(
+                &states_before,
+                act,
+                reward,
+                next_obs,
+                pred_obs_on,
+                &q_full,
+                err_r,
+                &err_obs,
+                s_r_pre,
+                &s_obs_res_pre,
+                valid_probs,
+                b_state_bg,
+            );
+        }
+
+        if !terminal && self.maybe_expand_obs_scale(next_obs) {
+            states_before = self.rt.states.clone();
+            v_states_before = self.rt.v_states.clone();
+            phi_before = self.linear_features(&states_before);
+            phi_state_before = self.model.state_features(&states_before);
+            phi_bg = self.bg_features(&states_before);
+        }
+        let mut direct_carry = Vec::new();
+        let (v_next_obs, u_target) = if terminal {
+            self.reset_episode();
+            (0.0, 0.0)
+        } else {
+            direct_carry = advance_runtime(
+                &self.model,
+                &mut self.rt,
+                next_obs,
+                Some(act),
+                outcome,
+                None,
+            );
+            if use_td {
+                let qs_next = self.query_q_values();
+                let v_next = qs_next
+                    .into_iter()
+                    .fold(f64::NEG_INFINITY, f64::max)
+                    .clamp(-10.0, 10.0);
+                (v_next, v_next - v_base_pred)
+            } else {
+                (0.0, 0.0)
+            }
+        };
 
         // Record scaled experience frame for ring-rotation-invariant nomination.
         self.push_nomination_frame(
@@ -1808,20 +1827,14 @@ impl UnifiedDynAgent {
         }
 
         let org_decision = if self.model.cfg.enable_org_shadow {
-            self.eval_and_update_org_shadow(
+            self.update_and_decide_org_shadow(
                 cur_step,
                 &states_before,
                 act,
                 reward,
                 next_obs,
                 pred_obs_on,
-                &q_full,
-                err_r,
-                &err_obs,
                 s_r_pre,
-                &s_obs_res_pre,
-                valid_probs,
-                b_state_bg,
                 var_prior,
                 min_act_gain,
                 mastery_silence,

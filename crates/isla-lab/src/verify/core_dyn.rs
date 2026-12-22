@@ -323,6 +323,260 @@ pub(super) fn check_coordinate_and_rollout() -> bool {
         }
     }
 
+    // 1e. Stage 13.7 P0 regression guards (16 seeds each):
+    //     (i) `next_obs` scale expansion (`0.25 -> 8.0`) must NEVER leak backward into current-step
+    //         shadow reward credit (`AddPairShadow` & `DropShadow`) and must covariantly rescale;
+    //     (ii) `terminal = true` on a `DropShadow` decision tick must NEVER erase accumulated
+    //         historical `keep_obs_stats` or drop a valid obs predictor.
+    {
+        for seed in 9100u64..9116 {
+            // (i-a) AddPairShadow next_obs scale expansion isolation
+            let mut cfg = UnifiedDynConfig::new(2, 2, seed);
+            cfg.substeps = 2;
+            cfg.max_units = 6;
+            cfg.max_active_units = 4;
+            cfg.enable_evolution = false;
+            cfg.enable_gating = false;
+            cfg.disable_incumbent_calibration = true;
+            cfg.enable_org_shadow = true;
+            let mut ag = UnifiedDynAgent::new(cfg);
+            let u_s = ag.add_unit(
+                SignedSrc::new(Src::Obs(0), false),
+                SignedSrc::ONE,
+                SignedSrc::ONE,
+                1.0,
+                false,
+            );
+            let u_z = ag.add_unit(
+                SignedSrc::new(Src::Obs(1), false),
+                SignedSrc::ONE,
+                SignedSrc::ONE,
+                0.125,
+                false,
+            );
+            let _u_sz = ag.add_unit(
+                SignedSrc::new(Src::Unit(u_s), false),
+                SignedSrc::new(Src::Unit(u_z), false),
+                SignedSrc::ONE,
+                1.0,
+                false,
+            );
+            let mut er = seed * 1009 + 17;
+            let mut reg = 1.0f64;
+            let mut z_true = 0.5f64;
+            let mut o = [sign(&mut er), reg];
+            ag.step_observe(&o, None);
+            let mut checked_add = false;
+            for t in 0..800usize {
+                let target = if z_true >= 0.5 { o[0] } else { -o[0] };
+                if t % 64 == 63 {
+                    reg = 1.0 - reg;
+                }
+                let zo = if (t % 7) == 0 { 1.0 - reg } else { reg };
+                z_true = 0.875 * z_true + 0.125 * zo;
+                if t >= 80 && t % 8 == 0 {
+                    let v: serde_json::Value =
+                        serde_json::from_slice(&save_bytes(&ag).expect("save")).expect("json");
+                    let ready = v["model"]["org_shadow"]["add_prop"]["n_act"][1]
+                        .as_u64()
+                        .is_some_and(|n| n >= 16);
+                    if ready {
+                        let mut b_s = ag.clone();
+                        let mut b_b = ag.clone();
+                        b_s.step_transition_with_policy(1, None, target, &[0.25, zo], false, true);
+                        b_b.step_transition_with_policy(1, None, target, &[8.0, zo], false, true);
+                        let vs: serde_json::Value =
+                            serde_json::from_slice(&save_bytes(&b_s).expect("save")).expect("json");
+                        let vb: serde_json::Value =
+                            serde_json::from_slice(&save_bytes(&b_b).expect("save")).expect("json");
+                        if vs["model"]["obs_scale"][0].as_f64() != Some(1.0)
+                            || vb["model"]["obs_scale"][0].as_f64() != Some(8.0)
+                        {
+                            println!(
+                                "  [FAIL] OrgShadow AddPair obs_scale check vacuous seed={seed}"
+                            );
+                            return false;
+                        }
+                        if vs["model"]["org_shadow"]["add_prop"]["pred_r_stat"]
+                            != vb["model"]["org_shadow"]["add_prop"]["pred_r_stat"]
+                            || vs["model"]["org_shadow"]["add_prop"]["loo_r_stats"]
+                                != vb["model"]["org_shadow"]["add_prop"]["loo_r_stats"]
+                        {
+                            println!(
+                                "  [FAIL] next_obs scale expand leaked into AddPair reward credit (seed={seed})"
+                            );
+                            return false;
+                        }
+                        checked_add = true;
+                        break;
+                    }
+                }
+                o = [sign(&mut er), zo];
+                ag.step_transition_with_policy(1, None, target, &o, false, true);
+            }
+            if !checked_add {
+                println!(
+                    "  [FAIL] OrgShadow AddPair obs_scale check never triggered (seed={seed})"
+                );
+                return false;
+            }
+
+            // (i-b) DropShadow next_obs scale expansion (`0.25 -> 32.0`) isolation
+            let mut dcfg = UnifiedDynConfig::new(2, 2, seed + 100);
+            dcfg.substeps = 1;
+            dcfg.max_units = 4;
+            dcfg.max_active_units = 2;
+            dcfg.enable_evolution = false;
+            dcfg.enable_gating = false;
+            dcfg.disable_incumbent_calibration = true;
+            dcfg.enable_org_shadow = true;
+            let mut dag = UnifiedDynAgent::new(dcfg);
+            let _du0 = dag.add_unit(
+                SignedSrc::new(Src::Obs(0), false),
+                SignedSrc::ONE,
+                SignedSrc::ONE,
+                1.0,
+                false,
+            );
+            let mut dr = seed * 2029 + 3;
+            let mut dobs = [0.25 * sign(&mut dr), sign(&mut dr)];
+            dag.step_observe(&dobs, None);
+            let mut checked_drop = false;
+            for t in 0..1_200usize {
+                let a = t & 1;
+                let u = if a == 1 { 1.0 } else { -1.0 };
+                let r = 0.5 + 0.5 * u * dobs[0].signum();
+                if t >= 300 && t % 8 == 0 {
+                    let v: serde_json::Value =
+                        serde_json::from_slice(&save_bytes(&dag).expect("save")).expect("json");
+                    let ready = v["model"]["org_shadow"]["drop_prop"]["n_act"][a]
+                        .as_u64()
+                        .is_some_and(|n| n >= 32);
+                    if ready {
+                        let mut ds = dag.clone();
+                        let mut db = dag.clone();
+                        ds.step_transition_with_policy(
+                            a,
+                            Some(&[0.5, 0.5]),
+                            r,
+                            &[0.25, 0.0],
+                            false,
+                            true,
+                        );
+                        db.step_transition_with_policy(
+                            a,
+                            Some(&[0.5, 0.5]),
+                            r,
+                            &[32.0, 0.0],
+                            false,
+                            true,
+                        );
+                        let vs: serde_json::Value =
+                            serde_json::from_slice(&save_bytes(&ds).expect("save")).expect("json");
+                        let vb: serde_json::Value =
+                            serde_json::from_slice(&save_bytes(&db).expect("save")).expect("json");
+                        if vs["model"]["obs_scale"][0].as_f64() != Some(1.0)
+                            || vb["model"]["obs_scale"][0].as_f64() != Some(32.0)
+                            || vs["model"]["org_shadow"]["drop_prop"]["exc_steps"]
+                                != vb["model"]["org_shadow"]["drop_prop"]["exc_steps"]
+                            || vs["model"]["org_shadow"]["drop_prop"]["keep_r_stat"]
+                                != vb["model"]["org_shadow"]["drop_prop"]["keep_r_stat"]
+                        {
+                            println!(
+                                "  [FAIL] next_obs scale expand leaked into DropShadow reward credit (seed={seed})"
+                            );
+                            return false;
+                        }
+                        checked_drop = true;
+                        break;
+                    }
+                }
+                dobs = [0.25 * sign(&mut dr), sign(&mut dr)];
+                dag.step_transition_with_policy(a, Some(&[0.5, 0.5]), r, &dobs, false, true);
+            }
+            if !checked_drop {
+                println!(
+                    "  [FAIL] OrgShadow DropShadow obs_scale check never triggered (seed={seed})"
+                );
+                return false;
+            }
+
+            // (ii) DropShadow terminal=true preserves historical keep_obs_stats
+            let mut tcfg = UnifiedDynConfig::new(2, 2, seed + 50);
+            tcfg.substeps = 1;
+            tcfg.predict_obs = true;
+            tcfg.max_units = 4;
+            tcfg.max_active_units = 2;
+            tcfg.enable_evolution = false;
+            tcfg.enable_gating = false;
+            tcfg.disable_incumbent_calibration = true;
+            tcfg.enable_org_shadow = true;
+            let mut tag = UnifiedDynAgent::new(tcfg);
+            let tu0 = tag.add_unit(
+                SignedSrc::new(Src::Obs(0), false),
+                SignedSrc::ONE,
+                SignedSrc::ONE,
+                1.0,
+                false,
+            );
+            let mut tr = seed * 3037 + 19;
+            let mut x = 0.0f64;
+            tag.step_observe(&[x, sign(&mut tr)], None);
+            let mut checked_term = false;
+            for t in 0..2_500usize {
+                let a = (next_u32(&mut tr) & 1) as usize;
+                let u = if a == 1 { 1.0 } else { -1.0 };
+                let nx = (0.75 * x + 0.25 * u).clamp(-1.0, 1.0);
+                let r = 0.5 * sign(&mut tr);
+                let next_o = [nx, sign(&mut tr)];
+                if t >= 300 {
+                    let v: serde_json::Value =
+                        serde_json::from_slice(&save_bytes(&tag).expect("save")).expect("json");
+                    let dp = &v["model"]["org_shadow"]["drop_prop"];
+                    let near_dec = !dp.is_null()
+                        && dp["exc_steps"].as_u64().is_some_and(|e| e + 1 >= 256)
+                        && dp["keep_r_stat"]["eval_n"]
+                            .as_u64()
+                            .is_some_and(|b| b + 1 >= 8);
+                    if near_dec {
+                        let mut b_cont = tag.clone();
+                        b_cont.step_transition_with_policy(a, None, r, &next_o, false, true);
+                        let vc: serde_json::Value =
+                            serde_json::from_slice(&save_bytes(&b_cont).expect("save"))
+                                .expect("json");
+                        if vc["model"]["org_shadow"]["drop_prop"].is_null() {
+                            let mut b_term = tag.clone();
+                            b_term.step_transition_with_policy(a, None, r, &next_o, true, true);
+                            let vt: serde_json::Value =
+                                serde_json::from_slice(&save_bytes(&b_term).expect("save"))
+                                    .expect("json");
+                            if !vt["model"]["org_shadow"]["drop_prop"].is_null()
+                                || b_cont.stats().org_drop_commits != 0
+                                || b_term.stats().org_drop_commits != 0
+                                || !b_term.units().iter().any(|u| u.id == tu0 && u.ext_grounded)
+                            {
+                                println!(
+                                    "  [FAIL] DropShadow terminal=true erased keep_obs_stats (seed={seed})"
+                                );
+                                return false;
+                            }
+                            checked_term = true;
+                            break;
+                        }
+                    }
+                }
+                x = nx;
+                tag.step_transition_with_policy(a, None, r, &next_o, false, true);
+            }
+            if !checked_term {
+                println!(
+                    "  [FAIL] OrgShadow DropShadow terminal check never triggered (seed={seed})"
+                );
+                return false;
+            }
+        }
+    }
+
     // 2. Compile-time read-only RolloutView isolation & 16-step inertial rollout accuracy (seed 9091).
     {
         let mut cfg = UnifiedDynConfig::new(2, 2, 9091);
