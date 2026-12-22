@@ -18,14 +18,15 @@ ISLA v2 Dynamics is a backpropagation-free online learning prototype built aroun
 
 - **`crates/isla-core`** (only `serde` + `serde_json` dependencies; zero `HashSet`/`VecDeque`):
   - `src/dynamics/mod.rs`: anonymous signed ports (`Src`, `SignedSrc`) and public re-exports.
-  - `src/dynamics/unified/mod.rs`, `unified/evo.rs`, `unified/rollout.rs`, `unified/latent.rs`, & `unified/dormant.rs`: `UnifiedDynAgent`, `RolloutView<'a>`, `RolloutMode` (`ObsFed`, `Latent`, origin-frozen `Auto`), `RolloutStep` (`pred_obs: Option<Vec<f64>>`), fixed-origin dimensionless multi-target prediction (`r_core`, opt-in `u_core`, `obs_core`, `state_core`), opt-in consolidated dormant-memory learning geometry `M_u = (mu_0, P_0(eta))` (`DormantMode`: `Off`, `Rank1G`, `Isotropic`, `Anisotropic`, `MetaLearned`; zero-origin dormant feature, strictly pre-update prequential CUSUM, interface-independent return certification), grounded-target innovation discovery, per-usage-mode `(obs_channel, second_action)` interval compositional credit $G(\lambda) = 2\lambda A - \lambda^2 B$ ($\underline{G} \le G \le \overline{G}$) separating epistemic certification (`Compete`) from rational action (`Decision`), monotonic power-of-two `obs_scale`, FWL orthogonalized trial evaluation, persistent behavioral protection (`act_proven`), unbiased `pred_swap_stat` sampling, Knuth `TwoSum` + Kahan exact-conserved trophic economy, and intercept-preserving atomic cone eviction.
-  - `src/dynamics/unified_stats.rs`: `UnifiedDynConfig` (including opt-in `enable_directional_forgetting` and `dormant_mode`), fixed-origin `LinRls` with covariant column rescaling, exact one-time intercept shift on membership change, and opt-in prior-capped Kulhavý directional forgetting, `KahanSum` (with exact `split_residual`), `ProjCov`, `BlockStat` (pre-committed fixed-ESS block target + exact coupled joint second moment), `IntervalStat`, `CompositePolicy` (`Compete`, `Decision`, `RawLatent`, `NonNegContinuous`, `SignOnly`, `Continuous`), `CompositeCreditSnap`, shared `WeightedArmStat`, and `TwoArmStat`.
-  - `src/dynamics/unified_nom.rs`: ring-rotation-invariant dimensionless Pearson residual & 2nd-order `Propose != Validate` nomination (`err_vec`).
+  - `src/dynamics/unified/mod.rs`, `unified/evo.rs`, `unified/rollout.rs`, `unified/latent.rs`, & `unified/dormant.rs`: `UnifiedDynAgent`, `RolloutView<'a>` (explicit `step_idx` read-boundary disabling un-advanced dormant reads in `Latent k >= 1`), `RolloutMode` (`ObsFed`, `Latent`, origin-frozen `Auto`), `RolloutStep` (`pred_obs: Option<Vec<f64>>`), directional external (`ext_active_ids = G_0`) vs. full latent (`active_ids = G_0 U L`) basis separation with per-target warm-start isolation, fixed-origin dimensionless multi-target prediction (`r_core`, opt-in `u_core`, `obs_core`, `state_core`), opt-in consolidated dormant-memory learning geometry `M_u = (mu_0, P_0(eta))` (`DormantMode`: `Off`, `Rank1G`, `Isotropic`, `Anisotropic`, `MetaLearned`; unconditionally stable unclamped-denominator Kalman update, zero-origin dormant feature, strictly pre-update prequential CUSUM, interface-independent return certification), grounded-target innovation discovery, per-usage-mode `(obs_channel, second_action)` interval compositional credit $G(\lambda) = 2\lambda A - \lambda^2 B$ ($\underline{G} \le G \le \overline{G}$) separating epistemic certification (`Compete`) from rational action (`Decision`), monotonic power-of-two `obs_scale`, per-candidate independent FWL projection (`UniUnit::phi_proj`), persistent behavioral protection (`act_proven`), same-coordinate full-cap predictive swaps requiring positive gain on at least one external target over `M - j`, Knuth `TwoSum` + Kahan exact-conserved trophic economy, and intercept-preserving atomic cone eviction.
+  - `src/dynamics/unified_stats.rs`: `UnifiedDynConfig` (including opt-in `enable_directional_forgetting` and `dormant_mode`), fixed-origin `LinRls` with covariant column rescaling, exact one-time intercept shift on membership change, and opt-in prior-capped Kulhavý directional forgetting, `KahanSum` (with exact `split_residual`), per-candidate `ProjCov`, `BlockStat` (pre-committed fixed-ESS block target + exact coupled joint second moment), `IntervalStat`, `CompositePolicy` (`Compete`, `Decision`, `RawLatent`, `NonNegContinuous`, `SignOnly`, `Continuous`), `CompositeCreditSnap`, shared `WeightedArmStat`, and `TwoArmStat`.
+  - `src/dynamics/unified_nom.rs`: 340-line task-agnostic micro-step replay `Propose != Validate` nominator (ring-rotation-invariant, zero hardcoded discrete structural translators).
   - `src/dynamics/takeover.rs`: `TakeoverController` reusing shared `WeightedArmStat` (contemporaneous randomized AB/BA paired trials/probation, `fb_step` clock, non-escalating `Incomplete` exit).
   - `src/dynamics/credit_cal.rs`: `CreditCalibrator` composing two native `UnifiedDynAgent(act_dim = 1)` instances over split-half unbiased gross Value of Verification.
 - **`crates/isla-lab`**:
   - `src/lib.rs`: pure-stdlib deterministic parallel seed mapper `par_map_seeds` (`std::thread::scope`, `ISLA_THREADS` override, exact `0..N` bit-identical aggregation).
-  - CLI subcommands: `verify` (6 hard architectural invariant suites), `stage13_0` (`31200..=31223`), `stage13_1` (`31300..=31323`), `stage13_2` (`31400..=31423`), `stage13_4` (`31600..=31647`), `stage13_5` (`31700..=31747`), and `all`.
+  - `tests/equiv_org_probe/`: permanent read-only equivalent-organization transformation probe (`T1–T5`) guarding basis permutation, duplicate split/merge diagnostics, `GL(d)` coordinate ladder, positive controls, and `P0-1`/`P0-2` dormant/latent boundaries.
+  - CLI subcommands: `verify` (6 hard architectural invariant suites), `stage13_0` (`31200..=31223`), `stage13_1` (`31300..=31323`), `stage13_2` (`31400..=31423`), `stage13_4` (`31600..=31647`), `stage13_5` (`31700..=31747`), `stage13_6` (`31800..=31847`), and `all`.
 
 ## Quick Run
 
@@ -38,7 +39,55 @@ RUSTFLAGS="-D warnings" cargo build --release --offline -j 2 -p isla-lab
 ./target/release/isla-lab stage13_2
 ./target/release/isla-lab stage13_4
 ./target/release/isla-lab stage13_5
+./target/release/isla-lab stage13_6
 ```
+
+## Stage 13.6 Confirmatory Status (`docs/SPEC-STAGE13.6.md`, Frozen at `99ec952`, 48 Unseen Seeds `31800..=31847`)
+
+Zero edits to `crates/isla-core/`, `crates/isla-lab/`, or `docs/SPEC-STAGE13.6.md` after freeze commit `99ec952` (`67/67` release workspace tests PASS including `isla-core 19/19`, `equiv_org_probe 5/5`, `stage13_0..6_dev`; `verify` **`6/6` PASS** including Stage 13.6 `G_0/L` separation invariant; `deslop-please: ok`; Stage 13.6 confirmatory summary: **`FAIL (4/6)`**, recorded verbatim without post-hoc threshold edits):
+
+> **Exact Root Causes of `R136-3` and `R136-4` `FAIL` (Kept Verbatim)**:
+> - `R136-3`: 9-encoding `Auto` rollout (`>0.1 = 2/216 <= 2/216`, `maxErr = 0.1095`), closed-loop MPC (`MAE = 0.04035 <= 0.050`), and `Copy(p_t)` leak immunity (`0/48 <= 2/48`) all passed, **but** zero-reward hidden-velocity `Pair-B both_ok = 31/48` fell short of the pre-registered `>= 36/48` gate (while `R131-4` on `31300..=31323` recovered to `19/24` / `43/48` hits).
+> - `R136-4`: `AdaptRLS DirFrg` (`MeanR = 0.8768, Pk>10 = 0/48, MaxPk = 3.75`), `AdaptBth DirFrg` (`MeanR = 0.8672, Pk>10 = 1/48, MaxPk = 321.08`), and total severe peaks (`4/144 <= 5/144`) passed, **but** `Default DirFrg` recorded `Pk>10 = 3/48` (`MaxPk = 31.64`), exceeding the pre-registered `def_pk10 <= 1/48` gate.
+> - Per strict pre-registration discipline, Commit 1 and all thresholds remain untouched and **`FAIL (4/6)`** is recorded verbatim.
+
+- `R136-1` (Directional Credit Isolation `G_0/L` & Full-Cap Swap Integrity, 48 Seeds `31800..=31847`): **PASS** (`max_cons = 0.00e0`)
+  - `ext_iso = 48/48`, `lat_iso = 48/48` (exact `0.0` cross-target warm-start weights, zero `state_promo` leaks into `G_0`);
+  - `clone_swaps = 0/48`, `novel_swaps = 48/48`.
+- `R136-2` (340-Line Task-Agnostic Nomination Teardown & Independent FWL Projection, 48 Seeds `31800..=31847`): **PASS** (`max_cons = 1.07e-15`)
+  - Empty-pool `3way = 48/48`, `4way = 32/48`, `hold64 = 48/48`;
+  - `A -> B` simultaneous duplicate-`A` stress: `B_active = 48/48`.
+- `R136-3` (Zero-Reward Position-Only Hidden Velocity `Pair-B` & 9-Encoding `Auto` Rollout): **FAIL** (`max_cons = 1.08e-16`)
+  - `3a (48 seeds)`: `Pair-B both_ok = 31/48` *(failed `>= 36/48`)*, `MAE = 0.04035`, `CopyLeaks = 0/48`;
+  - `3b (24 seeds x 9 = 216 runs)`: `9EncAuto (>0.1) = 2/216`, `maxErr = 0.1095`.
+- `R136-4` (144-Life Multi-Regime Continuous Stability Under `DirFrg`, 48 Seeds `31800..=31847`): **FAIL** (`max_cons = 7.84e-16`, `total_pk10 = 4/144`, `def_pk10 = 3/48 > 1/48`)
+  - `Default  DirFrg`: `MeanR = 0.8134, P10 = 0.7053, Min = 0.6281 | Pk>1 = 31/48, Pk>10 = 3/48, MaxPk = 31.64 | cons = 6.32e-16`;
+  - `AdaptRLS DirFrg`: **`MeanR = 0.8768, P10 = 0.8069, Min = 0.7629 | Pk>1 = 12/48, Pk>10 = 0/48, MaxPk = 3.75 | cons = 7.28e-16`**;
+  - `AdaptBth DirFrg`: `MeanR = 0.8672, P10 = 0.8154, Min = 0.6290 | Pk>1 = 19/48, Pk>10 = 1/48, MaxPk = 321.08 | cons = 7.84e-16`.
+- `R136-5` (Whole-Organism `L4 -> {F1, F2, F3, F5, F6}` P0 Stability & Capability, 24 Seeds `31800..=31823`, 120 Unseen Lives): **PASS** (`max_cons = 9.76e-16`)
+  - **P0-1 (`Max|b_fast|`)**: **`19.104 < 100.0`** across all 120 lives (eliminating pre-fix `±1e6` dormant Kalman blow-ups);
+  - **P0-2 (`StaleLat`)**: **`0.00e0`** across all 120 lives (zero stale un-advanced dormant reads at `Latent k >= 1`);
+  - **Capability**: **`nonF3 = 0.8170`**, `F5 = 14/24`, `F6 = 0.9124`;
+  - Per-future & verbatim non-gated disclosures (`Act%`, `RawDis%`):
+    - `F1:ShiftInert`: `Full = 0.8076, Late1k = 0.8208, Solved = 20/24 | Act = 100.0%, RawDis = 30.60% | Max|b_f| = 6.029, StaleLat = 0.00e0`;
+    - `F2:Trap+Storm`: `Full = 0.8898, Late1k = 0.9417, Solved = 24/24 | Act = 100.0%, RawDis = 34.70% | Max|b_f| = 9.833, StaleLat = 0.00e0`;
+    - `F3:PureNoise `: `Full = 0.4990, Late1k = 0.4996, Solved =  0/24 | Act =  90.6%, RawDis = 25.85% | Max|b_f| = 7.835, StaleLat = 0.00e0`;
+    - `F5:Boot4Way  `: `Full = 0.6581, Late1k = 0.7573, Solved = 14/24 | Act = 100.0%, RawDis = 22.66% | Max|b_f| = 19.104, StaleLat = 0.00e0`;
+    - `F6:ChanShift `: `Full = 0.9124, Late1k = 0.9250, Solved = 24/24 | Act = 100.0%, RawDis = 33.40% | Max|b_f| = 4.956, StaleLat = 0.00e0`.
+- `R136-6` (Empty-Pool 10-Channel 4-Action WN Silence & Active-Basis Permutation Equivalence, 48 Seeds `31800..=31847`): **PASS** (`max_cons = 4.75e-16`)
+  - `WN(Off) = 48/48`, `WN(Meta) = 48/48`;
+  - 64-step continuous active-basis permutation (`16` unseen checkpoints): `maxDiff = 6.94e-16`, `flips = 0`.
+- **Honest Open Frontiers Recorded Verbatim**:
+  1. `F3:PureNoise` active-step persistence (`90.6%`) and `equiv_org_probe` T2B duplicate/cancelling LOO survival + `EvenSplit` `TwoArmStat` disagreement starvation (CE-1);
+  2. Rare `ObsFed` extrapolation peaks under multi-regime drift (`Default DirFrg 3/48 MaxPk = 31.64`, `AdaptBth DirFrg 1/48 MaxPk = 321.08`, vs. `AdaptRLS DirFrg 0/48 MaxPk = 3.75`) (CE-2);
+  3. Per-slot incumbent calibration `G` basis dependence (`equiv_org_probe` T2/T3) and `Raw 1-step vs 3-step Auto MPC` disagreement (`22.66%–34.70%`) (CE-3 / CE-4a);
+  4. Teardown trade-off: removing the hardcoded 2nd-order discrete translator reduced `R132-1c` empty-pool weak-relation 2B discovery (`16/24 -> 10/24`, `bc 13/24 -> 8/24`).
+- **Historical Confirmatory Regression Checks on `99ec952` (Recorded Verbatim, All via `par_map_seeds`)**:
+  - **Stage 13.5 (`31700..=31747`)**: **`PASS (6/6)`** *(upgraded from `5/6 FAIL` at `1aa474b`; `max_cons <= 4.766e-16`; `R135-5` now PASS: `M_perm` on `Permuted (Pv) = +0.3885 (+0.0159)` > Untransplanted `+0.3727`, `Matched m32 = +0.0543 >= +0.035`, `first_step_greedy_changed = 0/576`, `R135-6` `0/48` false certs / `0/48` rewrites)*;
+  - **Stage 13.4 (`31600..=31647`)**: **`FAIL (2/4)`** *(regressed from `4/4 PASS` at `1aa474b`; `max_cons = 1.693e-15`; `R134-1` PASS — `AdaptRLS DirFrg MeanR = 0.8597 Pk>10 = 0/48 MaxPk = 6.84`, `AdaptBth DirFrg MeanR = 0.8601 Pk>10 = 0/48 MaxPk = 2.62` — `R134-3` PASS `0/48` chatter; `R134-2` FAIL solely on `AdaptBth DirFrg Pk>10 = 2/48 max = 25.13` despite higher `LifeR = 0.8686` and `P6:CueWake = 0.7304`; `R134-4` FAIL solely because the stronger 340-line nominator lifted `S2` from `70.7% -> 86.8%` (`NetR +0.277 -> +0.552`) while `S3` also rose to `94.2% / 100% late`, narrowing the `S3 - S2` margin to `+0.1103` with `S3>S2 = 46/48`)*;
+  - **Stage 13.2 (`31400..=31423`)**: **`FAIL (3/4)`** *(regressed from `4/4 PASS` at `1aa474b`; `max_cons = 1.864e-16`; `R132-2/3/4` ALL PASS verbatim — `0/120` collider, `0/96` Bernoulli, `0/24` `B_ever_lost`, `24/24` paused — `R132-1` FAIL solely on `1c EmptyPool [Full]` `z = 10/24, bc = 8/24, raw = 66.24%, dec = 61.65%` after removing the hardcoded 2nd-order translator, while `1a Holdouts` stayed `100%` and `1b ALL 144 LINEAR Auto >0.1` stayed `0/144, max = 0.0307`)*;
+  - **Stage 13.1 (`31300..=31323`)**: **`FAIL (3/4)`** *(improved from `2/4 FAIL` at `1aa474b`; `max_cons <= 4.09e-16`; `R131-1` PASS `168/168` WN, `R131-2` PASS `>0.1 = 2/216`, **`R131-4` recovered to PASS** with `Pair-B = 43/48, both_ok = 19/24, MPC = 0.0394`; `R131-3` FAIL `p2_s1 = 20/24, p3_B = 15/24`)*;
+  - **Stage 13.0 (`31200..=31223`)**: **`FAIL (4/6)`** *(`max_cons <= 3.48e-16`; **`R130-3` recovered to PASS** with `Dormant-ON p2_zero = 24/24, same_id = 19/24` vs `OFF 2/24`; `R130-1/4/6` PASS; `R130-5` unchanged FAIL `M127 +0.01306/+0.02025, Xor-M63 +0.04957/+0.00996`; `R130-2` FAIL because the 340-line nominator solved `4-bit abcd` on both `Default = 1.0000 (24/24)` and `Trophic-OFF = 0.9931 (23/24)` vs `Shuf-Res = 0.5393 (2/24)`, narrowing the `Default - Trophic-OFF` gap below the old gate)*.
 
 ## Stage 13.5 Confirmatory Status (`docs/SPEC-STAGE13.5.md`, Frozen at `1aa474b`, 48 Unseen Seeds `31700..=31747`)
 
@@ -241,5 +290,6 @@ Active specifications on `master`:
 - [docs/SPEC-STAGE13.2.md](docs/SPEC-STAGE13.2.md) (Stage 13.2 Frozen Pre-Registration)
 - [docs/SPEC-STAGE13.4.md](docs/SPEC-STAGE13.4.md) (Stage 13.4 Frozen Pre-Registration)
 - [docs/SPEC-STAGE13.5.md](docs/SPEC-STAGE13.5.md) (Stage 13.5 Frozen Pre-Registration)
+- [docs/SPEC-STAGE13.6.md](docs/SPEC-STAGE13.6.md) (Stage 13.6 Frozen Pre-Registration)
 
 Archived specifications (`SPEC.md`..`SPEC-STAGE12.8.md`) are preserved verbatim on `archive/v2-symbolic` (`496e244`) and `archive/v2-stage12` (`16b6d66`).
