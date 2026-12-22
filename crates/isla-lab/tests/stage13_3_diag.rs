@@ -376,13 +376,19 @@ fn shrink_lin_rls(head: &mut Value, keep_cols: &[usize]) {
         .as_array()
         .map(|a| a.iter().map(|x| x.as_f64().unwrap_or(0.0)).collect())
         .unwrap_or_default();
+    let old_cs: Vec<f64> = head["col_scale"]
+        .as_array()
+        .map(|a| a.iter().map(|x| x.as_f64().unwrap_or(1.0)).collect())
+        .unwrap_or_default();
     let ridge = head["ridge"].as_f64().unwrap_or(0.02);
     let mut nw = Vec::with_capacity(new_dim);
     let mut nh = Vec::with_capacity(new_dim);
+    let mut ncs = Vec::with_capacity(new_dim);
     let mut np = vec![0.0f64; new_dim * new_dim];
     for (ni, &oi) in keep_cols.iter().enumerate() {
         nw.push(old_w.get(oi).copied().unwrap_or(0.0));
         nh.push(old_h.get(oi).copied().unwrap_or(0.0));
+        ncs.push(old_cs.get(oi).copied().unwrap_or(1.0));
         for (nj, &oj) in keep_cols.iter().enumerate() {
             np[ni * new_dim + nj] = if oi < old_dim && oj < old_dim {
                 old_p.get(oi * old_dim + oj).copied().unwrap_or(0.0)
@@ -396,6 +402,7 @@ fn shrink_lin_rls(head: &mut Value, keep_cols: &[usize]) {
     head["dim"] = json!(new_dim);
     head["w"] = json!(nw);
     head["h"] = json!(nh);
+    head["col_scale"] = json!(ncs);
     head["p"] = json!(np);
 }
 
@@ -425,16 +432,30 @@ fn remove_units_cone(ag: &UnifiedDynAgent, seed_remove: &[u64]) -> UnifiedDynAge
         .as_array()
         .map(|a| a.iter().filter_map(|x| x.as_u64()).collect())
         .unwrap_or_default();
+    let old_ext: Vec<u64> = v["model"]["ext_active_ids"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|x| x.as_u64()).collect())
+        .unwrap_or_default();
     let old_bg: Vec<u64> = v["model"]["bg_ids"]
         .as_array()
         .map(|a| a.iter().filter_map(|x| x.as_u64()).collect())
         .unwrap_or_default();
     let mut ka_cols = vec![0usize];
+    let mut ka_pos = Vec::new();
     let mut new_active = Vec::new();
     for (idx, &aid) in old_active.iter().enumerate() {
         if !rem.contains(&aid) {
             ka_cols.push(1 + idx);
+            ka_pos.push(idx);
             new_active.push(aid);
+        }
+    }
+    let mut ke_cols = vec![0usize];
+    let mut new_ext = Vec::new();
+    for (idx, &eid) in old_ext.iter().enumerate() {
+        if !rem.contains(&eid) {
+            ke_cols.push(1 + idx);
+            new_ext.push(eid);
         }
     }
     let mut kb_cols = vec![0usize];
@@ -445,6 +466,7 @@ fn remove_units_cone(ag: &UnifiedDynAgent, seed_remove: &[u64]) -> UnifiedDynAge
             new_bg.push(bid);
         }
     }
+    let d_ext = ke_cols.len();
     let mut ev_pb = 0.0;
     if let Some(units) = v["model"]["units"].as_array_mut() {
         units.retain(|u| {
@@ -456,14 +478,27 @@ fn remove_units_cone(ag: &UnifiedDynAgent, seed_remove: &[u64]) -> UnifiedDynAge
                 true
             }
         });
-        let nq = 1 + new_active.len();
         for u in units.iter_mut() {
-            u["q_proj"] = json!(vec![0.0f64; nq]);
+            u["q_proj"] = json!(vec![0.0f64; d_ext]);
+            let ridge = u["phi_proj"]["ridge"].as_f64().unwrap_or(0.02);
+            let mut p = vec![0.0f64; d_ext * d_ext];
+            for i in 0..d_ext {
+                p[i * d_ext + i] = 1.0 / ridge.max(1e-6);
+            }
+            u["phi_proj"]["dim"] = json!(d_ext);
+            u["phi_proj"]["p"] = json!(p);
             if u["swap_target"]
                 .as_u64()
                 .is_some_and(|tid| rem.contains(&tid))
             {
                 u["swap_target"] = Value::Null;
+            }
+            if let Some(st) = u["state_trials"].as_array_mut() {
+                st.retain(|t| {
+                    t["target_id"]
+                        .as_u64()
+                        .is_none_or(|tid| !rem.contains(&tid))
+                });
             }
         }
     }
@@ -472,25 +507,59 @@ fn remove_units_cone(ag: &UnifiedDynAgent, seed_remove: &[u64]) -> UnifiedDynAge
         .unwrap_or(0.0);
     v["model"]["evicted_pass_buf_total"]["sum"] = json!(cur_ev + ev_pb);
     v["model"]["active_ids"] = json!(new_active);
+    v["model"]["ext_active_ids"] = json!(new_ext);
     v["model"]["bg_ids"] = json!(new_bg);
     if let Some(rr) = v["model"]["retained_roots"].as_array_mut() {
         rr.retain(|x| x.as_u64().is_none_or(|id| !rem.contains(&id)));
     }
-    let d = ka_cols.len();
-    let ridge = v["model"]["phi_proj"]["ridge"].as_f64().unwrap_or(0.02);
-    let mut p = vec![0.0f64; d * d];
-    for i in 0..d {
-        p[i * d + i] = 1.0 / ridge.max(1e-6);
-    }
-    v["model"]["phi_proj"]["dim"] = json!(d);
-    v["model"]["phi_proj"]["p"] = json!(p);
     if let Some(arr) = v["model"]["r_core"].as_array_mut() {
         for h in arr {
-            shrink_lin_rls(h, &ka_cols);
+            shrink_lin_rls(h, &ke_cols);
         }
     }
-    shrink_lin_rls(&mut v["model"]["v_state"], &ka_cols);
+    if let Some(arr) = v["model"]["u_core"].as_array_mut() {
+        for h in arr {
+            shrink_lin_rls(h, &ke_cols);
+        }
+    }
+    shrink_lin_rls(&mut v["model"]["v_state"], &ke_cols);
     shrink_lin_rls(&mut v["model"]["v_bg"], &kb_cols);
+    if let Some(acts) = v["model"]["obs_core"].as_array_mut() {
+        for row in acts {
+            if let Some(dims) = row.as_array_mut() {
+                for h in dims {
+                    shrink_lin_rls(h, &ke_cols);
+                }
+            }
+        }
+    }
+    if let Some(acts) = v["model"]["state_core"].as_array_mut() {
+        for row in acts {
+            if let Some(dims) = row.as_array_mut() {
+                let mut kept = Vec::with_capacity(ka_pos.len());
+                for &pos in &ka_pos {
+                    if let Some(mut h) = dims.get(pos).cloned() {
+                        shrink_lin_rls(&mut h, &ka_cols);
+                        kept.push(h);
+                    }
+                }
+                *dims = kept;
+            }
+        }
+    }
+    if let Some(slots) = v["model"]["dormant"]["inc_slots"].as_array_mut() {
+        slots.retain(|s| s["unit_id"].as_u64().is_none_or(|id| !rem.contains(&id)));
+    }
+    if let Some(entries) = v["model"]["dormant"]["entries"].as_array_mut() {
+        entries.retain(|e| e["unit_id"].as_u64().is_none_or(|id| !rem.contains(&id)));
+    }
+    if let Some(ret) = v["model"]["dormant"]["active_returnees"].as_array_mut() {
+        ret.retain(|x| x.as_u64().is_none_or(|id| !rem.contains(&id)));
+    }
+    let ep = v["model"]["active_epoch"].as_u64().unwrap_or(0);
+    v["model"]["active_epoch"] = json!(ep + 1);
+    v["arbiter_ticket"] = Value::Null;
+    v["composite_ticket"] = Value::Null;
     for key in ["states", "v_states", "last_gates"] {
         if let Some(arr) = v["rt"][key].as_array_mut() {
             arr.retain(|e| {

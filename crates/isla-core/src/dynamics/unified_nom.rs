@@ -1,36 +1,13 @@
 //! Acyclic leaf helper module for `UnifiedDynAgent`:
 //! local experience ring buffer frames (multi-channel error vectors, ring-rotation invariant),
 //! signed source evaluation with monotonic observation envelope scaling, canonical keys, and
-//! dimensionless Pearson 1st/2nd-order `Propose != Validate` nomination over `substep_states[1]`.
+//! two-stage replay of ordinary candidate wires for prospective nomination.
 
 use serde::{Deserialize, Serialize};
 
 use super::{SignedSrc, Src};
 
 pub(super) const HIST_LEN: usize = 256;
-
-#[inline]
-fn gcd_usize(mut a: usize, mut b: usize) -> usize {
-    while b != 0 {
-        let t = a % b;
-        a = b;
-        b = t;
-    }
-    a
-}
-
-#[inline]
-pub(super) fn coprime_obs_step(obs_dim: usize) -> usize {
-    if obs_dim <= 6 {
-        return 0;
-    }
-    for k in (1..=6).rev() {
-        if gcd_usize(k, obs_dim) == 1 {
-            return k;
-        }
-    }
-    1
-}
 
 #[inline]
 pub(super) fn next_u64(state: &mut u64) -> u64 {
@@ -122,572 +99,163 @@ pub(super) struct HistFrame {
     pub(super) err_vec: Vec<f64>,
 }
 
+type Gene = (SignedSrc, SignedSrc, SignedSrc, f64);
+type Key = (SignedSrc, SignedSrc, SignedSrc, u64);
 pub(super) struct NomView<'a> {
-    pub(super) obs_dim: usize,
-    pub(super) obs_cursor: usize,
     pub(super) act_dim: usize,
-    pub(super) enable_gating: bool,
+    pub(super) hist: &'a [HistFrame],
+    pub(super) hist_pos: usize,
+    pub(super) existing_keys: &'a [Key],
+    pub(super) err_scales: &'a [f64],
     pub(super) shuffle_residual: bool,
     pub(super) enable_second_order: bool,
     pub(super) shuffle_s2_time: bool,
-    pub(super) hist: &'a [HistFrame],
-    pub(super) hist_pos: usize,
-    /// Pre-observation baseline variance scales `[r_var, obs_var_0, ...]` for dimensionless noise guards.
-    pub(super) err_scales: &'a [f64],
-    pub(super) living_units: &'a [(u64, f64)],
-    pub(super) existing_keys: &'a [(SignedSrc, SignedSrc, SignedSrc, u64)],
 }
 
-struct TargetSeries {
-    src: SignedSrc,
-    m: Vec<Option<f64>>,
-    act: Vec<usize>,
+struct Trial {
+    input: Vec<f64>,
+    drive: Vec<f64>,
+    rate: Vec<f64>,
+    before: Vec<f64>,
 }
-
-struct SecondOrderStats {
-    chi2: f64,
-    pos_mag: f64,
-    neg_mag: f64,
-    sign_agree: f64,
-    valid_n: usize,
-}
-
-/// Ring-buffer rotation-invariant maximum error channel count across the chronological window.
-fn max_err_channels(hist: &[HistFrame], order: &[usize]) -> usize {
-    order
-        .iter()
-        .map(|&fi| hist[fi].err_vec.len())
-        .max()
-        .unwrap_or(1)
-        .max(1)
-}
-
-/// Select the residual channel in `err_vec` with the largest normalized residual variance
-/// across chronological `order` (strictly invariant to physical ring-buffer rotation and
-/// unaffected by terminal frames missing sensory residuals).
-fn dominant_err_channel(hist: &[HistFrame], order: &[usize], err_scales: &[f64]) -> usize {
-    let n_ch = max_err_channels(hist, order);
-    if n_ch <= 1 {
-        return 0;
-    }
-    let mut best_ch = 0usize;
-    let mut best_rel_var = -1.0f64;
-    for ch in 0..n_ch {
-        let mut s = 0.0;
-        let mut s2 = 0.0;
-        let mut cnt = 0.0;
-        for &fi in order {
-            if let Some(&e) = hist[fi].err_vec.get(ch) {
-                s += e;
-                s2 += e * e;
-                cnt += 1.0;
+// Per channel, add the in-sample reduction in squared loss across executed
+// actions from fitting one coefficient per action. Only nomination uses it.
+fn evaluate(xs: &[f64], rows: &[&HistFrame], scales: &[f64], ax: &mut [(f64, f64)]) -> f64 {
+    let mut best = 0.0_f64;
+    for (d, &scale) in scales.iter().enumerate() {
+        ax.fill((0., 0.));
+        for (row, &x) in rows.iter().zip(xs) {
+            if let Some(&e) = row.err_vec.get(d) {
+                let (c, v) = &mut ax[row.act];
+                *c += e * x;
+                *v += x * x;
             }
         }
-        if cnt < 16.0 {
-            continue;
-        }
-        let mean = s / cnt;
-        let var = (s2 / cnt - mean * mean).max(0.0);
-        let scale = err_scales.get(ch).copied().unwrap_or(0.0);
-        let rel = if scale > 1e-12 {
-            var / scale
-        } else if var > 1e-12 {
-            1.0
-        } else {
-            0.0
-        };
-        if rel > best_rel_var {
-            best_rel_var = rel;
-            best_ch = ch;
-        }
+        let ss: f64 = ax.iter().map(|&(c, v)| c * c / (v + 1e-8)).sum();
+        best = best.max(ss / scale.max(1e-12));
     }
-    best_ch
+    best
 }
 
-fn eval_second_order(
-    xs: &[Option<f64>],
-    target: &TargetSeries,
-    time_perm: &[usize],
-    delta: usize,
-    act_dim: usize,
-    err_scale: f64,
-) -> SecondOrderStats {
-    let hlen = xs.len();
-    let skip = 8.min(hlen / 2);
-    if hlen <= skip + delta + 16 {
-        return SecondOrderStats {
-            chi2: 0.0,
-            pos_mag: 0.0,
-            neg_mag: 0.0,
-            sign_agree: 0.0,
-            valid_n: 0,
-        };
-    }
-
-    let mut cnt = vec![0.0; act_dim];
-    let mut sx = vec![0.0; act_dim];
-    let mut sm = vec![0.0; act_dim];
-    let mut sxx = vec![0.0; act_dim];
-    let mut smm = vec![0.0; act_dim];
-    let mut sxm = vec![0.0; act_dim];
-    let mut p_cnt = vec![0.0; act_dim];
-    let mut p_sum = vec![0.0; act_dim];
-    let mut n_cnt = vec![0.0; act_dim];
-    let mut n_sum = vec![0.0; act_dim];
-    let mut valid_n = 0usize;
-
-    for pos in skip..(hlen - delta) {
-        let Some(xv) = xs[pos] else {
-            continue;
-        };
-        let tpos = time_perm[pos + delta];
-        let Some(mv) = target.m[tpos] else {
-            continue;
-        };
-        let a = target.act[tpos];
-        if a >= act_dim {
-            continue;
+// Store pre-update state so a subsequent replay cannot see its input a microstep early.
+fn replay(src: &[f64], out: &Trial, ticks: &[usize], xs: &mut [f64], mut pre: Option<&mut [f64]>) {
+    let mut x = 0.;
+    let mut r = 0;
+    for (t, &end) in ticks.iter().enumerate() {
+        while r < end {
+            if let Some(z) = &mut pre {
+                z[r] = x;
+            }
+            x = (x + out.rate[r] * (src[r] * out.drive[r] - x)).clamp(-1., 1.);
+            r += 1;
         }
-        valid_n += 1;
-        cnt[a] += 1.0;
-        sx[a] += xv;
-        sm[a] += mv;
-        sxx[a] += xv * xv;
-        smm[a] += mv * mv;
-        sxm[a] += xv * mv;
-        if xv > 0.0 {
-            p_cnt[a] += 1.0;
-            p_sum[a] += mv;
-        } else if xv < 0.0 {
-            n_cnt[a] += 1.0;
-            n_sum[a] += mv;
-        }
-    }
-    if valid_n < 48 {
-        return SecondOrderStats {
-            chi2: 0.0,
-            pos_mag: 0.0,
-            neg_mag: 0.0,
-            sign_agree: 0.0,
-            valid_n,
-        };
-    }
-
-    let vm_floor = (1e-6 * err_scale).max(1e-18);
-    let vm_reg = 0.002 * err_scale;
-    let mut chi2 = 0.0;
-    let mut pos_mag = 0.0;
-    let mut neg_mag = 0.0;
-    let mut sign_agree = 0.0;
-    let tot = valid_n as f64;
-    for a in 0..act_dim {
-        if cnt[a] < 8.0 {
-            continue;
-        }
-        let mx = sx[a] / cnt[a];
-        let mm = sm[a] / cnt[a];
-        let vx = (sxx[a] / cnt[a] - mx * mx).max(0.0);
-        let vm = (smm[a] / cnt[a] - mm * mm).max(0.0);
-        let cov = sxm[a] / cnt[a] - mx * mm;
-        if vx > 1e-12 && vm > vm_floor {
-            chi2 += cnt[a] * (cov * cov) / (vx * (vm + vm_reg));
-        }
-        let wa = cnt[a] / tot;
-        let mp = if p_cnt[a] >= 4.0 {
-            p_sum[a] / p_cnt[a]
-        } else {
-            0.0
-        };
-        let mn = if n_cnt[a] >= 4.0 {
-            n_sum[a] / n_cnt[a]
-        } else {
-            0.0
-        };
-        pos_mag += wa * mp.abs();
-        neg_mag += wa * mn.abs();
-        sign_agree += wa * (mp * mn);
-    }
-
-    SecondOrderStats {
-        chi2,
-        pos_mag,
-        neg_mag,
-        sign_agree,
-        valid_n,
+        xs[t] = x;
     }
 }
-
-fn eval_first_order_chi2(
-    xs: &[f64],
-    hist: &[HistFrame],
-    order: &[usize],
-    err_idx: &[usize],
-    err_scales: &[f64],
-    act_dim: usize,
-) -> (f64, usize) {
-    let hlen = xs.len();
-    let skip = 8.min(hlen / 2);
-    if hlen <= skip + 8 {
-        return (0.0, 0);
-    }
-    let m = (hlen - skip) as f64;
-    let mean_x = xs[skip..].iter().sum::<f64>() / m;
-    let var_x = xs[skip..].iter().map(|v| (v - mean_x).powi(2)).sum::<f64>() / m;
-    if var_x < 1e-12 {
-        return (0.0, hlen - skip);
-    }
-    let n_ch = max_err_channels(hist, order);
-    let mut best_chi2 = 0.0f64;
-    for ch in 0..n_ch {
-        let ch_scale = err_scales.get(ch).copied().unwrap_or(0.0);
-        let ve_floor = (1e-6 * ch_scale).max(1e-18);
-        let ve_reg = 0.002 * ch_scale;
-        let mut sum_x = vec![0.0; act_dim];
-        let mut sum_e = vec![0.0; act_dim];
-        let mut sum_xe = vec![0.0; act_dim];
-        let mut sum_xx = vec![0.0; act_dim];
-        let mut sum_ee = vec![0.0; act_dim];
-        let mut cnt = vec![0.0; act_dim];
-        for pos in skip..hlen {
-            let ef = &hist[order[err_idx[pos]]];
-            let Some(&err_val) = ef.err_vec.get(ch) else {
-                continue;
-            };
-            let xc = xs[pos] - mean_x;
-            let a = ef.act;
-            if a < act_dim {
-                cnt[a] += 1.0;
-                sum_x[a] += xc;
-                sum_e[a] += err_val;
-                sum_xe[a] += xc * err_val;
-                sum_xx[a] += xc * xc;
-                sum_ee[a] += err_val * err_val;
-            }
-        }
-        let mut chi2 = 0.0;
-        for a in 0..act_dim {
-            if cnt[a] >= 4.0 {
-                let mx = sum_x[a] / cnt[a];
-                let me = sum_e[a] / cnt[a];
-                let vx = (sum_xx[a] / cnt[a] - mx * mx).max(0.0);
-                let ve = (sum_ee[a] / cnt[a] - me * me).max(0.0);
-                let cov = sum_xe[a] / cnt[a] - mx * me;
-                if vx > 1e-12 && ve > ve_floor {
-                    chi2 += cnt[a] * (cov * cov) / (vx * (ve + ve_reg));
-                }
-            }
-        }
-        if chi2 > best_chi2 {
-            best_chi2 = chi2;
-        }
-    }
-    (best_chi2, (hlen - skip) * n_ch)
-}
-
-fn build_target_series(
-    view: &NomView<'_>,
-    order: &[usize],
-    err_idx: &[usize],
-    err_ch: usize,
-    include_units: bool,
-    unit_cursor: usize,
-) -> Vec<TargetSeries> {
-    let hlen = order.len();
-    let take_obs = view.obs_dim.min(6);
-    let mut srcs: Vec<SignedSrc> = (0..take_obs)
-        .map(|k| {
-            let idx = if view.obs_dim > 0 {
-                (view.obs_cursor + k) % view.obs_dim
-            } else {
-                0
-            };
-            SignedSrc::new(Src::Obs(idx), false)
-        })
-        .collect();
-    if include_units && !view.living_units.is_empty() {
-        let max_u = 2.min(view.living_units.len());
-        for k in 0..max_u {
-            let (uid, x_var) = view.living_units[(unit_cursor + k) % view.living_units.len()];
-            if x_var >= 1e-12 {
-                srcs.push(SignedSrc::new(Src::Unit(uid), false));
-            }
-        }
-    }
-
-    let unit_scales: &[f64] = &[];
-    let mut out = Vec::with_capacity(srcs.len());
-    for src in srcs {
-        let mut m = Vec::with_capacity(hlen);
-        let mut act = Vec::with_capacity(hlen);
-        for pos in 0..hlen {
-            let f = &view.hist[order[pos]];
-            let ef = &view.hist[order[err_idx[pos]]];
-            let snap = f.substep_states.last().map(Vec::as_slice).unwrap_or(&[]);
-            let xv = eval_signed(src, &f.obs, unit_scales, f.prev_act, f.outcome, snap);
-            m.push(ef.err_vec.get(err_ch).copied().map(|ev| xv * ev));
-            act.push(ef.act);
-        }
-        out.push(TargetSeries { src, m, act });
-    }
-    out
-}
-
-fn extract_living_sub1(src: SignedSrc, hist: &[HistFrame], order: &[usize]) -> Vec<Option<f64>> {
-    let unit_scales: &[f64] = &[];
-    let mut xs = Vec::with_capacity(order.len());
-    for &fi in order {
-        let f = &hist[fi];
-        let snap = f.substep_states.last().map(Vec::as_slice).unwrap_or(&[]);
-        match src.src {
-            Src::Unit(uid) => {
-                let found = snap
-                    .iter()
-                    .find(|(id, _)| *id == uid)
-                    .map(|&(_, v)| if src.neg { -v } else { v });
-                xs.push(found);
-            }
-            _ => {
-                xs.push(Some(eval_signed(
-                    src,
-                    &f.obs,
-                    unit_scales,
-                    f.prev_act,
-                    f.outcome,
-                    snap,
-                )));
-            }
-        }
-    }
-    xs
-}
-
-pub(super) fn propose_second_order_single(
-    view: &NomView<'_>,
-    rr_cursor: &mut usize,
-    rng: &mut u64,
-    ops_total: &mut u64,
-) -> Option<(SignedSrc, SignedSrc, SignedSrc, f64)> {
-    let hlen = view.hist.len();
-    if !view.enable_second_order || hlen < 96 {
-        return None;
-    }
-    let start = if hlen < HIST_LEN { 0 } else { view.hist_pos };
-    let order: Vec<usize> = (0..hlen).map(|k| (start + k) % hlen).collect();
-    let mut err_idx: Vec<usize> = (0..hlen).collect();
-    if view.shuffle_residual {
-        for i in (1..hlen).rev() {
-            let j = next_usize(rng, i + 1);
-            err_idx.swap(i, j);
-        }
-    }
-    let mut time_perm: Vec<usize> = (0..hlen).collect();
-    if view.shuffle_s2_time {
-        for i in (1..hlen).rev() {
-            let j = next_usize(rng, i + 1);
-            time_perm.swap(i, j);
-        }
-    }
-
-    let err_ch = dominant_err_channel(view.hist, &order, view.err_scales);
-    let err_scale = view.err_scales.get(err_ch).copied().unwrap_or(0.0);
-    let cursor = *rr_cursor;
-    let take_obs = view.obs_dim.min(6);
-    let mut sources: Vec<SignedSrc> = (0..take_obs)
-        .map(|k| {
-            let idx = if view.obs_dim > 0 {
-                (view.obs_cursor + k) % view.obs_dim
-            } else {
-                0
-            };
-            SignedSrc::new(Src::Obs(idx), false)
-        })
-        .collect();
-    let n_units = view.living_units.len();
-    if n_units > 0 {
-        let take = 6.min(n_units);
-        for k in 0..take {
-            let (uid, x_var) = view.living_units[(cursor + k) % n_units];
-            if x_var >= 1e-12 {
-                sources.push(SignedSrc::new(Src::Unit(uid), false));
-            }
-        }
-        *rr_cursor = (cursor + take) % n_units;
-    }
-
-    let targets = build_target_series(view, &order, &err_idx, err_ch, true, cursor);
-    if sources.is_empty() || targets.is_empty() {
-        return None;
-    }
-
-    let mut n_tests = 0usize;
-    let mut best_cand: Option<(SignedSrc, SignedSrc, SignedSrc, f64)> = None;
-    let mut best_chi2 = 0.0f64;
-
-    for &src in &sources {
-        let xs = extract_living_sub1(src, view.hist, &order);
-        for target in &targets {
-            if src == target.src {
-                continue;
-            }
-            for delta in [0usize, 1usize] {
-                let st = eval_second_order(&xs, target, &time_perm, delta, view.act_dim, err_scale);
-                *ops_total += st.valid_n as u64;
-                if st.valid_n < 48 {
-                    continue;
-                }
-                n_tests += 1;
-                if st.chi2 <= best_chi2 {
-                    continue;
-                }
-                let cand = if delta == 1 {
-                    (src, SignedSrc::ONE, SignedSrc::ONE, 1.0)
-                } else {
-                    let min_m = st.pos_mag.min(st.neg_mag);
-                    let max_m = st.pos_mag.max(st.neg_mag);
-                    let opposite =
-                        st.sign_agree < -0.25 * st.pos_mag * st.neg_mag && min_m > 0.35 * max_m;
-                    if opposite || !view.enable_gating {
-                        (src, target.src, SignedSrc::ONE, 1.0)
-                    } else {
-                        let gate = if st.pos_mag >= st.neg_mag {
-                            src
-                        } else {
-                            SignedSrc::new(src.src, !src.neg)
-                        };
-                        (target.src, SignedSrc::ONE, gate, 1.0)
-                    }
-                };
-                let key = canonical_tuple(cand.0, cand.1, cand.2, cand.3);
-                if !view.existing_keys.contains(&key) {
-                    best_chi2 = st.chi2;
-                    best_cand = Some(cand);
-                }
-            }
-        }
-    }
-
-    let penalty = 2.0 * (n_tests.max(1) as f64).ln();
-    if best_chi2 - penalty >= 8.0 {
-        best_cand
-    } else {
-        None
-    }
-}
-
 pub(super) fn pick_by_residual_unified(
     view: &NomView<'_>,
-    cands: &[(SignedSrc, SignedSrc, SignedSrc, f64)],
+    cands: &[Gene],
     rng: &mut u64,
-    ops_total: &mut u64,
-) -> (SignedSrc, SignedSrc, SignedSrc, f64) {
-    let hlen = view.hist.len();
-    let start = if hlen < HIST_LEN { 0 } else { view.hist_pos };
-    let order: Vec<usize> = (0..hlen).map(|k| (start + k) % hlen).collect();
-    let mut err_idx: Vec<usize> = (0..hlen).collect();
+    ops: &mut u64,
+) -> Gene {
+    let n = view.hist.len();
+    let start = if n < HIST_LEN { 0 } else { view.hist_pos };
+    let mut rows: Vec<_> = (n.saturating_sub(128)..n)
+        .map(|k| &view.hist[(start + k) % n])
+        .collect();
+    let mut steps = 0;
+    let ticks: Vec<_> = rows
+        .iter()
+        .map(|r| {
+            steps += r.substep_states.len();
+            steps
+        })
+        .collect();
+    let mut trials: Vec<_> = cands
+        .iter()
+        .map(|&(j, k, l, a)| {
+            let mut trial = Trial {
+                input: Vec::with_capacity(steps),
+                drive: Vec::with_capacity(steps),
+                rate: Vec::with_capacity(steps),
+                before: vec![0.; steps],
+            };
+            for row in &rows {
+                for snap in &row.substep_states {
+                    let value = |s| eval_signed(s, &row.obs, &[], row.prev_act, row.outcome, snap);
+                    trial.input.push(value(j));
+                    trial.drive.push(value(k));
+                    trial.rate.push((a * 0.5 * (1. + value(l))).clamp(0., 1.));
+                }
+            }
+            trial
+        })
+        .collect();
     if view.shuffle_residual {
-        for i in (1..hlen).rev() {
-            let j = next_usize(rng, i + 1);
-            err_idx.swap(i, j);
+        for i in (1..rows.len()).rev() {
+            rows.swap(i, next_usize(rng, i + 1));
         }
     }
-    let mut time_perm: Vec<usize> = (0..hlen).collect();
-    if view.shuffle_s2_time {
-        for i in (1..hlen).rev() {
-            let j = next_usize(rng, i + 1);
-            time_perm.swap(i, j);
+    let mut xs = vec![0.; rows.len()];
+    let mut ax = vec![(0., 0.); view.act_dim];
+    let mut best = (f64::NEG_INFINITY, cands[0]);
+    let mut rank = |xs: &[f64], gene: Gene| {
+        let score = evaluate(xs, &rows, view.err_scales, &mut ax);
+        *ops += (xs.len() * view.err_scales.len()) as u64;
+        if score > best.0 {
+            best = (score, gene);
         }
-    }
-
-    let err_ch = dominant_err_channel(view.hist, &order, view.err_scales);
-    let err_scale = view.err_scales.get(err_ch).copied().unwrap_or(0.0);
-    let use_s2 = view.enable_second_order && hlen >= 96;
-    let targets = if use_s2 {
-        build_target_series(view, &order, &err_idx, err_ch, false, 0)
-    } else {
-        Vec::new()
     };
-    let s2_penalty = 2.0 * ((targets.len() * 2).max(1) as f64).ln();
-
-    let unit_scales: &[f64] = &[];
-    let mut best_idx = 0usize;
-    let mut best_score = f64::NEG_INFINITY;
-    let mut s2_checked = 0usize;
-    for (ci, &(j, k, l, alpha)) in cands.iter().enumerate() {
-        let mut x = 0.0f64;
-        let mut xs_end = Vec::with_capacity(hlen);
-        let mut xs_sub1 = Vec::with_capacity(hlen);
-        for &fi in &order {
-            let f = &view.hist[fi];
-            let mut x_sub1 = x;
-            for (si, snap) in f.substep_states.iter().enumerate() {
-                let vj = eval_signed(j, &f.obs, unit_scales, f.prev_act, f.outcome, snap);
-                let vk = eval_signed(k, &f.obs, unit_scales, f.prev_act, f.outcome, snap);
-                let g = if !view.enable_gating || l == SignedSrc::ONE {
-                    1.0
-                } else {
-                    let vl = eval_signed(l, &f.obs, unit_scales, f.prev_act, f.outcome, snap);
-                    (0.5 * (1.0 + vl)).clamp(0.0, 1.0)
-                };
-                let rate = (alpha * g).clamp(0.0, 1.0);
-                x = (x + rate * (vj * vk - x)).clamp(-1.0, 1.0);
-                if si == 0 {
-                    x_sub1 = x;
-                }
-            }
-            xs_sub1.push(Some(x_sub1));
-            xs_end.push(x);
-        }
-        let (s1, ops1) = eval_first_order_chi2(
-            &xs_end,
-            view.hist,
-            &order,
-            &err_idx,
-            view.err_scales,
-            view.act_dim,
-        );
-        *ops_total += ops1 as u64;
-        let mut score = s1;
-        if use_s2 && s2_checked < 4 {
-            let skip = 8.min(hlen / 2);
-            let m = (hlen - skip).max(1) as f64;
-            let mean_s = xs_sub1[skip..].iter().flatten().sum::<f64>() / m;
-            let var_s = xs_sub1[skip..]
-                .iter()
-                .flatten()
-                .map(|v| (v - mean_s).powi(2))
-                .sum::<f64>()
-                / m;
-            if var_s >= 1e-12 {
-                s2_checked += 1;
-                let mut s2_max = 0.0f64;
-                for target in &targets {
-                    for delta in [0usize, 1usize] {
-                        let st = eval_second_order(
-                            &xs_sub1,
-                            target,
-                            &time_perm,
-                            delta,
-                            view.act_dim,
-                            err_scale,
-                        );
-                        *ops_total += st.valid_n as u64;
-                        if st.chi2 > s2_max {
-                            s2_max = st.chi2;
-                        }
-                    }
-                }
-                let s2_adj = (s2_max - s2_penalty).max(0.0);
-                if s2_adj > score {
-                    score = s2_adj;
-                }
+    for (i, tr) in trials.iter_mut().enumerate() {
+        let mut pre = std::mem::take(&mut tr.before);
+        replay(&tr.input, tr, &ticks, &mut xs, Some(&mut pre));
+        tr.before = pre;
+        rank(&xs, cands[i]);
+    }
+    if !view.enable_second_order {
+        return best.1;
+    }
+    if view.shuffle_s2_time {
+        let mut perm: Vec<_> = (0..rows.len()).collect();
+        let mut rand = *rng ^ n as u64;
+        for a in 0..view.act_dim {
+            let ix: Vec<_> = (0..rows.len()).filter(|&i| rows[i].act == a).collect();
+            for t in (1..ix.len()).rev() {
+                perm.swap(ix[t], ix[next_usize(&mut rand, t + 1)]);
             }
         }
-        if score > best_score {
-            best_score = score;
-            best_idx = ci;
+        for tr in &mut trials {
+            let keep = tr.before.clone();
+            for (t, &p) in perm.iter().enumerate() {
+                let s = if t == 0 { 0 } else { ticks[t - 1] };
+                let h = if p == 0 { 0 } else { ticks[p - 1] };
+                if ticks[t] - s == ticks[p] - h {
+                    tr.before[s..ticks[t]].copy_from_slice(&keep[h..ticks[p]]);
+                }
+            }
         }
     }
-    cands[best_idx]
+
+    // Try one direction per unordered pair. The second ordinary proposal supplies
+    // the gate, other input and rate. Every trial starts from the same zero state.
+    for j in 1..trials.len() {
+        let (_, k, l, alpha) = cands[j];
+        for i in 0..j {
+            let src = cands[i].0;
+            if !view
+                .existing_keys
+                .contains(&canonical_tuple(src, k, l, alpha))
+            {
+                replay(&trials[i].input, &trials[j], &ticks, &mut xs, None);
+                rank(&xs, (src, k, l, alpha));
+            }
+            // If this child wins, nominate just the absent parent with normal
+            // initial credit. No child, link reservation or score is retained.
+            replay(&trials[i].before, &trials[j], &ticks, &mut xs, None);
+            rank(&xs, cands[i]);
+        }
+    }
+    best.1
 }
 
 #[cfg(test)]
@@ -736,24 +304,20 @@ mod tests {
             ),
         ];
         let err_scales = [0.0, 0.25, 0.16];
-        let eval_at = |rot: usize| {
+        let eval_at = |rot: usize, second: bool| {
             let mut rhist = Vec::with_capacity(HIST_LEN);
             for i in 0..HIST_LEN {
                 rhist.push(hist[(i + rot) % HIST_LEN].clone());
             }
             let hist_pos = (HIST_LEN - rot) % HIST_LEN;
             let view = NomView {
-                obs_dim: 2,
                 act_dim: 2,
-                obs_cursor: 0,
-                enable_gating: false,
-                enable_second_order: false,
+                enable_second_order: second,
                 shuffle_residual: false,
                 shuffle_s2_time: false,
                 hist: &rhist,
                 hist_pos,
                 err_scales: &err_scales,
-                living_units: &[],
                 existing_keys: &[],
             };
             let mut ops = 0u64;
@@ -761,10 +325,16 @@ mod tests {
             let picked = pick_by_residual_unified(&view, &cands, &mut rng, &mut ops);
             (picked, ops)
         };
-        let base = eval_at(0);
-        // Rotations 17 and 65 place a terminal frame (`err_vec.len() == 1`) directly in physical slot 0!
-        for rot in [1, 17, 65, 127] {
-            assert_eq!(eval_at(rot), base, "ring rotation {rot} changed nomination");
+        for second in [false, true] {
+            let base = eval_at(0, second);
+            // Rotations 17 and 65 place a terminal frame (`err_vec.len() == 1`) directly in physical slot 0!
+            for rot in [1, 17, 65, 127] {
+                assert_eq!(
+                    eval_at(rot, second),
+                    base,
+                    "ring rotation {rot} changed nomination"
+                );
+            }
         }
     }
 }

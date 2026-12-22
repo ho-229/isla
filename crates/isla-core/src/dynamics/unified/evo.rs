@@ -8,8 +8,8 @@ use super::{
     SURPLUS_EMA, UnifiedDynAgent,
 };
 use crate::dynamics::unified_nom::{
-    NomView, canonical_tuple, coprime_obs_step, lookup_state, next_f64, next_u64, next_usize,
-    pick_by_residual_unified, propose_second_order_single,
+    NomView, canonical_tuple, lookup_state, next_f64, next_u64, next_usize,
+    pick_by_residual_unified,
 };
 use crate::dynamics::unified_stats::{
     BlockStat, KahanSum, LinRls, ProjCov, TwoArmStat, UniUnit, cornish_fisher_t,
@@ -17,12 +17,15 @@ use crate::dynamics::unified_stats::{
 use crate::dynamics::{SignedSrc, Src};
 
 impl UnifiedDynAgent {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn sync_active_core_with_old_means(
         &mut self,
-        old_means: &[f64],
+        old_ext_means: &[f64],
+        old_active_means: &[f64],
+        desired_ext_ids: &[u64],
         warm_r: &[(u64, Vec<f64>, Vec<f64>)],
         warm_u: &[(u64, Vec<f64>, Vec<f64>)],
-        warm_obs: &[(u64, Vec<Vec<f64>>, Vec<f64>)],
+        warm_obs: &[(u64, usize, Vec<f64>, Vec<f64>)],
     ) {
         let use_act_rank = self.model.cfg.enable_action_value && self.model.has_seen_ipw;
         let var_prior = self.arm_var_prior();
@@ -38,14 +41,25 @@ impl UnifiedDynAgent {
             .iter()
             .filter(|u| u.c > 0.0)
             .map(|u| {
+                let best_obs = u
+                    .obs_stat
+                    .iter()
+                    .map(|st| st.gain_mean())
+                    .fold(f64::NEG_INFINITY, f64::max);
+                let best_st = u
+                    .state_trials
+                    .iter()
+                    .map(|st| st.stat.gain_mean())
+                    .fold(f64::NEG_INFINITY, f64::max);
                 let pred = if u.fixed_seed {
                     1e9
                 } else {
-                    u.stat.gain_mean()
+                    u.stat.gain_mean().max(best_obs).max(best_st)
                 };
                 let act_v = if u.fixed_seed {
                     1e9
                 } else if use_act_rank
+                    && desired_ext_ids.contains(&u.id)
                     && (u.act_proven
                         || u.act_stat.passes_with_prior(
                             MIN_JOIN_BLOCKS,
@@ -74,15 +88,24 @@ impl UnifiedDynAgent {
         }
         let mut new_ids: Vec<u64> = desired.into_iter().map(|(id, _, _)| id).collect();
         new_ids.sort_unstable();
+        let mut new_ext: Vec<u64> = desired_ext_ids
+            .iter()
+            .copied()
+            .filter(|id| new_ids.contains(id))
+            .collect();
+        new_ext.sort_unstable();
+        new_ext.dedup();
         for u in &mut self.model.units {
             if u.c > 0.0 && !new_ids.contains(&u.id) {
                 u.c = 0.0;
                 u.act_proven = false;
-                u.ext_grounded = false;
+            }
+            if !new_ext.contains(&u.id) {
+                u.act_proven = false;
             }
         }
         if !self.model.bg_ids.is_empty()
-            && self.model.bg_ids.iter().any(|bid| new_ids.contains(bid))
+            && self.model.bg_ids.iter().any(|bid| new_ext.contains(bid))
         {
             let old_bg_means = self.unit_means_for(&self.model.bg_ids);
             let kept_bg: Vec<u64> = self
@@ -90,7 +113,7 @@ impl UnifiedDynAgent {
                 .bg_ids
                 .iter()
                 .copied()
-                .filter(|bid| !new_ids.contains(bid))
+                .filter(|bid| !new_ext.contains(bid))
                 .collect();
             self.model.v_bg = self.model.v_bg.rebuild_preserving(
                 &self.model.bg_ids,
@@ -100,73 +123,136 @@ impl UnifiedDynAgent {
             );
             self.model.bg_ids = kept_bg;
         }
-        if new_ids == self.model.active_ids {
+        let ext_changed = new_ext != self.model.ext_active_ids;
+        let active_changed = new_ids != self.model.active_ids;
+        if !ext_changed && !active_changed {
             return;
         }
+        let old_ext = self.model.ext_active_ids.clone();
         let old_ids = self.model.active_ids.clone();
-        let dirty_channels = self.affected_obs_channels(&old_ids, &new_ids);
-        for (a, r) in self.model.r_core.iter_mut().enumerate() {
-            let wa: Vec<(u64, f64, &[f64])> = warm_r
-                .iter()
-                .filter_map(|(id, ws, qp)| ws.get(a).copied().map(|w| (*id, w, qp.as_slice())))
-                .collect();
-            *r = r.rebuild_preserving(&old_ids, old_means, &new_ids, &wa);
-        }
-        for (a, u) in self.model.u_core.iter_mut().enumerate() {
-            let wa: Vec<(u64, f64, &[f64])> = warm_u
-                .iter()
-                .filter_map(|(id, ws, qp)| ws.get(a).copied().map(|w| (*id, w, qp.as_slice())))
-                .collect();
-            *u = u.rebuild_preserving(&old_ids, old_means, &new_ids, &wa);
-        }
-        if self.model.cfg.gamma > 0.0 {
-            self.model.v_state =
-                self.model
-                    .v_state
-                    .rebuild_preserving(&old_ids, old_means, &new_ids, &[]);
-        }
-        for (a, heads_a) in self.model.obs_core.iter_mut().enumerate() {
-            for (d, h) in heads_a.iter_mut().enumerate() {
-                let wa: Vec<(u64, f64, &[f64])> = warm_obs
+        let dirty_channels = self.affected_obs_channels(&old_ext, &new_ext, &old_ids, &new_ids);
+
+        if ext_changed {
+            for (a, r) in self.model.r_core.iter_mut().enumerate() {
+                let wa: Vec<(u64, f64, &[f64])> = warm_r
                     .iter()
-                    .filter_map(|(id, wmat, qp)| {
-                        wmat.get(a)
-                            .and_then(|row| row.get(d))
-                            .copied()
-                            .map(|w| (*id, w, qp.as_slice()))
-                    })
+                    .filter_map(|(id, ws, qp)| ws.get(a).copied().map(|w| (*id, w, qp.as_slice())))
                     .collect();
-                *h = h.rebuild_preserving(&old_ids, old_means, &new_ids, &wa);
+                *r = r.rebuild_preserving(&old_ext, old_ext_means, &new_ext, &wa);
             }
-        }
-        self.model.rebuild_state_core(&old_ids, old_means, &new_ids);
-        // Rebuild shared FWL inverse covariance and preserve per-unit projections onto kept active slots.
-        self.model.phi_proj = ProjCov::new(1 + new_ids.len(), LIN_RIDGE);
-        for u in &mut self.model.units {
-            let mut next_q = vec![0.0; 1 + new_ids.len()];
-            next_q[0] = u.q_proj.first().copied().unwrap_or(u.x_mean);
-            for (oi, &oid) in old_ids.iter().enumerate() {
-                if let Some(&qk) = u.q_proj.get(1 + oi) {
-                    if let Some(ni) = new_ids.iter().position(|&nid| nid == oid) {
-                        next_q[1 + ni] = qk;
-                    } else {
-                        let mu = old_means.get(oi).copied().unwrap_or(0.0);
-                        next_q[0] += qk * mu;
+            for (a, u) in self.model.u_core.iter_mut().enumerate() {
+                let wa: Vec<(u64, f64, &[f64])> = warm_u
+                    .iter()
+                    .filter_map(|(id, ws, qp)| ws.get(a).copied().map(|w| (*id, w, qp.as_slice())))
+                    .collect();
+                *u = u.rebuild_preserving(&old_ext, old_ext_means, &new_ext, &wa);
+            }
+            if self.model.cfg.gamma > 0.0 {
+                self.model.v_state =
+                    self.model
+                        .v_state
+                        .rebuild_preserving(&old_ext, old_ext_means, &new_ext, &[]);
+            }
+            for (a, heads_a) in self.model.obs_core.iter_mut().enumerate() {
+                for (d, h) in heads_a.iter_mut().enumerate() {
+                    let wa: Vec<(u64, f64, &[f64])> = warm_obs
+                        .iter()
+                        .filter(|(_, ch, _, _)| *ch == d)
+                        .filter_map(|(id, _, ws, qp)| {
+                            ws.get(a).copied().map(|w| (*id, w, qp.as_slice()))
+                        })
+                        .collect();
+                    *h = h.rebuild_preserving(&old_ext, old_ext_means, &new_ext, &wa);
+                }
+            }
+            // Rebase each FWL fit strictly on `ext_active_ids` (`G_0`).
+            for u in &mut self.model.units {
+                let mut next_q = vec![0.0; 1 + new_ext.len()];
+                next_q[0] = u.q_proj.first().copied().unwrap_or(u.x_mean);
+                for (oi, &oid) in old_ext.iter().enumerate() {
+                    if let Some(&qk) = u.q_proj.get(1 + oi) {
+                        if let Some(ni) = new_ext.iter().position(|&nid| nid == oid) {
+                            next_q[1 + ni] = qk;
+                        } else {
+                            let mu = old_ext_means.get(oi).copied().unwrap_or(0.0);
+                            next_q[0] += qk * mu;
+                        }
+                    }
+                }
+                u.q_proj = next_q;
+            }
+            let new_ext_scales: Vec<f64> = new_ext
+                .iter()
+                .map(|&nid| self.model.linear_obs_scale(nid))
+                .collect();
+            let any_ext_added = new_ext.iter().any(|id| !old_ext.contains(id));
+            for u in &mut self.model.units {
+                let mut pc = ProjCov::new(1 + new_ext.len(), LIN_RIDGE);
+                for (ni, &sc) in new_ext_scales.iter().enumerate() {
+                    if sc > 1.0 {
+                        pc.scale_column(1 + ni, sc);
+                    }
+                }
+                u.phi_proj = pc;
+                if any_ext_added
+                    && !new_ext.contains(&u.id)
+                    && !u.proven
+                    && !u.w_obs_trial.is_empty()
+                {
+                    for row in &mut u.w_obs_trial {
+                        row.fill(0.0);
+                    }
+                    u.w_n.fill(0);
+                }
+            }
+            for (ni, &nid) in new_ext.iter().enumerate() {
+                let sc = new_ext_scales[ni];
+                if !old_ext.contains(&nid) && sc > 1.0 {
+                    let col = 1 + ni;
+                    for row in &mut self.model.obs_core {
+                        for h in row {
+                            h.init_new_col_scale(col, sc);
+                        }
+                    }
+                    for h in &mut self.model.r_core {
+                        h.init_new_col_scale(col, sc);
                     }
                 }
             }
-            u.q_proj = next_q;
+            self.model.ext_active_ids = new_ext;
         }
-        self.model.active_ids = new_ids;
+
+        if active_changed {
+            self.model
+                .rebuild_state_core(&old_ids, old_active_means, &new_ids);
+            let new_st_scales: Vec<f64> = new_ids
+                .iter()
+                .map(|&nid| self.model.linear_obs_scale(nid))
+                .collect();
+            for (ni, &nid) in new_ids.iter().enumerate() {
+                let sc = new_st_scales[ni];
+                if !old_ids.contains(&nid) && sc > 1.0 {
+                    for row in &mut self.model.state_core {
+                        for h in row {
+                            h.init_new_col_scale(1 + ni, sc);
+                        }
+                    }
+                }
+            }
+            self.model.active_ids = new_ids;
+        }
         self.model.reset_composite_channels(&dirty_channels);
         self.arbiter_ticket = None;
         self.composite_ticket = None;
     }
 
-    /// Identify observation channels whose active 1-step (`obs_core`) or 2-step
-    /// (`state_core -> obs_core`) prediction graph actually depends on units added to or removed
-    /// from `active_ids`, so structural mutations in one subworld NEVER wipe unrelated channels.
-    fn affected_obs_channels(&self, old_ids: &[u64], new_ids: &[u64]) -> Vec<bool> {
+    fn affected_obs_channels(
+        &self,
+        old_ext: &[u64],
+        new_ext: &[u64],
+        old_ids: &[u64],
+        new_ids: &[u64],
+    ) -> Vec<bool> {
         let obs_dim = self.model.cfg.obs_dim;
         if !self.model.cfg.predict_obs || obs_dim == 0 {
             return Vec::new();
@@ -210,15 +296,13 @@ impl UnifiedDynAgent {
                 })
         };
 
-        // 1. Removed active units: check validated statistical graph links (`obs_stat` /
-        //    `state_trials` including newly-refuted `cooldown_until`) plus noise-safe (`> 0.15*std`)
-        //    1-step/2-step readout weights so unrelated subworld channels stay untouched.
         for (oi, &oid) in old_ids.iter().enumerate() {
-            if new_ids.contains(&oid) {
+            if new_ids.contains(&oid) && (old_ext.contains(&oid) == new_ext.contains(&oid)) {
                 continue;
             }
             let sx = unit_std(oid);
             let unit_opt = self.model.units.iter().find(|u| u.id == oid);
+            let old_ep = old_ext.iter().position(|&id| id == oid);
             for d in 0..obs_dim {
                 if dirty[d] {
                     continue;
@@ -237,25 +321,30 @@ impl UnifiedDynAgent {
                     continue;
                 }
                 let thresh = 0.15 * obs_std(d);
-                let direct = (0..act_dim)
-                    .filter_map(|a| self.model.obs_core.get(a).and_then(|r| r.get(d)))
-                    .map(|h| h.weight(1 + oi).abs() * sx)
-                    .fold(0.0f64, f64::max);
-                if direct > thresh {
-                    dirty[d] = true;
-                    continue;
+                if let Some(ep) = old_ep {
+                    let direct = (0..act_dim)
+                        .filter_map(|a| self.model.obs_core.get(a).and_then(|r| r.get(d)))
+                        .map(|h| h.weight(1 + ep).abs() * sx)
+                        .fold(0.0f64, f64::max);
+                    if direct > thresh {
+                        dirty[d] = true;
+                        continue;
+                    }
                 }
-                let two_step = (0..old_ids.len())
-                    .map(|j| {
+                let two_step = old_ext
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(ej, &tid)| {
+                        let sj = old_ids.iter().position(|&id| id == tid)?;
                         let sw = (0..act_dim)
-                            .filter_map(|a| self.model.state_core.get(a).and_then(|r| r.get(j)))
+                            .filter_map(|a| self.model.state_core.get(a).and_then(|r| r.get(sj)))
                             .map(|h| h.weight(1 + oi).abs() * sx)
                             .fold(0.0f64, f64::max);
                         let ow = (0..act_dim)
                             .filter_map(|a| self.model.obs_core.get(a).and_then(|r| r.get(d)))
-                            .map(|h| h.weight(1 + j).abs())
+                            .map(|h| h.weight(1 + ej).abs())
                             .fold(0.0f64, f64::max);
-                        sw * ow
+                        Some(sw * ow)
                     })
                     .fold(0.0f64, f64::max);
                 if two_step > thresh {
@@ -264,10 +353,8 @@ impl UnifiedDynAgent {
             }
         }
 
-        // 2. Added active units: check validated `obs_stat[d]` and `state_trials -> target` links
-        //    (avoiding raw finite-sample RLS trial noise on unrelated channels).
         for &nid in new_ids {
-            if old_ids.contains(&nid) {
+            if old_ids.contains(&nid) && (old_ext.contains(&nid) == new_ext.contains(&nid)) {
                 continue;
             }
             let Some(u) = self.model.units.iter().find(|x| x.id == nid) else {
@@ -293,11 +380,11 @@ impl UnifiedDynAgent {
                         dirty[d] = true;
                         break;
                     }
-                    if let Some(tpos) = old_ids.iter().position(|&oid| oid == st.target_id) {
+                    if let Some(ep) = old_ext.iter().position(|&oid| oid == st.target_id) {
                         let tsx = unit_std(st.target_id);
                         let tow = (0..act_dim)
                             .filter_map(|a| self.model.obs_core.get(a).and_then(|r| r.get(d)))
-                            .map(|h| h.weight(1 + tpos).abs() * tsx)
+                            .map(|h| h.weight(1 + ep).abs() * tsx)
                             .fold(0.0f64, f64::max);
                         if tow > thresh {
                             dirty[d] = true;
@@ -336,7 +423,7 @@ impl UnifiedDynAgent {
         let mut obs_minus_active: Vec<Vec<f64>> = Vec::with_capacity(n_active);
         let mut active_protected: Vec<bool> = Vec::with_capacity(n_active);
         let mut active_nonfixed: Vec<(u64, f64, bool)> = Vec::new();
-        for (ap, &aid) in self.model.active_ids.iter().enumerate() {
+        for &aid in &self.model.active_ids {
             let (xc, c_b, fixed, act_prot, ag) =
                 self.model.units.iter().find(|u| u.id == aid).map_or(
                     (0.0, 0.0, true, true, 0.0),
@@ -345,27 +432,42 @@ impl UnifiedDynAgent {
                             lookup_state(states_before, u.id) - u.x_mean,
                             u.c,
                             u.fixed_seed,
-                            u.fixed_seed || u.act_proven,
+                            u.action_protected(),
                             u.act_stat.total_gain(),
                         )
                     },
                 );
-            let qm: Vec<f64> = (0..act_dim)
-                .map(|a| {
-                    let wr = self.model.r_core[a].weight(1 + ap);
-                    let wu = if use_td {
-                        self.model.u_core[a].weight(1 + ap)
-                    } else {
-                        0.0
-                    };
-                    q_full[a] - c_b * (wr + gamma * wu) * xc
-                })
-                .collect();
-            let rm = r_pred - c_b * self.model.r_core[act].weight(1 + ap) * xc;
-            let om: Vec<f64> = if pred_obs_on {
-                (0..obs_dim)
-                    .map(|d| obs_preds[d] - c_b * self.model.obs_core[act][d].weight(1 + ap) * xc)
+            let ext_pos = self.model.ext_active_ids.iter().position(|&id| id == aid);
+            let qm: Vec<f64> = if let Some(ep) = ext_pos {
+                (0..act_dim)
+                    .map(|a| {
+                        let wr = self.model.r_core[a].weight(1 + ep);
+                        let wu = if use_td {
+                            self.model.u_core[a].weight(1 + ep)
+                        } else {
+                            0.0
+                        };
+                        q_full[a] - c_b * (wr + gamma * wu) * xc
+                    })
                     .collect()
+            } else {
+                q_full.to_vec()
+            };
+            let rm = if let Some(ep) = ext_pos {
+                r_pred - c_b * self.model.r_core[act].weight(1 + ep) * xc
+            } else {
+                r_pred
+            };
+            let om: Vec<f64> = if pred_obs_on {
+                if let Some(ep) = ext_pos {
+                    (0..obs_dim)
+                        .map(|d| {
+                            obs_preds[d] - c_b * self.model.obs_core[act][d].weight(1 + ep) * xc
+                        })
+                        .collect()
+                } else {
+                    obs_preds.to_vec()
+                }
             } else {
                 Vec::new()
             };
@@ -429,36 +531,53 @@ impl UnifiedDynAgent {
         u.swap_target = None;
         u.swap_stat = TwoArmStat::new();
         u.pred_swap_stat = BlockStat::new();
+        u.swap_r_gain_ema = 0.0;
+        u.swap_obs_gain_ema.fill(0.0);
         for s in &mut u.w_swap_sxx {
             *s = 0.0;
         }
     }
 
-    #[allow(clippy::type_complexity)]
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     pub(super) fn apply_membership_updates(
         &mut self,
         cur_step: u64,
         step_max_c: &mut f64,
-        best_act_swap: Option<(u64, u64, f64, Vec<f64>, f64)>,
-        best_pred_swap: Option<(u64, u64, f64, Vec<f64>, Vec<Vec<f64>>, f64)>,
+        best_act_swap: Option<(u64, u64, f64, Vec<f64>, Vec<f64>)>,
+        best_pred_swap: Option<(
+            u64,
+            u64,
+            f64,
+            Option<Vec<f64>>,
+            Vec<f64>,
+            Vec<(usize, Vec<f64>, Vec<f64>)>,
+        )>,
         core_dirty: bool,
-        newly_activated_warm: Vec<(u64, Vec<f64>, Vec<f64>, Vec<Vec<f64>>, Vec<f64>)>,
+        desired_ext: Vec<u64>,
+        warm_r: Vec<(u64, Vec<f64>, Vec<f64>)>,
+        warm_u: Vec<(u64, Vec<f64>, Vec<f64>)>,
+        warm_obs: Vec<(u64, usize, Vec<f64>, Vec<f64>)>,
     ) {
+        let old_ext_ids = self.model.ext_active_ids.clone();
         let old_active_ids = self.model.active_ids.clone();
+        let old_ext_means = self.unit_means_for(&old_ext_ids);
         let old_active_means = self.unit_means_for(&old_active_ids);
-        let had_dormant = self.model.units.iter().any(|u| u.c == 0.0 && u.proven);
+        let had_dormant = self
+            .model
+            .units
+            .iter()
+            .any(|u| !old_ext_ids.contains(&u.id) && u.proven);
         let d_mode = self.model.cfg.dormant_mode;
         let dorm_on = d_mode != crate::dynamics::unified_stats::DormantMode::Off;
         let zero_origin_qp = |q_proj: &[f64]| -> Vec<f64> {
-            let mut qp = vec![0.0; 1 + old_active_ids.len()];
+            let mut qp = vec![0.0; 1 + old_ext_ids.len()];
             for (k, slot) in qp.iter_mut().enumerate().skip(1) {
                 *slot = q_proj.get(k).copied().unwrap_or(0.0);
             }
             qp
         };
         let mut pre_promo_meta: Vec<(u64, bool, Vec<f64>)> = Vec::new();
-        if let Some((cand_id, victim_id, _, mut w_swap_warm, cand_mu)) = best_act_swap {
-            let mut warm_qp = vec![cand_mu];
+        if let Some((cand_id, victim_id, _, mut w_swap_warm, mut warm_qp)) = best_act_swap {
             if dorm_on && let Some(dw) = self.model.dormant.peek_promoted_warm_weights(cand_id) {
                 w_swap_warm = dw;
                 warm_qp = self
@@ -471,7 +590,6 @@ impl UnifiedDynAgent {
             if let Some(vu) = self.model.units.iter_mut().find(|u| u.id == victim_id) {
                 vu.c = 0.0;
                 vu.act_proven = false;
-                vu.ext_grounded = false;
                 if dorm_on {
                     vu.w_trial.fill(0.0);
                     vu.w_sxx.fill(0.0);
@@ -484,7 +602,6 @@ impl UnifiedDynAgent {
                 pre_promo_meta.push((cand_id, cu.proven, cu.w_mem.clone()));
                 cu.c = 1.0;
                 cu.act_proven = true;
-                cu.ext_grounded = true;
                 cu.last_active_step = cur_step;
                 cu.act_stat = cu.swap_stat.clone();
                 Self::reset_unit_swap_trackers(cu);
@@ -492,19 +609,23 @@ impl UnifiedDynAgent {
                     *step_max_c = cu.c;
                 }
             }
+            let mut next_ext = old_ext_ids.clone();
+            next_ext.retain(|&id| id != victim_id);
+            next_ext.push(cand_id);
             self.model.swaps_total += 1;
             self.sync_active_core_with_old_means(
+                &old_ext_means,
                 &old_active_means,
+                &next_ext,
                 &[(cand_id, w_swap_warm, warm_qp)],
                 &[],
                 &[],
             );
-        } else if let Some((cand_id, victim_id, _, mut w_swap_warm, w_obs_warm, cand_mu)) =
+        } else if let Some((cand_id, victim_id, _, mut w_r_opt, mut warm_qp, obs_warm_list)) =
             best_pred_swap
         {
-            let mut warm_qp = vec![cand_mu];
             if dorm_on && let Some(dw) = self.model.dormant.peek_promoted_warm_weights(cand_id) {
-                w_swap_warm = dw;
+                w_r_opt = Some(dw);
                 warm_qp = self
                     .model
                     .units
@@ -515,7 +636,6 @@ impl UnifiedDynAgent {
             if let Some(vu) = self.model.units.iter_mut().find(|u| u.id == victim_id) {
                 vu.c = 0.0;
                 vu.act_proven = false;
-                vu.ext_grounded = false;
                 if dorm_on {
                     vu.w_trial.fill(0.0);
                     vu.w_sxx.fill(0.0);
@@ -527,30 +647,41 @@ impl UnifiedDynAgent {
             if let Some(cu) = self.model.units.iter_mut().find(|u| u.id == cand_id) {
                 pre_promo_meta.push((cand_id, cu.proven, cu.w_mem.clone()));
                 cu.c = 1.0;
-                cu.ext_grounded = true;
                 cu.last_active_step = cur_step;
                 Self::reset_unit_swap_trackers(cu);
                 if cu.c > *step_max_c {
                     *step_max_c = cu.c;
                 }
             }
+            let mut next_ext = old_ext_ids.clone();
+            next_ext.retain(|&id| id != victim_id);
+            next_ext.push(cand_id);
+            let wr: Vec<(u64, Vec<f64>, Vec<f64>)> = w_r_opt
+                .into_iter()
+                .map(|w| (cand_id, w, warm_qp.clone()))
+                .collect();
+            let wo: Vec<(u64, usize, Vec<f64>, Vec<f64>)> = obs_warm_list
+                .into_iter()
+                .map(|(ch, w, qp)| (cand_id, ch, w, qp))
+                .collect();
             self.model.swaps_total += 1;
             self.sync_active_core_with_old_means(
+                &old_ext_means,
                 &old_active_means,
-                &[(cand_id, w_swap_warm, warm_qp)],
+                &next_ext,
+                &wr,
                 &[],
-                &[(cand_id, w_obs_warm, vec![cand_mu])],
+                &wo,
             );
         } else if core_dirty {
-            for u in &self.model.units {
-                if u.c > 0.0 && !old_active_ids.contains(&u.id) {
+            for &eid in &desired_ext {
+                if !old_ext_ids.contains(&eid)
+                    && let Some(u) = self.model.units.iter().find(|x| x.id == eid)
+                {
                     pre_promo_meta.push((u.id, u.proven, u.w_mem.clone()));
                 }
             }
-            let mut wr: Vec<(u64, Vec<f64>, Vec<f64>)> = newly_activated_warm
-                .iter()
-                .map(|(id, w, _, _, qp)| (*id, w.clone(), qp.clone()))
-                .collect();
+            let mut wr = warm_r;
             if dorm_on {
                 for &(id, _, _) in &pre_promo_meta {
                     if let Some(dw) = self.model.dormant.peek_promoted_warm_weights(id) {
@@ -569,22 +700,21 @@ impl UnifiedDynAgent {
                     }
                 }
             }
-            let wu: Vec<(u64, Vec<f64>, Vec<f64>)> = newly_activated_warm
-                .iter()
-                .map(|(id, _, u, _, qp)| (*id, u.clone(), qp.clone()))
-                .collect();
-            let wo: Vec<(u64, Vec<Vec<f64>>, Vec<f64>)> = newly_activated_warm
-                .into_iter()
-                .map(|(id, _, _, o, qp)| (id, o, qp))
-                .collect();
-            self.sync_active_core_with_old_means(&old_active_means, &wr, &wu, &wo);
+            self.sync_active_core_with_old_means(
+                &old_ext_means,
+                &old_active_means,
+                &desired_ext,
+                &wr,
+                &warm_u,
+                &warm_obs,
+            );
         }
 
-        // Interface-independent promotion accounting driven strictly by final effective membership!
+        // Interface-independent promotion accounting driven strictly by `ext_active_ids`!
         let mut any_fresh_non_dormant = false;
-        let final_active = self.model.active_ids.clone();
-        for (ap, &pid) in final_active.iter().enumerate() {
-            if old_active_ids.contains(&pid) {
+        let final_ext = self.model.ext_active_ids.clone();
+        for (ep, &pid) in final_ext.iter().enumerate() {
+            if old_ext_ids.contains(&pid) {
                 continue;
             }
             let (was_proven, old_wm) = pre_promo_meta
@@ -606,7 +736,7 @@ impl UnifiedDynAgent {
                     .commit_effective_promotion(d_mode, pid, &old_wm);
             }
             let installed_w: Vec<f64> =
-                self.model.r_core.iter().map(|h| h.weight(1 + ap)).collect();
+                self.model.r_core.iter().map(|h| h.weight(1 + ep)).collect();
             if let Some(cu) = self.model.units.iter_mut().find(|u| u.id == pid) {
                 let seed_w = if installed_w.iter().any(|w| w.abs() > 1e-12) {
                     installed_w
@@ -625,7 +755,9 @@ impl UnifiedDynAgent {
                     .dormant
                     .on_non_dormant_promotion(d_mode, had_dormant);
             }
-            self.model.dormant.prune_active(&self.model.units);
+            self.model
+                .dormant
+                .prune_active(&self.model.units, &self.model.ext_active_ids);
         }
     }
 
@@ -811,9 +943,10 @@ impl UnifiedDynAgent {
 
         let decay = 1.0 - ENERGY_DECAY;
         let cur_step = self.model.step;
+        let ext_ids = self.model.ext_active_ids.clone();
         for i in 0..n {
             let u = &mut self.model.units[i];
-            let harm = if u.c > 0.0 {
+            let harm = if ext_ids.contains(&u.id) {
                 let h_pred = (-u.surplus_ema - dz).max(0.0);
                 let h_act = if has_ipw && self.model.cfg.enable_action_value {
                     0.25 * (-u.act_surplus_ema - dz).max(0.0)
@@ -866,7 +999,7 @@ impl UnifiedDynAgent {
 
     fn evict_cone(&mut self, cone: &[u64]) {
         let mut active_removed = false;
-        // P0-A fix: snapshot BOTH old active and bg means BEFORE removing evicted units!
+        let old_ext_means = self.unit_means_for(&self.model.ext_active_ids);
         let old_active_means = self.unit_means_for(&self.model.active_ids);
         let old_bg_means = self.unit_means_for(&self.model.bg_ids);
         let mut i = 0usize;
@@ -890,9 +1023,7 @@ impl UnifiedDynAgent {
             if let Some(tid) = u.swap_target
                 && cone.contains(&tid)
             {
-                u.swap_target = None;
-                u.swap_stat = TwoArmStat::new();
-                u.pred_swap_stat = BlockStat::new();
+                Self::reset_unit_swap_trackers(u);
             }
         }
         if !self.model.bg_ids.is_empty() && self.model.bg_ids.iter().any(|bid| cone.contains(bid)) {
@@ -912,7 +1043,21 @@ impl UnifiedDynAgent {
             self.model.bg_ids = kept_bg;
         }
         if active_removed {
-            self.sync_active_core_with_old_means(&old_active_means, &[], &[], &[]);
+            let kept_ext: Vec<u64> = self
+                .model
+                .ext_active_ids
+                .iter()
+                .copied()
+                .filter(|id| !cone.contains(id))
+                .collect();
+            self.sync_active_core_with_old_means(
+                &old_ext_means,
+                &old_active_means,
+                &kept_ext,
+                &[],
+                &[],
+                &[],
+            );
         }
     }
 
@@ -1005,8 +1150,13 @@ impl UnifiedDynAgent {
                 top_promising.contains(&u.id)
                     || (u.c == 0.0
                         && u.age < hard_grace
-                        && u.stat.blocks() >= 2
-                        && u.stat.t_stat() > 1.6)
+                        && ((u.stat.blocks() >= 2 && u.stat.t_stat() > 1.6)
+                            || u.obs_stat
+                                .iter()
+                                .any(|st| st.blocks() >= 2 && st.t_stat() > 1.6)
+                            || u.state_trials
+                                .iter()
+                                .any(|st| st.stat.blocks() >= 2 && st.stat.t_stat() > 1.6)))
             };
             let is_dead_const =
                 |u: &UniUnit| -> bool { u.c == 0.0 && !u.proven && u.age >= 64 && u.x_var < 1e-14 };
@@ -1035,7 +1185,7 @@ impl UnifiedDynAgent {
                         let Some(c) = self.model.units.iter().find(|x| x.id == cid) else {
                             continue;
                         };
-                        if c.fixed_seed
+                        if c.action_protected()
                             || (!is_dead_const(c) && c.age < grace)
                             || is_promising(c)
                             || (c.c == 0.0 && c.energy > INIT_ENERGY)
@@ -1097,8 +1247,6 @@ impl UnifiedDynAgent {
             self.evict_cone(&vcone);
         }
 
-        let living_units: Vec<(u64, f64)> =
-            self.model.units.iter().map(|u| (u.id, u.x_var)).collect();
         let existing_keys: Vec<(SignedSrc, SignedSrc, SignedSrc, u64)> = self
             .model
             .units
@@ -1110,44 +1258,7 @@ impl UnifiedDynAgent {
         if self.model.cfg.predict_obs {
             err_scales.extend_from_slice(&self.model.obs_var_ema);
         }
-        let obs_cursor = self.model.obs_cursor;
-        let view = NomView {
-            obs_dim: self.model.cfg.obs_dim,
-            obs_cursor,
-            act_dim: self.model.cfg.act_dim,
-            enable_gating: self.model.cfg.enable_gating,
-            shuffle_residual: self.model.cfg.probes.shuffle_nomination_residual,
-            enable_second_order: self.model.cfg.enable_second_order_nomination,
-            shuffle_s2_time: self.model.cfg.probes.shuffle_second_order_time,
-            hist: &self.hist,
-            hist_pos: self.hist_pos,
-            err_scales: &err_scales,
-            living_units: &living_units,
-            existing_keys: &existing_keys,
-        };
-
-        let run_mode_b = self.model.cfg.enable_residual_nomination
-            && self.model.cfg.enable_second_order_nomination
-            && self.model.mutations_total % 3 == 1;
-        let mode_b_cand = if run_mode_b {
-            let res = propose_second_order_single(
-                &view,
-                &mut self.model.rr_cursor,
-                &mut self.model.rng,
-                &mut self.model.nomination_ops_total,
-            );
-            let step = coprime_obs_step(self.model.cfg.obs_dim);
-            if step > 0 {
-                self.model.obs_cursor = (self.model.obs_cursor + step) % self.model.cfg.obs_dim;
-            }
-            res
-        } else {
-            None
-        };
-
-        let chosen = if let Some(c) = mode_b_cand {
-            c
-        } else {
+        let chosen = {
             let n_cands = if self.model.cfg.enable_residual_nomination {
                 NOMINATION_CANDIDATES
             } else {
@@ -1178,29 +1289,18 @@ impl UnifiedDynAgent {
                 return;
             }
             if self.model.cfg.enable_residual_nomination && self.hist.len() >= 24 {
-                let obs_cursor_a = if self.model.cfg.obs_dim > 6 {
-                    (self.model.obs_cursor
-                        + (self.model.mutations_total as usize % self.model.cfg.obs_dim))
-                        % self.model.cfg.obs_dim
-                } else {
-                    0
-                };
-                let view_a = NomView {
-                    obs_dim: self.model.cfg.obs_dim,
-                    obs_cursor: obs_cursor_a,
+                let view = NomView {
                     act_dim: self.model.cfg.act_dim,
-                    enable_gating: self.model.cfg.enable_gating,
                     shuffle_residual: self.model.cfg.probes.shuffle_nomination_residual,
                     enable_second_order: self.model.cfg.enable_second_order_nomination,
                     shuffle_s2_time: self.model.cfg.probes.shuffle_second_order_time,
                     hist: &self.hist,
                     hist_pos: self.hist_pos,
                     err_scales: &err_scales,
-                    living_units: &living_units,
                     existing_keys: &existing_keys,
                 };
                 pick_by_residual_unified(
-                    &view_a,
+                    &view,
                     &cands,
                     &mut self.model.rng,
                     &mut self.model.nomination_ops_total,
@@ -1222,12 +1322,25 @@ impl UnifiedDynAgent {
             chosen.3,
             self.model.cfg.act_dim,
             self.model.cfg.obs_dim,
-            self.model.active_ids.len(),
+            self.model.ext_active_ids.len(),
             pred_obs,
             use_td,
             INIT_ENERGY,
             false,
         ));
+        let ext_scales: Vec<f64> = self
+            .model
+            .ext_active_ids
+            .iter()
+            .map(|&aid| self.model.linear_obs_scale(aid))
+            .collect();
+        if let Some(nu) = self.model.units.last_mut() {
+            for (ni, &sc) in ext_scales.iter().enumerate() {
+                if sc > 1.0 {
+                    nu.phi_proj.scale_column(1 + ni, sc);
+                }
+            }
+        }
         self.rt.states.push((id, 0.0));
         self.rt.v_states.push((id, 0.0));
         self.model.mutations_total += 1;

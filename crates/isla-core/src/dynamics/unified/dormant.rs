@@ -261,7 +261,7 @@ impl DormantMemoryState {
             let Some(u) = qref
                 .units
                 .iter()
-                .find(|u| u.id == ent.unit_id && u.c == 0.0 && u.proven)
+                .find(|u| u.id == ent.unit_id && !qref.active_ids.contains(&u.id) && u.proven)
             else {
                 continue;
             };
@@ -312,6 +312,17 @@ impl DormantMemoryState {
             sum += g_ka * w * cur_feat;
         }
         sum
+    }
+
+    /// Strictly read-only incumbent-only calibrated reward for `act` (used by `Latent` rollout
+    /// at `k >= 1` where inactive dormant pool units are un-advanced).
+    pub(super) fn query_incumbent_only_reward(
+        &self,
+        qref: &DormantQueryRef<'_>,
+        phi: &[f64],
+        act: usize,
+    ) -> f64 {
+        self.calibrated_incumbent_reward(qref, phi, act)
     }
 
     /// Strictly read-only calibrated `(r_cal_incumbent, d_dormant)` decomposition for `act`.
@@ -432,14 +443,14 @@ impl DormantMemoryState {
 
     /// Ensure no active (`c > 0.0`) unit remains in `entries` after `apply_membership_updates` handoff,
     /// and prune `active_returnees` to currently active units.
-    pub(super) fn prune_active(&mut self, units: &[UniUnit]) {
+    pub(super) fn prune_active(&mut self, units: &[UniUnit], active_ids: &[u64]) {
         self.entries.retain(|e| {
             units
                 .iter()
-                .any(|u| u.id == e.unit_id && u.c == 0.0 && u.proven)
+                .any(|u| u.id == e.unit_id && !active_ids.contains(&u.id) && u.proven)
         });
         self.active_returnees
-            .retain(|id| units.iter().any(|u| u.id == *id && u.c > 0.0));
+            .retain(|id| active_ids.contains(id) && units.iter().any(|u| u.id == *id));
     }
 
     /// Read-only peek of converged awake `b_fast` weights before `sync_active_core_with_old_means`
@@ -525,6 +536,7 @@ impl DormantMemoryState {
         act_dim: usize,
         cur_step: u64,
         active_ids: &[u64],
+        next_active_ids: &[u64],
         r_core: &[crate::dynamics::unified_stats::LinRls],
         units: &mut [UniUnit],
         phi_before: &[f64],
@@ -601,7 +613,7 @@ impl DormantMemoryState {
             .retain(|e| units.iter().any(|u| u.id == e.unit_id && u.proven));
         let (gamma0, eta, aperture) = self.mode_params(mode);
         for u in units.iter() {
-            if u.c != 0.0 || !u.proven || u.w_mem.len() != act_dim {
+            if next_active_ids.contains(&u.id) || !u.proven || u.w_mem.len() != act_dim {
                 continue;
             }
             let v_norm = u.w_mem.iter().map(|w| w * w).sum::<f64>().sqrt();
@@ -634,7 +646,7 @@ impl DormantMemoryState {
             let Some((uidx, u)) = units
                 .iter_mut()
                 .enumerate()
-                .find(|(_, u)| u.id == ent.unit_id && u.c == 0.0 && u.proven)
+                .find(|(_, u)| u.id == ent.unit_id && !next_active_ids.contains(&u.id) && u.proven)
             else {
                 continue;
             };
@@ -646,7 +658,9 @@ impl DormantMemoryState {
             self.evals_total += 1;
             let x_perp = x_perp_by_unit.get(uidx).copied().unwrap_or(0.0);
             let sigma_x2 = u.x_perp_var.max(u.x_var).max(1e-4);
-            let x_tilde_sq = ((x_perp * x_perp) / sigma_x2).clamp(0.0, 16.0);
+            // Use consistent unclamped `x_tilde_sq_raw` in Kalman `denom` and `cov_scale` so
+            // `0 <= K H < 1` and `P >= 0` hold unconditionally (fixes `b_fast = +-1e6` divergence).
+            let x_tilde_sq_raw = (x_perp * x_perp) / sigma_x2;
 
             if min_inc_g < 0.55 {
                 ent.wake_probe_steps = ent.wake_probe_steps.saturating_add(1);
@@ -655,7 +669,7 @@ impl DormantMemoryState {
             }
 
             // Excitation-gated OU relaxation toward `(mu0, p0)`
-            let ou_rate = ((1.0 - DORMANT_OU_DECAY) * x_tilde_sq.min(1.0)).clamp(0.0, 0.25);
+            let ou_rate = ((1.0 - DORMANT_OU_DECAY) * x_tilde_sq_raw.min(1.0)).clamp(0.0, 0.25);
             let keep = 1.0 - ou_rate;
             let mut b_pred = vec![0.0; act_dim];
             for a in 0..act_dim {
@@ -668,7 +682,7 @@ impl DormantMemoryState {
 
             // Strictly pre-update prequential Gaussian/sub-Gaussian log-likelihood ratio against Zero
             let d_u = b_pred[act] * x_perp;
-            if x_tilde_sq > 1e-4 {
+            if x_tilde_sq_raw > 1e-4 {
                 let ell = ((2.0 * d_u * e_inc - d_u * d_u) / (2.0 * sr)).clamp(-1.5, 1.5);
                 ent.cusum_l = (CUSUM_DECAY * ent.cusum_l + ell).max(0.0);
                 if ell < -0.05 && (min_inc_g < 0.55 || ent.x2_fast_ema < 0.06) {
@@ -678,15 +692,15 @@ impl DormantMemoryState {
 
             // Exact rank-1 Kalman measurement update across all `act_dim` actions via `p_pred[:, act]`
             let p_aa = p_pred[act * act_dim + act].max(0.0);
-            let denom = 1.0 + p_aa * x_tilde_sq;
-            if denom.is_finite() && denom > 1e-12 && x_tilde_sq > 1e-8 {
+            let denom = 1.0 + p_aa * x_tilde_sq_raw;
+            if denom.is_finite() && denom > 1e-12 && x_tilde_sq_raw > 1e-8 {
                 let gain_scale = (x_perp / sigma_x2) / denom;
                 let innov = e_inc - d_u;
                 for i in 0..act_dim {
                     let p_ia = p_pred[i * act_dim + act];
                     ent.b_fast[i] = (b_pred[i] + (p_ia * gain_scale) * innov).clamp(-1e6, 1e6);
                 }
-                let cov_scale = x_tilde_sq / denom;
+                let cov_scale = x_tilde_sq_raw / denom;
                 for i in 0..act_dim {
                     let p_ia = p_pred[i * act_dim + act];
                     let row = i * act_dim;
@@ -704,7 +718,7 @@ impl DormantMemoryState {
                 ent.p_fast = p_pred;
             }
 
-            ent.x2_fast_ema = 0.92 * ent.x2_fast_ema + 0.08 * x_tilde_sq.min(4.0);
+            ent.x2_fast_ema = 0.92 * ent.x2_fast_ema + 0.08 * x_tilde_sq_raw.min(4.0);
 
             // Autonomous sleep-wake arming (strictly read-only on `u.w_mem` and `MetaLearned`!).
             if ent.cusum_l < 0.35 {
@@ -1316,6 +1330,7 @@ mod tests {
             2,
             100,
             &active_ids,
+            &active_ids,
             &r_core,
             &mut units,
             &phi,
@@ -1330,6 +1345,186 @@ mod tests {
             (dm.entries[0].cusum_l - expected_ell).abs() < 1e-12,
             "cusum_l={} != expected pre-update ell={expected_ell}",
             dm.entries[0].cusum_l
+        );
+    }
+
+    #[test]
+    fn dormant_kalman_unconditionally_stable_under_large_x_perp_impulse() {
+        let mut dm = DormantMemoryState::default();
+        let mut r0 = LinRls::new(2, 0.04);
+        let mut r1 = LinRls::new(2, 0.04);
+        for _ in 0..32 {
+            r0.update_dir(&[1.0, 1.0], 0.5, 0.99, false);
+            r1.update_dir(&[1.0, 1.0], 0.5, 0.99, false);
+        }
+        let r_core = [r0, r1];
+        let mut u_inc = UniUnit::new(
+            1,
+            SignedSrc::ONE,
+            SignedSrc::ONE,
+            SignedSrc::ONE,
+            1.0,
+            2,
+            0,
+            1,
+            false,
+            false,
+            0.45,
+            true,
+        );
+        u_inc.c = 1.0;
+        let mut u_dorm = UniUnit::new(
+            2,
+            SignedSrc::ONE,
+            SignedSrc::ONE,
+            SignedSrc::ONE,
+            1.0,
+            2,
+            0,
+            1,
+            false,
+            false,
+            0.45,
+            false,
+        );
+        u_dorm.c = 0.0;
+        u_dorm.proven = true;
+        // Tiny `sigma_x2 = 1e-4` paired with huge `x_perp = 2.0` -> `x_perp^2 / sigma_x2 = 40,000 >> 16`.
+        // Previously clamping `x_tilde_sq` at 16 in `denom` caused oscillatory blow-up to `+-1e6`.
+        u_dorm.x_var = 1e-4;
+        u_dorm.x_perp_var = 1e-4;
+        u_dorm.w_mem = vec![1.0, -1.0];
+        let mut units = vec![u_inc, u_dorm];
+        let active_ids = [1u64];
+        let phi = [1.0, 0.5];
+        let (_, p0) = build_prior_geometry(&[1.0, -1.0], 0.0, 0.5, 1.0, false).unwrap();
+        dm.entries.push(DormantEntry {
+            unit_id: 2,
+            b_fast: vec![1.0, -1.0],
+            p_fast: p0,
+            x2_fast_ema: 0.01,
+            cusum_l: 3.0,
+            quiescent_steps: 0,
+            awake_steps: 20,
+            armed_for_return: true,
+            sxx_released: false,
+            prior_refuted: false,
+            wake_probe_steps: 0,
+        });
+        for t in 0..32u64 {
+            let x_imp = if t % 2 == 0 { 2.0 } else { -2.0 };
+            dm.step_update(
+                DormantMode::MetaLearned,
+                false,
+                2,
+                100 + t,
+                &active_ids,
+                &active_ids,
+                &r_core,
+                &mut units,
+                &phi,
+                &[0.5, x_imp],
+                (t as usize) & 1,
+                1.0,
+                0.0,
+                Some(0.25),
+            );
+            for &b in &dm.entries[0].b_fast {
+                assert!(
+                    b.is_finite() && b.abs() < 20.0,
+                    "Dormant Kalman diverged at t={t}: b_fast={b}"
+                );
+            }
+            for i in 0..2 {
+                assert!(dm.entries[0].p_fast[i * 2 + i] >= 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn latent_rollout_never_reads_unadvanced_dormant_units_at_k_ge_1() {
+        let mut cfg = UnifiedDynConfig::new(2, 2, 13699);
+        cfg.substeps = 1;
+        cfg.max_units = 6;
+        cfg.max_active_units = 1;
+        cfg.predict_obs = true;
+        cfg.enable_evolution = false;
+        cfg.enable_gating = false;
+        cfg.dormant_mode = DormantMode::MetaLearned;
+        let mut ag = UnifiedDynAgent::new(cfg);
+        let u_a = ag.add_unit(
+            SignedSrc::new(Src::Obs(0), false),
+            SignedSrc::ONE,
+            SignedSrc::ONE,
+            1.0,
+            false,
+        );
+        let u_b = ag.add_unit(
+            SignedSrc::new(Src::Obs(1), false),
+            SignedSrc::ONE,
+            SignedSrc::ONE,
+            1.0,
+            false,
+        );
+        let mut rng = 13699u64 * 1009 + 7;
+        let mut next_s = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            if (rng & 1) == 0 { -1.0 } else { 1.0 }
+        };
+        let mut obs = [next_s(), next_s()];
+        ag.step_observe(&obs, None);
+        // Phase A (u_a), Phase B (u_b, u_a dormant), Phase A return (u_a awake dormant!)
+        let mut checked = 0usize;
+        for t in 0..2_600usize {
+            let act = t & 1;
+            let u_sign = if act == 1 { 1.0 } else { -1.0 };
+            let r = if !(800..2_200).contains(&t) {
+                0.5 + 0.4 * u_sign * obs[0]
+            } else {
+                0.5 + 0.4 * u_sign * obs[1]
+            };
+            let no = [next_s(), next_s()];
+            ag.step_transition_with_policy(act, Some(&[0.5, 0.5]), r, &no, false, true);
+            obs = no;
+            let _ = (u_a, u_b);
+            if t >= 2_210 && ag.dormant_meta().active_dormant_gate > 0.0 {
+                // Step 0 of Latent rollout must match live query_reward bit-exact.
+                let mut rv = ag.start_rollout_mode(crate::dynamics::RolloutMode::Latent);
+                let s0 = rv.step(0);
+                assert_eq!(s0.pred_reward.to_bits(), ag.query_reward(0).to_bits());
+                // At k >= 1, Latent must NOT read un-advanced dormant pool state: perturbing
+                // the dormant unit state inside a clone must produce zero effect at k=1,2!
+                let s1 = rv.step(1);
+                let s2 = rv.step(0);
+                let mut alt = ag.clone();
+                if let Some(du) = ag.dormant_meta().active_dormant_id {
+                    alt.set_unit_state(du, -alt.unit_state(du).unwrap_or(0.0));
+                }
+                let mut rv_alt = alt.start_rollout_mode(crate::dynamics::RolloutMode::Latent);
+                let _ = rv_alt.step(0);
+                let s1_alt = rv_alt.step(1);
+                let s2_alt = rv_alt.step(0);
+                assert_eq!(
+                    s1.pred_reward.to_bits(),
+                    s1_alt.pred_reward.to_bits(),
+                    "Latent k=1 read un-advanced dormant unit at t={t}"
+                );
+                assert_eq!(
+                    s2.pred_reward.to_bits(),
+                    s2_alt.pred_reward.to_bits(),
+                    "Latent k=2 read un-advanced dormant unit at t={t}"
+                );
+                checked += 1;
+                if checked >= 10 {
+                    break;
+                }
+            }
+        }
+        assert!(
+            checked >= 5,
+            "expected awake dormant steps to verify Latent k>=1 boundary"
         );
     }
 }

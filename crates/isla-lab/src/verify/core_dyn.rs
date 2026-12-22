@@ -176,6 +176,64 @@ pub(super) fn check_coordinate_and_rollout() -> bool {
         }
     }
 
+    // 1c. Stage 13.6 P0 read-boundary & directional-credit invariants:
+    //     (i) `Latent` rollout at `k >= 1` must never read un-advanced dormant pool states;
+    //     (ii) pure `state_promo` latent units must NEVER enter `ext_active_ids` (`G_0`).
+    {
+        let mut cfg = UnifiedDynConfig::new(3, 2, 9097);
+        cfg.predict_obs = true;
+        cfg.substeps = 2;
+        cfg.max_units = 8;
+        cfg.max_active_units = 4;
+        cfg.mutate_interval = 1_000_000;
+        let mut ag = UnifiedDynAgent::new(cfg);
+        let u0 = ag.add_unit(
+            SignedSrc::new(Src::Obs(0), false),
+            SignedSrc::new(Src::Obs(1), false),
+            SignedSrc::ONE,
+            0.5,
+            false,
+        );
+        let u1 = ag.add_unit(
+            SignedSrc::new(Src::Obs(2), false),
+            SignedSrc::ONE,
+            SignedSrc::ONE,
+            1.0,
+            false,
+        );
+        let mut er = 9097u64 * 1009 + 3;
+        let mut o0 = sign(&mut er);
+        let mut o1 = sign(&mut er);
+        let mut o2 = sign(&mut er);
+        ag.step_observe(&[o0, o1, o2], None);
+        let mut u1_promoted_latent = false;
+        for _ in 0..6_000 {
+            let a = (next_u32(&mut er) & 1) as usize;
+            let a_sign = if a == 1 { 1.0 } else { -1.0 };
+            let r = 0.5 + 0.4 * a_sign * ag.unit_state(u0).unwrap_or(0.0);
+            let xi = sign(&mut er);
+            o0 = xi;
+            o1 = xi * o2;
+            o2 = sign(&mut er);
+            ag.step_transition_with_prob(a, Some(0.5), r, &[o0, o1, o2], false, true);
+            if let Some(u1_info) = ag.units().into_iter().find(|u| u.id == u1) {
+                if u1_info.ext_grounded {
+                    println!(
+                        "  [FAIL] Stage 13.6 G_0/L boundary violated: state-only unit entered ext_active_ids"
+                    );
+                    return false;
+                }
+                if u1_info.c > 0.0 {
+                    u1_promoted_latent = true;
+                }
+            }
+        }
+        if !u1_promoted_latent {
+            println!("  [FAIL] Stage 13.6 G_0/L check vacuous: latent unit never promoted");
+            return false;
+        }
+    }
+
     // 2. Compile-time read-only RolloutView isolation & 16-step inertial rollout accuracy (seed 9091).
     {
         let mut cfg = UnifiedDynConfig::new(2, 2, 9091);

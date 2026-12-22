@@ -2,13 +2,14 @@
 //! and causal-intervention helpers for `UnifiedDynAgent` (strictly one-way DAG leaf over `mod.rs`).
 
 use super::{
-    DynRuntime, UnifiedDynAgent, UnifiedDynStats, UnifiedModel, UnifiedUnitInfo, advance_runtime,
+    DynRuntime, MAX_BG_UNITS, UnifiedDynAgent, UnifiedDynStats, UnifiedModel, UnifiedUnitInfo,
+    advance_runtime,
 };
-use crate::dynamics::Src;
-use crate::dynamics::unified_nom::lookup_state;
+use crate::dynamics::unified_nom::{HIST_LEN, HistFrame, lookup_state};
 use crate::dynamics::unified_stats::{
-    CompositeCreditSnap, CompositePolicy, DormantMetaSnap, KahanSum, RolloutMode,
+    CompositeCreditSnap, CompositePolicy, DormantMetaSnap, KahanSum, LinRls, RolloutMode, UniUnit,
 };
+use crate::dynamics::{SignedSrc, Src};
 
 /// Output of one strictly read-only imagined step inside `RolloutView`.
 /// `pred_obs` is `None` whenever `predict_obs` is disabled or `act` is out of bounds
@@ -27,6 +28,7 @@ pub struct RolloutView<'a> {
     model: &'a UnifiedModel,
     rt: DynRuntime,
     use_latent: bool,
+    step_idx: usize,
 }
 
 impl<'a> RolloutView<'a> {
@@ -34,9 +36,17 @@ impl<'a> RolloutView<'a> {
     /// ONLY the private rollout runtime (either via self-fed `ObsFed` or linear `Latent` state
     /// transition `state_core[act]`).
     pub fn step(&mut self, act: usize) -> RolloutStep {
-        let pred_q = self.model.query_q_values_from(&self.rt.states);
-        let pred_reward = self.model.query_reward_from(&self.rt.states, act);
+        // Explicit read boundary: `Latent` mode advances only `active_ids` via `state_core`, so
+        // at `step_idx > 0` inactive dormant pool units are un-advanced and must NOT be read.
+        let allow_dormant = !self.use_latent || self.step_idx == 0;
+        let pred_q = self
+            .model
+            .query_q_values_from_ex(&self.rt.states, allow_dormant);
+        let pred_reward = self
+            .model
+            .query_reward_from_ex(&self.rt.states, act, allow_dormant);
         let pred_obs = self.model.query_next_obs_from(&self.rt.states, act);
+        self.step_idx += 1;
         if self.use_latent {
             let next_active = self.model.predict_next_active_states(&self.rt.states, act);
             for (aid, val) in next_active {
@@ -96,7 +106,9 @@ impl<'a> RolloutView<'a> {
     }
 
     pub fn query_q_values(&self) -> Vec<f64> {
-        self.model.query_q_values_from(&self.rt.states)
+        let allow_dormant = !self.use_latent || self.step_idx == 0;
+        self.model
+            .query_q_values_from_ex(&self.rt.states, allow_dormant)
     }
 
     pub fn query_next_obs(&self, act: usize) -> Option<Vec<f64>> {
@@ -134,6 +146,291 @@ impl UnifiedDynAgent {
             model: &self.model,
             rt: self.rt.clone(),
             use_latent,
+            step_idx: 0,
+        }
+    }
+
+    /// Monotonically expand power-of-two `obs_scale[d]` ONLY when `learn = true` and `|obs[d]| > s_d`.
+    /// Applies exact linear covariant column rescaling `(w, h, P)` to pure linear `Obs(d)` active
+    /// units; nonlinear/gated units cannot be linearly rescaled and adapt organically.
+    pub(super) fn maybe_expand_obs_scale(&mut self, obs: &[f64]) -> bool {
+        let obs_dim = self.model.obs_scale.len().min(obs.len());
+        let mut expanded = false;
+        for (d, &val) in obs.iter().take(obs_dim).enumerate() {
+            if !val.is_finite() {
+                continue;
+            }
+            let old_s = self.model.obs_scale[d];
+            let mut new_s = old_s;
+            while val.abs() > new_s && new_s < 1e12 {
+                new_s *= 2.0;
+            }
+            if new_s <= old_s {
+                continue;
+            }
+            expanded = true;
+            let factor = new_s / old_s;
+            self.model.obs_scale[d] = new_s;
+            let inv_f = 1.0 / factor;
+            let inv_f2 = inv_f * inv_f;
+            // Include ALL pure-linear descendant chains of `Obs(d)` (`k == 1 && l == 1`),
+            // e.g. `Copy(p_t) = Unit(p_t)`, so `q_proj` stays exact instead of jumping 2x on scale expand!
+            let mut linear_d_ids: Vec<u64> = self
+                .model
+                .units
+                .iter()
+                .filter(|u| {
+                    u.l == SignedSrc::ONE
+                        && ((matches!(u.j.src, Src::Obs(idx) if idx == d) && u.k == SignedSrc::ONE)
+                            || (matches!(u.k.src, Src::Obs(idx) if idx == d)
+                                && u.j == SignedSrc::ONE))
+                })
+                .map(|u| u.id)
+                .collect();
+            loop {
+                let mut added = false;
+                for u in &self.model.units {
+                    if linear_d_ids.contains(&u.id) || u.l != SignedSrc::ONE {
+                        continue;
+                    }
+                    let from_lin = match (u.j.src, u.k.src) {
+                        (Src::Unit(pid), Src::ConstOne) | (Src::ConstOne, Src::Unit(pid)) => {
+                            linear_d_ids.contains(&pid)
+                        }
+                        _ => false,
+                    };
+                    if from_lin {
+                        linear_d_ids.push(u.id);
+                        added = true;
+                    }
+                }
+                if !added {
+                    break;
+                }
+            }
+            let mut scaled_ext_cols = Vec::new();
+            let mut scaled_active_cols = Vec::new();
+            for u in &mut self.model.units {
+                if !linear_d_ids.contains(&u.id) {
+                    for st in &mut u.state_trials {
+                        if linear_d_ids.contains(&st.target_id) {
+                            for w in &mut st.w {
+                                *w = (*w * inv_f).clamp(-1e4, 1e4);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                u.x_mean *= inv_f;
+                u.x_var *= inv_f2;
+                u.x_perp_var *= inv_f2;
+                for sxx in &mut u.w_sxx {
+                    *sxx *= inv_f2;
+                }
+                for sxx in &mut u.w_swap_sxx {
+                    *sxx *= inv_f2;
+                }
+                for q in &mut u.q_proj {
+                    *q *= inv_f;
+                }
+                for w in &mut u.w_trial {
+                    *w = (*w * factor).clamp(-1e6, 1e6);
+                }
+                for w in &mut u.w_mem {
+                    *w = (*w * factor).clamp(-1e6, 1e6);
+                }
+                self.model.dormant.rescale_unit_column(u.id, factor);
+                for w in &mut u.w_swap {
+                    *w = (*w * factor).clamp(-1e6, 1e6);
+                }
+                for row in &mut u.w_obs_trial {
+                    for w in row {
+                        *w = (*w * factor).clamp(-1e6, 1e6);
+                    }
+                }
+                for row in &mut u.w_obs_swap {
+                    for w in row {
+                        *w = (*w * factor).clamp(-1e6, 1e6);
+                    }
+                }
+                for st in &mut u.state_trials {
+                    for sxx in &mut st.sxx {
+                        *sxx *= inv_f2;
+                    }
+                    if !linear_d_ids.contains(&st.target_id) {
+                        for w in &mut st.w {
+                            *w = (*w * factor).clamp(-1e4, 1e4);
+                        }
+                    }
+                }
+                if let Some((_, st)) = self.rt.states.iter_mut().find(|(id, _)| *id == u.id) {
+                    *st = (*st * inv_f).clamp(-1.0, 1.0);
+                }
+                if let Some((_, vst)) = self.rt.v_states.iter_mut().find(|(id, _)| *id == u.id) {
+                    *vst = (*vst * inv_f).clamp(-1.0, 1.0);
+                }
+                if let Some(ep) = self
+                    .model
+                    .ext_active_ids
+                    .iter()
+                    .position(|&aid| aid == u.id)
+                {
+                    let col = 1 + ep;
+                    scaled_ext_cols.push(col);
+                    for r in &mut self.model.r_core {
+                        r.scale_column(col, factor);
+                    }
+                    for u_h in &mut self.model.u_core {
+                        u_h.scale_column(col, factor);
+                    }
+                    if self.model.cfg.gamma > 0.0 {
+                        self.model.v_state.scale_column(col, factor);
+                    }
+                    for row in &mut self.model.obs_core {
+                        for h in row {
+                            h.scale_column(col, factor);
+                        }
+                    }
+                }
+                if let Some(ap) = self.model.active_ids.iter().position(|&aid| aid == u.id) {
+                    scaled_active_cols.push((ap, 1 + ap));
+                }
+                if let Some(bp) = self.model.bg_ids.iter().position(|&bid| bid == u.id) {
+                    self.model.v_bg.scale_column(1 + bp, factor);
+                }
+            }
+            for col in scaled_ext_cols {
+                for u in &mut self.model.units {
+                    u.phi_proj.scale_column(col, factor);
+                    if let Some(q) = u.q_proj.get_mut(col) {
+                        *q = (*q * factor).clamp(-1e4, 1e4);
+                    }
+                }
+            }
+            for (ap, col) in scaled_active_cols {
+                self.model.scale_state_core_column(ap, col, factor);
+            }
+        }
+        if expanded {
+            self.model.reset_multistep_trackers();
+            self.arbiter_ticket = None;
+            self.composite_ticket = None;
+        }
+        expanded
+    }
+
+    pub(super) fn sync_bg_baseline(&mut self, r_valid_bg: &[bool]) {
+        if !self.model.cfg.enable_predictive_baseline || !self.model.has_seen_ipw {
+            if !self.model.bg_ids.is_empty() {
+                self.model.bg_ids.clear();
+                self.model.v_bg = LinRls::new(1, 0.08);
+            }
+            return;
+        }
+        let mut desired: Vec<(u64, f64)> = self
+            .model
+            .units
+            .iter()
+            .enumerate()
+            .filter(|&(idx, u)| {
+                !self.model.ext_active_ids.contains(&u.id)
+                    && r_valid_bg.get(idx).copied().unwrap_or(false)
+            })
+            .map(|(_, u)| (u.id, u.stat.gain_mean()))
+            .collect();
+        if desired.len() > MAX_BG_UNITS {
+            desired.sort_by(|a, b| {
+                b.1.partial_cmp(&a.1)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+            desired.truncate(MAX_BG_UNITS);
+        }
+        let mut new_bg: Vec<u64> = desired.into_iter().map(|(id, _)| id).collect();
+        new_bg.sort_unstable();
+        if new_bg != self.model.bg_ids {
+            let old_means = self.unit_means_for(&self.model.bg_ids);
+            self.model.v_bg =
+                self.model
+                    .v_bg
+                    .rebuild_preserving(&self.model.bg_ids, &old_means, &new_bg, &[]);
+            self.model.bg_ids = new_bg;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn push_nomination_frame(
+        &mut self,
+        obs: Vec<f64>,
+        prev_act: Option<usize>,
+        outcome: f64,
+        substep_states: Vec<Vec<(u64, f64)>>,
+        act: usize,
+        err_r_bg: f64,
+        err_obs: &[f64],
+    ) {
+        if substep_states.is_empty() {
+            return;
+        }
+        let mut err_vec = Vec::with_capacity(1 + err_obs.len());
+        err_vec.push(err_r_bg);
+        err_vec.extend_from_slice(err_obs);
+        let frame = HistFrame {
+            obs,
+            prev_act,
+            outcome,
+            substep_states,
+            act,
+            err_vec,
+        };
+        if self.hist.len() < HIST_LEN {
+            self.hist.push(frame);
+        } else {
+            let p = self.hist_pos;
+            self.hist[p] = frame;
+            self.hist_pos = (p + 1) % HIST_LEN;
+        }
+    }
+
+    pub(super) fn update_unit_post_stats(
+        u: &mut UniUnit,
+        x_raw: f64,
+        x_perp: f64,
+        phi: &[f64],
+        is_free_inactive: bool,
+    ) {
+        u.age += 1;
+        // Skip the uninitialized birth-zero (`age == 1`) for non-fixed units so constant/latched
+        // units do not inherit a spurious `0 -> ±1` variance transient (`x_var = 0.25`) from birth.
+        if !u.fixed_seed && u.age == 1 {
+            return;
+        }
+        let n_eff = if u.fixed_seed {
+            u.age
+        } else {
+            u.age.saturating_sub(1)
+        };
+        if !u.fixed_seed && n_eff == 1 {
+            u.x_mean = x_raw;
+            u.x_var = 0.0;
+            u.x_perp_var = 0.0;
+            if let Some(q0) = u.q_proj.first_mut() {
+                *q0 = x_raw;
+            }
+            return;
+        }
+        let bm = (1.0 / (n_eff as f64)).max(0.005);
+        let dx = x_raw - u.x_mean;
+        u.x_mean += bm * dx;
+        u.x_var = ((1.0 - bm) * u.x_var + bm * dx * (x_raw - u.x_mean)).max(0.0);
+        if is_free_inactive {
+            let k_proj = u.phi_proj.step_gain(phi, 0.995);
+            for (q, &k) in u.q_proj.iter_mut().zip(k_proj.iter()) {
+                *q = (*q + x_perp * k).clamp(-1e4, 1e4);
+            }
+            u.x_perp_var = ((1.0 - bm) * u.x_perp_var + bm * x_perp * x_perp).max(0.0);
+        } else {
+            u.x_perp_var = u.x_var;
         }
     }
 
@@ -295,7 +592,7 @@ impl UnifiedDynAgent {
                 trophic_in_total: u.trophic_in_total,
                 proven: u.proven,
                 act_proven: u.act_proven,
-                ext_grounded: u.ext_grounded,
+                ext_grounded: self.model.ext_active_ids.contains(&u.id),
                 age: u.age,
             })
             .collect()
@@ -356,7 +653,36 @@ impl UnifiedDynAgent {
             .map(|u| u.id)
             .collect();
         live.sort_unstable();
-        live == self.model.active_ids
+        if live != self.model.active_ids {
+            return false;
+        }
+        let ext = &self.model.ext_active_ids;
+        if !ext.windows(2).all(|w| w[0] < w[1])
+            || !ext.iter().all(|id| self.model.active_ids.contains(id))
+        {
+            return false;
+        }
+        let ext_dim = 1 + ext.len();
+        if self.model.r_core.iter().any(|h| h.dim() != ext_dim) {
+            return false;
+        }
+        if self.model.cfg.predict_obs {
+            if self
+                .model
+                .obs_core
+                .iter()
+                .any(|row| row.iter().any(|h| h.dim() != ext_dim))
+            {
+                return false;
+            }
+            let st_dim = 1 + self.model.active_ids.len();
+            if self.model.state_core.iter().any(|row| {
+                row.len() != self.model.active_ids.len() || row.iter().any(|h| h.dim() != st_dim)
+            }) {
+                return false;
+            }
+        }
+        true
     }
 
     pub fn dangling_ref_count(&self) -> usize {

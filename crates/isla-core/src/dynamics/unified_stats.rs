@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{SignedSrc, Src};
 
+pub(super) const LIN_RIDGE: f64 = 0.04;
 pub(super) const BLOCK_RHO: f64 = 0.92;
 pub(super) const CAND_BLOCK_RHO: f64 = 0.985;
 const ARM_RHO: f64 = 0.90;
@@ -309,7 +310,7 @@ impl KahanSum {
     }
 }
 
-/// Shared inverse-covariance tracker for exact Frisch-Waugh-Lovell (FWL) orthogonalization
+/// Per-candidate inverse-covariance tracker for exact Frisch-Waugh-Lovell (FWL) orthogonalization
 /// of inactive candidate units against the active core subspace `phi = [1, c_1 x_1, ...]`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct ProjCov {
@@ -342,7 +343,7 @@ impl ProjCov {
     }
 
     /// Update inverse covariance `P` with `phi` and return the RLS gain vector
-    /// `k = P phi / (lam + phi^T P phi)` shared by all inactive units.
+    /// `k = P phi / (lam + phi^T P phi)` for this projection.
     pub(super) fn step_gain(&mut self, phi: &[f64], lambda: f64) -> Vec<f64> {
         let d = self.dim;
         if phi.len() != d || d == 0 {
@@ -406,6 +407,8 @@ pub(super) struct LinRls {
     w: Vec<f64>,
     p: Vec<f64>,
     h: Vec<f64>,
+    #[serde(default)]
+    col_scale: Vec<f64>,
     beta: f64,
     e2_ema: f64,
     n: u64,
@@ -424,6 +427,7 @@ impl LinRls {
             w: vec![0.0; dim],
             p,
             h: vec![0.0; dim],
+            col_scale: vec![1.0; dim],
             beta: -4.5,
             e2_ema: 0.0,
             n: 0,
@@ -456,8 +460,11 @@ impl LinRls {
             if let Some(oi) = old_ids.iter().position(|&oid| oid == nid) {
                 next.w[1 + ni] = self.w[1 + oi];
                 next.h[1 + ni] = self.h[1 + oi];
+                let cs = self.col_scale.get(1 + oi).copied().unwrap_or(1.0);
+                next.col_scale[1 + ni] = cs;
+                let cap = (cs * cs) / self.ridge;
                 next.p[(1 + ni) * next.dim + (1 + ni)] =
-                    (1.0 / self.ridge).min(self.p[(1 + oi) * self.dim + (1 + oi)] * 4.0);
+                    cap.min(self.p[(1 + oi) * self.dim + (1 + oi)] * 4.0);
             }
         }
         for (ni, &nid) in new_ids.iter().enumerate() {
@@ -507,6 +514,17 @@ impl LinRls {
 
     /// Exact covariant linear scaling for column `col` when feature `x[col]` is divided by `factor`:
     /// `w[col] *= f`, `h[col] *= f`, and `P' = T^{-T} P T^{-1}` (both row `col` and col `col` scaled).
+    pub(super) fn init_new_col_scale(&mut self, col: usize, sc: f64) {
+        let d = self.dim;
+        if col < d && sc > 1.0 {
+            if self.col_scale.len() != d {
+                self.col_scale.resize(d, 1.0);
+            }
+            self.col_scale[col] = sc.clamp(1.0, 1e6);
+            self.p[col * d + col] = (self.col_scale[col] * self.col_scale[col]) / self.ridge;
+        }
+    }
+
     pub(super) fn scale_column(&mut self, col: usize, factor: f64) {
         let d = self.dim;
         if col >= d || !factor.is_finite() || factor <= 0.0 {
@@ -514,6 +532,10 @@ impl LinRls {
         }
         self.w[col] = (self.w[col] * factor).clamp(-1e6, 1e6);
         self.h[col] = (self.h[col] * factor).clamp(-1e6, 1e6);
+        if self.col_scale.len() != d {
+            self.col_scale.resize(d, 1.0);
+        }
+        self.col_scale[col] = (self.col_scale[col] * factor).clamp(1.0, 1e6);
         for j in 0..d {
             self.p[col * d + j] *= factor;
         }
@@ -537,10 +559,26 @@ impl LinRls {
     }
 
     #[inline]
+    pub(super) fn dim(&self) -> usize {
+        self.dim
+    }
+
+    #[inline]
     pub(super) fn predict(&self, x: &[f64]) -> f64 {
         let mut s = 0.0;
         for (wi, &xi) in self.w.iter().zip(x.iter()) {
             s += wi * xi;
+        }
+        s
+    }
+
+    #[inline]
+    pub(super) fn predict_basis(&self, basis: &[u64], states: &[(u64, f64)]) -> f64 {
+        let mut s = self.w.first().copied().unwrap_or(0.0);
+        for (k, &aid) in basis.iter().enumerate() {
+            if let Some(&wk) = self.w.get(1 + k) {
+                s += wk * super::unified_nom::lookup_state(states, aid);
+            }
         }
         s
     }
@@ -660,25 +698,35 @@ impl LinRls {
         if xpx <= 1e-12 || x2 <= 1e-12 || !xpx.is_finite() {
             return;
         }
-        let p_cap = 1.0 / self.ridge.max(1e-6);
+        let p_cap_base = 1.0 / self.ridge.max(1e-6);
         let lam_floor = eff_lambda.clamp(0.5, 1.0);
         let mut tilde_lam = lam_floor;
         if xpx < 1.0 - lam_floor {
-            let lam_dir = xpx / (p_cap * x2) - xpx;
-            if lam_dir > tilde_lam {
-                tilde_lam = lam_dir;
+            let mut x2_orig = 0.0;
+            for (i, &xi) in x.iter().enumerate() {
+                let cs = self.col_scale.get(i).copied().unwrap_or(1.0);
+                let xo = cs * xi;
+                x2_orig += xo * xo;
+            }
+            if x2_orig > 1e-18 {
+                let lam_dir = xpx / (p_cap_base * x2_orig) - xpx;
+                if lam_dir > tilde_lam {
+                    tilde_lam = lam_dir;
+                }
             }
             for i in 0..d {
                 let px2 = px[i] * px[i];
                 if px2 <= 1e-24 {
                     continue;
                 }
+                let cs = self.col_scale.get(i).copied().unwrap_or(1.0);
+                let p_cap_i = (cs * cs) * p_cap_base;
                 let diag_i = self.p[i * d + i];
-                if diag_i > p_cap {
+                if diag_i > p_cap_i {
                     tilde_lam = 1.0;
                     break;
                 }
-                let m_i = (p_cap - diag_i) / px2;
+                let m_i = (p_cap_i - diag_i) / px2;
                 let lam_i = (1.0 - xpx - m_i * xpx * xpx) / (1.0 + m_i * xpx);
                 if lam_i > tilde_lam {
                     tilde_lam = lam_i;
@@ -724,7 +772,8 @@ impl LinRls {
                 *v = 0.0;
             }
             for i in 0..d {
-                self.p[i * d + i] = p_cap;
+                let cs = self.col_scale.get(i).copied().unwrap_or(1.0);
+                self.p[i * d + i] = (cs * cs) * p_cap_base;
             }
         }
         self.n += 1;
@@ -1342,6 +1391,8 @@ pub(super) struct UniUnit {
     pub(super) fixed_seed: bool,
     pub(super) x_mean: f64,
     pub(super) x_var: f64,
+    /// Inverse covariance accumulated only on samples used to update this unit's q_proj.
+    pub(super) phi_proj: ProjCov,
     pub(super) q_proj: Vec<f64>,
     pub(super) x_perp_var: f64,
     pub(super) w_trial: Vec<f64>,
@@ -1367,8 +1418,11 @@ pub(super) struct UniUnit {
     pub(super) w_swap_n: Vec<u64>,
     pub(super) swap_stat: TwoArmStat,
     pub(super) pred_swap_stat: BlockStat,
-    /// True ONLY when this unit earned activation via external reward/obs evidence (or `fixed_seed`).
-    pub(super) ext_grounded: bool,
+    /// Per-target directional gain EMAs during full-cap swap trials (so warm-starts never cross-leak).
+    #[serde(default)]
+    pub(super) swap_r_gain_ema: f64,
+    #[serde(default)]
+    pub(super) swap_obs_gain_ema: Vec<f64>,
     /// Strictly post-evaluation running mean & variance of generalized innovation `(x_{t+1} - rho*x_t)/(1-rho)`.
     pub(super) innov_mean: f64,
     pub(super) innov_var: f64,
@@ -1387,6 +1441,11 @@ pub(super) struct UniUnit {
 }
 
 impl UniUnit {
+    /// Swapping a column and evicting its dependencies must respect the same action evidence.
+    pub(super) fn action_protected(&self) -> bool {
+        self.fixed_seed || self.act_proven
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         id: u64,
@@ -1411,6 +1470,7 @@ impl UniUnit {
             fixed_seed,
             x_mean: 0.0,
             x_var: 0.0,
+            phi_proj: ProjCov::new(1 + active_dim, LIN_RIDGE),
             q_proj: vec![0.0; 1 + active_dim],
             x_perp_var: 0.0,
             w_trial: vec![0.0; act_dim],
@@ -1448,7 +1508,12 @@ impl UniUnit {
             w_swap_n: vec![0; act_dim],
             swap_stat: TwoArmStat::new(),
             pred_swap_stat: BlockStat::new(),
-            ext_grounded: fixed_seed,
+            swap_r_gain_ema: 0.0,
+            swap_obs_gain_ema: if predict_obs {
+                vec![0.0; obs_dim]
+            } else {
+                Vec::new()
+            },
             innov_mean: 0.0,
             innov_var: 0.0,
             innov_n: 0,

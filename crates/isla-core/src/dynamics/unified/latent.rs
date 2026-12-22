@@ -47,6 +47,7 @@ pub(super) struct FrozenRolloutSnap {
     pub(super) substeps: usize,
     pub(super) enable_gating: bool,
     pub(super) observe_outcome: bool,
+    pub(super) ext_active_ids: Vec<u64>,
     pub(super) active_ids: Vec<u64>,
     pub(super) unit_specs: Vec<FrozenUnitSpec>,
     pub(super) obs_scale: Vec<f64>,
@@ -73,6 +74,7 @@ impl FrozenRolloutSnap {
             substeps: model.cfg.substeps.max(1),
             enable_gating: model.cfg.enable_gating,
             observe_outcome: model.cfg.observe_outcome,
+            ext_active_ids: model.ext_active_ids.clone(),
             active_ids: model.active_ids.clone(),
             unit_specs,
             obs_scale: model.obs_scale.clone(),
@@ -82,31 +84,21 @@ impl FrozenRolloutSnap {
         }
     }
 
-    fn linear_features(&self, states: &[(u64, f64)]) -> Vec<f64> {
-        let mut phi = Vec::with_capacity(1 + self.active_ids.len());
-        phi.push(1.0);
-        for &aid in &self.active_ids {
-            if let Some(u) = self.unit_specs.iter().find(|x| x.id == aid) {
-                phi.push(u.c * lookup_state(states, aid));
-            } else {
-                phi.push(0.0);
-            }
-        }
-        phi
-    }
-
     fn predict_obs(&self, states: &[(u64, f64)], act: usize) -> Option<Vec<f64>> {
         let heads = self.obs_core.get(act)?;
-        let phi = self.linear_features(states);
-        Some(heads.iter().map(|h| h.predict(&phi)).collect())
+        Some(
+            heads
+                .iter()
+                .map(|h| h.predict_basis(&self.ext_active_ids, states))
+                .collect(),
+        )
     }
 
     fn predict_reward(&self, states: &[(u64, f64)], act: usize) -> f64 {
         let Some(head) = self.r_core.get(act) else {
             return 0.0;
         };
-        let phi = self.linear_features(states);
-        head.predict(&phi)
+        head.predict_basis(&self.ext_active_ids, states)
     }
 
     fn step_obsfed(&self, rt: &mut DynRuntime, act: usize) -> Option<Vec<f64>> {
@@ -175,12 +167,16 @@ impl FrozenRolloutSnap {
     fn step_latent(&self, states: &mut Vec<(u64, f64)>, act: usize) -> Option<Vec<f64>> {
         let pred_obs = self.predict_obs(states, act);
         if let Some(heads) = self.state_core.get(act) {
-            let phi = self.linear_features(states);
             *states = self
                 .active_ids
                 .iter()
                 .zip(heads.iter())
-                .map(|(&aid, h)| (aid, h.predict(&phi).clamp(-1.0, 1.0)))
+                .map(|(&aid, h)| {
+                    (
+                        aid,
+                        h.predict_basis(&self.active_ids, states).clamp(-1.0, 1.0),
+                    )
+                })
                 .collect();
         }
         pred_obs
@@ -664,11 +660,15 @@ impl UnifiedModel {
         let Some(heads) = self.state_core.get(act) else {
             return states.to_vec();
         };
-        let phi = self.linear_features(states);
         self.active_ids
             .iter()
             .zip(heads.iter())
-            .map(|(&aid, h)| (aid, h.predict(&phi).clamp(-1.0, 1.0)))
+            .map(|(&aid, h)| {
+                (
+                    aid,
+                    h.predict_basis(&self.active_ids, states).clamp(-1.0, 1.0),
+                )
+            })
             .collect()
     }
 
@@ -1043,10 +1043,11 @@ impl UnifiedDynAgent {
             })
             .collect();
 
+        let grounded_ids = self.model.ext_active_ids.clone();
         let mut target_innovs: Vec<(u64, f64, f64, f64, bool)> = Vec::new();
         let mut target_refuted: Vec<(u64, bool)> = Vec::new();
         for u in &mut self.model.units {
-            if u.c <= 0.0 || !u.ext_grounded {
+            if !grounded_ids.contains(&u.id) {
                 continue;
             }
             // Target `u` is refuted ONLY if it predicts at least one obs channel AND every channel
@@ -1085,31 +1086,24 @@ impl UnifiedDynAgent {
                 ((1.0 - b_in) * u.innov_var + b_in * d_in * (innov_raw - u.innov_mean)).max(0.0);
         }
 
-        let grounded_ids: Vec<u64> = self
-            .model
-            .units
-            .iter()
-            .filter(|u| u.c > 0.0 && u.ext_grounded)
-            .map(|u| u.id)
-            .collect();
-
         // 2. Audit inactive units (using `x_perp`) AND internally-promoted active units
-        //    (`c > 0 && !ext_grounded`, using `xc`) onto each externally-grounded target's innovation.
+        //    (`c > 0 && !in_ext`, using `xc`) onto each externally-grounded target's innovation.
         let cur_step = self.model.step;
         let base_grace = self.model.cfg.grace_steps.max(256);
         for (idx, u) in self.model.units.iter_mut().enumerate() {
             u.state_trials
                 .retain(|st| st.target_id != u.id && grounded_ids.contains(&st.target_id));
-            if u.c > 0.0 && u.ext_grounded {
+            if grounded_ids.contains(&u.id) {
                 continue;
             }
-            let x_feat = if u.c > 0.0 {
+            let in_latent = u.c > 0.0;
+            let x_feat = if in_latent {
                 lookup_state(states_before, u.id) - u.x_mean
             } else {
                 x_perp_by_unit[idx]
             };
-            let feat_var = if u.c > 0.0 { u.x_var } else { u.x_perp_var };
-            let perp_ok = u.c > 0.0
+            let feat_var = if in_latent { u.x_var } else { u.x_perp_var };
+            let perp_ok = in_latent
                 || (u.x_var >= MIN_X_VAR && u.x_perp_var >= 0.01 * u.x_var.max(MIN_X_VAR));
             let mut any_passed = false;
             let mut any_unrefuted_stay = false;
@@ -1127,10 +1121,7 @@ impl UnifiedDynAgent {
                     .iter()
                     .find(|(id, _)| *id == tid)
                     .is_some_and(|(_, r)| *r);
-                // If an active internally-promoted unit's target is refuted on real external outcomes,
-                // reset its trial evidence and apply bounded exponential backoff so it demotes cleanly
-                // without immediately thrashing `active_ids` on the next step (still retryable later).
-                if u.c > 0.0 && !u.ext_grounded && tid_refuted {
+                if in_latent && tid_refuted {
                     st.stat = BlockStat::new();
                     st.refutations = st.refutations.saturating_add(1);
                     let mult = 1u64 << st.refutations.min(4);
@@ -1157,16 +1148,16 @@ impl UnifiedDynAgent {
                 }
                 if ready || u.age >= 2 {
                     st.sxx[act] = TRIAL_RLS_LAMBDA * st.sxx[act] + x_feat * x_feat;
-                    let lr = 1.0 / (st.sxx[act] + 8.0 * feat_var.max(1e-4));
+                    let lr = 1.0 / (st.sxx[act] + 8.0 * feat_var.max(1e-8 * u.x_var.max(1e-8)));
                     st.w[act] =
                         (st.w[act] + lr * (y_c - st.w[act] * x_feat) * x_feat).clamp(-1e4, 1e4);
                     st.n[act] += 1;
                 }
             }
-            if u.c == 0.0 && any_passed {
+            if !in_latent && any_passed {
                 promo_flags[idx] = true;
             }
-            if u.c > 0.0 && !u.ext_grounded && any_unrefuted_stay {
+            if in_latent && any_unrefuted_stay {
                 stay_flags[idx] = true;
             }
         }
