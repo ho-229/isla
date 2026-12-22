@@ -234,6 +234,95 @@ pub(super) fn check_coordinate_and_rollout() -> bool {
         }
     }
 
+    // 1d. Stage 13.7 whole-organization shadow (`enable_org_shadow` + `disable_incumbent_calibration`
+    //     + `observe_outcome`): unexecuted-action fixed-origin isolation across `AddPair` commit,
+    //     compile-time read-only RolloutView, `learn = false` byte-identity, & mid-shadow checkpoint.
+    {
+        let mut cfg = UnifiedDynConfig::new(2, 2, 9098);
+        cfg.substeps = 2;
+        cfg.max_units = 6;
+        cfg.max_active_units = 4;
+        cfg.enable_evolution = false;
+        cfg.enable_gating = false;
+        cfg.observe_outcome = true;
+        cfg.disable_incumbent_calibration = true;
+        cfg.enable_org_shadow = true;
+        let mut ag = UnifiedDynAgent::new(cfg);
+        let u_s = ag.add_unit(
+            SignedSrc::new(Src::Obs(0), false),
+            SignedSrc::ONE,
+            SignedSrc::ONE,
+            1.0,
+            false,
+        );
+        let u_z = ag.add_unit(
+            SignedSrc::new(Src::Obs(1), false),
+            SignedSrc::ONE,
+            SignedSrc::ONE,
+            0.125,
+            false,
+        );
+        let _u_sz = ag.add_unit(
+            SignedSrc::new(Src::Unit(u_s), false),
+            SignedSrc::new(Src::Unit(u_z), false),
+            SignedSrc::ONE,
+            1.0,
+            false,
+        );
+        let mut er = 9098u64 * 1009 + 11;
+        let mut reg = 1.0f64;
+        let mut z_true = 0.5f64;
+        let mut o = [sign(&mut er), reg];
+        ag.step_observe(&o, None);
+        let r0_before = ag.query_reward(0);
+        let mut ckpt: Option<UnifiedDynAgent> = None;
+        for t in 0..2_048usize {
+            let target = if z_true >= 0.5 { o[0] } else { -o[0] };
+            if t % 64 == 63 {
+                reg = 1.0 - reg;
+            }
+            let zo = if (t % 7) == 0 { 1.0 - reg } else { reg };
+            z_true = 0.875 * z_true + 0.125 * zo;
+            o = [sign(&mut er), zo];
+            ag.step_transition_with_policy(1, None, target, &o, false, true);
+            if let Some(c) = ckpt.as_mut() {
+                c.step_transition_with_policy(1, None, target, &o, false, true);
+            }
+            if t == 256 {
+                let b_pre = save_bytes(&ag).expect("save s137");
+                let mb_pre = ag.model_bytes().expect("mb s137");
+                let mut rv = ag.start_rollout();
+                let _ = rv.step(0);
+                let _ = rv.step(1);
+                if save_bytes(&ag).expect("save post-rv") != b_pre {
+                    println!("  [FAIL] Stage 13.7 RolloutView mutated mid-shadow state");
+                    return false;
+                }
+                let mut fz = ag.clone();
+                fz.step_transition_with_policy(1, None, target, &o, false, false);
+                if fz.model_bytes().expect("mb fz") != mb_pre {
+                    println!("  [FAIL] Stage 13.7 learn=false mutated model_bytes");
+                    return false;
+                }
+                ckpt = Some(load_bytes(&b_pre).expect("load s137"));
+            }
+        }
+        if ag.stats().org_add_commits == 0 {
+            println!("  [FAIL] Stage 13.7 OrgShadow check vacuous: AddPair never committed");
+            return false;
+        }
+        if ag.query_reward(0).to_bits() != r0_before.to_bits() {
+            println!("  [FAIL] Stage 13.7 OrgShadow drifted unexecuted action 0 origin");
+            return false;
+        }
+        if save_bytes(&ag).expect("save end")
+            != save_bytes(ckpt.as_ref().unwrap()).expect("save ck")
+        {
+            println!("  [FAIL] Stage 13.7 OrgShadow mid-shadow checkpoint continuation drifted");
+            return false;
+        }
+    }
+
     // 2. Compile-time read-only RolloutView isolation & 16-step inertial rollout accuracy (seed 9091).
     {
         let mut cfg = UnifiedDynConfig::new(2, 2, 9091);

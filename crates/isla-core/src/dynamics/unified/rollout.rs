@@ -2,8 +2,8 @@
 //! and causal-intervention helpers for `UnifiedDynAgent` (strictly one-way DAG leaf over `mod.rs`).
 
 use super::{
-    DynRuntime, MAX_BG_UNITS, UnifiedDynAgent, UnifiedDynStats, UnifiedModel, UnifiedUnitInfo,
-    advance_runtime,
+    AUX_LAMBDA, DynRuntime, MAX_BG_UNITS, UnifiedDynAgent, UnifiedDynStats, UnifiedModel,
+    UnifiedUnitInfo, advance_runtime,
 };
 use crate::dynamics::unified_nom::{HIST_LEN, HistFrame, lookup_state};
 use crate::dynamics::unified_stats::{
@@ -365,6 +365,7 @@ impl UnifiedDynAgent {
         prev_act: Option<usize>,
         outcome: f64,
         substep_states: Vec<Vec<(u64, f64)>>,
+        post_states: Vec<(u64, f64)>,
         act: usize,
         err_r_bg: f64,
         err_obs: &[f64],
@@ -380,6 +381,7 @@ impl UnifiedDynAgent {
             prev_act,
             outcome,
             substep_states,
+            post_states,
             act,
             err_vec,
         };
@@ -389,6 +391,106 @@ impl UnifiedDynAgent {
             let p = self.hist_pos;
             self.hist[p] = frame;
             self.hist_pos = (p + 1) % HIST_LEN;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn update_readouts_and_variances(
+        &mut self,
+        act: usize,
+        reward: f64,
+        next_obs: &[f64],
+        terminal: bool,
+        pred_obs_on: bool,
+        phi_before: &[f64],
+        phi_state_before: &[f64],
+        phi_bg: &[f64],
+        r_pred: f64,
+        d_dorm_act: f64,
+        l_base_raw: f64,
+        err_obs: &[f64],
+        err_ob_raw: &[f64],
+        use_td: bool,
+        v_next_obs: f64,
+        u_target: f64,
+    ) {
+        let obs_dim = self.model.cfg.obs_dim;
+        let had_prev_act = self.model.act_n[act] > 0;
+        self.model.act_n[act] += 1;
+        let base_lr = (1.0 / (self.model.act_n[act] as f64)).max(0.01);
+        self.model.base_r[act] += base_lr * (reward - self.model.base_r[act]);
+        if had_prev_act {
+            self.model.r_var_n += 1;
+            let rv_lr = (1.0 / (self.model.r_var_n as f64)).max(0.01);
+            self.model.r_var_ema = (1.0 - rv_lr) * self.model.r_var_ema + rv_lr * l_base_raw;
+        }
+
+        let base_lam = self.model.cfg.readout_lambda.clamp(0.5, 0.9999);
+        let dir_f = self.model.cfg.enable_directional_forgetting;
+        self.model.r_core[act].update_with_mode_ex(
+            phi_before,
+            reward - d_dorm_act,
+            base_lam,
+            self.model.cfg.enable_adaptive_rls,
+            dir_f,
+        );
+        if pred_obs_on {
+            for (d, &yo) in next_obs.iter().take(obs_dim).enumerate() {
+                self.model.obs_base[act][d] += base_lr * (yo - self.model.obs_base[act][d]);
+                if had_prev_act {
+                    self.model.obs_var_n[d] += 1;
+                    let ov_lr = (1.0 / (self.model.obs_var_n[d] as f64)).max(0.01);
+                    let eob2 = err_ob_raw[d] * err_ob_raw[d];
+                    let eor2 = err_obs[d] * err_obs[d];
+                    self.model.obs_var_ema[d] =
+                        (1.0 - ov_lr) * self.model.obs_var_ema[d] + ov_lr * eob2;
+                    self.model.obs_res_ema[d] =
+                        (1.0 - ov_lr) * self.model.obs_res_ema[d] + ov_lr * eor2;
+                }
+                if yo.is_finite() {
+                    self.model.obs_bounds[d] = Some(match self.model.obs_bounds[d] {
+                        Some((lo, hi)) => (lo.min(yo), hi.max(yo)),
+                        None => (yo, yo),
+                    });
+                }
+                self.model.obs_core[act][d].update_with_mode_ex(
+                    phi_before,
+                    yo,
+                    base_lam,
+                    self.model.cfg.enable_adaptive_rls,
+                    dir_f,
+                );
+            }
+            if let Some(state_heads) = self.model.state_core.get_mut(act) {
+                for (&aid, sh) in self.model.active_ids.iter().zip(state_heads.iter_mut()) {
+                    let next_x = lookup_state(&self.rt.states, aid);
+                    sh.update_with_mode_ex(
+                        phi_state_before,
+                        next_x,
+                        base_lam,
+                        self.model.cfg.enable_adaptive_rls,
+                        dir_f,
+                    );
+                }
+            }
+        }
+        if self.model.cfg.enable_predictive_baseline
+            && self.model.has_seen_ipw
+            && !self.model.bg_ids.is_empty()
+        {
+            self.model
+                .v_bg
+                .update_dir(phi_bg, reward - r_pred, AUX_LAMBDA, dir_f);
+        }
+        if use_td {
+            if !terminal {
+                self.model
+                    .v_state
+                    .update_dir(phi_before, v_next_obs, AUX_LAMBDA, dir_f);
+                self.model.u_core[act].update_dir(phi_before, u_target, AUX_LAMBDA, dir_f);
+            } else {
+                self.model.u_core[act].update_dir(phi_before, 0.0, AUX_LAMBDA, dir_f);
+            }
         }
     }
 
@@ -634,6 +736,8 @@ impl UnifiedDynAgent {
             swaps_total: self.model.swaps_total,
             nomination_ops_total: self.model.nomination_ops_total,
             dormant_evals_total: self.model.dormant.evals_total,
+            org_add_commits: self.model.org_shadow.org_add_commits,
+            org_drop_commits: self.model.org_shadow.org_drop_commits,
             prefer_latent_rollout: self.model.prefer_latent_rollout(),
             arbiter_adv_ema: self.model.arbiter_adv_ema,
             arbiter_n: self.model.arbiter_n,

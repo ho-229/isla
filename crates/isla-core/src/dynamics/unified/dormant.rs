@@ -533,6 +533,7 @@ impl DormantMemoryState {
         &mut self,
         mode: DormantMode,
         shuffle_prior: bool,
+        disable_inc_cal: bool,
         act_dim: usize,
         cur_step: u64,
         active_ids: &[u64],
@@ -555,57 +556,64 @@ impl DormantMemoryState {
         let sr_sqrt = sr.sqrt();
 
         let _ = cur_step;
-        // 1. Sync per-action fixed-origin reliability trackers with `active_ids` & update ONLY on `act`.
-        self.inc_slots.retain(|s| active_ids.contains(&s.unit_id));
-        for &aid in active_ids {
-            if let Some(s) = self.inc_slots.iter_mut().find(|s| s.unit_id == aid) {
-                if s.gamma.len() != act_dim {
-                    s.s_ed.resize(act_dim, 0.0);
-                    s.s_dd.resize(act_dim, 0.0);
-                    s.gamma.resize(act_dim, 1.0);
+        let (e_inc, min_inc_g) = if disable_inc_cal {
+            self.inc_slots.clear();
+            let r_raw = r_core[act].predict(phi_before);
+            (reward - r_raw, 1.0)
+        } else {
+            // 1. Sync per-action fixed-origin reliability trackers with `active_ids` & update ONLY on `act`.
+            self.inc_slots.retain(|s| active_ids.contains(&s.unit_id));
+            for &aid in active_ids {
+                if let Some(s) = self.inc_slots.iter_mut().find(|s| s.unit_id == aid) {
+                    if s.gamma.len() != act_dim {
+                        s.s_ed.resize(act_dim, 0.0);
+                        s.s_dd.resize(act_dim, 0.0);
+                        s.gamma.resize(act_dim, 1.0);
+                    }
+                } else {
+                    self.inc_slots.push(IncSlotCal {
+                        unit_id: aid,
+                        s_ed: vec![0.0; act_dim],
+                        s_dd: vec![0.0; act_dim],
+                        gamma: vec![1.0; act_dim],
+                    });
                 }
-            } else {
-                self.inc_slots.push(IncSlotCal {
-                    unit_id: aid,
-                    s_ed: vec![0.0; act_dim],
-                    s_dd: vec![0.0; act_dim],
-                    gamma: vec![1.0; act_dim],
-                });
             }
-        }
-        let w0 = r_core[act].weight(0);
-        let mut deltas = Vec::with_capacity(active_ids.len());
-        let mut r_cal_pre = w0;
-        for (ap, &aid) in active_ids.iter().enumerate() {
-            let w = r_core[act].weight(1 + ap);
-            let cur_feat = phi_before.get(1 + ap).copied().unwrap_or(0.0);
-            let dk = w * cur_feat;
-            let gk = self
-                .inc_slots
-                .iter()
-                .find(|s| s.unit_id == aid)
-                .and_then(|s| s.gamma.get(act).copied())
-                .unwrap_or(1.0);
-            r_cal_pre += gk * dk;
-            deltas.push((aid, dk, gk));
-        }
-        // Strictly pre-update incumbent-calibrated residual & min reliability BEFORE updating
-        // either incumbent `gamma` or dormant candidates (zero same-step leakage from `reward`).
-        let e_inc = reward - r_cal_pre;
-        let min_inc_g = self.min_incumbent_gamma(active_ids);
+            let w0 = r_core[act].weight(0);
+            let mut deltas = Vec::with_capacity(active_ids.len());
+            let mut r_cal_pre = w0;
+            for (ap, &aid) in active_ids.iter().enumerate() {
+                let w = r_core[act].weight(1 + ap);
+                let cur_feat = phi_before.get(1 + ap).copied().unwrap_or(0.0);
+                let dk = w * cur_feat;
+                let gk = self
+                    .inc_slots
+                    .iter()
+                    .find(|s| s.unit_id == aid)
+                    .and_then(|s| s.gamma.get(act).copied())
+                    .unwrap_or(1.0);
+                r_cal_pre += gk * dk;
+                deltas.push((aid, dk, gk));
+            }
+            // Strictly pre-update incumbent-calibrated residual & min reliability BEFORE updating
+            // either incumbent `gamma` or dormant candidates (zero same-step leakage from `reward`).
+            let e_inc = reward - r_cal_pre;
+            let min_inc_g = self.min_incumbent_gamma(active_ids);
 
-        let target_inc = reward - d_dorm_applied;
-        let e_cal_pre = target_inc - r_cal_pre;
-        let rho_inc = INC_CAL_PRIOR * sr;
-        for (aid, dk, gk_old) in deltas {
-            let e_minus_k = e_cal_pre + gk_old * dk;
-            if let Some(slot) = self.inc_slots.iter_mut().find(|s| s.unit_id == aid) {
-                slot.s_ed[act] = INC_CAL_LAMBDA * slot.s_ed[act] + dk * e_minus_k;
-                slot.s_dd[act] = INC_CAL_LAMBDA * slot.s_dd[act] + dk * dk;
-                let raw_g = (rho_inc + slot.s_ed[act]) / (rho_inc + slot.s_dd[act]).max(1e-18);
-                slot.gamma[act] = ((raw_g - 0.08) / 0.92).clamp(0.0, 1.0);
+            let target_inc = reward - d_dorm_applied;
+            let e_cal_pre = target_inc - r_cal_pre;
+            let rho_inc = INC_CAL_PRIOR * sr;
+            for (aid, dk, gk_old) in deltas {
+                let e_minus_k = e_cal_pre + gk_old * dk;
+                if let Some(slot) = self.inc_slots.iter_mut().find(|s| s.unit_id == aid) {
+                    slot.s_ed[act] = INC_CAL_LAMBDA * slot.s_ed[act] + dk * e_minus_k;
+                    slot.s_dd[act] = INC_CAL_LAMBDA * slot.s_dd[act] + dk * dk;
+                    let raw_g = (rho_inc + slot.s_ed[act]) / (rho_inc + slot.s_dd[act]).max(1e-18);
+                    slot.gamma[act] = ((raw_g - 0.08) / 0.92).clamp(0.0, 1.0);
+                }
             }
-        }
+            (e_inc, min_inc_g)
+        };
 
         // 3. Prune entries whose unit was removed, while keeping just-promoted (`c_before=0 -> u.c=1`)
         //    entries alive until `apply_membership_updates` consumes `take_promoted_warm_weights`!
@@ -1327,6 +1335,7 @@ mod tests {
         dm.step_update(
             DormantMode::Anisotropic,
             false,
+            false,
             2,
             100,
             &active_ids,
@@ -1415,6 +1424,7 @@ mod tests {
             let x_imp = if t % 2 == 0 { 2.0 } else { -2.0 };
             dm.step_update(
                 DormantMode::MetaLearned,
+                false,
                 false,
                 2,
                 100 + t,
@@ -1526,5 +1536,55 @@ mod tests {
             checked >= 5,
             "expected awake dormant steps to verify Latent k>=1 boundary"
         );
+    }
+
+    #[test]
+    fn disable_incumbent_calibration_keeps_inc_slots_empty_and_raw_readout_exact() {
+        let mut cfg = UnifiedDynConfig::new(2, 2, 707);
+        cfg.substeps = 1;
+        cfg.max_units = 4;
+        cfg.max_active_units = 2;
+        cfg.enable_evolution = false;
+        cfg.dormant_mode = DormantMode::MetaLearned;
+        cfg.disable_incumbent_calibration = true;
+        let mut ag = UnifiedDynAgent::new(cfg);
+        ag.add_unit(
+            SignedSrc::new(Src::Obs(0), false),
+            SignedSrc::ONE,
+            SignedSrc::ONE,
+            1.0,
+            true,
+        );
+        ag.add_unit(
+            SignedSrc::new(Src::Obs(1), false),
+            SignedSrc::ONE,
+            SignedSrc::ONE,
+            1.0,
+            true,
+        );
+        let mut rng = 70707u64;
+        let next_s = |r: &mut u64| -> f64 {
+            *r ^= *r << 13;
+            *r ^= *r >> 7;
+            *r ^= *r << 17;
+            if (*r & 1) == 0 { -1.0 } else { 1.0 }
+        };
+        let mut o = [next_s(&mut rng), next_s(&mut rng)];
+        ag.step_observe(&o, None);
+        for t in 0..400 {
+            let a = t & 1;
+            let u = if a == 1 { 1.0 } else { -1.0 };
+            let sign = if t < 200 { 1.0 } else { -1.0 };
+            let r = 0.5 + 0.4 * sign * u * (0.7 * o[0] - 0.5 * o[1]);
+            o = [next_s(&mut rng), next_s(&mut rng)];
+            ag.step_transition_with_policy(a, Some(&[0.5, 0.5]), r, &o, false, true);
+        }
+        assert!(ag.model.dormant.inc_slots.is_empty());
+        let phi = ag.linear_features(&ag.rt.states);
+        for a in 0..2 {
+            let raw = ag.model.r_core[a].predict(&phi);
+            let inc_q = ag.query_q_values_without_dormant()[a];
+            assert_eq!(raw.to_bits(), inc_q.to_bits());
+        }
     }
 }

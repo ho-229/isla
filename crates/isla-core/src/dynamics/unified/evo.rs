@@ -1357,7 +1357,10 @@ impl UnifiedDynAgent {
 
     fn sample_external_src(&mut self, allow_neg: bool) -> SignedSrc {
         let obs_dim = self.model.cfg.obs_dim;
-        let inputs = obs_dim + usize::from(self.model.cfg.observe_outcome);
+        let outcome_active = self.model.cfg.observe_outcome
+            && self.model.r_var_n >= 2
+            && self.model.r_var_ema > 1e-12;
+        let inputs = obs_dim + usize::from(outcome_active);
         let act_dim = self.model.cfg.act_dim;
         let use_obs = inputs > 0 && (act_dim == 0 || next_f64(&mut self.model.rng) < 0.80);
         let src = if use_obs {

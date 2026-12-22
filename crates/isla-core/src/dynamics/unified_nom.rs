@@ -94,6 +94,8 @@ pub(super) struct HistFrame {
     pub(super) prev_act: Option<usize>,
     pub(super) outcome: f64,
     pub(super) substep_states: Vec<Vec<(u64, f64)>>,
+    #[serde(default)]
+    pub(super) post_states: Vec<(u64, f64)>,
     pub(super) act: usize,
     /// Multi-channel prediction residual vector: `[err_r_bg]` (or `[err_r_bg, err_obs_0, ...]`).
     pub(super) err_vec: Vec<f64>,
@@ -279,6 +281,7 @@ mod tests {
                 prev_act: Some(t & 1),
                 outcome: 0.0,
                 substep_states: vec![Vec::new(), Vec::new()],
+                post_states: Vec::new(),
                 act: t & 1,
                 err_vec,
             });

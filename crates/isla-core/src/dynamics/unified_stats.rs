@@ -173,6 +173,14 @@ pub struct UnifiedDynConfig {
     /// Opt-in Stage 13.5 dormant memory geometry `M_u = (mu_0, P_0)` (default `DormantMode::Off`).
     #[serde(default)]
     pub dormant_mode: DormantMode,
+    /// Opt-in Stage 13.7: disable per-active-slot incumbent calibration (`inc_slots`), unifying
+    /// credit evaluation and active execution onto raw fixed-origin `r_core` (`GL(d)` exact).
+    #[serde(default)]
+    pub disable_incumbent_calibration: bool,
+    /// Opt-in Stage 13.7: prequential whole-organization shadow transitions (`S -> S'`, joint
+    /// pair admission `S U {u1, u2}` and redundant/duplicate pruning `S \ D`).
+    #[serde(default)]
+    pub enable_org_shadow: bool,
     pub readout_lambda: f64,
     pub alpha_pool: Vec<f64>,
     #[serde(default)]
@@ -208,6 +216,8 @@ impl UnifiedDynConfig {
             enable_latent_discovery: true,
             composite_policy: CompositePolicy::Compete,
             dormant_mode: DormantMode::Off,
+            disable_incumbent_calibration: false,
+            enable_org_shadow: false,
             readout_lambda: 0.9992,
             alpha_pool: vec![1.0, 0.5, 0.25, 0.125],
             probes: ProbeOverrides::default(),
@@ -262,6 +272,8 @@ pub struct UnifiedDynStats {
     pub swaps_total: u64,
     pub nomination_ops_total: u64,
     pub dormant_evals_total: u64,
+    pub org_add_commits: u64,
+    pub org_drop_commits: u64,
     pub prefer_latent_rollout: bool,
     pub arbiter_adv_ema: f64,
     pub arbiter_n: u64,

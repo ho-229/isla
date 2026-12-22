@@ -17,6 +17,7 @@
 mod dormant;
 mod evo;
 mod latent;
+mod org_shadow;
 mod rollout;
 
 use serde::{Deserialize, Serialize};
@@ -33,6 +34,7 @@ pub use super::unified_stats::{
 use super::{SignedSrc, Src};
 use dormant::{DormantMemoryState, DormantQueryRef};
 use latent::{ArbiterTicket, CompositeTicket, CompositeUsageHead, TRIAL_RLS_LAMBDA};
+use org_shadow::{OrgDecision, OrgShadowState};
 pub use rollout::{RolloutStep, RolloutView};
 
 const AUX_LAMBDA: f64 = 0.9985;
@@ -113,6 +115,8 @@ struct UnifiedModel {
     rng: u64,
     #[serde(default)]
     dormant: DormantMemoryState,
+    #[serde(default)]
+    org_shadow: OrgShadowState,
 }
 
 /// Lightweight fast dynamical runtime state cloned for read-only internal rollouts (`RolloutView`).
@@ -399,6 +403,7 @@ impl UnifiedDynAgent {
                 nomination_ops_total: 0,
                 rng,
                 dormant: DormantMemoryState::default(),
+                org_shadow: OrgShadowState::default(),
             },
             rt: DynRuntime {
                 states: Vec::new(),
@@ -658,106 +663,6 @@ impl UnifiedDynAgent {
             }
         });
         (valid_probs, full_ipw_mu)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn update_readouts_and_variances(
-        &mut self,
-        act: usize,
-        reward: f64,
-        next_obs: &[f64],
-        terminal: bool,
-        pred_obs_on: bool,
-        phi_before: &[f64],
-        phi_state_before: &[f64],
-        phi_bg: &[f64],
-        r_pred: f64,
-        d_dorm_act: f64,
-        l_base_raw: f64,
-        err_obs: &[f64],
-        err_ob_raw: &[f64],
-        use_td: bool,
-        v_next_obs: f64,
-        u_target: f64,
-    ) {
-        let obs_dim = self.model.cfg.obs_dim;
-        let had_prev_act = self.model.act_n[act] > 0;
-        self.model.act_n[act] += 1;
-        let base_lr = (1.0 / (self.model.act_n[act] as f64)).max(0.01);
-        self.model.base_r[act] += base_lr * (reward - self.model.base_r[act]);
-        if had_prev_act {
-            self.model.r_var_n += 1;
-            let rv_lr = (1.0 / (self.model.r_var_n as f64)).max(0.01);
-            self.model.r_var_ema = (1.0 - rv_lr) * self.model.r_var_ema + rv_lr * l_base_raw;
-        }
-
-        let base_lam = self.model.cfg.readout_lambda.clamp(0.5, 0.9999);
-        let dir_f = self.model.cfg.enable_directional_forgetting;
-        self.model.r_core[act].update_with_mode_ex(
-            phi_before,
-            reward - d_dorm_act,
-            base_lam,
-            self.model.cfg.enable_adaptive_rls,
-            dir_f,
-        );
-        if pred_obs_on {
-            for (d, &yo) in next_obs.iter().take(obs_dim).enumerate() {
-                self.model.obs_base[act][d] += base_lr * (yo - self.model.obs_base[act][d]);
-                if had_prev_act {
-                    self.model.obs_var_n[d] += 1;
-                    let ov_lr = (1.0 / (self.model.obs_var_n[d] as f64)).max(0.01);
-                    let eob2 = err_ob_raw[d] * err_ob_raw[d];
-                    let eor2 = err_obs[d] * err_obs[d];
-                    self.model.obs_var_ema[d] =
-                        (1.0 - ov_lr) * self.model.obs_var_ema[d] + ov_lr * eob2;
-                    self.model.obs_res_ema[d] =
-                        (1.0 - ov_lr) * self.model.obs_res_ema[d] + ov_lr * eor2;
-                }
-                if yo.is_finite() {
-                    self.model.obs_bounds[d] = Some(match self.model.obs_bounds[d] {
-                        Some((lo, hi)) => (lo.min(yo), hi.max(yo)),
-                        None => (yo, yo),
-                    });
-                }
-                self.model.obs_core[act][d].update_with_mode_ex(
-                    phi_before,
-                    yo,
-                    base_lam,
-                    self.model.cfg.enable_adaptive_rls,
-                    dir_f,
-                );
-            }
-            if let Some(state_heads) = self.model.state_core.get_mut(act) {
-                for (&aid, sh) in self.model.active_ids.iter().zip(state_heads.iter_mut()) {
-                    let next_x = lookup_state(&self.rt.states, aid);
-                    sh.update_with_mode_ex(
-                        phi_state_before,
-                        next_x,
-                        base_lam,
-                        self.model.cfg.enable_adaptive_rls,
-                        dir_f,
-                    );
-                }
-            }
-        }
-        if self.model.cfg.enable_predictive_baseline
-            && self.model.has_seen_ipw
-            && !self.model.bg_ids.is_empty()
-        {
-            self.model
-                .v_bg
-                .update_dir(phi_bg, reward - r_pred, AUX_LAMBDA, dir_f);
-        }
-        if use_td {
-            if !terminal {
-                self.model
-                    .v_state
-                    .update_dir(phi_before, v_next_obs, AUX_LAMBDA, dir_f);
-                self.model.u_core[act].update_dir(phi_before, u_target, AUX_LAMBDA, dir_f);
-            } else {
-                self.model.u_core[act].update_dir(phi_before, 0.0, AUX_LAMBDA, dir_f);
-            }
-        }
     }
 
     pub fn query_reward(&self, act: usize) -> f64 {
@@ -1100,6 +1005,7 @@ impl UnifiedDynAgent {
             prev_act_before,
             outcome_before,
             substep_snaps_before,
+            states_before.clone(),
             act,
             err_r_bg,
             &err_obs,
@@ -1885,6 +1791,7 @@ impl UnifiedDynAgent {
             self.model.dormant.step_update(
                 self.model.cfg.dormant_mode,
                 self.model.cfg.probes.shuffle_dormant_prior,
+                self.model.cfg.disable_incumbent_calibration,
                 act_dim,
                 cur_step,
                 &self.model.ext_active_ids,
@@ -1899,6 +1806,29 @@ impl UnifiedDynAgent {
                 s_r_pre,
             );
         }
+
+        let org_decision = if self.model.cfg.enable_org_shadow {
+            self.eval_and_update_org_shadow(
+                cur_step,
+                &states_before,
+                act,
+                reward,
+                next_obs,
+                pred_obs_on,
+                &q_full,
+                err_r,
+                &err_obs,
+                s_r_pre,
+                &s_obs_res_pre,
+                valid_probs,
+                b_state_bg,
+                var_prior,
+                min_act_gain,
+                mastery_silence,
+            )
+        } else {
+            OrgDecision::None
+        };
 
         // 5. Update strictly linear fixed-origin RLS heads & post-evaluation target variances `S_{k, t}`.
         self.update_readouts_and_variances(
@@ -1932,6 +1862,14 @@ impl UnifiedDynAgent {
             warm_u,
             warm_obs,
         );
+        if self.model.cfg.enable_org_shadow {
+            self.apply_org_shadow_decision(
+                cur_step,
+                &mut step_max_c,
+                org_decision,
+                &ext_active_snap,
+            );
+        }
         self.sync_bg_baseline(&r_valid_bg);
         if pred_obs_on {
             self.maybe_spawn_arbiter_ticket();
