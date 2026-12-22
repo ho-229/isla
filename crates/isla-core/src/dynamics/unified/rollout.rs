@@ -227,9 +227,6 @@ impl UnifiedDynAgent {
                 for sxx in &mut u.w_sxx {
                     *sxx *= inv_f2;
                 }
-                for sxx in &mut u.w_swap_sxx {
-                    *sxx *= inv_f2;
-                }
                 for q in &mut u.q_proj {
                     *q *= inv_f;
                 }
@@ -241,15 +238,7 @@ impl UnifiedDynAgent {
                 }
                 self.model.dormant.rescale_unit_column(u.id, factor);
                 self.model.org_shadow.rescale_unit_column(u.id, factor);
-                for w in &mut u.w_swap {
-                    *w = (*w * factor).clamp(-1e6, 1e6);
-                }
                 for row in &mut u.w_obs_trial {
-                    for w in row {
-                        *w = (*w * factor).clamp(-1e6, 1e6);
-                    }
-                }
-                for row in &mut u.w_obs_swap {
                     for w in row {
                         *w = (*w * factor).clamp(-1e6, 1e6);
                     }
@@ -688,7 +677,7 @@ impl UnifiedDynAgent {
                 energy: u.energy,
                 surplus_ema: u.surplus_ema,
                 act_gain_mean: u.act_stat.total_gain(),
-                swap_gain_mean: u.swap_stat.total_gain(),
+                swap_gain_mean: 0.0,
                 pred_gain_mean: u.stat.gain_mean(),
                 in_bg_baseline: self.model.bg_ids.contains(&u.id),
                 direct_gain_total: u.direct_gain_total,

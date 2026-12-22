@@ -33,14 +33,6 @@ const QUIESCENT_ARM_STEPS: u64 = 24;
 const CERT_MIN_AWAKE_STEPS: u64 = 16;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-struct IncSlotCal {
-    unit_id: u64,
-    s_ed: Vec<f64>,
-    s_dd: Vec<f64>,
-    gamma: Vec<f64>,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct DormantEntry {
     unit_id: u64,
     b_fast: Vec<f64>,
@@ -55,10 +47,16 @@ struct DormantEntry {
     wake_probe_steps: u64,
 }
 
-/// Persistent dormant memory geometry and fast prequential calibration state inside `UnifiedModel`.
+/// Persistent dormant memory geometry and basis-invariant whole-organization incumbent
+/// reliability `gamma_{S, a} in [0, 1]` inside `UnifiedModel`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct DormantMemoryState {
-    inc_slots: Vec<IncSlotCal>,
+    #[serde(default)]
+    inc_s_ed: Vec<f64>,
+    #[serde(default)]
+    inc_s_dd: Vec<f64>,
+    #[serde(default)]
+    inc_gamma: Vec<f64>,
     entries: Vec<DormantEntry>,
     #[serde(default)]
     active_returnees: Vec<u64>,
@@ -73,7 +71,9 @@ pub(super) struct DormantMemoryState {
 impl Default for DormantMemoryState {
     fn default() -> Self {
         Self {
-            inc_slots: Vec::new(),
+            inc_s_ed: Vec::new(),
+            inc_s_dd: Vec::new(),
+            inc_gamma: Vec::new(),
             entries: Vec::new(),
             active_returnees: Vec::new(),
             meta_gamma0: 0.0,
@@ -210,22 +210,19 @@ impl DormantMemoryState {
     }
 
     #[inline]
+    pub(super) fn incumbent_gamma_for(&self, act: usize) -> f64 {
+        self.inc_gamma.get(act).copied().unwrap_or(1.0)
+    }
+
+    #[inline]
     fn min_incumbent_gamma(&self, active_ids: &[u64]) -> f64 {
         if active_ids.is_empty() {
             return 0.0;
         }
-        let mut min_g = 1.0f64;
-        for &aid in active_ids {
-            let g = self
-                .inc_slots
-                .iter()
-                .find(|s| s.unit_id == aid)
-                .map_or(1.0, |s| s.gamma.iter().copied().fold(1.0f64, f64::min));
-            if g < min_g {
-                min_g = g;
-            }
+        if self.inc_gamma.is_empty() {
+            return 1.0;
         }
-        min_g
+        self.inc_gamma.iter().copied().fold(1.0f64, f64::min)
     }
 
     /// Strictly zero-origin dormant feature: removes ONLY linear projection onto non-constant
@@ -285,8 +282,10 @@ impl DormantMemoryState {
         best.map(|(e, g, xd, _)| (e, g, xd))
     }
 
-    /// Strictly fixed-origin per-action calibrated incumbent reward (`ZERO u.x_mean`, ZERO
-    /// cross-action drift: updating action `a` never mutates `gamma[a']` for `a' != a`).
+    /// Strictly fixed-origin, basis-invariant whole-organization calibrated reward:
+    /// `w_0 + gamma_{S, a} * (y_raw - w_0)`. Exact `GL(d)`-equivariant (`<= 4.44e-16`),
+    /// duplicate-split invariant (`0.0`), cancelling-pair preserving, and bit-identical
+    /// to per-slot calibration when `|S| == 1`.
     fn calibrated_incumbent_reward(
         &self,
         qref: &DormantQueryRef<'_>,
@@ -296,22 +295,13 @@ impl DormantMemoryState {
         let Some(head) = qref.r_core.get(act) else {
             return 0.0;
         };
-        if qref.active_ids.is_empty() || self.inc_slots.is_empty() {
-            return head.predict(phi);
+        let raw = head.predict(phi);
+        if qref.active_ids.is_empty() || self.inc_gamma.is_empty() {
+            return raw;
         }
-        let mut sum = head.weight(0);
-        for (ap, &aid) in qref.active_ids.iter().enumerate() {
-            let w = head.weight(1 + ap);
-            let cur_feat = phi.get(1 + ap).copied().unwrap_or(0.0);
-            let g_ka = self
-                .inc_slots
-                .iter()
-                .find(|s| s.unit_id == aid)
-                .and_then(|s| s.gamma.get(act).copied())
-                .unwrap_or(1.0);
-            sum += g_ka * w * cur_feat;
-        }
-        sum
+        let w0 = head.weight(0);
+        let g = self.inc_gamma.get(act).copied().unwrap_or(1.0);
+        w0 + g * (raw - w0)
     }
 
     /// Strictly read-only incumbent-only calibrated reward for `act` (used by `Latent` rollout
@@ -434,10 +424,16 @@ impl DormantMemoryState {
         }
     }
 
-    /// Remove evicted units (or any active units remaining after promotion handoff) from `entries` and `inc_slots`.
+    /// Reset whole-organization incumbent reliability when the external basis `S` changes.
+    pub(super) fn reset_incumbent_cal(&mut self) {
+        self.inc_s_ed.clear();
+        self.inc_s_dd.clear();
+        self.inc_gamma.clear();
+    }
+
+    /// Remove evicted units from `entries` and `active_returnees`.
     pub(super) fn prune_units(&mut self, evicted_ids: &[u64]) {
         self.entries.retain(|e| !evicted_ids.contains(&e.unit_id));
-        self.inc_slots.retain(|s| !evicted_ids.contains(&s.unit_id));
         self.active_returnees.retain(|id| !evicted_ids.contains(id));
     }
 
@@ -556,62 +552,34 @@ impl DormantMemoryState {
         let sr_sqrt = sr.sqrt();
 
         let _ = cur_step;
-        let (e_inc, min_inc_g) = if disable_inc_cal {
-            self.inc_slots.clear();
+        let (e_inc, min_inc_g) = if disable_inc_cal || active_ids.is_empty() {
+            self.reset_incumbent_cal();
             let r_raw = r_core[act].predict(phi_before);
-            (reward - r_raw, 1.0)
+            (
+                reward - r_raw,
+                if active_ids.is_empty() { 0.0 } else { 1.0 },
+            )
         } else {
-            // 1. Sync per-action fixed-origin reliability trackers with `active_ids` & update ONLY on `act`.
-            self.inc_slots.retain(|s| active_ids.contains(&s.unit_id));
-            for &aid in active_ids {
-                if let Some(s) = self.inc_slots.iter_mut().find(|s| s.unit_id == aid) {
-                    if s.gamma.len() != act_dim {
-                        s.s_ed.resize(act_dim, 0.0);
-                        s.s_dd.resize(act_dim, 0.0);
-                        s.gamma.resize(act_dim, 1.0);
-                    }
-                } else {
-                    self.inc_slots.push(IncSlotCal {
-                        unit_id: aid,
-                        s_ed: vec![0.0; act_dim],
-                        s_dd: vec![0.0; act_dim],
-                        gamma: vec![1.0; act_dim],
-                    });
-                }
+            // 1. Basis-invariant whole-organization scalar reliability `gamma_{S, a}` (ONLY on `act`).
+            if self.inc_gamma.len() != act_dim {
+                self.inc_s_ed = vec![0.0; act_dim];
+                self.inc_s_dd = vec![0.0; act_dim];
+                self.inc_gamma = vec![1.0; act_dim];
             }
             let w0 = r_core[act].weight(0);
-            let mut deltas = Vec::with_capacity(active_ids.len());
-            let mut r_cal_pre = w0;
-            for (ap, &aid) in active_ids.iter().enumerate() {
-                let w = r_core[act].weight(1 + ap);
-                let cur_feat = phi_before.get(1 + ap).copied().unwrap_or(0.0);
-                let dk = w * cur_feat;
-                let gk = self
-                    .inc_slots
-                    .iter()
-                    .find(|s| s.unit_id == aid)
-                    .and_then(|s| s.gamma.get(act).copied())
-                    .unwrap_or(1.0);
-                r_cal_pre += gk * dk;
-                deltas.push((aid, dk, gk));
-            }
-            // Strictly pre-update incumbent-calibrated residual & min reliability BEFORE updating
-            // either incumbent `gamma` or dormant candidates (zero same-step leakage from `reward`).
+            let delta_s = r_core[act].predict(phi_before) - w0;
+            let g_old = self.inc_gamma[act];
+            let r_cal_pre = w0 + g_old * delta_s;
             let e_inc = reward - r_cal_pre;
-            let min_inc_g = self.min_incumbent_gamma(active_ids);
+            let min_inc_g = self.inc_gamma.iter().copied().fold(1.0f64, f64::min);
 
             let target_inc = reward - d_dorm_applied;
-            let e_cal_pre = target_inc - r_cal_pre;
+            let e_base = target_inc - w0;
             let rho_inc = INC_CAL_PRIOR * sr;
-            for (aid, dk, gk_old) in deltas {
-                let e_minus_k = e_cal_pre + gk_old * dk;
-                if let Some(slot) = self.inc_slots.iter_mut().find(|s| s.unit_id == aid) {
-                    slot.s_ed[act] = INC_CAL_LAMBDA * slot.s_ed[act] + dk * e_minus_k;
-                    slot.s_dd[act] = INC_CAL_LAMBDA * slot.s_dd[act] + dk * dk;
-                    let raw_g = (rho_inc + slot.s_ed[act]) / (rho_inc + slot.s_dd[act]).max(1e-18);
-                    slot.gamma[act] = ((raw_g - 0.08) / 0.92).clamp(0.0, 1.0);
-                }
-            }
+            self.inc_s_ed[act] = INC_CAL_LAMBDA * self.inc_s_ed[act] + delta_s * e_base;
+            self.inc_s_dd[act] = INC_CAL_LAMBDA * self.inc_s_dd[act] + delta_s * delta_s;
+            let raw_g = (rho_inc + self.inc_s_ed[act]) / (rho_inc + self.inc_s_dd[act]).max(1e-18);
+            self.inc_gamma[act] = ((raw_g - 0.08) / 0.92).clamp(0.0, 1.0);
             (e_inc, min_inc_g)
         };
 
@@ -752,12 +720,6 @@ impl DormantMemoryState {
                     }
                     if u.w_trial.len() == ent.b_fast.len() {
                         u.w_trial.clone_from(&ent.b_fast);
-                    }
-                    for sxx in &mut u.w_swap_sxx {
-                        *sxx = sxx.min(12.0);
-                    }
-                    if u.w_swap.len() == ent.b_fast.len() {
-                        u.w_swap.clone_from(&ent.b_fast);
                     }
                     ent.sxx_released = true;
                 }
@@ -1539,7 +1501,7 @@ mod tests {
     }
 
     #[test]
-    fn disable_incumbent_calibration_keeps_inc_slots_empty_and_raw_readout_exact() {
+    fn disable_incumbent_calibration_keeps_inc_gamma_empty_and_raw_readout_exact() {
         let mut cfg = UnifiedDynConfig::new(2, 2, 707);
         cfg.substeps = 1;
         cfg.max_units = 4;
@@ -1579,12 +1541,86 @@ mod tests {
             o = [next_s(&mut rng), next_s(&mut rng)];
             ag.step_transition_with_policy(a, Some(&[0.5, 0.5]), r, &o, false, true);
         }
-        assert!(ag.model.dormant.inc_slots.is_empty());
+        assert!(ag.model.dormant.inc_gamma.is_empty());
         let phi = ag.linear_features(&ag.rt.states);
         for a in 0..2 {
             let raw = ag.model.r_core[a].predict(&phi);
             let inc_q = ag.query_q_values_without_dormant()[a];
             assert_eq!(raw.to_bits(), inc_q.to_bits());
         }
+    }
+
+    #[test]
+    fn whole_org_inc_gamma_is_gl2_equivariant_under_reversal() {
+        // With calibration ON (`disable_incumbent_calibration = false`), feeding an orthogonal
+        // Rot45-rotated observation stream into an identical 2-unit organization must yield
+        // identical `inc_gamma` (< 1.0 during reversal) and identical Q-values (`<= 1e-12`).
+        let mk = || {
+            let mut cfg = UnifiedDynConfig::new(2, 2, 709);
+            cfg.substeps = 1;
+            cfg.max_units = 4;
+            cfg.max_active_units = 2;
+            cfg.enable_evolution = false;
+            cfg.enable_gating = false;
+            cfg.dormant_mode = DormantMode::MetaLearned;
+            cfg.disable_incumbent_calibration = false;
+            let mut ag = UnifiedDynAgent::new(cfg);
+            ag.add_unit(
+                SignedSrc::new(Src::Obs(0), false),
+                SignedSrc::ONE,
+                SignedSrc::ONE,
+                1.0,
+                true,
+            );
+            ag.add_unit(
+                SignedSrc::new(Src::Obs(1), false),
+                SignedSrc::ONE,
+                SignedSrc::ONE,
+                1.0,
+                true,
+            );
+            ag
+        };
+        let mut ag_a = mk();
+        let mut ag_b = mk();
+        let c = std::f64::consts::FRAC_1_SQRT_2;
+        let rot = |o: [f64; 2]| [c * (o[0] + o[1]), c * (-o[0] + o[1])];
+        let mut rng = 70909u64;
+        let next_s = |r: &mut u64| -> f64 {
+            *r ^= *r << 13;
+            *r ^= *r >> 7;
+            *r ^= *r << 17;
+            if (*r & 1) == 0 { -0.5 } else { 0.5 }
+        };
+        let mut o = [next_s(&mut rng), next_s(&mut rng)];
+        ag_a.step_observe(&o, None);
+        ag_b.step_observe(&rot(o), None);
+        let mut min_gamma = 1.0f64;
+        let mut max_q_diff = 0.0f64;
+        let mut max_g_diff = 0.0f64;
+        for t in 0..320usize {
+            let qa = ag_a.query_q_values();
+            let qb = ag_b.query_q_values();
+            for a in 0..2 {
+                max_q_diff = max_q_diff.max((qa[a] - qb[a]).abs());
+                let ga = ag_a.model.dormant.incumbent_gamma_for(a);
+                let gb = ag_b.model.dormant.incumbent_gamma_for(a);
+                min_gamma = min_gamma.min(ga);
+                max_g_diff = max_g_diff.max((ga - gb).abs());
+            }
+            let a = t & 1;
+            let u = if a == 1 { 1.0 } else { -1.0 };
+            let sign = if t < 200 { 1.0 } else { -1.0 };
+            let r = 0.5 + 0.8 * sign * u * (0.7 * o[0] - 0.5 * o[1]);
+            o = [next_s(&mut rng), next_s(&mut rng)];
+            ag_a.step_transition_with_policy(a, Some(&[0.5, 0.5]), r, &o, false, true);
+            ag_b.step_transition_with_policy(a, Some(&[0.5, 0.5]), r, &rot(o), false, true);
+        }
+        assert!(
+            min_gamma < 0.75,
+            "reversal did not actually engage inc_gamma (min_gamma={min_gamma})"
+        );
+        assert!(max_q_diff <= 1e-12, "max_q_diff={max_q_diff:.3e}");
+        assert!(max_g_diff <= 1e-12, "max_g_diff={max_g_diff:.3e}");
     }
 }

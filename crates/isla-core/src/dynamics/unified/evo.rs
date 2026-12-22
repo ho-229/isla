@@ -12,7 +12,7 @@ use crate::dynamics::unified_nom::{
     pick_by_residual_unified,
 };
 use crate::dynamics::unified_stats::{
-    BlockStat, KahanSum, LinRls, ProjCov, TwoArmStat, UniUnit, cornish_fisher_t,
+    BlockStat, KahanSum, LinRls, ProjCov, UniUnit, cornish_fisher_t,
 };
 use crate::dynamics::{SignedSrc, Src};
 
@@ -220,6 +220,7 @@ impl UnifiedDynAgent {
                 }
             }
             self.model.ext_active_ids = new_ext;
+            self.model.dormant.reset_incumbent_cal();
         }
 
         if active_changed {
@@ -397,46 +398,25 @@ impl UnifiedDynAgent {
         dirty
     }
 
-    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
-    pub(super) fn leave_one_active_out(
+    /// Precompute exact zero-mean leave-one-active-out Q predictions for active unit IPW credit.
+    pub(super) fn leave_one_active_q(
         &self,
         states_before: &[(u64, f64)],
         q_full: &[f64],
-        r_pred: f64,
-        obs_preds: &[f64],
-        pred_obs_on: bool,
-        act: usize,
         use_td: bool,
         gamma: f64,
-    ) -> (
-        Vec<Vec<f64>>,
-        Vec<f64>,
-        Vec<Vec<f64>>,
-        Vec<bool>,
-        Vec<(u64, f64, bool)>,
-    ) {
+    ) -> Vec<Vec<f64>> {
         let act_dim = self.model.cfg.act_dim;
-        let obs_dim = self.model.cfg.obs_dim;
-        let n_active = self.model.active_ids.len();
-        let mut q_minus_active: Vec<Vec<f64>> = Vec::with_capacity(n_active);
-        let mut r_minus_active: Vec<f64> = Vec::with_capacity(n_active);
-        let mut obs_minus_active: Vec<Vec<f64>> = Vec::with_capacity(n_active);
-        let mut active_protected: Vec<bool> = Vec::with_capacity(n_active);
-        let mut active_nonfixed: Vec<(u64, f64, bool)> = Vec::new();
+        let mut q_minus_active: Vec<Vec<f64>> = Vec::with_capacity(self.model.active_ids.len());
         for &aid in &self.model.active_ids {
-            let (xc, c_b, fixed, act_prot, ag) =
-                self.model.units.iter().find(|u| u.id == aid).map_or(
-                    (0.0, 0.0, true, true, 0.0),
-                    |u| {
-                        (
-                            lookup_state(states_before, u.id) - u.x_mean,
-                            u.c,
-                            u.fixed_seed,
-                            u.action_protected(),
-                            u.act_stat.total_gain(),
-                        )
-                    },
-                );
+            let (xc, c_b) = self
+                .model
+                .units
+                .iter()
+                .find(|u| u.id == aid)
+                .map_or((0.0, 0.0), |u| {
+                    (lookup_state(states_before, u.id) - u.x_mean, u.c)
+                });
             let ext_pos = self.model.ext_active_ids.iter().position(|&id| id == aid);
             let qm: Vec<f64> = if let Some(ep) = ext_pos {
                 (0..act_dim)
@@ -453,44 +433,9 @@ impl UnifiedDynAgent {
             } else {
                 q_full.to_vec()
             };
-            let rm = if let Some(ep) = ext_pos {
-                r_pred - c_b * self.model.r_core[act].weight(1 + ep) * xc
-            } else {
-                r_pred
-            };
-            let om: Vec<f64> = if pred_obs_on {
-                if let Some(ep) = ext_pos {
-                    (0..obs_dim)
-                        .map(|d| {
-                            obs_preds[d] - c_b * self.model.obs_core[act][d].weight(1 + ep) * xc
-                        })
-                        .collect()
-                } else {
-                    obs_preds.to_vec()
-                }
-            } else {
-                Vec::new()
-            };
             q_minus_active.push(qm);
-            r_minus_active.push(rm);
-            obs_minus_active.push(om);
-            active_protected.push(act_prot);
-            if !fixed {
-                active_nonfixed.push((aid, ag, act_prot));
-            }
         }
-        active_nonfixed.sort_by(|a, b| {
-            a.2.cmp(&b.2)
-                .then_with(|| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
-                .then_with(|| a.0.cmp(&b.0))
-        });
-        (
-            q_minus_active,
-            r_minus_active,
-            obs_minus_active,
-            active_protected,
-            active_nonfixed,
-        )
+        q_minus_active
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -527,31 +472,9 @@ impl UnifiedDynAgent {
         grad_sum.clamp(-2.0, 2.0)
     }
 
-    fn reset_unit_swap_trackers(u: &mut UniUnit) {
-        u.swap_target = None;
-        u.swap_stat = TwoArmStat::new();
-        u.pred_swap_stat = BlockStat::new();
-        u.swap_r_gain_ema = 0.0;
-        u.swap_obs_gain_ema.fill(0.0);
-        for s in &mut u.w_swap_sxx {
-            *s = 0.0;
-        }
-    }
-
     #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     pub(super) fn apply_membership_updates(
         &mut self,
-        cur_step: u64,
-        step_max_c: &mut f64,
-        best_act_swap: Option<(u64, u64, f64, Vec<f64>, Vec<f64>)>,
-        best_pred_swap: Option<(
-            u64,
-            u64,
-            f64,
-            Option<Vec<f64>>,
-            Vec<f64>,
-            Vec<(usize, Vec<f64>, Vec<f64>)>,
-        )>,
         core_dirty: bool,
         desired_ext: Vec<u64>,
         warm_r: Vec<(u64, Vec<f64>, Vec<f64>)>,
@@ -577,103 +500,7 @@ impl UnifiedDynAgent {
             qp
         };
         let mut pre_promo_meta: Vec<(u64, bool, Vec<f64>)> = Vec::new();
-        if let Some((cand_id, victim_id, _, mut w_swap_warm, mut warm_qp)) = best_act_swap {
-            if dorm_on && let Some(dw) = self.model.dormant.peek_promoted_warm_weights(cand_id) {
-                w_swap_warm = dw;
-                warm_qp = self
-                    .model
-                    .units
-                    .iter()
-                    .find(|u| u.id == cand_id)
-                    .map_or_else(|| vec![0.0], |u| zero_origin_qp(&u.q_proj));
-            }
-            if let Some(vu) = self.model.units.iter_mut().find(|u| u.id == victim_id) {
-                vu.c = 0.0;
-                vu.act_proven = false;
-                if dorm_on {
-                    vu.w_trial.fill(0.0);
-                    vu.w_sxx.fill(0.0);
-                    vu.w_swap.fill(0.0);
-                    vu.stat = BlockStat::new();
-                }
-                Self::reset_unit_swap_trackers(vu);
-            }
-            if let Some(cu) = self.model.units.iter_mut().find(|u| u.id == cand_id) {
-                pre_promo_meta.push((cand_id, cu.proven, cu.w_mem.clone()));
-                cu.c = 1.0;
-                cu.act_proven = true;
-                cu.last_active_step = cur_step;
-                cu.act_stat = cu.swap_stat.clone();
-                Self::reset_unit_swap_trackers(cu);
-                if cu.c > *step_max_c {
-                    *step_max_c = cu.c;
-                }
-            }
-            let mut next_ext = old_ext_ids.clone();
-            next_ext.retain(|&id| id != victim_id);
-            next_ext.push(cand_id);
-            self.model.swaps_total += 1;
-            self.sync_active_core_with_old_means(
-                &old_ext_means,
-                &old_active_means,
-                &next_ext,
-                &[(cand_id, w_swap_warm, warm_qp)],
-                &[],
-                &[],
-            );
-        } else if let Some((cand_id, victim_id, _, mut w_r_opt, mut warm_qp, obs_warm_list)) =
-            best_pred_swap
-        {
-            if dorm_on && let Some(dw) = self.model.dormant.peek_promoted_warm_weights(cand_id) {
-                w_r_opt = Some(dw);
-                warm_qp = self
-                    .model
-                    .units
-                    .iter()
-                    .find(|u| u.id == cand_id)
-                    .map_or_else(|| vec![0.0], |u| zero_origin_qp(&u.q_proj));
-            }
-            if let Some(vu) = self.model.units.iter_mut().find(|u| u.id == victim_id) {
-                vu.c = 0.0;
-                vu.act_proven = false;
-                if dorm_on {
-                    vu.w_trial.fill(0.0);
-                    vu.w_sxx.fill(0.0);
-                    vu.w_swap.fill(0.0);
-                    vu.stat = BlockStat::new();
-                }
-                Self::reset_unit_swap_trackers(vu);
-            }
-            if let Some(cu) = self.model.units.iter_mut().find(|u| u.id == cand_id) {
-                pre_promo_meta.push((cand_id, cu.proven, cu.w_mem.clone()));
-                cu.c = 1.0;
-                cu.last_active_step = cur_step;
-                Self::reset_unit_swap_trackers(cu);
-                if cu.c > *step_max_c {
-                    *step_max_c = cu.c;
-                }
-            }
-            let mut next_ext = old_ext_ids.clone();
-            next_ext.retain(|&id| id != victim_id);
-            next_ext.push(cand_id);
-            let wr: Vec<(u64, Vec<f64>, Vec<f64>)> = w_r_opt
-                .into_iter()
-                .map(|w| (cand_id, w, warm_qp.clone()))
-                .collect();
-            let wo: Vec<(u64, usize, Vec<f64>, Vec<f64>)> = obs_warm_list
-                .into_iter()
-                .map(|(ch, w, qp)| (cand_id, ch, w, qp))
-                .collect();
-            self.model.swaps_total += 1;
-            self.sync_active_core_with_old_means(
-                &old_ext_means,
-                &old_active_means,
-                &next_ext,
-                &wr,
-                &[],
-                &wo,
-            );
-        } else if core_dirty {
+        if core_dirty {
             for &eid in &desired_ext {
                 if !old_ext_ids.contains(&eid)
                     && let Some(u) = self.model.units.iter().find(|x| x.id == eid)
@@ -1019,13 +846,6 @@ impl UnifiedDynAgent {
         self.rt.v_states.retain(|(uid, _)| !cone.contains(uid));
         self.model.retained_roots.retain(|id| !cone.contains(id));
         self.model.dormant.prune_units(cone);
-        for u in &mut self.model.units {
-            if let Some(tid) = u.swap_target
-                && cone.contains(&tid)
-            {
-                Self::reset_unit_swap_trackers(u);
-            }
-        }
         if !self.model.bg_ids.is_empty() && self.model.bg_ids.iter().any(|bid| cone.contains(bid)) {
             let kept_bg: Vec<u64> = self
                 .model

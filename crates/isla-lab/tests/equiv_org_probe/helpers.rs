@@ -28,17 +28,11 @@ pub(crate) struct FastHead {
     pub(crate) w: Vec<f64>,
 }
 
-#[derive(Clone, Debug, Default, serde::Deserialize)]
-pub(crate) struct FastSlot {
-    pub(crate) unit_id: u64,
-    pub(crate) gamma: Vec<f64>,
-}
-
 #[derive(Clone, Debug, Default)]
 pub(crate) struct FastSnap {
     pub(crate) ext_active_ids: Vec<u64>,
     pub(crate) r_core: Vec<FastHead>,
-    pub(crate) inc_slots: Vec<FastSlot>,
+    pub(crate) inc_gamma: Vec<f64>,
 }
 
 impl FastSnap {
@@ -61,12 +55,8 @@ impl FastSnap {
             .collect()
     }
 
-    pub(crate) fn inc_gamma(&self, uid: u64, act: usize) -> f64 {
-        self.inc_slots
-            .iter()
-            .find(|s| s.unit_id == uid)
-            .and_then(|s| s.gamma.get(act).copied())
-            .unwrap_or(1.0)
+    pub(crate) fn inc_gamma(&self, _uid: u64, act: usize) -> f64 {
+        self.inc_gamma.get(act).copied().unwrap_or(1.0)
     }
 
     pub(crate) fn eval_inc_cal_rv(
@@ -103,8 +93,8 @@ impl SerializeStruct for &mut FastSnap {
             "r_core" => {
                 self.r_core = serde_json::from_slice(&serde_json::to_vec(v)?)?;
             }
-            "inc_slots" => {
-                self.inc_slots = serde_json::from_slice(&serde_json::to_vec(v)?)?;
+            "inc_gamma" => {
+                self.inc_gamma = serde_json::from_slice(&serde_json::to_vec(v)?)?;
             }
             _ => {}
         }

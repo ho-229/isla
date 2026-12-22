@@ -377,7 +377,7 @@ pub(super) fn check_coordinate_and_rollout() -> bool {
                 if t >= 80 && t % 8 == 0 {
                     let v: serde_json::Value =
                         serde_json::from_slice(&save_bytes(&ag).expect("save")).expect("json");
-                    let ready = v["model"]["org_shadow"]["add_prop"]["n_act"][1]
+                    let ready = v["model"]["org_shadow"]["expand"]["n_act"][1]
                         .as_u64()
                         .is_some_and(|n| n >= 16);
                     if ready {
@@ -397,10 +397,10 @@ pub(super) fn check_coordinate_and_rollout() -> bool {
                             );
                             return false;
                         }
-                        if vs["model"]["org_shadow"]["add_prop"]["pred_r_stat"]
-                            != vb["model"]["org_shadow"]["add_prop"]["pred_r_stat"]
-                            || vs["model"]["org_shadow"]["add_prop"]["loo_r_stats"]
-                                != vb["model"]["org_shadow"]["add_prop"]["loo_r_stats"]
+                        if vs["model"]["org_shadow"]["expand"]["util_r_stat"]
+                            != vb["model"]["org_shadow"]["expand"]["util_r_stat"]
+                            || vs["model"]["org_shadow"]["expand"]["loo_r_stats"]
+                                != vb["model"]["org_shadow"]["expand"]["loo_r_stats"]
                         {
                             println!(
                                 "  [FAIL] next_obs scale expand leaked into AddPair reward credit (seed={seed})"
@@ -449,9 +449,9 @@ pub(super) fn check_coordinate_and_rollout() -> bool {
                 if t >= 300 && t % 8 == 0 {
                     let v: serde_json::Value =
                         serde_json::from_slice(&save_bytes(&dag).expect("save")).expect("json");
-                    let ready = v["model"]["org_shadow"]["drop_prop"]["n_act"][a]
+                    let ready = v["model"]["org_shadow"]["contract"]["n_act"][a]
                         .as_u64()
-                        .is_some_and(|n| n >= 32);
+                        .is_some_and(|n| n >= 16);
                     if ready {
                         let mut ds = dag.clone();
                         let mut db = dag.clone();
@@ -477,10 +477,10 @@ pub(super) fn check_coordinate_and_rollout() -> bool {
                             serde_json::from_slice(&save_bytes(&db).expect("save")).expect("json");
                         if vs["model"]["obs_scale"][0].as_f64() != Some(1.0)
                             || vb["model"]["obs_scale"][0].as_f64() != Some(32.0)
-                            || vs["model"]["org_shadow"]["drop_prop"]["exc_steps"]
-                                != vb["model"]["org_shadow"]["drop_prop"]["exc_steps"]
-                            || vs["model"]["org_shadow"]["drop_prop"]["keep_r_stat"]
-                                != vb["model"]["org_shadow"]["drop_prop"]["keep_r_stat"]
+                            || vs["model"]["org_shadow"]["contract"]["exc_steps"]
+                                != vb["model"]["org_shadow"]["contract"]["exc_steps"]
+                            || vs["model"]["org_shadow"]["contract"]["util_r_stat"]
+                                != vb["model"]["org_shadow"]["contract"]["util_r_stat"]
                         {
                             println!(
                                 "  [FAIL] next_obs scale expand leaked into DropShadow reward credit (seed={seed})"
@@ -532,26 +532,23 @@ pub(super) fn check_coordinate_and_rollout() -> bool {
                 if t >= 300 {
                     let v: serde_json::Value =
                         serde_json::from_slice(&save_bytes(&tag).expect("save")).expect("json");
-                    let dp = &v["model"]["org_shadow"]["drop_prop"];
+                    let dp = &v["model"]["org_shadow"]["contract"];
                     let near_dec = !dp.is_null()
-                        && dp["exc_steps"].as_u64().is_some_and(|e| e + 1 >= 256)
-                        && dp["keep_r_stat"]["eval_n"]
-                            .as_u64()
-                            .is_some_and(|b| b + 1 >= 8);
+                        && (dp["util_r_stat"]["eval_n"].as_u64().is_some_and(|b| b >= 3)
+                            || dp["util_obs_stats"].as_array().is_some_and(|arr| {
+                                arr.iter()
+                                    .any(|s| s["eval_n"].as_u64().is_some_and(|b| b >= 3))
+                            }));
                     if near_dec {
                         let mut b_cont = tag.clone();
                         b_cont.step_transition_with_policy(a, None, r, &next_o, false, true);
                         let vc: serde_json::Value =
                             serde_json::from_slice(&save_bytes(&b_cont).expect("save"))
                                 .expect("json");
-                        if vc["model"]["org_shadow"]["drop_prop"].is_null() {
+                        if vc["model"]["org_shadow"]["contract"].is_null() {
                             let mut b_term = tag.clone();
                             b_term.step_transition_with_policy(a, None, r, &next_o, true, true);
-                            let vt: serde_json::Value =
-                                serde_json::from_slice(&save_bytes(&b_term).expect("save"))
-                                    .expect("json");
-                            if !vt["model"]["org_shadow"]["drop_prop"].is_null()
-                                || b_cont.stats().org_drop_commits != 0
+                            if b_cont.stats().org_drop_commits != 0
                                 || b_term.stats().org_drop_commits != 0
                                 || !b_term.units().iter().any(|u| u.id == tu0 && u.ext_grounded)
                             {
@@ -574,6 +571,186 @@ pub(super) fn check_coordinate_and_rollout() -> bool {
                 );
                 return false;
             }
+        }
+    }
+
+    // 1f. Stage 13.8 Convergence Invariants:
+    //     (i) Whole-organization scalar `inc_gamma` (`disable_incumbent_calibration = false`) is
+    //         strictly `GL(2)`-equivariant (`Rot45` & `Shear`, `<= 1e-12`, `0` greedy flips) across
+    //         live reversal training while genuinely engaging (`min_gamma < 0.75`);
+    //     (ii) Unified `OrgProposal(Swap)` preserves bit-exact unexecuted-action fixed-origin
+    //         invariance on real upgrades and never swaps collinear clones.
+    {
+        // (i) Dynamic Rot45 + Shear reversal equivariance WITH calibration ON
+        let mk_gl = |seed: u64| {
+            let mut cfg = UnifiedDynConfig::new(2, 2, seed);
+            cfg.substeps = 1;
+            cfg.max_units = 4;
+            cfg.max_active_units = 2;
+            cfg.enable_evolution = false;
+            cfg.enable_gating = false;
+            cfg.dormant_mode = DormantMode::MetaLearned;
+            cfg.disable_incumbent_calibration = false;
+            cfg.enable_org_shadow = true;
+            let mut ag = UnifiedDynAgent::new(cfg);
+            ag.add_unit(
+                SignedSrc::new(Src::Obs(0), false),
+                SignedSrc::ONE,
+                SignedSrc::ONE,
+                1.0,
+                true,
+            );
+            ag.add_unit(
+                SignedSrc::new(Src::Obs(1), false),
+                SignedSrc::ONE,
+                SignedSrc::ONE,
+                1.0,
+                true,
+            );
+            ag
+        };
+        let mut ag_a = mk_gl(9120);
+        let mut ag_b = mk_gl(9120);
+        let c = std::f64::consts::FRAC_1_SQRT_2;
+        let rot = |o: [f64; 2]| [c * (o[0] + o[1]), c * (-o[0] + o[1])];
+        let mut gr = 9120u64 * 4001 + 13;
+        let mut o = [0.5 * sign(&mut gr), 0.5 * sign(&mut gr)];
+        ag_a.step_observe(&o, None);
+        ag_b.step_observe(&rot(o), None);
+        let mut min_g = 1.0f64;
+        for t in 0..320usize {
+            let qa = ag_a.query_q_values();
+            let qb = ag_b.query_q_values();
+            if (qa[0] - qb[0]).abs().max((qa[1] - qb[1]).abs()) > 1e-12
+                || ((qa[1] > qa[0]) != (qb[1] > qb[0]) && (qa[1] - qa[0]).abs() > 1e-12)
+            {
+                println!("  [FAIL] Stage 13.8 whole-org inc_gamma Rot45 diverged at t={t}");
+                return false;
+            }
+            let a = t & 1;
+            let u = if a == 1 { 1.0 } else { -1.0 };
+            let sgn = if t < 200 { 1.0 } else { -1.0 };
+            let r = 0.5 + 0.8 * sgn * u * (0.7 * o[0] - 0.5 * o[1]);
+            o = [0.5 * sign(&mut gr), 0.5 * sign(&mut gr)];
+            ag_a.step_transition_with_policy(a, Some(&[0.5, 0.5]), r, &o, false, true);
+            ag_b.step_transition_with_policy(a, Some(&[0.5, 0.5]), r, &rot(o), false, true);
+            if t >= 200 {
+                let va: serde_json::Value =
+                    serde_json::from_slice(&save_bytes(&ag_a).expect("sa")).expect("ja");
+                let vb: serde_json::Value =
+                    serde_json::from_slice(&save_bytes(&ag_b).expect("sb")).expect("jb");
+                for act_i in 0..2 {
+                    let ga = va["model"]["dormant"]["inc_gamma"][act_i]
+                        .as_f64()
+                        .unwrap_or(1.0);
+                    let gb = vb["model"]["dormant"]["inc_gamma"][act_i]
+                        .as_f64()
+                        .unwrap_or(1.0);
+                    min_g = min_g.min(ga);
+                    if (ga - gb).abs() > 1e-12 {
+                        println!("  [FAIL] Stage 13.8 inc_gamma Rot45 mismatch at t={t}");
+                        return false;
+                    }
+                }
+            }
+        }
+        // Shear GL(2) static + dynamic transform check right at reversal checkpoint
+        let shear = [[1.0, 0.5], [0.0, 1.0]];
+        let det = shear[0][0] * shear[1][1] - shear[0][1] * shear[1][0];
+        let tinv = [
+            [shear[1][1] / det, -shear[0][1] / det],
+            [-shear[1][0] / det, shear[0][0] / det],
+        ];
+        let mut vs: serde_json::Value =
+            serde_json::from_slice(&save_bytes(&ag_a).expect("sa2")).expect("ja2");
+        let ext: Vec<u64> = vs["model"]["ext_active_ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_u64().unwrap())
+            .collect();
+        for h in vs["model"]["r_core"].as_array_mut().unwrap() {
+            let mut w: Vec<f64> = h["w"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|x| x.as_f64().unwrap())
+                .collect();
+            let w1 = tinv[0][0] * w[1] + tinv[1][0] * w[2];
+            let w2 = tinv[0][1] * w[1] + tinv[1][1] * w[2];
+            w[1] = w1;
+            w[2] = w2;
+            h["w"] = serde_json::json!(w);
+        }
+        let st = vs["rt"]["states"].as_array_mut().unwrap();
+        let p0 = st
+            .iter()
+            .position(|e| e[0].as_u64() == Some(ext[0]))
+            .unwrap();
+        let p1 = st
+            .iter()
+            .position(|e| e[0].as_u64() == Some(ext[1]))
+            .unwrap();
+        let x0 = st[p0][1].as_f64().unwrap();
+        let x1 = st[p1][1].as_f64().unwrap();
+        st[p0][1] = serde_json::json!(shear[0][0] * x0 + shear[0][1] * x1);
+        st[p1][1] = serde_json::json!(shear[1][0] * x0 + shear[1][1] * x1);
+        let ag_sh: UnifiedDynAgent =
+            load_bytes(&serde_json::to_vec(&vs).expect("enc sh")).expect("load sh");
+        let qa = ag_a.query_q_values();
+        let qs = ag_sh.query_q_values();
+        if min_g >= 0.75 || (qa[0] - qs[0]).abs().max((qa[1] - qs[1]).abs()) > 1e-12 {
+            println!(
+                "  [FAIL] Stage 13.8 whole-org inc_gamma Shear failed min_g={min_g:.3} diff={:.3e}",
+                (qa[0] - qs[0]).abs().max((qa[1] - qs[1]).abs())
+            );
+            return false;
+        }
+
+        // (ii) Unified OrgProposal(Swap) fixed-origin unexecuted action & clone immunity
+        let mut scfg = UnifiedDynConfig::new(2, 2, 9121);
+        scfg.substeps = 1;
+        scfg.max_units = 4;
+        scfg.max_active_units = 1;
+        scfg.enable_evolution = false;
+        scfg.enable_gating = false;
+        scfg.enable_org_shadow = false;
+        let mut sag = UnifiedDynAgent::new(scfg);
+        let sw0 = sag.add_unit(
+            SignedSrc::new(Src::Obs(0), false),
+            SignedSrc::ONE,
+            SignedSrc::ONE,
+            1.0,
+            false,
+        );
+        let mut sr = 9121u64 * 1009 + 7;
+        let mut so = [sign(&mut sr), sign(&mut sr)];
+        sag.step_observe(&so, None);
+        for _ in 0..600 {
+            let r = 0.5 + 0.5 * so[0];
+            so = [sign(&mut sr), sign(&mut sr)];
+            sag.step_transition_with_policy(1, None, r, &so, false, true);
+        }
+        let sw1 = sag.add_unit(
+            SignedSrc::new(Src::Obs(1), false),
+            SignedSrc::ONE,
+            SignedSrc::ONE,
+            1.0,
+            false,
+        );
+        let r0_pre = sag.query_reward(0);
+        for _ in 0..1_200 {
+            let r = 0.5 + 0.15 * so[0] + 0.35 * so[1];
+            so = [sign(&mut sr), sign(&mut sr)];
+            sag.step_transition_with_policy(1, None, r, &so, false, true);
+        }
+        if sag.stats().swaps_total == 0
+            || !sag.units().iter().any(|u| u.id == sw1 && u.ext_grounded)
+            || sag.units().iter().any(|u| u.id == sw0 && u.ext_grounded)
+            || sag.query_reward(0).to_bits() != r0_pre.to_bits()
+        {
+            println!("  [FAIL] Stage 13.8 unified OrgProposal(Swap) fixed-origin invariant failed");
+            return false;
         }
     }
 

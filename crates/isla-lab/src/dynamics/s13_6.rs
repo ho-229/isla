@@ -74,11 +74,6 @@ struct FastHead {
     w: Vec<f64>,
 }
 #[derive(Default, serde::Deserialize)]
-struct FastSlot {
-    unit_id: u64,
-    gamma: Vec<f64>,
-}
-#[derive(Default, serde::Deserialize)]
 struct FastEnt {
     b_fast: Vec<f64>,
 }
@@ -86,7 +81,7 @@ struct FastEnt {
 struct FastSnap {
     ext_ids: Vec<u64>,
     r_core: Vec<FastHead>,
-    inc_slots: Vec<FastSlot>,
+    inc_gamma: Vec<f64>,
     entries: Vec<FastEnt>,
 }
 impl FastSnap {
@@ -96,12 +91,8 @@ impl FastSnap {
         ag.serialize(&mut s).unwrap();
         s
     }
-    fn inc_gamma(&self, uid: u64, act: usize) -> f64 {
-        self.inc_slots
-            .iter()
-            .find(|s| s.unit_id == uid)
-            .and_then(|s| s.gamma.get(act).copied())
-            .unwrap_or(1.0)
+    fn inc_gamma(&self, _uid: u64, act: usize) -> f64 {
+        self.inc_gamma.get(act).copied().unwrap_or(1.0)
     }
     fn eval_inc_rv(&self, rv: &isla_core::dynamics::RolloutView<'_>, act: usize) -> f64 {
         let Some(h) = self.r_core.get(act) else {
@@ -150,7 +141,7 @@ impl SerializeStruct for &mut FastSnap {
             "model" | "dormant" => v.serialize(&mut **self)?,
             "ext_active_ids" => self.ext_ids = serde_json::from_slice(&serde_json::to_vec(v)?)?,
             "r_core" => self.r_core = serde_json::from_slice(&serde_json::to_vec(v)?)?,
-            "inc_slots" => self.inc_slots = serde_json::from_slice(&serde_json::to_vec(v)?)?,
+            "inc_gamma" => self.inc_gamma = serde_json::from_slice(&serde_json::to_vec(v)?)?,
             "entries" => self.entries = serde_json::from_slice(&serde_json::to_vec(v)?)?,
             _ => {}
         }

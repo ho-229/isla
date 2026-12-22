@@ -173,12 +173,13 @@ pub struct UnifiedDynConfig {
     /// Opt-in Stage 13.5 dormant memory geometry `M_u = (mu_0, P_0)` (default `DormantMode::Off`).
     #[serde(default)]
     pub dormant_mode: DormantMode,
-    /// Opt-in Stage 13.7: disable per-active-slot incumbent calibration (`inc_slots`), unifying
+    /// Opt-in Stage 13.7+: disable whole-organization incumbent calibration (`inc_gamma`), unifying
     /// credit evaluation and active execution onto raw fixed-origin `r_core` (`GL(d)` exact).
     #[serde(default)]
     pub disable_incumbent_calibration: bool,
-    /// Opt-in Stage 13.7: prequential whole-organization shadow transitions (`S -> S'`, joint
-    /// pair admission `S U {u1, u2}` and redundant/duplicate pruning `S \ D`).
+    /// Opt-in Stage 13.7/13.8: unified symmetric prequential whole-organization shadow transitions
+    /// (`OrgProposal: S -> S'`, joint pair expansion `S U {u1, u2}` and redundant contraction `S \ D`;
+    /// full-capacity swaps `|S'| == |S|` run unconditionally through the same `OrgProposal` path).
     #[serde(default)]
     pub enable_org_shadow: bool,
     pub readout_lambda: f64,
@@ -522,6 +523,111 @@ impl LinRls {
             self.beta = other.beta;
             self.e2_ema = other.e2_ema;
         }
+    }
+
+    /// Preserve converged intercept inverse-covariance `P[0, 0]` on shadow expansion proposals
+    /// so `S'` does not suffer artificial `1/ridge = 25.0` intercept jitter against `S`.
+    pub(super) fn copy_intercept_cov_from(&mut self, other: &Self) {
+        if !self.p.is_empty() && !other.p.is_empty() && other.p[0].is_finite() && other.p[0] > 0.0 {
+            self.p[0] = other.p[0];
+        }
+    }
+
+    /// Exact Schur-complement contraction `S -> S \ D` (`|D| in {1, 2}`): projects out dropped
+    /// columns so shadow contraction proposals start with exact refitted weights `w_K - P_KD P_DD^{-1} w_D`
+    /// and exact converged `P_KK - P_KD P_DD^{-1} P_DK` (zero `1/ridge` intercept jitter and zero
+    /// twin-clone warmup lag), while still requiring strictly prequential unseen-future validation.
+    pub(super) fn contract_schur(
+        &self,
+        old_ids: &[u64],
+        old_means: &[f64],
+        new_ids: &[u64],
+    ) -> Self {
+        let mut keep_cols = Vec::with_capacity(1 + new_ids.len());
+        keep_cols.push(0usize);
+        for &nid in new_ids {
+            let Some(oi) = old_ids.iter().position(|&oid| oid == nid) else {
+                return self.rebuild_preserving(old_ids, old_means, new_ids, &[]);
+            };
+            keep_cols.push(1 + oi);
+        }
+        let mut drop_cols = Vec::new();
+        for (oi, &oid) in old_ids.iter().enumerate() {
+            if !new_ids.contains(&oid) {
+                drop_cols.push(1 + oi);
+            }
+        }
+        let m = drop_cols.len();
+        if m == 0 || m > 2 {
+            return self.rebuild_preserving(old_ids, old_means, new_ids, &[]);
+        }
+        let d = self.dim;
+        let inv_pdd: [[f64; 2]; 2] = if m == 1 {
+            let c0 = drop_cols[0];
+            let p00 = self.p[c0 * d + c0];
+            if !p00.is_finite() || p00 <= 1e-12 {
+                return self.rebuild_preserving(old_ids, old_means, new_ids, &[]);
+            }
+            [[1.0 / p00, 0.0], [0.0, 0.0]]
+        } else {
+            let (c0, c1) = (drop_cols[0], drop_cols[1]);
+            let a = self.p[c0 * d + c0];
+            let b = self.p[c0 * d + c1];
+            let c = self.p[c1 * d + c0];
+            let dd = self.p[c1 * d + c1];
+            let det = a * dd - b * c;
+            if !det.is_finite() || a <= 1e-12 || dd <= 1e-12 || det <= 1e-12 * a * dd {
+                return self.rebuild_preserving(old_ids, old_means, new_ids, &[]);
+            }
+            [[dd / det, -b / det], [-c / det, a / det]]
+        };
+
+        let nk = keep_cols.len();
+        let mut next = Self::new(nk, self.ridge);
+        let mut g = vec![[0.0f64; 2]; nk];
+        for (i, &ki) in keep_cols.iter().enumerate() {
+            for col_m in 0..m {
+                let mut acc = 0.0;
+                for row_m in 0..m {
+                    acc += self.p[ki * d + drop_cols[row_m]] * inv_pdd[row_m][col_m];
+                }
+                g[i][col_m] = acc;
+            }
+            let mut wi = self.w[ki];
+            let mut hi = self.h[ki];
+            for col_m in 0..m {
+                wi -= g[i][col_m] * self.w[drop_cols[col_m]];
+                hi -= g[i][col_m] * self.h[drop_cols[col_m]];
+            }
+            if !wi.is_finite() || !hi.is_finite() {
+                return self.rebuild_preserving(old_ids, old_means, new_ids, &[]);
+            }
+            next.w[i] = wi.clamp(-1e6, 1e6);
+            next.h[i] = hi.clamp(-1e6, 1e6);
+            next.col_scale[i] = self.col_scale.get(ki).copied().unwrap_or(1.0);
+        }
+        for i in 0..nk {
+            let ki = keep_cols[i];
+            for j in 0..=i {
+                let kj = keep_cols[j];
+                let mut pij = self.p[ki * d + kj];
+                for col_m in 0..m {
+                    pij -= g[i][col_m] * self.p[drop_cols[col_m] * d + kj];
+                }
+                if !pij.is_finite() {
+                    return self.rebuild_preserving(old_ids, old_means, new_ids, &[]);
+                }
+                next.p[i * nk + j] = pij;
+                next.p[j * nk + i] = pij;
+            }
+            if next.p[i * nk + i] <= 1e-12 {
+                return self.rebuild_preserving(old_ids, old_means, new_ids, &[]);
+            }
+        }
+        next.beta = self.beta;
+        next.e2_ema = self.e2_ema;
+        next.n = self.n;
+        next
     }
 
     /// Exact covariant linear scaling for column `col` when feature `x[col]` is divided by `factor`:
@@ -1423,18 +1529,6 @@ pub(super) struct UniUnit {
     pub(super) obs_stat: Vec<BlockStat>,
     pub(super) act_stat: TwoArmStat,
     pub(super) act_surplus_ema: f64,
-    pub(super) swap_target: Option<u64>,
-    pub(super) w_swap: Vec<f64>,
-    pub(super) w_swap_sxx: Vec<f64>,
-    pub(super) w_obs_swap: Vec<Vec<f64>>,
-    pub(super) w_swap_n: Vec<u64>,
-    pub(super) swap_stat: TwoArmStat,
-    pub(super) pred_swap_stat: BlockStat,
-    /// Per-target directional gain EMAs during full-cap swap trials (so warm-starts never cross-leak).
-    #[serde(default)]
-    pub(super) swap_r_gain_ema: f64,
-    #[serde(default)]
-    pub(super) swap_obs_gain_ema: Vec<f64>,
     /// Strictly post-evaluation running mean & variance of generalized innovation `(x_{t+1} - rho*x_t)/(1-rho)`.
     pub(super) innov_mean: f64,
     pub(super) innov_var: f64,
@@ -1509,23 +1603,6 @@ impl UniUnit {
             },
             act_stat: TwoArmStat::new(),
             act_surplus_ema: 0.0,
-            swap_target: None,
-            w_swap: vec![0.0; act_dim],
-            w_swap_sxx: vec![0.0; act_dim],
-            w_obs_swap: if predict_obs {
-                vec![vec![0.0; obs_dim]; act_dim]
-            } else {
-                Vec::new()
-            },
-            w_swap_n: vec![0; act_dim],
-            swap_stat: TwoArmStat::new(),
-            pred_swap_stat: BlockStat::new(),
-            swap_r_gain_ema: 0.0,
-            swap_obs_gain_ema: if predict_obs {
-                vec![0.0; obs_dim]
-            } else {
-                Vec::new()
-            },
             innov_mean: 0.0,
             innov_var: 0.0,
             innov_n: 0,

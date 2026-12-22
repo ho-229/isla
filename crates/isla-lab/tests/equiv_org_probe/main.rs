@@ -522,18 +522,12 @@ fn t2_duplicate_split_merge_and_redistribution() {
             let w = as_f64_vec(&v["model"]["r_core"][a]["w"]);
             let w1 = w[1 + i1];
             let w2 = w[1 + i2];
-            let g1 = v["model"]["dormant"]["inc_slots"]
+            let g1 = v["model"]["dormant"]["inc_gamma"]
                 .as_array()
-                .unwrap()
-                .iter()
-                .find(|s| s["unit_id"].as_u64() == Some(id1))
-                .map_or(1.0, |s| s["gamma"][a].as_f64().unwrap());
-            let g2 = v["model"]["dormant"]["inc_slots"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|s| s["unit_id"].as_u64() == Some(id2))
-                .map_or(1.0, |s| s["gamma"][a].as_f64().unwrap());
+                .and_then(|arr| arr.get(a))
+                .and_then(|x| x.as_f64())
+                .unwrap_or(1.0);
+            let g2 = g1;
             let w_sum = w1 + sign * w2;
             let w_cal = g1 * w1 + sign * g2 * w2;
             let g_req = if w_sum.abs() > 1e-12 {

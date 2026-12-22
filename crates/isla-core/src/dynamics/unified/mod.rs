@@ -969,7 +969,7 @@ impl UnifiedDynAgent {
             ps.iter().copied().fold(0.0f64, f64::max) > 0.99 && (l_r_bg_norm + l_obs_norm) <= 0.01
         });
 
-        if self.model.cfg.enable_org_shadow {
+        if self.model.org_shadow.has_active_proposal() {
             self.eval_org_shadow_pre_update(
                 &states_before,
                 act,
@@ -1030,23 +1030,13 @@ impl UnifiedDynAgent {
             &err_obs,
         );
 
-        // Precompute exact zero-mean leave-one-active-out Q, r, & obs predictions.
+        // Precompute exact zero-mean leave-one-active-out Q predictions.
         let n_active = self.model.active_ids.len();
         let cap = self.model.cfg.max_active_units.max(1);
         let core_full = n_active >= cap;
-        let (q_minus_active, r_minus_active, obs_minus_active, active_protected, active_nonfixed) =
-            self.leave_one_active_out(
-                &states_before,
-                &q_full,
-                r_pred,
-                &obs_preds,
-                pred_obs_on,
-                act,
-                use_td,
-                gamma,
-            );
+        let q_minus_active = self.leave_one_active_q(&states_before, &q_full, use_td, gamma);
 
-        // 4. Unified prospective evaluation for ALL units (dimensionless pred + IPW + deployable swaps).
+        // 4. Unified prospective evaluation for ALL units (dimensionless pred + IPW).
         let g2 = gamma * gamma;
         let cur_step = self.model.step;
         let act_gated_full = self.model.cfg.enable_action_value && self.model.has_seen_ipw;
@@ -1064,15 +1054,6 @@ impl UnifiedDynAgent {
         let mut warm_r: Vec<(u64, Vec<f64>, Vec<f64>)> = Vec::new();
         let mut warm_u: Vec<(u64, Vec<f64>, Vec<f64>)> = Vec::new();
         let mut warm_obs: Vec<(u64, usize, Vec<f64>, Vec<f64>)> = Vec::new();
-        let mut best_act_swap: Option<(u64, u64, f64, Vec<f64>, Vec<f64>)> = None;
-        let mut best_pred_swap: Option<(
-            u64,
-            u64,
-            f64,
-            Option<Vec<f64>>,
-            Vec<f64>,
-            Vec<(usize, Vec<f64>, Vec<f64>)>,
-        )> = None;
 
         // Precompute exact FWL orthogonalized features against `ext_active_ids` (`G_0`) for ALL
         // units outside `G_0` (NEVER skipping `bg_ids`!), then audit generalized innovations
@@ -1122,25 +1103,12 @@ impl UnifiedDynAgent {
 
         const PERP_VAR_RATIO: f64 = 1e-3;
         let ext_active_snap = self.model.ext_active_ids.clone();
-        let ext_x_info: Vec<(f64, f64, f64)> = ext_active_snap
-            .iter()
-            .map(|&aid| {
-                self.model
-                    .units
-                    .iter()
-                    .find(|x| x.id == aid)
-                    .map_or((0.0, 0.0, 0.0), |au| {
-                        (lookup_state(&states_before, aid), au.x_mean, au.x_var)
-                    })
-            })
-            .collect();
         for (idx, u) in self.model.units.iter_mut().enumerate() {
             let x_raw = lookup_state(&states_before, u.id);
             let xc = x_raw - u.x_mean;
             let c_before = u.c;
             let ext_pos = ext_active_snap.iter().position(|&aid| aid == u.id);
             let active_pos = self.model.active_ids.iter().position(|&aid| aid == u.id);
-            let bg_pos = self.model.bg_ids.iter().position(|&bid| bid == u.id);
             let x_perp = x_perp_by_unit[idx];
 
             let (
@@ -1243,11 +1211,6 @@ impl UnifiedDynAgent {
                 let zr = u.w_trial[act] * x_perp;
                 let zu = if use_td { u.u_trial[act] * x_perp } else { 0.0 };
                 let e_u = u_target - u_pred;
-                let self_bg_term = if let Some(bp) = bg_pos {
-                    self.model.v_bg.weight(1 + bp) * xc
-                } else {
-                    0.0
-                };
                 // Any unit outside `ext_active_ids` evaluates `R`-direction trials strictly on
                 // actual `r_core` residual `err_r` (never hidden behind `v_bg`!).
                 let e_pred_ref = err_r;
@@ -1281,279 +1244,25 @@ impl UnifiedDynAgent {
                 let valid_o = u.w_n[act] >= 16 && active_obs_var_cnt > 0;
                 let can_ext_join = !core_full || c_before > 0.0;
 
-                // Bilateral behavioral join (when free or already occupying a latent slot) OR swap.
-                if can_ext_join {
-                    u.swap_target = None;
-                    if let Some(ps) = valid_probs {
-                        let q_join: Vec<f64> = (0..act_dim)
-                            .map(|a| {
-                                let tu = if use_td { gamma * u.u_trial[a] } else { 0.0 };
-                                q_full[a] + (u.w_trial[a] + tu) * x_perp
-                            })
-                            .collect();
-                        let pi_join = greedy_argmax(&q_join);
-                        if pair_positivity(pi_join, pi_full, ps) {
-                            let (dw, which) = disagreement_arms(pi_join, pi_full, act, act_dim);
-                            u.act_stat.observe(
-                                dw,
-                                which,
-                                1.0 / ps[act],
-                                reward - b_state_bg,
-                                u.w_n[act] >= 16,
-                            );
-                        }
-                    }
-                } else if !active_nonfixed.is_empty() {
-                    let need_new_target = match u.swap_target {
-                        None => true,
-                        Some(tid) => {
-                            let entry = active_nonfixed.iter().find(|(id, _, _)| *id == tid);
-                            match entry {
-                                None => true,
-                                Some(&(_, _, target_prot)) => {
-                                    active_nonfixed.len() > 1
-                                        && ((valid_probs.is_some()
-                                            && u.swap_stat.min_arm_blocks() >= 8
-                                            && u.swap_stat.total_gain() <= min_act_gain)
-                                            || (!target_prot
-                                                && u.pred_swap_stat.blocks() >= 8
-                                                && u.pred_swap_stat.gain_mean()
-                                                    <= ACTIVATE_MIN_GAIN))
-                                }
-                            }
-                        }
-                    };
-                    if need_new_target {
-                        let next_tid = if let Some(old_tid) = u.swap_target
-                            && let Some(pos) =
-                                active_nonfixed.iter().position(|(id, _, _)| *id == old_tid)
-                        {
-                            active_nonfixed[(pos + 1) % active_nonfixed.len()].0
-                        } else {
-                            active_nonfixed[0].0
-                        };
-                        u.swap_target = Some(next_tid);
-                        u.swap_stat = TwoArmStat::new();
-                        u.pred_swap_stat = super::unified_stats::BlockStat::new();
-                        u.swap_r_gain_ema = 0.0;
-                        u.swap_obs_gain_ema.fill(0.0);
-                        for w in &mut u.w_swap {
-                            *w = 0.0;
-                        }
-                        for s in &mut u.w_swap_sxx {
-                            *s = 0.0;
-                        }
-                        for row in &mut u.w_obs_swap {
-                            for w in row {
-                                *w = 0.0;
-                            }
-                        }
-                        for n in &mut u.w_swap_n {
-                            *n = 0;
-                        }
-                    }
-                    if let Some(tid) = u.swap_target
-                        && let Some(ap_j) = self.model.active_ids.iter().position(|&aid| aid == tid)
-                    {
-                        let target_prot = active_protected[ap_j];
-                        let victim_ep = ext_active_snap.iter().position(|&aid| aid == tid);
-                        let victim_in_ext = victim_ep.is_some();
-                        let (x_swap, surv_perp_var, surv_perp_ok) = if let Some(ep_j) = victim_ep {
-                            let (vx_raw, vx_mean, vx_var) = ext_x_info[ep_j];
-                            let q_j = u.q_proj.get(1 + ep_j).copied().unwrap_or(0.0);
-                            let xs = x_perp + q_j * (vx_raw - vx_mean);
-                            let spv = u.x_perp_var + q_j * q_j * vx_var;
-                            let sp_ok = ext_active_snap.len() <= 1
-                                || spv >= PERP_VAR_RATIO * u.x_var.max(MIN_X_VAR);
-                            (xs, spv, sp_ok)
-                        } else {
-                            let sp_ok = ext_active_snap.is_empty()
-                                || u.x_perp_var >= PERP_VAR_RATIO * u.x_var.max(MIN_X_VAR);
-                            (x_perp, u.x_perp_var, sp_ok)
-                        };
-                        let mut pair_ok = false;
-                        if let Some(ps) = valid_probs {
-                            let q_swap: Vec<f64> = if victim_in_ext {
-                                (0..act_dim)
-                                    .map(|a| q_minus_active[ap_j][a] + u.w_swap[a] * x_swap)
-                                    .collect()
-                            } else {
-                                (0..act_dim)
-                                    .map(|a| q_full[a] + u.w_trial[a] * x_perp)
-                                    .collect()
-                            };
-                            let pi_swap = greedy_argmax(&q_swap);
-                            pair_ok = pair_positivity(pi_swap, pi_full, ps);
-                            let r_ready = if victim_in_ext {
-                                u.w_swap_n[act] >= 16
-                            } else {
-                                u.w_n[act] >= 16
-                            };
-                            if pair_ok {
-                                let (dw, which) = disagreement_arms(pi_swap, pi_full, act, act_dim);
-                                u.swap_stat.observe(
-                                    dw,
-                                    which,
-                                    1.0 / ps[act],
-                                    reward - b_state_bg,
-                                    r_ready,
-                                );
-                            }
-                        }
-
-                        // Deployable predictive swap `M - j + i` vs `M` on unprotected incumbents ONLY
-                        let bg_other = bg_delta - self_bg_term;
-                        let e_mj = reward - (r_minus_active[ap_j] + bg_other);
-                        let zs = u.w_swap[act] * x_swap;
-                        if !target_prot {
-                            let mut g_sw = 0.0;
-                            let sw_ready = if victim_in_ext {
-                                u.w_swap_n[act] >= 16
-                            } else {
-                                u.w_n[act] >= 16
-                            };
-                            if let Some(sr) = s_r_pre {
-                                let (e_inc_r, e_cand_r, e_ref_r) = if victim_in_ext {
-                                    (reward - (r_pred + bg_other), e_mj - zs, e_mj)
-                                } else {
-                                    (e_pred_ref, e_pred_ref - zr, e_pred_ref)
-                                };
-                                g_sw += CANON_VAR * (e_inc_r * e_inc_r - e_cand_r * e_cand_r) / sr;
-                                let gu_r = (CANON_VAR * (e_ref_r * e_ref_r - e_cand_r * e_cand_r)
-                                    / sr)
-                                    .clamp(-1.0, 1.0);
-                                if sw_ready {
-                                    u.swap_r_gain_ema = 0.96 * u.swap_r_gain_ema + 0.04 * gu_r;
-                                }
-                            }
-                            if pred_obs_on
-                                && active_obs_var_cnt > 0
-                                && u.w_obs_swap.len() == act_dim
-                            {
-                                for d in 0..obs_dim {
-                                    let Some(so) = s_obs_pre[d] else {
-                                        continue;
-                                    };
-                                    let (e_cand_o, e_ref_o) = if victim_in_ext {
-                                        let e_mj_o = next_obs[d] - obs_minus_active[ap_j][d];
-                                        (e_mj_o - u.w_obs_swap[act][d] * x_swap, e_mj_o)
-                                    } else {
-                                        (err_obs[d] - u.w_obs_trial[act][d] * x_perp, err_obs[d])
-                                    };
-                                    g_sw += CANON_VAR
-                                        * ((err_obs[d] * err_obs[d] - e_cand_o * e_cand_o) / so)
-                                        * inv_obs_var_cnt;
-                                    let gu_o = (CANON_VAR
-                                        * ((e_ref_o * e_ref_o - e_cand_o * e_cand_o) / so))
-                                        .clamp(-1.0, 1.0);
-                                    if sw_ready && d < u.swap_obs_gain_ema.len() {
-                                        u.swap_obs_gain_ema[d] =
-                                            0.96 * u.swap_obs_gain_ema[d] + 0.04 * gu_o;
-                                    }
-                                }
-                            }
-                            let sw_valid =
-                                sw_ready && (s_r_pre.is_some() || active_obs_var_cnt > 0);
-                            u.pred_swap_stat.observe(g_sw.clamp(-1.0, 1.0), sw_valid);
-                        }
-
-                        // Post-evaluation exact per-action 1D RLS update of leave-j-out swap weights
-                        // strictly in the same coordinate `x_swap` deployed by `rebuild_preserving`!
-                        u.w_swap_sxx[act] = TRIAL_RLS_LAMBDA * u.w_swap_sxx[act] + x_swap * x_swap;
-                        let lr_swap = 1.0
-                            / (u.w_swap_sxx[act]
-                                + 8.0 * surv_perp_var.max(1e-4 * u.x_var.max(MIN_X_VAR)));
-                        if victim_in_ext {
-                            u.w_swap[act] =
-                                (u.w_swap[act] + lr_swap * (e_mj - zs) * x_swap).clamp(-1e6, 1e6);
-                            if pred_obs_on && u.w_obs_swap.len() == act_dim {
-                                for d in 0..obs_dim {
-                                    let e_mj_o = next_obs[d] - obs_minus_active[ap_j][d];
-                                    let zso = u.w_obs_swap[act][d] * x_swap;
-                                    u.w_obs_swap[act][d] = (u.w_obs_swap[act][d]
-                                        + lr_swap * (e_mj_o - zso) * x_swap)
-                                        .clamp(-1e6, 1e6);
-                                }
-                            }
-                        }
-                        u.w_swap_n[act] += 1;
-
-                        if !u.fixed_seed && u.x_var >= MIN_X_VAR && surv_perp_ok {
-                            let swap_qp = if ext_active_snap.is_empty() {
-                                vec![u.x_mean]
-                            } else {
-                                u.q_proj.clone()
-                            };
-                            if pair_ok
-                                && u.swap_stat.passes_with_prior(
-                                    MIN_SWAP_BLOCKS,
-                                    MIN_SWAP_EFF,
-                                    min_act_gain,
-                                    ACTIVATE_T_STAT,
-                                    var_prior,
-                                )
-                            {
-                                let gm = u.swap_stat.total_gain();
-                                if best_act_swap.as_ref().is_none_or(|b| gm > b.2) {
-                                    let w_r = if victim_in_ext {
-                                        u.w_swap.clone()
-                                    } else {
-                                        u.w_trial.clone()
-                                    };
-                                    best_act_swap = Some((u.id, tid, gm, w_r, swap_qp));
-                                }
-                            } else if !target_prot {
-                                let t_sw = u.pred_swap_stat.t_stat();
-                                let crit_sw =
-                                    cornish_fisher_t(ACTIVATE_T_STAT, u.pred_swap_stat.eff_df());
-                                if u.pred_swap_stat.blocks() >= ACTIVATE_EVAL_BLOCKS
-                                    && u.pred_swap_stat.gain_mean() > ACTIVATE_MIN_GAIN
-                                    && t_sw >= crit_sw
-                                {
-                                    let gm = u.pred_swap_stat.gain_mean();
-                                    if best_pred_swap.as_ref().is_none_or(|b| gm > b.2) {
-                                        let join_r = s_r_pre.is_some()
-                                            && (u.swap_r_gain_ema > ACTIVATE_MIN_GAIN
-                                                || (!pred_obs_on && u.swap_r_gain_ema > 0.0));
-                                        let w_r_opt = if join_r {
-                                            if victim_in_ext {
-                                                Some(u.w_swap.clone())
-                                            } else {
-                                                Some(u.w_trial.clone())
-                                            }
-                                        } else {
-                                            None
-                                        };
-                                        let mut obs_list = Vec::new();
-                                        if pred_obs_on {
-                                            for d in 0..obs_dim {
-                                                if u.swap_obs_gain_ema
-                                                    .get(d)
-                                                    .copied()
-                                                    .unwrap_or(0.0)
-                                                    > ACTIVATE_MIN_GAIN
-                                                {
-                                                    let w_o: Vec<f64> = if victim_in_ext {
-                                                        (0..act_dim)
-                                                            .map(|a| u.w_obs_swap[a][d])
-                                                            .collect()
-                                                    } else {
-                                                        (0..act_dim)
-                                                            .map(|a| u.w_obs_trial[a][d])
-                                                            .collect()
-                                                    };
-                                                    obs_list.push((d, w_o, swap_qp.clone()));
-                                                }
-                                            }
-                                        }
-                                        if w_r_opt.is_some() || !obs_list.is_empty() {
-                                            best_pred_swap =
-                                                Some((u.id, tid, gm, w_r_opt, swap_qp, obs_list));
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                // Bilateral behavioral join (when free or already occupying a latent slot);
+                // full-capacity swaps run through the unified full-basis `OrgProposal` evaluator.
+                if can_ext_join && let Some(ps) = valid_probs {
+                    let q_join: Vec<f64> = (0..act_dim)
+                        .map(|a| {
+                            let tu = if use_td { gamma * u.u_trial[a] } else { 0.0 };
+                            q_full[a] + (u.w_trial[a] + tu) * x_perp
+                        })
+                        .collect();
+                    let pi_join = greedy_argmax(&q_join);
+                    if pair_positivity(pi_join, pi_full, ps) {
+                        let (dw, which) = disagreement_arms(pi_join, pi_full, act, act_dim);
+                        u.act_stat.observe(
+                            dw,
+                            which,
+                            1.0 / ps[act],
+                            reward - b_state_bg,
+                            u.w_n[act] >= 16,
+                        );
                     }
                 }
 
@@ -1709,8 +1418,6 @@ impl UnifiedDynAgent {
                         if self.model.cfg.dormant_mode != DormantMode::Off {
                             u.w_trial.fill(0.0);
                             u.w_sxx.fill(0.0);
-                            u.w_swap.fill(0.0);
-                            u.w_swap_sxx.fill(0.0);
                             u.stat = super::unified_stats::BlockStat::new();
                         }
                     }
@@ -1745,12 +1452,14 @@ impl UnifiedDynAgent {
             }
 
             if let Some(ep) = ext_pos {
-                let currently_valid = (u.stat.blocks() >= 4
-                    && u.stat.gain_mean() > ACTIVATE_MIN_GAIN
-                    && t_pred >= 2.5)
-                    || u.act_proven
-                    || unit_mastery
-                    || u.fixed_seed;
+                let inc_reliable = self.model.dormant.incumbent_gamma_for(act) >= 0.5;
+                let currently_valid = inc_reliable
+                    && ((u.stat.blocks() >= 4
+                        && u.stat.gain_mean() > ACTIVATE_MIN_GAIN
+                        && t_pred >= 2.5)
+                        || u.act_proven
+                        || unit_mastery
+                        || u.fixed_seed);
                 DormantMemoryState::update_active_consolidation(
                     u,
                     &self.model.r_core,
@@ -1826,7 +1535,7 @@ impl UnifiedDynAgent {
             );
         }
 
-        let org_decision = if self.model.cfg.enable_org_shadow {
+        let org_decision = if self.model.org_shadow.has_active_proposal() {
             self.update_and_decide_org_shadow(
                 cur_step,
                 &states_before,
@@ -1863,26 +1572,9 @@ impl UnifiedDynAgent {
             u_target,
         );
 
-        // Apply validated deployable replacement `M - j + i` or free-slot sync.
-        self.apply_membership_updates(
-            cur_step,
-            &mut step_max_c,
-            best_act_swap,
-            best_pred_swap,
-            core_dirty,
-            desired_ext,
-            warm_r,
-            warm_u,
-            warm_obs,
-        );
-        if self.model.cfg.enable_org_shadow {
-            self.apply_org_shadow_decision(
-                cur_step,
-                &mut step_max_c,
-                org_decision,
-                &ext_active_snap,
-            );
-        }
+        // Apply free-slot membership sync, then unified whole-organization transitions (Swap / AddPair / Drop).
+        self.apply_membership_updates(core_dirty, desired_ext, warm_r, warm_u, warm_obs);
+        self.apply_org_shadow_decision(cur_step, &mut step_max_c, org_decision, &ext_active_snap);
         self.sync_bg_baseline(&r_valid_bg);
         if pred_obs_on {
             self.maybe_spawn_arbiter_ticket();
