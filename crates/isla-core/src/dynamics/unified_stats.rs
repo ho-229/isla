@@ -14,7 +14,9 @@ pub(super) const LIN_RIDGE: f64 = 0.04;
 pub(super) const BLOCK_RHO: f64 = 0.92;
 pub(super) const CAND_BLOCK_RHO: f64 = 0.985;
 const ARM_RHO: f64 = 0.90;
-const RLS_MAX_DIAG: f64 = 1e6;
+pub(super) const RLS_MAX_DIAG: f64 = 1e6;
+
+pub(super) use super::unified_rls::LinRls;
 pub(super) const IPW_MIN_PROB: f64 = 0.02;
 
 /// Multi-step internal imagination mode for `RolloutView`.
@@ -127,6 +129,64 @@ pub struct ProbeOverrides {
     pub shuffle_second_order_time: bool,
     #[serde(default)]
     pub shuffle_dormant_prior: bool,
+    /// Paired Option-A control (`EPS_DIM = 2 * ACTIVATE_MIN_GAIN`) vs Option-B baseline (`1 * ACTIVATE_MIN_GAIN`).
+    #[serde(default)]
+    pub double_contract_eps: bool,
+}
+
+/// Honest classification of a committed whole-organization structural transition `S -> S'`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OrgCommitKind {
+    /// Free-slot expansion (`|added| > 0, |dropped| == 0`).
+    Expansion,
+    /// Full-capacity swap (`|added| > 0, |dropped| > 0`): may overcome nonzero residual risk.
+    CapacityDisplacement,
+    /// Contraction (`|added| == 0, |dropped| > 0`) with zero residual unidentified risk (`<= 1e-9`).
+    EpistemicContraction,
+    /// Contraction (`|added| == 0, |dropped| > 0`) where observed gain overcame nonzero residual risk.
+    RiskOvercomeContraction,
+}
+
+/// Read-only audit snapshot of the most recent committed `OrgProposal(S -> S')`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OrgCommitAudit {
+    pub step: u64,
+    pub kind: OrgCommitKind,
+    pub added: Vec<u64>,
+    pub dropped: Vec<u64>,
+    pub by_reward_pred: bool,
+    pub by_obs_pred: bool,
+    pub by_action_value: bool,
+    /// Mean across actions of Schur-optimal drop loss restricted to the old basis `S`.
+    pub schur_opt_r: f64,
+    /// Mean across actions of actual deployed perturbation restricted to the old basis `S`
+    /// (`(w_deploy|_S - w_old)^T Sigma_{S,a} (w_deploy|_S - w_old)`). Equals full perturbation
+    /// for pure contractions and unexecuted actions (`w_added == 0`).
+    pub deployed_pert_old_r: f64,
+    /// Mean across actions of full deployed function perturbation over the joint basis `S U S'`
+    /// (including newly added columns `A = S' \ S` on actions where `A` carries nonzero weight).
+    pub deployed_pert_full_r: f64,
+    /// Per-action `(schur_opt_old, deployed_pert_old, deployed_pert_full)` for reward heads.
+    #[serde(default)]
+    pub action_pert_r: Vec<(f64, f64, f64)>,
+    pub schur_opt_obs: f64,
+    pub deployed_pert_old_obs: f64,
+    pub deployed_pert_full_obs: f64,
+    pub residual_r_risk: f64,
+    pub residual_obs_risk_max: f64,
+}
+
+/// Read-only per-head quadratic functional perturbation decomposition `(d_opt, d_deploy_old)`
+/// restricted to the old basis `S` under that head's own empirical second-moment matrix `Sigma_a`
+/// (intercept included, dropped columns zeroed). Equals full perturbation when no new columns
+/// are added or on unexecuted actions (`w_added == 0`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HeadPerturbationAudit {
+    pub action: usize,
+    pub obs_channel: Option<usize>,
+    pub schur_opt: f64,
+    pub deployed_pert_old: f64,
+    pub extra_deploy_penalty: f64,
 }
 
 /// Configuration for the Stage 13.0+ unified 4-pillar dynamical learner.
@@ -275,6 +335,10 @@ pub struct UnifiedDynStats {
     pub dormant_evals_total: u64,
     pub org_add_commits: u64,
     pub org_drop_commits: u64,
+    pub capacity_displacements_total: u64,
+    pub epistemic_contractions_total: u64,
+    pub risk_overcome_contractions_total: u64,
+    pub last_org_commit: Option<OrgCommitAudit>,
     pub prefer_latent_rollout: bool,
     pub arbiter_adv_ema: f64,
     pub arbiter_n: u64,
@@ -410,495 +474,6 @@ impl ProjCov {
     }
 }
 
-/// Strictly linear online RLS head over fixed-origin features `[1.0, c_1 * x_1, ..., c_m * x_m]`
-/// (ZERO quadratic `Prod`, ZERO cross-action coordinate drift) with optional steady-state-gain
-/// local meta-plasticity (`beta = ln(1 - lambda)`).
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(super) struct LinRls {
-    dim: usize,
-    ridge: f64,
-    w: Vec<f64>,
-    p: Vec<f64>,
-    h: Vec<f64>,
-    #[serde(default)]
-    col_scale: Vec<f64>,
-    beta: f64,
-    e2_ema: f64,
-    n: u64,
-}
-
-impl LinRls {
-    pub(super) fn new(dim: usize, ridge: f64) -> Self {
-        let mut p = vec![0.0; dim * dim];
-        let diag = 1.0 / ridge;
-        for i in 0..dim {
-            p[i * dim + i] = diag;
-        }
-        Self {
-            dim,
-            ridge,
-            w: vec![0.0; dim],
-            p,
-            h: vec![0.0; dim],
-            col_scale: vec![1.0; dim],
-            beta: -4.5,
-            e2_ema: 0.0,
-            n: 0,
-        }
-    }
-
-    /// Rebuild head for a new active unit set while preserving existing weights and applying the
-    /// exact one-time intercept/projection compensation for dropped units (`+w_old * mu_old`) and
-    /// warm-started units (`-w_warm * q_proj`, where `q_proj = [mu]` or FWL projection `[q_0, q_1, ...]`)
-    /// so the fixed-origin function is continuous at membership changes and never drifts thereafter.
-    pub(super) fn rebuild_preserving(
-        &self,
-        old_ids: &[u64],
-        old_means: &[f64],
-        new_ids: &[u64],
-        warm_weights: &[(u64, f64, &[f64])],
-    ) -> Self {
-        let mut next = Self::new(1 + new_ids.len(), self.ridge);
-        if !self.w.is_empty() && !next.w.is_empty() {
-            next.w[0] = self.w[0];
-            next.h[0] = self.h[0];
-        }
-        for (oi, &oid) in old_ids.iter().enumerate() {
-            if !new_ids.contains(&oid) && !next.w.is_empty() {
-                let mu = old_means.get(oi).copied().unwrap_or(0.0);
-                next.w[0] += self.w[1 + oi] * mu;
-            }
-        }
-        for (ni, &nid) in new_ids.iter().enumerate() {
-            if let Some(oi) = old_ids.iter().position(|&oid| oid == nid) {
-                next.w[1 + ni] = self.w[1 + oi];
-                next.h[1 + ni] = self.h[1 + oi];
-                let cs = self.col_scale.get(1 + oi).copied().unwrap_or(1.0);
-                next.col_scale[1 + ni] = cs;
-                let cap = (cs * cs) / self.ridge;
-                next.p[(1 + ni) * next.dim + (1 + ni)] =
-                    cap.min(self.p[(1 + oi) * self.dim + (1 + oi)] * 4.0);
-            }
-        }
-        for (ni, &nid) in new_ids.iter().enumerate() {
-            if old_ids.contains(&nid) {
-                continue;
-            }
-            if let Some(&(_, w0, q_proj)) = warm_weights.iter().find(|(id, _, _)| *id == nid) {
-                let wc = w0.clamp(-1e6, 1e6);
-                next.w[1 + ni] = wc;
-                if let Some(&q0) = q_proj.first() {
-                    next.w[0] -= wc * q0;
-                }
-                for (oi, &oid) in old_ids.iter().enumerate() {
-                    if let Some(&qk) = q_proj.get(1 + oi) {
-                        if let Some(nk) = new_ids.iter().position(|&x| x == oid) {
-                            next.w[1 + nk] -= wc * qk;
-                        } else {
-                            let mu = old_means.get(oi).copied().unwrap_or(0.0);
-                            next.w[0] -= wc * qk * mu;
-                        }
-                    }
-                }
-            }
-        }
-        for wv in &mut next.w {
-            *wv = wv.clamp(-1e6, 1e6);
-        }
-        next.beta = self.beta;
-        next.e2_ema = self.e2_ema;
-        next.n = self.n;
-        next
-    }
-
-    #[inline]
-    pub(super) fn eff_lambda(&self) -> f64 {
-        (1.0 - self.beta.exp()).clamp(0.92, 0.9995)
-    }
-
-    pub(super) fn copy_plasticity_from(&mut self, other: &Self) {
-        if self.dim == other.dim {
-            self.p.clone_from(&other.p);
-            self.h.clone_from(&other.h);
-            self.beta = other.beta;
-            self.e2_ema = other.e2_ema;
-        }
-    }
-
-    /// Preserve converged intercept inverse-covariance `P[0, 0]` on shadow expansion proposals
-    /// so `S'` does not suffer artificial `1/ridge = 25.0` intercept jitter against `S`.
-    pub(super) fn copy_intercept_cov_from(&mut self, other: &Self) {
-        if !self.p.is_empty() && !other.p.is_empty() && other.p[0].is_finite() && other.p[0] > 0.0 {
-            self.p[0] = other.p[0];
-        }
-    }
-
-    /// Exact Schur-complement contraction `S -> S \ D` (`|D| in {1, 2}`): projects out dropped
-    /// columns so shadow contraction proposals start with exact refitted weights `w_K - P_KD P_DD^{-1} w_D`
-    /// and exact converged `P_KK - P_KD P_DD^{-1} P_DK` (zero `1/ridge` intercept jitter and zero
-    /// twin-clone warmup lag), while still requiring strictly prequential unseen-future validation.
-    pub(super) fn contract_schur(
-        &self,
-        old_ids: &[u64],
-        old_means: &[f64],
-        new_ids: &[u64],
-    ) -> Self {
-        let mut keep_cols = Vec::with_capacity(1 + new_ids.len());
-        keep_cols.push(0usize);
-        for &nid in new_ids {
-            let Some(oi) = old_ids.iter().position(|&oid| oid == nid) else {
-                return self.rebuild_preserving(old_ids, old_means, new_ids, &[]);
-            };
-            keep_cols.push(1 + oi);
-        }
-        let mut drop_cols = Vec::new();
-        for (oi, &oid) in old_ids.iter().enumerate() {
-            if !new_ids.contains(&oid) {
-                drop_cols.push(1 + oi);
-            }
-        }
-        let m = drop_cols.len();
-        if m == 0 || m > 2 {
-            return self.rebuild_preserving(old_ids, old_means, new_ids, &[]);
-        }
-        let d = self.dim;
-        let inv_pdd: [[f64; 2]; 2] = if m == 1 {
-            let c0 = drop_cols[0];
-            let p00 = self.p[c0 * d + c0];
-            if !p00.is_finite() || p00 <= 1e-12 {
-                return self.rebuild_preserving(old_ids, old_means, new_ids, &[]);
-            }
-            [[1.0 / p00, 0.0], [0.0, 0.0]]
-        } else {
-            let (c0, c1) = (drop_cols[0], drop_cols[1]);
-            let a = self.p[c0 * d + c0];
-            let b = self.p[c0 * d + c1];
-            let c = self.p[c1 * d + c0];
-            let dd = self.p[c1 * d + c1];
-            let det = a * dd - b * c;
-            if !det.is_finite() || a <= 1e-12 || dd <= 1e-12 || det <= 1e-12 * a * dd {
-                return self.rebuild_preserving(old_ids, old_means, new_ids, &[]);
-            }
-            [[dd / det, -b / det], [-c / det, a / det]]
-        };
-
-        let nk = keep_cols.len();
-        let mut next = Self::new(nk, self.ridge);
-        let mut g = vec![[0.0f64; 2]; nk];
-        for (i, &ki) in keep_cols.iter().enumerate() {
-            for col_m in 0..m {
-                let mut acc = 0.0;
-                for row_m in 0..m {
-                    acc += self.p[ki * d + drop_cols[row_m]] * inv_pdd[row_m][col_m];
-                }
-                g[i][col_m] = acc;
-            }
-            let mut wi = self.w[ki];
-            let mut hi = self.h[ki];
-            for col_m in 0..m {
-                wi -= g[i][col_m] * self.w[drop_cols[col_m]];
-                hi -= g[i][col_m] * self.h[drop_cols[col_m]];
-            }
-            if !wi.is_finite() || !hi.is_finite() {
-                return self.rebuild_preserving(old_ids, old_means, new_ids, &[]);
-            }
-            next.w[i] = wi.clamp(-1e6, 1e6);
-            next.h[i] = hi.clamp(-1e6, 1e6);
-            next.col_scale[i] = self.col_scale.get(ki).copied().unwrap_or(1.0);
-        }
-        for i in 0..nk {
-            let ki = keep_cols[i];
-            for j in 0..=i {
-                let kj = keep_cols[j];
-                let mut pij = self.p[ki * d + kj];
-                for col_m in 0..m {
-                    pij -= g[i][col_m] * self.p[drop_cols[col_m] * d + kj];
-                }
-                if !pij.is_finite() {
-                    return self.rebuild_preserving(old_ids, old_means, new_ids, &[]);
-                }
-                next.p[i * nk + j] = pij;
-                next.p[j * nk + i] = pij;
-            }
-            if next.p[i * nk + i] <= 1e-12 {
-                return self.rebuild_preserving(old_ids, old_means, new_ids, &[]);
-            }
-        }
-        next.beta = self.beta;
-        next.e2_ema = self.e2_ema;
-        next.n = self.n;
-        next
-    }
-
-    /// Exact covariant linear scaling for column `col` when feature `x[col]` is divided by `factor`:
-    /// `w[col] *= f`, `h[col] *= f`, and `P' = T^{-T} P T^{-1}` (both row `col` and col `col` scaled).
-    pub(super) fn init_new_col_scale(&mut self, col: usize, sc: f64) {
-        let d = self.dim;
-        if col < d && sc > 1.0 {
-            if self.col_scale.len() != d {
-                self.col_scale.resize(d, 1.0);
-            }
-            self.col_scale[col] = sc.clamp(1.0, 1e6);
-            self.p[col * d + col] = (self.col_scale[col] * self.col_scale[col]) / self.ridge;
-        }
-    }
-
-    pub(super) fn scale_column(&mut self, col: usize, factor: f64) {
-        let d = self.dim;
-        if col >= d || !factor.is_finite() || factor <= 0.0 {
-            return;
-        }
-        self.w[col] = (self.w[col] * factor).clamp(-1e6, 1e6);
-        self.h[col] = (self.h[col] * factor).clamp(-1e6, 1e6);
-        if self.col_scale.len() != d {
-            self.col_scale.resize(d, 1.0);
-        }
-        self.col_scale[col] = (self.col_scale[col] * factor).clamp(1.0, 1e6);
-        for j in 0..d {
-            self.p[col * d + j] *= factor;
-        }
-        for i in 0..d {
-            self.p[i * d + col] *= factor;
-        }
-    }
-
-    /// Exact target-rescaling when a predicted target variable `y` is multiplied by `factor`
-    /// (`w *= factor`, `h *= factor`, covariance inverse `P` unchanged).
-    pub(super) fn scale_target(&mut self, factor: f64) {
-        if !factor.is_finite() || factor <= 0.0 {
-            return;
-        }
-        for w in &mut self.w {
-            *w = (*w * factor).clamp(-1e6, 1e6);
-        }
-        for h in &mut self.h {
-            *h = (*h * factor).clamp(-1e6, 1e6);
-        }
-    }
-
-    #[inline]
-    pub(super) fn dim(&self) -> usize {
-        self.dim
-    }
-
-    #[inline]
-    pub(super) fn predict(&self, x: &[f64]) -> f64 {
-        let mut s = 0.0;
-        for (wi, &xi) in self.w.iter().zip(x.iter()) {
-            s += wi * xi;
-        }
-        s
-    }
-
-    #[inline]
-    pub(super) fn predict_basis(&self, basis: &[u64], states: &[(u64, f64)]) -> f64 {
-        let mut s = self.w.first().copied().unwrap_or(0.0);
-        for (k, &aid) in basis.iter().enumerate() {
-            if let Some(&wk) = self.w.get(1 + k) {
-                s += wk * super::unified_nom::lookup_state(states, aid);
-            }
-        }
-        s
-    }
-
-    #[inline]
-    pub(super) fn weight(&self, idx: usize) -> f64 {
-        self.w[idx]
-    }
-
-    pub(super) fn update_dir(&mut self, x: &[f64], target: f64, lambda: f64, directional: bool) {
-        self.update_with_mode_ex(x, target, lambda, false, directional);
-    }
-
-    pub(super) fn update_with_mode_ex(
-        &mut self,
-        x: &[f64],
-        target: f64,
-        base_lambda: f64,
-        adaptive: bool,
-        directional: bool,
-    ) {
-        let d = self.dim;
-        if d == 0 || x.len() != d {
-            return;
-        }
-        let err = target - self.predict(x);
-        if adaptive {
-            let mut x_dot_h = 0.0;
-            for i in 0..d {
-                x_dot_h += x[i] * self.h[i];
-            }
-            if self.n >= 8 && self.e2_ema > 1e-18 {
-                let align = (err * x_dot_h / self.e2_ema).clamp(-3.0, 3.0);
-                self.beta = (self.beta + 0.25 * align).clamp(-6.2, -2.5);
-            }
-            self.e2_ema = if self.n == 0 {
-                err * err
-            } else {
-                0.95 * self.e2_ema + 0.05 * err * err
-            };
-        }
-        let eff_lambda = if adaptive {
-            self.eff_lambda()
-        } else {
-            base_lambda
-        };
-
-        let mut x2 = 0.0;
-        let mut px = vec![0.0; d];
-        for i in 0..d {
-            x2 += x[i] * x[i];
-            let row = i * d;
-            let mut sum = 0.0;
-            for j in 0..d {
-                sum += self.p[row + j] * x[j];
-            }
-            px[i] = sum;
-        }
-        let mut xpx = 0.0;
-        for i in 0..d {
-            xpx += x[i] * px[i];
-        }
-
-        if !directional {
-            let denom = eff_lambda + xpx;
-            if denom <= 1e-12 || !denom.is_finite() {
-                return;
-            }
-            let inv_denom = 1.0 / denom;
-            if adaptive {
-                let mut x_dot_h = 0.0;
-                for i in 0..d {
-                    x_dot_h += x[i] * self.h[i];
-                }
-                let dh_err = err - x_dot_h;
-                for i in 0..d {
-                    self.h[i] = (self.h[i] + px[i] * inv_denom * dh_err).clamp(-1e6, 1e6);
-                }
-            }
-            for i in 0..d {
-                self.w[i] = (self.w[i] + px[i] * inv_denom * err).clamp(-1e6, 1e6);
-            }
-            let inv_lam = 1.0 / eff_lambda;
-            for i in 0..d {
-                let row = i * d;
-                let pxi = px[i] * inv_denom;
-                for j in i..d {
-                    let v = (self.p[row + j] - pxi * px[j]) * inv_lam;
-                    self.p[row + j] = v;
-                    self.p[j * d + i] = v;
-                }
-            }
-            let mut max_diag = 0.0f64;
-            for i in 0..d {
-                max_diag = max_diag.max(self.p[i * d + i]);
-            }
-            if max_diag > RLS_MAX_DIAG {
-                let s = RLS_MAX_DIAG / max_diag;
-                for v in &mut self.p {
-                    *v *= s;
-                }
-            }
-            self.n += 1;
-            return;
-        }
-
-        // Prior-capped Kulhavy directional forgetting:
-        //   R_t = R_perp + tilde_lam * R_par + x x^T
-        //   P_t = P - c * px * px^T,  c = (r - (1 - tilde_lam)) / (r * (tilde_lam + r))
-        //   P_t x = px / (tilde_lam + r)
-        // Exact boundaries:
-        //   - Guarantees SPD and zero forgetting/drift on the `P`-orthogonal subspace (`P x_t`
-        //     orthogonal); when `P` has nonzero off-diagonals, a zero input coordinate can still
-        //     move via `(P x_t)_i`.
-        //   - Enforces `diag(P_t) <= 1 / ridge` in fixed coordinates; after a covariant `obs_scale`
-        //     expansion raises `diag_i > p_cap`, setting `tilde_lam = 1.0` smoothly contracts it back.
-        if xpx <= 1e-12 || x2 <= 1e-12 || !xpx.is_finite() {
-            return;
-        }
-        let p_cap_base = 1.0 / self.ridge.max(1e-6);
-        let lam_floor = eff_lambda.clamp(0.5, 1.0);
-        let mut tilde_lam = lam_floor;
-        if xpx < 1.0 - lam_floor {
-            let mut x2_orig = 0.0;
-            for (i, &xi) in x.iter().enumerate() {
-                let cs = self.col_scale.get(i).copied().unwrap_or(1.0);
-                let xo = cs * xi;
-                x2_orig += xo * xo;
-            }
-            if x2_orig > 1e-18 {
-                let lam_dir = xpx / (p_cap_base * x2_orig) - xpx;
-                if lam_dir > tilde_lam {
-                    tilde_lam = lam_dir;
-                }
-            }
-            for i in 0..d {
-                let px2 = px[i] * px[i];
-                if px2 <= 1e-24 {
-                    continue;
-                }
-                let cs = self.col_scale.get(i).copied().unwrap_or(1.0);
-                let p_cap_i = (cs * cs) * p_cap_base;
-                let diag_i = self.p[i * d + i];
-                if diag_i > p_cap_i {
-                    tilde_lam = 1.0;
-                    break;
-                }
-                let m_i = (p_cap_i - diag_i) / px2;
-                let lam_i = (1.0 - xpx - m_i * xpx * xpx) / (1.0 + m_i * xpx);
-                if lam_i > tilde_lam {
-                    tilde_lam = lam_i;
-                }
-            }
-            tilde_lam = tilde_lam.clamp(lam_floor, 1.0);
-        }
-        let denom = tilde_lam + xpx;
-        if denom <= 1e-12 || !denom.is_finite() {
-            return;
-        }
-        let inv_denom = 1.0 / denom;
-        if adaptive {
-            let mut x_dot_h = 0.0;
-            for i in 0..d {
-                x_dot_h += x[i] * self.h[i];
-            }
-            let dh_err = err - x_dot_h;
-            for i in 0..d {
-                self.h[i] = (self.h[i] + px[i] * inv_denom * dh_err).clamp(-1e6, 1e6);
-            }
-        }
-        for i in 0..d {
-            self.w[i] = (self.w[i] + px[i] * inv_denom * err).clamp(-1e6, 1e6);
-        }
-        let c_rank1 = (xpx - (1.0 - tilde_lam)) / (xpx * denom);
-        let mut bad = false;
-        for i in 0..d {
-            let row = i * d;
-            let c_pxi = c_rank1 * px[i];
-            for j in i..d {
-                let v = self.p[row + j] - c_pxi * px[j];
-                self.p[row + j] = v;
-                self.p[j * d + i] = v;
-            }
-            let dv = self.p[row + i];
-            if !dv.is_finite() || dv < 0.0 {
-                bad = true;
-            }
-        }
-        if bad {
-            for v in &mut self.p {
-                *v = 0.0;
-            }
-            for i in 0..d {
-                let cs = self.col_scale.get(i).copied().unwrap_or(1.0);
-                self.p[i * d + i] = (cs * cs) * p_cap_base;
-            }
-        }
-        self.n += 1;
-    }
-}
-
-/// First-order Cornish-Fisher finite-`df` critical value for Student-t.
 #[inline]
 pub(super) fn cornish_fisher_t(z: f64, df: f64) -> f64 {
     let nu = df.max(1.0);
@@ -1261,7 +836,7 @@ impl WeightedArmStat {
             return None;
         }
         let mean_blk_n = ((self.raw_n as f64) / (self.blocks as f64)).max(1.0);
-        let eff_prior = (var_prior / mean_blk_n).max(1e-18);
+        let eff_prior = (var_prior / mean_blk_n).max(0.0);
         let var = (self.m2 / denom).max(eff_prior);
         Some(var / ne)
     }
@@ -1342,7 +917,7 @@ impl TwoArmStat {
             return 0.0;
         };
         let se = (vc + vi).sqrt();
-        if se <= 1e-12 {
+        if se <= 0.0 || !se.is_finite() {
             0.0
         } else {
             (self.cand.mean() - self.inc.mean()) / se
@@ -1357,7 +932,11 @@ impl TwoArmStat {
         let ni = (self.inc.n_eff() - 1.0).max(1.0);
         let num = (vc + vi) * (vc + vi);
         let den = (vc * vc) / nc + (vi * vi) / ni;
-        let ws = if den > 1e-18 { num / den } else { 1.0 };
+        let ws = if den > 0.0 && num.is_finite() {
+            num / den
+        } else {
+            1.0
+        };
         ws.min(nc.min(ni)).max(1.0)
     }
 
@@ -1397,7 +976,8 @@ pub(super) fn greedy_argmax(qs: &[f64]) -> Option<usize> {
             min_q = q;
         }
     }
-    if (best_q - min_q).abs() <= 1e-9 {
+    let scale = best_q.abs().max(min_q.abs());
+    if (best_q - min_q).abs() <= 1e-12 * scale {
         None
     } else {
         Some(best_a)
@@ -1631,95 +1211,5 @@ impl UniUnit {
             }
         }
         out
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn directional_forgetting_eliminates_windup_preserves_orthogonal_and_scales_exactly() {
-        // 1. Exact equivalence to standard RLS at lambda = 1.0
-        let mut rls_std = LinRls::new(3, 0.02);
-        let mut rls_dir1 = LinRls::new(3, 0.02);
-        for t in 0..100usize {
-            let a = if t % 2 == 0 { 1.0 } else { -1.0 };
-            let b = if (t / 2) % 2 == 0 { 0.7 } else { -0.7 };
-            let x = [1.0, a, b];
-            let y = 0.2 + 0.8 * a - 0.6 * b;
-            rls_std.update_with_mode_ex(&x, y, 1.0, false, false);
-            rls_dir1.update_with_mode_ex(&x, y, 1.0, false, true);
-        }
-        for i in 0..3 {
-            assert!((rls_std.w[i] - rls_dir1.w[i]).abs() < 1e-12);
-        }
-
-        // 2a. Strictly orthogonal unexcited subspace: Phase 1 balanced (lambda=1.0 -> diagonal P),
-        //     then Phase 2 flips w_1 with x_2 == 0 at lambda = 0.94 -> exact zero drift on w_2 & P[2,2]
-        let mut sc = LinRls::new(3, 0.02);
-        let mut df = LinRls::new(3, 0.02);
-        for t in 0..200usize {
-            let a = if t % 2 == 0 { 1.0 } else { -1.0 };
-            let b = if (t / 2) % 2 == 0 { 1.0 } else { -1.0 };
-            let x = [1.0, a, b];
-            let y = 0.2 + 0.8 * a - 0.6 * b;
-            sc.update_with_mode_ex(&x, y, 1.0, false, false);
-            df.update_with_mode_ex(&x, y, 1.0, false, true);
-        }
-        let p22_before = df.p[2 * 3 + 2];
-        let w2_before = df.w[2];
-        // Now excite ONLY x_1 (with x_2 == 0) while flipping w_1: +0.8 -> -0.8 for 600 steps
-        for t in 0..600usize {
-            let a = if t % 2 == 0 { 1.0 } else { -1.0 };
-            let x = [1.0, a, 0.0];
-            let y = 0.2 - 0.8 * a;
-            sc.update_with_mode_ex(&x, y, 0.94, false, false);
-            df.update_with_mode_ex(&x, y, 0.94, false, true);
-        }
-        // Scalar RLS explodes P[2,2] all the way to RLS_MAX_DIAG = 10_000
-        assert!(sc.p[2 * 3 + 2] > 5_000.0);
-        // Directional forgetting flips w_1 cleanly, leaves w_2 & P[2,2] untouched!
-        assert!((df.w[1] - (-0.8)).abs() < 1e-3);
-        assert!((df.w[2] - w2_before).abs() < 1e-12);
-        assert!((df.p[2 * 3 + 2] - p22_before).abs() < 1e-12);
-
-        // 2b. Non-orthogonal Phase 1 (lambda=0.94) + tiny 1e-5 residual noise on x_2:
-        //     diag(P) stays strictly <= 1/ridge = 50.0 and never winds up!
-        let mut df_no = LinRls::new(3, 0.02);
-        for t in 0..200usize {
-            let a = if t % 2 == 0 { 1.0 } else { -1.0 };
-            let b = if (t / 2) % 2 == 0 { 1.0 } else { -1.0 };
-            df_no.update_with_mode_ex(&[1.0, a, b], 0.2 + 0.8 * a - 0.6 * b, 0.94, false, true);
-        }
-        for t in 0..600usize {
-            let a = if t % 2 == 0 { 1.0 } else { -1.0 };
-            let eps = if t % 3 == 0 { 1e-5 } else { -1e-5 };
-            let x = [1.0, a, eps];
-            let y = 0.2 - 0.8 * a;
-            df_no.update_with_mode_ex(&x, y, 0.94, false, true);
-            for i in 0..3 {
-                assert!(df_no.p[i * 3 + i] <= 50.0 + 1e-9);
-                assert!(df_no.p[i * 3 + i] >= 0.0);
-            }
-        }
-        assert!(df_no.p[2 * 3 + 2] < 1.0);
-        assert!((df_no.w[1] - (-0.8)).abs() < 1e-3);
-
-        // 3. Target scale invariance (1e-3 .. 1e+3) with adaptive + directional
-        let mut d_lo = LinRls::new(3, 0.02);
-        let mut d_hi = LinRls::new(3, 0.02);
-        for t in 0..256usize {
-            let a = if t % 2 == 0 { 1.0 } else { -1.0 };
-            let b = if (t / 3) % 2 == 0 { 0.5 } else { -0.5 };
-            let sgn = if t < 128 { 1.0 } else { -1.0 };
-            let x = [1.0, a, b];
-            let y = sgn * (0.4 * a - 0.3 * b);
-            d_lo.update_with_mode_ex(&x, y * 1e-3, 0.99, true, true);
-            d_hi.update_with_mode_ex(&x, y * 1e3, 0.99, true, true);
-        }
-        assert!((d_lo.beta - d_hi.beta).abs() < 1e-12);
-        let qx = [1.0, 0.7, -0.4];
-        assert!((d_lo.predict(&qx) * 1e6 - d_hi.predict(&qx)).abs() < 1e-9);
     }
 }

@@ -1,0 +1,513 @@
+use super::*;
+use crate::dynamics::{SignedSrc, Src, UnifiedDynConfig};
+use crate::{load_bytes, save_bytes};
+
+fn rng_sign(r: &mut u64) -> f64 {
+    *r ^= *r << 13;
+    *r ^= *r >> 7;
+    *r ^= *r << 17;
+    if (*r & 1) == 0 { -1.0 } else { 1.0 }
+}
+
+#[test]
+fn org_shadow_add_pair_respects_unexecuted_origin_readonly_and_ckpt() {
+    let mut cfg = UnifiedDynConfig::new(2, 2, 13701);
+    cfg.substeps = 2;
+    cfg.max_units = 6;
+    cfg.max_active_units = 4;
+    cfg.enable_evolution = false;
+    cfg.enable_gating = false;
+    cfg.disable_incumbent_calibration = true;
+    cfg.enable_org_shadow = true;
+    let mut ag = UnifiedDynAgent::new(cfg);
+    let u_s = ag.add_unit(
+        SignedSrc::new(Src::Obs(0), false),
+        SignedSrc::ONE,
+        SignedSrc::ONE,
+        1.0,
+        false,
+    );
+    let u_z = ag.add_unit(
+        SignedSrc::new(Src::Obs(1), false),
+        SignedSrc::ONE,
+        SignedSrc::ONE,
+        0.125,
+        false,
+    );
+    let _u_sz = ag.add_unit(
+        SignedSrc::new(Src::Unit(u_s), false),
+        SignedSrc::new(Src::Unit(u_z), false),
+        SignedSrc::ONE,
+        1.0,
+        false,
+    );
+    let mut rng = 13701_9991u64;
+    let mut reg = 1.0;
+    let mut z_true = 0.5;
+    let mut o = [rng_sign(&mut rng), reg];
+    ag.step_observe(&o, None);
+    let r0_origin_before = ag.query_reward(0);
+    let mut ckpt_clone: Option<UnifiedDynAgent> = None;
+    for t in 0..2_048usize {
+        let target = if z_true >= 0.5 { o[0] } else { -o[0] };
+        if t % 64 == 63 {
+            reg = 1.0 - reg;
+        }
+        let zo = if (t % 7) == 0 { 1.0 - reg } else { reg };
+        z_true = 0.875 * z_true + 0.125 * zo;
+        o = [rng_sign(&mut rng), zo];
+        ag.step_transition_with_policy(1, None, target, &o, false, true);
+        if let Some(c) = ckpt_clone.as_mut() {
+            c.step_transition_with_policy(1, None, target, &o, false, true);
+        }
+        if t == 256 {
+            let pre = save_bytes(&ag).unwrap();
+            let mut rv = ag.start_rollout();
+            let _ = rv.step(0);
+            let _ = rv.step(1);
+            assert_eq!(pre, save_bytes(&ag).unwrap());
+            ckpt_clone = Some(load_bytes(&pre).unwrap());
+        }
+    }
+    assert!(ag.stats().org_add_commits >= 1);
+    assert_eq!(
+        save_bytes(&ag).unwrap(),
+        save_bytes(ckpt_clone.as_ref().unwrap()).unwrap()
+    );
+    assert_eq!(ag.query_reward(0).to_bits(), r0_origin_before.to_bits());
+}
+
+#[test]
+fn org_shadow_drop_preserves_absent_channel_and_prunes_wn_duplicates() {
+    let mut cfg = UnifiedDynConfig::new(2, 2, 13702);
+    cfg.substeps = 1;
+    cfg.max_units = 4;
+    cfg.max_active_units = 2;
+    cfg.enable_evolution = false;
+    cfg.enable_gating = false;
+    cfg.disable_incumbent_calibration = true;
+    cfg.enable_org_shadow = true;
+    let mut ag = UnifiedDynAgent::new(cfg);
+    let u0 = ag.add_unit(
+        SignedSrc::new(Src::Obs(0), false),
+        SignedSrc::ONE,
+        SignedSrc::ONE,
+        1.0,
+        false,
+    );
+    let mut rng = 13702_777u64;
+    let mut o = [rng_sign(&mut rng), 0.0];
+    ag.step_observe(&o, None);
+    for t in 0..600 {
+        let a = t & 1;
+        let u = if a == 1 { 1.0 } else { -1.0 };
+        let r = 0.5 + 0.5 * u * o[0];
+        o = [rng_sign(&mut rng), 0.0];
+        ag.step_transition_with_policy(a, Some(&[0.5, 0.5]), r, &o, false, true);
+    }
+    assert!(ag.units().iter().any(|u| u.id == u0 && u.ext_grounded));
+    for t in 0..1_200 {
+        let a = t & 1;
+        let r = if (t & 2) == 0 { 0.0 } else { 1.0 };
+        let o2 = [0.0, rng_sign(&mut rng)];
+        ag.step_transition_with_policy(a, Some(&[0.5, 0.5]), r, &o2, false, true);
+    }
+    assert_eq!(ag.stats().org_drop_commits, 0);
+}
+
+#[test]
+fn org_shadow_next_obs_scale_expand_does_not_leak_into_reward_credit() {
+    for seed in 13710u64..13726 {
+        let mut cfg = UnifiedDynConfig::new(2, 2, seed);
+        cfg.substeps = 2;
+        cfg.max_units = 6;
+        cfg.max_active_units = 4;
+        cfg.enable_evolution = false;
+        cfg.enable_gating = false;
+        cfg.disable_incumbent_calibration = true;
+        cfg.enable_org_shadow = true;
+        let mut ag = UnifiedDynAgent::new(cfg);
+        let u_s = ag.add_unit(
+            SignedSrc::new(Src::Obs(0), false),
+            SignedSrc::ONE,
+            SignedSrc::ONE,
+            1.0,
+            false,
+        );
+        let u_z = ag.add_unit(
+            SignedSrc::new(Src::Obs(1), false),
+            SignedSrc::ONE,
+            SignedSrc::ONE,
+            0.125,
+            false,
+        );
+        let _u_sz = ag.add_unit(
+            SignedSrc::new(Src::Unit(u_s), false),
+            SignedSrc::new(Src::Unit(u_z), false),
+            SignedSrc::ONE,
+            1.0,
+            false,
+        );
+        let mut rng = seed * 1009 + 17;
+        let mut reg = 1.0;
+        let mut z_true = 0.5;
+        let mut o = [rng_sign(&mut rng), reg];
+        ag.step_observe(&o, None);
+        let mut checked_add = false;
+        for t in 0..800usize {
+            let target = if z_true >= 0.5 { o[0] } else { -o[0] };
+            if t % 64 == 63 {
+                reg = 1.0 - reg;
+            }
+            let zo = if (t % 7) == 0 { 1.0 - reg } else { reg };
+            z_true = 0.875 * z_true + 0.125 * zo;
+            if ag
+                .model
+                .org_shadow
+                .expand
+                .as_ref()
+                .is_some_and(|p| p.cand_ext.contains(&u_s) && p.n_act[1] >= SHADOW_WARMUP)
+            {
+                let mut b_small = ag.clone();
+                let mut b_big = ag.clone();
+                b_small.step_transition_with_policy(1, None, target, &[0.25, zo], false, true);
+                b_big.step_transition_with_policy(1, None, target, &[8.0, zo], false, true);
+                assert_eq!(b_small.model.obs_scale[0], 1.0);
+                assert_eq!(b_big.model.obs_scale[0], 8.0);
+                let ps = b_small.model.org_shadow.expand.as_ref().unwrap();
+                let pb = b_big.model.org_shadow.expand.as_ref().unwrap();
+                assert_eq!(
+                    ps.util_r_stat.gain_mean().to_bits(),
+                    pb.util_r_stat.gain_mean().to_bits()
+                );
+                assert_eq!(
+                    ps.loo_r_stats[0].gain_mean().to_bits(),
+                    pb.loo_r_stats[0].gain_mean().to_bits()
+                );
+                let cp_s = pb.cand_ext.iter().position(|&id| id == u_s).unwrap();
+                let ws = ps.r_heads[1].weight(1 + cp_s);
+                let wb = pb.r_heads[1].weight(1 + cp_s);
+                assert!((wb - ws * 8.0).abs() <= 1e-9 * (1.0 + wb.abs()));
+                checked_add = true;
+                break;
+            }
+            o = [rng_sign(&mut rng), zo];
+            ag.step_transition_with_policy(1, None, target, &o, false, true);
+        }
+        assert!(checked_add, "seed={seed}: expand obs-scale check vacuous");
+
+        let mut dcfg = UnifiedDynConfig::new(2, 2, seed + 100);
+        dcfg.substeps = 1;
+        dcfg.max_units = 4;
+        dcfg.max_active_units = 2;
+        dcfg.enable_evolution = false;
+        dcfg.enable_gating = false;
+        dcfg.disable_incumbent_calibration = true;
+        dcfg.enable_org_shadow = true;
+        let mut dag = UnifiedDynAgent::new(dcfg);
+        let du0 = dag.add_unit(
+            SignedSrc::new(Src::Obs(0), false),
+            SignedSrc::ONE,
+            SignedSrc::ONE,
+            1.0,
+            false,
+        );
+        let mut drng = seed * 2029 + 3;
+        let mut dobs = [0.25 * rng_sign(&mut drng), rng_sign(&mut drng)];
+        dag.step_observe(&dobs, None);
+        let mut checked_drop = false;
+        for t in 0..1_200usize {
+            let a = t & 1;
+            let u = if a == 1 { 1.0 } else { -1.0 };
+            let r = 0.5 + 0.5 * u * dobs[0].signum();
+            if dag
+                .model
+                .org_shadow
+                .contract
+                .as_ref()
+                .is_some_and(|p| p.dropped.contains(&du0) && p.n_act[a] >= SHADOW_WARMUP)
+            {
+                let mut ds = dag.clone();
+                let mut db = dag.clone();
+                ds.step_transition_with_policy(a, Some(&[0.5, 0.5]), r, &[0.25, 0.0], false, true);
+                db.step_transition_with_policy(a, Some(&[0.5, 0.5]), r, &[32.0, 0.0], false, true);
+                let ps = ds.model.org_shadow.contract.as_ref().unwrap();
+                let pb = db.model.org_shadow.contract.as_ref().unwrap();
+                assert_eq!(ps.exc_steps, pb.exc_steps);
+                assert_eq!(
+                    ps.util_r_stat.gain_mean().to_bits(),
+                    pb.util_r_stat.gain_mean().to_bits()
+                );
+                checked_drop = true;
+                break;
+            }
+            dobs = [0.25 * rng_sign(&mut drng), rng_sign(&mut drng)];
+            dag.step_transition_with_policy(a, Some(&[0.5, 0.5]), r, &dobs, false, true);
+        }
+        assert!(
+            checked_drop,
+            "seed={seed}: contract obs-scale check vacuous"
+        );
+    }
+}
+
+#[test]
+fn org_shadow_drop_terminal_does_not_wipe_historical_obs_credit() {
+    for seed in 13730u64..13746 {
+        let mut cfg = UnifiedDynConfig::new(2, 2, seed);
+        cfg.substeps = 1;
+        cfg.predict_obs = true;
+        cfg.max_units = 4;
+        cfg.max_active_units = 2;
+        cfg.enable_evolution = false;
+        cfg.enable_gating = false;
+        cfg.disable_incumbent_calibration = true;
+        cfg.enable_org_shadow = true;
+        let mut ag = UnifiedDynAgent::new(cfg);
+        let u0 = ag.add_unit(
+            SignedSrc::new(Src::Obs(0), false),
+            SignedSrc::ONE,
+            SignedSrc::ONE,
+            1.0,
+            false,
+        );
+        let mut rng = seed * 3037 + 19;
+        let mut x = 0.0f64;
+        ag.step_observe(&[x, rng_sign(&mut rng)], None);
+        let mut checked = false;
+        for _ in 0..2_500usize {
+            let a = if rng_sign(&mut rng) > 0.0 { 1 } else { 0 };
+            let u = if a == 1 { 1.0 } else { -1.0 };
+            let nx = (0.75 * x + 0.25 * u).clamp(-1.0, 1.0);
+            let r = 0.5 * rng_sign(&mut rng);
+            let next_o = [nx, rng_sign(&mut rng)];
+            let near_decision = ag.model.org_shadow.contract.as_ref().is_some_and(|p| {
+                p.dropped.contains(&u0)
+                    && (p.util_r_stat.blocks() >= 3
+                        || p.util_obs_stats.iter().any(|s| s.blocks() >= 3))
+            });
+            if near_decision {
+                let mut b_cont = ag.clone();
+                b_cont.step_transition_with_policy(a, None, r, &next_o, false, true);
+                if b_cont.model.org_shadow.contract.is_none() {
+                    let mut b_term = ag.clone();
+                    b_term.step_transition_with_policy(a, None, r, &next_o, true, true);
+                    assert_eq!(b_cont.stats().org_drop_commits, 0);
+                    assert_eq!(b_term.stats().org_drop_commits, 0);
+                    assert!(b_term.units().iter().any(|u| u.id == u0 && u.ext_grounded));
+                    checked = true;
+                    break;
+                }
+            }
+            x = nx;
+            ag.step_transition_with_policy(a, None, r, &next_o, false, true);
+        }
+        assert!(checked, "seed={seed}: terminal contract check vacuous");
+    }
+}
+
+#[test]
+fn unified_org_proposal_swap_preserves_unexecuted_action_origin_and_rejects_clones() {
+    // 1. Full-cap (`cap=1`) swap via unified `OrgProposal` (even with `enable_org_shadow = false`)
+    //    upgrades weak -> strong while keeping unexecuted action 0 fixed-origin bit-exact!
+    let mut cfg = UnifiedDynConfig::new(2, 2, 13801);
+    cfg.substeps = 1;
+    cfg.max_units = 4;
+    cfg.max_active_units = 1;
+    cfg.enable_evolution = false;
+    cfg.enable_gating = false;
+    cfg.enable_org_shadow = false;
+    let mut ag = UnifiedDynAgent::new(cfg);
+    let u_weak = ag.add_unit(
+        SignedSrc::new(Src::Obs(0), false),
+        SignedSrc::ONE,
+        SignedSrc::ONE,
+        1.0,
+        false,
+    );
+    let mut rng = 13801u64 * 1009 + 7;
+    let mut o = [rng_sign(&mut rng), rng_sign(&mut rng)];
+    ag.step_observe(&o, None);
+    for _ in 0..600 {
+        let r = 0.5 + 0.5 * o[0];
+        o = [rng_sign(&mut rng), rng_sign(&mut rng)];
+        ag.step_transition_with_policy(1, None, r, &o, false, true);
+    }
+    assert!(ag.units().iter().any(|u| u.id == u_weak && u.ext_grounded));
+    let u_strong = ag.add_unit(
+        SignedSrc::new(Src::Obs(1), false),
+        SignedSrc::ONE,
+        SignedSrc::ONE,
+        1.0,
+        false,
+    );
+    let r0_before = ag.query_reward(0);
+    for _ in 0..1_200 {
+        let r = 0.5 + 0.15 * o[0] + 0.35 * o[1];
+        o = [rng_sign(&mut rng), rng_sign(&mut rng)];
+        ag.step_transition_with_policy(1, None, r, &o, false, true);
+    }
+    assert!(ag.stats().swaps_total >= 1, "expected full-basis swap");
+    assert!(
+        ag.units()
+            .iter()
+            .any(|u| u.id == u_strong && u.ext_grounded),
+        "strong candidate did not activate"
+    );
+    assert_eq!(
+        ag.query_reward(0).to_bits(),
+        r0_before.to_bits(),
+        "full-basis swap drifted unexecuted action 0 fixed origin"
+    );
+
+    // 2. Collinear clone candidate at full cap must NEVER swap (`swaps_total == 0`).
+    let mut ccfg = UnifiedDynConfig::new(2, 2, 13802);
+    ccfg.substeps = 1;
+    ccfg.max_units = 4;
+    ccfg.max_active_units = 1;
+    ccfg.enable_evolution = false;
+    ccfg.enable_gating = false;
+    ccfg.enable_org_shadow = false;
+    let mut cag = UnifiedDynAgent::new(ccfg);
+    let u0 = cag.add_unit(
+        SignedSrc::new(Src::Obs(0), false),
+        SignedSrc::ONE,
+        SignedSrc::ONE,
+        1.0,
+        false,
+    );
+    let mut crng = 13802u64 * 1009 + 7;
+    let mut co = [rng_sign(&mut crng), rng_sign(&mut crng)];
+    cag.step_observe(&co, None);
+    for t in 0..600 {
+        let a = t & 1;
+        let u = if a == 1 { 1.0 } else { -1.0 };
+        let r = 0.5 + 0.5 * u * co[0];
+        co = [rng_sign(&mut crng), rng_sign(&mut crng)];
+        cag.step_transition_with_policy(a, Some(&[0.5, 0.5]), r, &co, false, true);
+    }
+    assert!(cag.units().iter().any(|u| u.id == u0 && u.ext_grounded));
+    let _u_clone = cag.add_unit(
+        SignedSrc::new(Src::Obs(0), false),
+        SignedSrc::ONE,
+        SignedSrc::ONE,
+        1.0,
+        false,
+    );
+    for t in 0..1_200 {
+        let a = t & 1;
+        let u = if a == 1 { 1.0 } else { -1.0 };
+        let r = 0.5 + 0.5 * u * co[0];
+        co = [rng_sign(&mut crng), rng_sign(&mut crng)];
+        cag.step_transition_with_policy(a, Some(&[0.5, 0.5]), r, &co, false, true);
+    }
+    assert_eq!(cag.stats().swaps_total, 0, "collinear clone swapped!");
+}
+
+#[test]
+fn pinned_origin_shadow_preserves_partial_cov_and_gamma_td_origin() {
+    // Stage 13.9: gamma=0.8 TD head + partial coverage (`k_a0=16` steps inside active proposal
+    // before A0 stops and A1 finishes swap) MUST keep A0's R/Q/Obs fixed origin bit-exact, keep
+    // live `prop.w[0] == inc.w[0]` at every step, and separate `D_deploy_old` vs `D_deploy_full`.
+    let mut cfg = UnifiedDynConfig::new(2, 2, 13_901);
+    cfg.substeps = 1;
+    cfg.max_units = 2;
+    cfg.max_active_units = 1;
+    cfg.gamma = 0.8;
+    cfg.predict_obs = true;
+    cfg.enable_adaptive_rls = true;
+    cfg.enable_directional_forgetting = true;
+    cfg.enable_evolution = false;
+    cfg.enable_gating = false;
+    cfg.enable_action_value = false;
+    cfg.enable_org_shadow = true;
+    let mut ag = UnifiedDynAgent::new(cfg);
+    let _u0 = ag.add_unit(
+        SignedSrc::new(Src::Obs(0), false),
+        SignedSrc::ONE,
+        SignedSrc::ONE,
+        1.0,
+        false,
+    );
+    let mut rng = 13_901u64 * 9209 + 31;
+    let mut x0 = rng_sign(&mut rng);
+    let mut x1 = rng_sign(&mut rng);
+    ag.step_observe(&[x0, x1], None);
+    for t in 0..1_024usize {
+        let a = t & 1;
+        let r = 0.5 + 0.45 * x0;
+        let nx0 = rng_sign(&mut rng);
+        let nx1 = rng_sign(&mut rng);
+        ag.step_transition_with_policy(a, None, r, &[nx0, nx1], false, true);
+        x0 = nx0;
+        x1 = nx1;
+    }
+    let sw_pre = ag.stats().swaps_total;
+    let _u1 = ag.add_unit(
+        SignedSrc::new(Src::Obs(1), false),
+        SignedSrc::ONE,
+        SignedSrc::ONE,
+        1.0,
+        false,
+    );
+    for _ in 0..64usize {
+        let r = 0.5 + 0.95 * x1;
+        let nx0 = rng_sign(&mut rng);
+        let nx1 = rng_sign(&mut rng);
+        ag.step_transition_with_policy(1, None, r, &[nx0, nx1], false, true);
+        x0 = nx0;
+        x1 = nx1;
+        if ag.model.org_shadow.expand.is_some() {
+            break;
+        }
+    }
+    assert!(ag.model.org_shadow.expand.is_some());
+    for _ in 0..16usize {
+        let r = -0.4 + 0.2 * x0;
+        let nx0 = (0.75 + 0.25 * rng_sign(&mut rng)).clamp(-1.0, 1.0);
+        let nx1 = rng_sign(&mut rng);
+        ag.step_transition_with_policy(0, None, r, &[nx0, nx1], false, true);
+        x0 = nx0;
+        x1 = nx1;
+    }
+    let probe_a0 = |a_ref: &UnifiedDynAgent| -> (f64, f64, [f64; 2]) {
+        let mut z = a_ref.clone();
+        z.step_observe(&[0.0, 0.0], None);
+        let o0 = z.query_next_obs(0).unwrap();
+        (z.query_reward(0), z.query_q_values()[0], [o0[0], o0[1]])
+    };
+    let (r_ref, q_ref, o_ref) = probe_a0(&ag);
+    for _ in 0..2_048usize {
+        let r = 0.5 + 0.95 * x1;
+        let nx0 = (0.8 + 0.2 * rng_sign(&mut rng)).clamp(-1.0, 1.0);
+        let nx1 = rng_sign(&mut rng);
+        ag.step_transition_with_policy(1, None, r, &[nx0, nx1], false, true);
+        x1 = nx1;
+        if let Some(prop) = ag.model.org_shadow.expand.as_ref() {
+            for a in 0..2 {
+                assert_eq!(
+                    prop.r_heads[a].weight(0).to_bits(),
+                    ag.model.r_core[a].weight(0).to_bits()
+                );
+                for d in 0..2 {
+                    assert_eq!(
+                        prop.obs_heads[a][d].weight(0).to_bits(),
+                        ag.model.obs_core[a][d].weight(0).to_bits()
+                    );
+                }
+            }
+        }
+        let (rn, qn, on) = probe_a0(&ag);
+        assert_eq!(rn.to_bits(), r_ref.to_bits());
+        assert_eq!(qn.to_bits(), q_ref.to_bits());
+        assert_eq!(on[0].to_bits(), o_ref[0].to_bits());
+        assert_eq!(on[1].to_bits(), o_ref[1].to_bits());
+        if ag.stats().swaps_total > sw_pre {
+            break;
+        }
+    }
+    assert!(ag.stats().swaps_total > sw_pre);
+    let audit = ag.stats().last_org_commit.expect("audit");
+    assert_eq!(audit.kind, OrgCommitKind::CapacityDisplacement);
+    assert!(audit.action_pert_r[1].2 > audit.action_pert_r[1].1 + 0.4);
+}

@@ -12,6 +12,7 @@ pub mod credit_cal;
 pub mod takeover;
 pub mod unified;
 mod unified_nom;
+mod unified_rls;
 mod unified_stats;
 
 pub use credit_cal::{
@@ -22,8 +23,8 @@ pub use takeover::{
 };
 pub use unified::{
     CompositeCreditSnap, CompositePolicy, CompositeWinner, DormantMetaSnap, DormantMode,
-    ProbeOverrides, RolloutMode, RolloutStep, RolloutView, UnifiedDynAgent, UnifiedDynConfig,
-    UnifiedDynStats, UnifiedUnitInfo,
+    HeadPerturbationAudit, OrgCommitAudit, OrgCommitKind, ProbeOverrides, RolloutMode, RolloutStep,
+    RolloutView, UnifiedDynAgent, UnifiedDynConfig, UnifiedDynStats, UnifiedUnitInfo,
 };
 
 /// Anonymous signal source feeding any of a unit's three ports `(j, k, l)`.

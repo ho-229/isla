@@ -728,6 +728,13 @@ impl UnifiedDynAgent {
             dormant_evals_total: self.model.dormant.evals_total,
             org_add_commits: self.model.org_shadow.org_add_commits,
             org_drop_commits: self.model.org_shadow.org_drop_commits,
+            capacity_displacements_total: self.model.org_shadow.capacity_displacements_total,
+            epistemic_contractions_total: self.model.org_shadow.epistemic_contractions_total,
+            risk_overcome_contractions_total: self
+                .model
+                .org_shadow
+                .risk_overcome_contractions_total,
+            last_org_commit: self.model.org_shadow.last_commit.clone(),
             prefer_latent_rollout: self.model.prefer_latent_rollout(),
             arbiter_adv_ema: self.model.arbiter_adv_ema,
             arbiter_n: self.model.arbiter_n,

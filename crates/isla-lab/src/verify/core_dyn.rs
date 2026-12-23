@@ -754,6 +754,108 @@ pub(super) fn check_coordinate_and_rollout() -> bool {
         }
     }
 
+    // 1g. Stage 13.9 full-lifecycle pinned-origin deployment consistency (`gamma=0.8` TD head +
+    //     partial coverage `k_a0=16` inside active proposal + `D_deploy_old` vs `D_deploy_full`, seed 9122).
+    {
+        let mut pcfg = UnifiedDynConfig::new(2, 2, 9122);
+        pcfg.substeps = 1;
+        pcfg.max_units = 2;
+        pcfg.max_active_units = 1;
+        pcfg.gamma = 0.8;
+        pcfg.predict_obs = true;
+        pcfg.enable_adaptive_rls = true;
+        pcfg.enable_directional_forgetting = true;
+        pcfg.enable_evolution = false;
+        pcfg.enable_gating = false;
+        pcfg.enable_action_value = false;
+        pcfg.enable_org_shadow = true;
+        let mut pag = UnifiedDynAgent::new(pcfg);
+        let _u0 = pag.add_unit(
+            SignedSrc::new(Src::Obs(0), false),
+            SignedSrc::ONE,
+            SignedSrc::ONE,
+            1.0,
+            false,
+        );
+        let mut pr = 9122u64 * 9209 + 31;
+        let mut x0 = sign(&mut pr);
+        let mut x1 = sign(&mut pr);
+        pag.step_observe(&[x0, x1], None);
+        for t in 0..1_024usize {
+            let a = t & 1;
+            let r = 0.5 + 0.45 * x0;
+            let nx0 = sign(&mut pr);
+            let nx1 = sign(&mut pr);
+            pag.step_transition_with_policy(a, None, r, &[nx0, nx1], false, true);
+            x0 = nx0;
+            x1 = nx1;
+        }
+        let sw_pre = pag.stats().swaps_total;
+        let _u1 = pag.add_unit(
+            SignedSrc::new(Src::Obs(1), false),
+            SignedSrc::ONE,
+            SignedSrc::ONE,
+            1.0,
+            false,
+        );
+        for _ in 0..64usize {
+            let r = 0.5 + 0.95 * x1;
+            let nx0 = sign(&mut pr);
+            let nx1 = sign(&mut pr);
+            pag.step_transition_with_policy(1, None, r, &[nx0, nx1], false, true);
+            x0 = nx0;
+            x1 = nx1;
+            let v: serde_json::Value =
+                serde_json::from_slice(&save_bytes(&pag).expect("s139")).expect("j139");
+            if !v["model"]["org_shadow"]["expand"].is_null() {
+                break;
+            }
+        }
+        for _ in 0..16usize {
+            let r = -0.4 + 0.2 * x0;
+            let nx0 = (0.75 + 0.25 * sign(&mut pr)).clamp(-1.0, 1.0);
+            let nx1 = sign(&mut pr);
+            pag.step_transition_with_policy(0, None, r, &[nx0, nx1], false, true);
+            x0 = nx0;
+            x1 = nx1;
+        }
+        let probe_origin = |a_ref: &UnifiedDynAgent| -> (f64, f64, [f64; 2]) {
+            let mut z = a_ref.clone();
+            z.step_observe(&[0.0, 0.0], None);
+            let o0 = z.query_next_obs(0).unwrap();
+            (z.query_reward(0), z.query_q_values()[0], [o0[0], o0[1]])
+        };
+        let (r_ref, q_ref, o_ref) = probe_origin(&pag);
+        for _ in 0..2_048usize {
+            let r = 0.5 + 0.95 * x1;
+            let nx0 = (0.8 + 0.2 * sign(&mut pr)).clamp(-1.0, 1.0);
+            let nx1 = sign(&mut pr);
+            pag.step_transition_with_policy(1, None, r, &[nx0, nx1], false, true);
+            x1 = nx1;
+            let (rn, qn, on) = probe_origin(&pag);
+            if rn.to_bits() != r_ref.to_bits()
+                || qn.to_bits() != q_ref.to_bits()
+                || on[0].to_bits() != o_ref[0].to_bits()
+                || on[1].to_bits() != o_ref[1].to_bits()
+            {
+                println!(
+                    "  [FAIL] Stage 13.9 gamma=0.8 partial-coverage (k=16) fixed-origin drifted!"
+                );
+                return false;
+            }
+            if pag.stats().swaps_total > sw_pre {
+                break;
+            }
+        }
+        let audit_ok = pag.stats().last_org_commit.is_some_and(|c| {
+            c.action_pert_r.len() == 2 && c.action_pert_r[1].2 > c.action_pert_r[1].1 + 0.4
+        });
+        if pag.stats().swaps_total == sw_pre || !audit_ok {
+            println!("  [FAIL] Stage 13.9 pinned-origin swap or D_old/D_full audit failed!");
+            return false;
+        }
+    }
+
     // 2. Compile-time read-only RolloutView isolation & 16-step inertial rollout accuracy (seed 9091).
     {
         let mut cfg = UnifiedDynConfig::new(2, 2, 9091);

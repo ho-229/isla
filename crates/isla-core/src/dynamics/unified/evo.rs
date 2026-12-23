@@ -23,9 +23,9 @@ impl UnifiedDynAgent {
         old_ext_means: &[f64],
         old_active_means: &[f64],
         desired_ext_ids: &[u64],
-        warm_r: &[(u64, Vec<f64>, Vec<f64>)],
-        warm_u: &[(u64, Vec<f64>, Vec<f64>)],
-        warm_obs: &[(u64, usize, Vec<f64>, Vec<f64>)],
+        warm_r: &[(u64, Vec<Option<f64>>, Vec<f64>)],
+        warm_u: &[(u64, Vec<Option<f64>>, Vec<f64>)],
+        warm_obs: &[(u64, usize, Vec<Option<f64>>, Vec<f64>)],
     ) {
         let use_act_rank = self.model.cfg.enable_action_value && self.model.has_seen_ipw;
         let var_prior = self.arm_var_prior();
@@ -35,7 +35,7 @@ impl UnifiedDynAgent {
             None
         };
         let min_act = self.act_min_gain(s_r);
-        let mut desired: Vec<(u64, f64, f64)> = self
+        let mut desired: Vec<(u64, bool, f64, f64)> = self
             .model
             .units
             .iter()
@@ -73,20 +73,23 @@ impl UnifiedDynAgent {
                 } else {
                     0.0
                 };
-                (u.id, act_v, pred)
+                let is_inc = u.fixed_seed || self.model.active_ids.contains(&u.id);
+                (u.id, is_inc, act_v, pred)
             })
             .collect();
         let cap = self.model.cfg.max_active_units.max(1);
         if desired.len() > cap {
+            // Active incumbents NEVER get silently truncated by newly joining free-slot candidates;
+            // replacing an incumbent at full capacity MUST go through unified `OrgProposal(Swap)`.
             desired.sort_by(|a, b| {
-                b.1.partial_cmp(&a.1)
-                    .unwrap_or(std::cmp::Ordering::Equal)
+                b.1.cmp(&a.1)
                     .then_with(|| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal))
+                    .then_with(|| b.3.partial_cmp(&a.3).unwrap_or(std::cmp::Ordering::Equal))
                     .then_with(|| a.0.cmp(&b.0))
             });
             desired.truncate(cap);
         }
-        let mut new_ids: Vec<u64> = desired.into_iter().map(|(id, _, _)| id).collect();
+        let mut new_ids: Vec<u64> = desired.into_iter().map(|(id, _, _, _)| id).collect();
         new_ids.sort_unstable();
         let mut new_ext: Vec<u64> = desired_ext_ids
             .iter()
@@ -133,25 +136,92 @@ impl UnifiedDynAgent {
         let dirty_channels = self.affected_obs_channels(&old_ext, &new_ext, &old_ids, &new_ids);
 
         if ext_changed {
+            let new_col_cov_seeds: Vec<(usize, Vec<f64>, f64)> = new_ext
+                .iter()
+                .enumerate()
+                .filter_map(|(ni, &nid)| {
+                    if old_ext.contains(&nid) {
+                        return None;
+                    }
+                    let u = self.model.units.iter().find(|u| u.id == nid)?;
+                    let mut q_new = vec![0.0; 1 + new_ext.len()];
+                    let v_perp = if old_ext.is_empty() {
+                        q_new[0] = u.x_mean;
+                        u.x_var
+                    } else {
+                        q_new[0] = u.q_proj.first().copied().unwrap_or(u.x_mean);
+                        for (oi, &oid) in old_ext.iter().enumerate() {
+                            if let Some(&qk) = u.q_proj.get(1 + oi) {
+                                if let Some(nk) = new_ext.iter().position(|&x| x == oid) {
+                                    q_new[1 + nk] = qk;
+                                } else {
+                                    let mu = old_ext_means.get(oi).copied().unwrap_or(0.0);
+                                    q_new[0] += qk * mu;
+                                }
+                            }
+                        }
+                        u.x_perp_var
+                    };
+                    Some((1 + ni, q_new, v_perp))
+                })
+                .collect();
+            let ext_wo_drop: Vec<u64> = old_ext
+                .iter()
+                .copied()
+                .filter(|id| new_ext.contains(id))
+                .collect();
+            let has_drop = ext_wo_drop.len() < old_ext.len();
+            let zero_wo_means = vec![0.0; ext_wo_drop.len()];
             for (a, r) in self.model.r_core.iter_mut().enumerate() {
                 let wa: Vec<(u64, f64, &[f64])> = warm_r
                     .iter()
-                    .filter_map(|(id, ws, qp)| ws.get(a).copied().map(|w| (*id, w, qp.as_slice())))
+                    .filter_map(|(id, ws, qp)| {
+                        ws.get(a)
+                            .copied()
+                            .flatten()
+                            .map(|w| (*id, w, qp.as_slice()))
+                    })
                     .collect();
-                *r = r.rebuild_preserving(&old_ext, old_ext_means, &new_ext, &wa);
+                let base = if has_drop {
+                    r.contract_preserving_origin(&old_ext, &ext_wo_drop)
+                } else {
+                    r.clone()
+                };
+                *r = base.rebuild_preserving(&ext_wo_drop, &zero_wo_means, &new_ext, &wa);
+                for (col, q_new, v_perp) in &new_col_cov_seeds {
+                    r.seed_col_cov_from_proj(*col, q_new, *v_perp);
+                }
             }
             for (a, u) in self.model.u_core.iter_mut().enumerate() {
                 let wa: Vec<(u64, f64, &[f64])> = warm_u
                     .iter()
-                    .filter_map(|(id, ws, qp)| ws.get(a).copied().map(|w| (*id, w, qp.as_slice())))
+                    .filter_map(|(id, ws, qp)| {
+                        ws.get(a)
+                            .copied()
+                            .flatten()
+                            .map(|w| (*id, w, qp.as_slice()))
+                    })
                     .collect();
-                *u = u.rebuild_preserving(&old_ext, old_ext_means, &new_ext, &wa);
+                let base = if has_drop {
+                    u.contract_preserving_origin(&old_ext, &ext_wo_drop)
+                } else {
+                    u.clone()
+                };
+                *u = base.rebuild_preserving(&ext_wo_drop, &zero_wo_means, &new_ext, &wa);
+                for (col, q_new, v_perp) in &new_col_cov_seeds {
+                    u.seed_col_cov_from_proj(*col, q_new, *v_perp);
+                }
             }
             if self.model.cfg.gamma > 0.0 {
-                self.model.v_state =
+                let base = if has_drop {
                     self.model
                         .v_state
-                        .rebuild_preserving(&old_ext, old_ext_means, &new_ext, &[]);
+                        .contract_preserving_origin(&old_ext, &ext_wo_drop)
+                } else {
+                    self.model.v_state.clone()
+                };
+                self.model.v_state =
+                    base.rebuild_preserving(&ext_wo_drop, &zero_wo_means, &new_ext, &[]);
             }
             for (a, heads_a) in self.model.obs_core.iter_mut().enumerate() {
                 for (d, h) in heads_a.iter_mut().enumerate() {
@@ -159,10 +229,21 @@ impl UnifiedDynAgent {
                         .iter()
                         .filter(|(_, ch, _, _)| *ch == d)
                         .filter_map(|(id, _, ws, qp)| {
-                            ws.get(a).copied().map(|w| (*id, w, qp.as_slice()))
+                            ws.get(a)
+                                .copied()
+                                .flatten()
+                                .map(|w| (*id, w, qp.as_slice()))
                         })
                         .collect();
-                    *h = h.rebuild_preserving(&old_ext, old_ext_means, &new_ext, &wa);
+                    let base = if has_drop {
+                        h.contract_preserving_origin(&old_ext, &ext_wo_drop)
+                    } else {
+                        h.clone()
+                    };
+                    *h = base.rebuild_preserving(&ext_wo_drop, &zero_wo_means, &new_ext, &wa);
+                    for (col, q_new, v_perp) in &new_col_cov_seeds {
+                        h.seed_col_cov_from_proj(*col, q_new, *v_perp);
+                    }
                 }
             }
             // Rebase each FWL fit strictly on `ext_active_ids` (`G_0`).
@@ -477,9 +558,9 @@ impl UnifiedDynAgent {
         &mut self,
         core_dirty: bool,
         desired_ext: Vec<u64>,
-        warm_r: Vec<(u64, Vec<f64>, Vec<f64>)>,
-        warm_u: Vec<(u64, Vec<f64>, Vec<f64>)>,
-        warm_obs: Vec<(u64, usize, Vec<f64>, Vec<f64>)>,
+        warm_r: Vec<(u64, Vec<Option<f64>>, Vec<f64>)>,
+        warm_u: Vec<(u64, Vec<Option<f64>>, Vec<f64>)>,
+        warm_obs: Vec<(u64, usize, Vec<Option<f64>>, Vec<f64>)>,
     ) {
         let old_ext_ids = self.model.ext_active_ids.clone();
         let old_active_ids = self.model.active_ids.clone();
@@ -512,6 +593,7 @@ impl UnifiedDynAgent {
             if dorm_on {
                 for &(id, _, _) in &pre_promo_meta {
                     if let Some(dw) = self.model.dormant.peek_promoted_warm_weights(id) {
+                        let dw_opt: Vec<Option<f64>> = dw.into_iter().map(Some).collect();
                         let qp_zero = self
                             .model
                             .units
@@ -519,10 +601,10 @@ impl UnifiedDynAgent {
                             .find(|u| u.id == id)
                             .map_or_else(|| vec![0.0], |u| zero_origin_qp(&u.q_proj));
                         if let Some(entry) = wr.iter_mut().find(|(eid, _, _)| *eid == id) {
-                            entry.1 = dw;
+                            entry.1 = dw_opt;
                             entry.2 = qp_zero;
                         } else {
-                            wr.push((id, dw, qp_zero));
+                            wr.push((id, dw_opt, qp_zero));
                         }
                     }
                 }
@@ -997,6 +1079,7 @@ impl UnifiedDynAgent {
                         return None;
                     }
                     let mut has_active_desc = false;
+                    let mut has_ext_active_desc = false;
                     let mut proven_in_cone = usize::from(u.proven);
                     for &cid in &cone {
                         if cid == u.id {
@@ -1014,10 +1097,22 @@ impl UnifiedDynAgent {
                         }
                         if c.c > 0.0 {
                             has_active_desc = true;
+                            if self.model.ext_active_ids.contains(&cid) {
+                                has_ext_active_desc = true;
+                            }
                         }
                         if c.proven {
                             proven_in_cone += 1;
                         }
+                    }
+                    // Unified `OrgProposal` owns external active exits (when trophic flow is active),
+                    // so pool eviction NEVER silently destroys a live externally active descendant;
+                    // `OrgProposal` retires dead descendants first, then their parent can be recycled.
+                    if has_ext_active_desc
+                        && self.model.cfg.trophic_share > 0.0
+                        && !self.model.cfg.probes.shuffle_trophic_recipient
+                    {
+                        return None;
                     }
                     if retain_dormant
                         && proven_in_cone > 0

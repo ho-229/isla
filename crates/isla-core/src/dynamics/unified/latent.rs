@@ -762,13 +762,26 @@ impl UnifiedModel {
                 .collect();
             return;
         }
+        let keep_ids: Vec<u64> = old_ids
+            .iter()
+            .copied()
+            .filter(|id| new_ids.contains(id))
+            .collect();
+        let has_drop = keep_ids.len() < old_ids.len();
+        let zero_means = vec![0.0; keep_ids.len()];
+        let _ = old_means;
         for row in &mut self.state_core {
             let mut next_row = Vec::with_capacity(new_ids.len());
             for &nid in new_ids {
                 if let Some(old_pos) = old_ids.iter().position(|&oid| oid == nid)
                     && let Some(old_h) = row.get(old_pos)
                 {
-                    next_row.push(old_h.rebuild_preserving(old_ids, old_means, new_ids, &[]));
+                    let base = if has_drop {
+                        old_h.contract_preserving_origin(old_ids, &keep_ids)
+                    } else {
+                        old_h.clone()
+                    };
+                    next_row.push(base.rebuild_preserving(&keep_ids, &zero_means, new_ids, &[]));
                 } else {
                     next_row.push(LinRls::new(1 + new_ids.len(), LIN_RIDGE));
                 }

@@ -24,17 +24,18 @@ use serde::{Deserialize, Serialize};
 
 use super::unified_nom::{HIST_LEN, HistFrame, eval_signed, lookup_state};
 use super::unified_stats::{
-    BLOCK_RHO, CAND_BLOCK_RHO, IPW_MIN_PROB, KahanSum, LIN_RIDGE, LinRls, TwoArmStat, UniUnit,
+    BLOCK_RHO, CAND_BLOCK_RHO, IPW_MIN_PROB, KahanSum, LIN_RIDGE, LinRls, UniUnit,
     cornish_fisher_t, disagreement_arms, greedy_argmax, pair_positivity, policy_prob,
 };
 pub use super::unified_stats::{
     CompositeCreditSnap, CompositePolicy, CompositeWinner, DormantMetaSnap, DormantMode,
-    ProbeOverrides, RolloutMode, UnifiedDynConfig, UnifiedDynStats, UnifiedUnitInfo,
+    HeadPerturbationAudit, OrgCommitAudit, OrgCommitKind, ProbeOverrides, RolloutMode,
+    UnifiedDynConfig, UnifiedDynStats, UnifiedUnitInfo,
 };
 use super::{SignedSrc, Src};
 use dormant::{DormantMemoryState, DormantQueryRef};
 use latent::{ArbiterTicket, CompositeTicket, CompositeUsageHead, TRIAL_RLS_LAMBDA};
-use org_shadow::{OrgDecision, OrgShadowState};
+use org_shadow::OrgShadowState;
 pub use rollout::{RolloutStep, RolloutView};
 
 const AUX_LAMBDA: f64 = 0.9985;
@@ -629,7 +630,7 @@ impl UnifiedDynAgent {
 
     #[inline]
     pub(super) fn arm_var_prior(&self) -> f64 {
-        self.model.l_full_bg_ema.max(1e-12)
+        self.model.l_full_bg_ema.max(0.0)
     }
 
     #[inline]
@@ -816,17 +817,33 @@ impl UnifiedDynAgent {
                 }
             })
             .collect();
-        // Pre-observation residual variance `R_{d, t-1}` for incremental marginal `g_o_pot`:
-        // identical to `S_{d, t-1}` on white noise (zero active units), while allowing 2nd-order
-        // physical terms (e.g. hidden velocity on smooth position) to pass `ACTIVATE_MIN_GAIN`.
+        // Historical obs variance `s_obs_res_hist[d]` stays available even on `terminal = true`
+        // steps so historical physics risk never vanishes due to missing next-frame feedback!
+        let s_obs_res_hist: Vec<Option<f64>> = (0..obs_dim)
+            .map(|d| {
+                if self.model.cfg.predict_obs
+                    && !self.model.obs_core.is_empty()
+                    && self.model.obs_var_n[d] >= 2
+                    && self.model.obs_var_ema[d] > 1e-16
+                {
+                    let so = self.model.obs_var_ema[d];
+                    let res = self.model.obs_res_ema[d];
+                    if res > 0.0 {
+                        Some(res.clamp(1e-4 * so, so))
+                    } else {
+                        Some(so)
+                    }
+                } else {
+                    None
+                }
+            })
+            .collect();
         let s_obs_res_pre: Vec<Option<f64>> = (0..obs_dim)
             .map(|d| {
-                let so = s_obs_pre[d]?;
-                let res = self.model.obs_res_ema[d];
-                if res > 0.0 {
-                    Some(res.clamp(1e-4 * so, so))
+                if s_obs_pre[d].is_some() {
+                    s_obs_res_hist[d]
                 } else {
-                    Some(so)
+                    None
                 }
             })
             .collect();
@@ -981,6 +998,7 @@ impl UnifiedDynAgent {
                 &err_obs,
                 s_r_pre,
                 &s_obs_res_pre,
+                &s_obs_res_hist,
                 valid_probs,
                 b_state_bg,
             );
@@ -1051,9 +1069,9 @@ impl UnifiedDynAgent {
         let mut step_max_c = 0.0f64;
         let mut core_dirty = false;
         let mut desired_ext: Vec<u64> = Vec::new();
-        let mut warm_r: Vec<(u64, Vec<f64>, Vec<f64>)> = Vec::new();
-        let mut warm_u: Vec<(u64, Vec<f64>, Vec<f64>)> = Vec::new();
-        let mut warm_obs: Vec<(u64, usize, Vec<f64>, Vec<f64>)> = Vec::new();
+        let mut warm_r: Vec<(u64, Vec<Option<f64>>, Vec<f64>)> = Vec::new();
+        let mut warm_u: Vec<(u64, Vec<Option<f64>>, Vec<f64>)> = Vec::new();
+        let mut warm_obs: Vec<(u64, usize, Vec<Option<f64>>, Vec<f64>)> = Vec::new();
 
         // Precompute exact FWL orthogonalized features against `ext_active_ids` (`G_0`) for ALL
         // units outside `G_0` (NEVER skipping `bg_ids`!), then audit generalized innovations
@@ -1132,26 +1150,16 @@ impl UnifiedDynAgent {
                 };
                 let zr = wr * xc;
                 let zu = wu * xc;
-                let e_mr = reward - (r_pred + bg_delta - c_before * zr);
-                let e_mu = u_target - (u_pred - c_before * zu);
-                let (grp, gra, l_mr_norm) = if let Some(sr) = s_r_pre {
-                    let gp = CANON_VAR * (e_mr * e_mr - (e_mr - zr).powi(2)) / sr;
-                    let ga = CANON_VAR * (e_mr * e_mr - (e_mr - c_before * zr).powi(2)) / sr;
-                    (
-                        gp.clamp(-1.0, 1.0),
-                        ga.clamp(-1.0, 1.0),
-                        CANON_VAR * e_mr * e_mr / sr,
-                    )
+                let e_mr = reward - (r_pred + bg_delta - zr);
+                let e_mu = u_target - (u_pred - zu);
+                let (gr, l_mr_norm) = if let Some(sr) = s_r_pre {
+                    let g = CANON_VAR * (e_mr * e_mr - (e_mr - zr).powi(2)) / sr;
+                    (g.clamp(-1.0, 1.0), CANON_VAR * e_mr * e_mr / sr)
                 } else {
-                    (0.0, 0.0, 0.0)
+                    (0.0, 0.0)
                 };
-                let gup = if use_td {
+                let gu = if use_td {
                     (e_mu * e_mu - (e_mu - zu).powi(2)).clamp(-1.0, 1.0)
-                } else {
-                    0.0
-                };
-                let gua = if use_td {
-                    (e_mu * e_mu - (e_mu - c_before * zu).powi(2)).clamp(-1.0, 1.0)
                 } else {
                     0.0
                 };
@@ -1170,14 +1178,11 @@ impl UnifiedDynAgent {
                         let wo = self.model.obs_core[act][d].weight(1 + ep);
                         let zo = wo * xc;
                         max_rel_zo = max_rel_zo.max(zo.abs() / so.sqrt());
-                        let e_mo = next_obs[d] - (obs_preds[d] - c_before * zo);
+                        let e_mo = next_obs[d] - (obs_preds[d] - zo);
                         l_mo_norm += CANON_VAR * (e_mo * e_mo / so) * inv_obs_var_cnt;
-                        let gd = (CANON_VAR * (e_mo * e_mo - (e_mo - zo).powi(2)) / s_res)
-                            .clamp(-1.0, 1.0);
-                        obs_ch_g.push(Some(gd));
-                        goa += CANON_VAR
-                            * ((e_mo * e_mo - (e_mo - c_before * zo).powi(2)) / so)
-                            * inv_obs_var_cnt;
+                        let dg = e_mo * e_mo - (e_mo - zo).powi(2);
+                        obs_ch_g.push(Some((CANON_VAR * dg / s_res).clamp(-1.0, 1.0)));
+                        goa += CANON_VAR * (dg / so) * inv_obs_var_cnt;
                     }
                     goa = goa.clamp(-1.0, 1.0);
                 }
@@ -1206,7 +1211,7 @@ impl UnifiedDynAgent {
                         ga
                     };
                 }
-                (grp, gup, gra, gua, goa, valid_r, valid_o, um, ac, obs_ch_g)
+                (gr, gu, gr, gu, goa, valid_r, valid_o, um, ac, obs_ch_g)
             } else {
                 let zr = u.w_trial[act] * x_perp;
                 let zu = if use_td { u.u_trial[act] * x_perp } else { 0.0 };
@@ -1342,10 +1347,6 @@ impl UnifiedDynAgent {
                 })
                 .collect();
             let obs_ch_passed = obs_ch_passed_vec.iter().any(|&b| b);
-            let obs_ch_stay = u
-                .obs_stat
-                .iter()
-                .any(|st_d| st_d.gain_mean() > 0.5 * ACTIVATE_MIN_GAIN && st_d.t_stat() >= 1.5);
             let pred_passed = r_passed || obs_ch_passed;
             if ext_pos.is_none() && r_passed {
                 r_valid_bg[idx] = true;
@@ -1376,8 +1377,6 @@ impl UnifiedDynAgent {
             if u.fixed_seed {
                 desired_ext.push(u.id);
             } else {
-                let act_stay =
-                    ext_pos.is_some() && (act_evidence_holds || (unit_mastery && u.act_proven));
                 let act_join = valid_probs.is_some()
                     && ext_pos.is_none()
                     && can_ext_join
@@ -1392,14 +1391,10 @@ impl UnifiedDynAgent {
                         ACTIVATE_T_STAT,
                         var_prior,
                     );
-                let stay_ext = (ext_pos.is_some()
-                    && u.x_var >= MIN_X_VAR
-                    && ((u.stat.gain_mean() > 0.5 * ACTIVATE_MIN_GAIN && t_pred >= 1.5)
-                        || obs_ch_stay))
-                    || act_stay
-                    || unit_mastery;
+                // ALL external active exits go strictly through unified `OrgProposal` (Contract / Swap);
+                // `mod.rs` only handles free-slot additions and latent-only `L` transitions.
                 let ext_join = ext_pos.is_none() && can_ext_join && (pred_passed || act_join);
-                let wants_ext = stay_ext || ext_join;
+                let wants_ext = ext_pos.is_some() || ext_join;
                 let wants_latent = !wants_ext
                     && ((c_before == 0.0 && !core_full && state_promo[idx])
                         || (c_before > 0.0 && ext_pos.is_none() && state_stay[idx]));
@@ -1410,22 +1405,14 @@ impl UnifiedDynAgent {
                     if act_join {
                         u.act_proven = true;
                     }
-                }
-                if !wants_ext {
+                } else {
                     u.act_proven = false;
-                    if ext_pos.is_some() {
-                        u.act_stat = TwoArmStat::new();
-                        if self.model.cfg.dormant_mode != DormantMode::Off {
-                            u.w_trial.fill(0.0);
-                            u.w_sxx.fill(0.0);
-                            u.stat = super::unified_stats::BlockStat::new();
-                        }
-                    }
                 }
                 if (c_before == 0.0) != (u.c == 0.0) || (ext_pos.is_some() != wants_ext) {
                     core_dirty = true;
-                    // Strictly directional warm-start on `ext_active_ids` entry:
-                    // ONLY hand off weights on the exact target(s) the unit statistically passed!
+                    // Strictly directional & action-local warm-start on `ext_active_ids` entry:
+                    // ONLY warm-start the executed action `act` so unexecuted actions keep BOTH
+                    // their fixed origin `w[0]` AND their entire function `f_a(x)` bit-exact!
                     if ext_pos.is_none() && wants_ext && (act_gated_full || pred_obs_on) {
                         let qp = if ext_active_snap.is_empty() {
                             vec![u.x_mean]
@@ -1433,16 +1420,20 @@ impl UnifiedDynAgent {
                             u.q_proj.clone()
                         };
                         if r_passed || act_join {
-                            warm_r.push((u.id, u.w_trial.clone(), qp.clone()));
+                            let mut wr = vec![None; act_dim];
+                            wr[act] = Some(u.w_trial[act]);
+                            warm_r.push((u.id, wr, qp.clone()));
                             if use_td {
-                                warm_u.push((u.id, u.u_trial.clone(), qp.clone()));
+                                let mut wu = vec![None; act_dim];
+                                wu[act] = Some(u.u_trial[act]);
+                                warm_u.push((u.id, wu, qp.clone()));
                             }
                         }
                         if pred_obs_on && u.w_obs_trial.len() == act_dim {
                             for (d, &passed_d) in obs_ch_passed_vec.iter().enumerate() {
                                 if passed_d {
-                                    let w_o: Vec<f64> =
-                                        (0..act_dim).map(|a| u.w_obs_trial[a][d]).collect();
+                                    let mut w_o = vec![None; act_dim];
+                                    w_o[act] = Some(u.w_obs_trial[act][d]);
                                     warm_obs.push((u.id, d, w_o, qp.clone()));
                                 }
                             }
@@ -1535,24 +1526,10 @@ impl UnifiedDynAgent {
             );
         }
 
-        let org_decision = if self.model.org_shadow.has_active_proposal() {
-            self.update_and_decide_org_shadow(
-                cur_step,
-                &states_before,
-                act,
-                reward,
-                next_obs,
-                pred_obs_on,
-                s_r_pre,
-                var_prior,
-                min_act_gain,
-                mastery_silence,
-            )
-        } else {
-            OrgDecision::None
-        };
-
-        // 5. Update strictly linear fixed-origin RLS heads & post-evaluation target variances `S_{k, t}`.
+        // 5. Update strictly linear fixed-origin RLS heads & post-evaluation target variances `S_{k, t}`
+        // BEFORE shadow Phase B so `prop` updates its slopes around pre-update `w[0]` and then syncs
+        // ONLY the executed action's post-update origin `r_core[act].w[0]` / `obs_core[act][d].w[0]`
+        // (keeping `prop.w[0] == inc.w[0]` bit-exact for ALL actions before verdict & commit!).
         self.update_readouts_and_variances(
             act,
             reward,
@@ -1570,6 +1547,20 @@ impl UnifiedDynAgent {
             use_td,
             v_next_obs,
             u_target,
+        );
+
+        let org_decision = self.update_and_decide_org_shadow(
+            cur_step,
+            &states_before,
+            act,
+            reward,
+            next_obs,
+            pred_obs_on,
+            s_r_pre,
+            &s_obs_res_hist,
+            var_prior,
+            min_act_gain,
+            mastery_silence,
         );
 
         // Apply free-slot membership sync, then unified whole-organization transitions (Swap / AddPair / Drop).

@@ -52,6 +52,7 @@ fn sample_p(probs: &[f64], rng: &mut u64) -> usize {
 }
 
 #[test]
+#[ignore = "Superseded by Stage 13.9 (see docs/SPEC-STAGE13.9.md): 1a asserts pre-13.9 global-mean intercept drift on unexecuted action, replaced by fixed-origin contract_preserving_origin"]
 fn dev131_1_bugs_and_full_scale_wn_silence() {
     // 1a: P0-A evict_cone exact intercept compensation when a root starves and cone-evicts an active child.
     for (label, trophic_share, flip_prob) in [
