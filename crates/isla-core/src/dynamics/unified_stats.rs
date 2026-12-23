@@ -147,6 +147,44 @@ pub enum OrgCommitKind {
     RiskOvercomeContraction,
 }
 
+/// Source path that initiated an external active membership (`ext_active_ids`) commit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExtTransitionSource {
+    /// Manual initial fixed-seed insertion (`add_unit(..., fixed_seed = true)`).
+    FixedSeedInit,
+    /// Single-column free-slot promotion (`apply_membership_updates`).
+    FreeSlotJoin,
+    /// Unified whole-organization transition (`OrgProposal`: Expansion / Swap / Contraction).
+    OrgShadow(OrgCommitKind),
+    /// Starved-cone pool eviction removing an externally active unit (`evict_cone`).
+    ConeEviction,
+}
+
+/// Provenance of the initial dormant-template weights seeded upon entering `ext_active_ids`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TemplateSeedSource {
+    /// Preserved a previously consolidated non-zero dormant template (`w_mem`).
+    ExistingConsolidated,
+    /// Seeded directly from the installed `r_core` column weights at entry.
+    InstalledReadout,
+    /// Installed `r_core` column was near-zero; fell back to `u.w_trial` (`FreeSlotJoin` parity).
+    TrialFallback,
+    /// Unit entered with zero installed weight and no prior non-zero template.
+    ZeroUnseeded,
+}
+
+/// Unified audit entry emitted by the single `commit_ext_membership_transition` commit path
+/// whenever `ext_active_ids` changes (`!added.is_empty() || !dropped.is_empty()`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtMembershipCommit {
+    pub step: u64,
+    pub source: ExtTransitionSource,
+    pub added: Vec<u64>,
+    pub dropped: Vec<u64>,
+    pub template_seeds: Vec<(u64, TemplateSeedSource)>,
+    pub certified_dormant_returns: Vec<u64>,
+}
+
 /// Read-only audit snapshot of the most recent committed `OrgProposal(S -> S')`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OrgCommitAudit {
@@ -338,7 +376,10 @@ pub struct UnifiedDynStats {
     pub capacity_displacements_total: u64,
     pub epistemic_contractions_total: u64,
     pub risk_overcome_contractions_total: u64,
+    pub ext_free_joins_total: u64,
+    pub ext_cone_evicts_total: u64,
     pub last_org_commit: Option<OrgCommitAudit>,
+    pub step_ext_transitions: Vec<ExtMembershipCommit>,
     pub prefer_latent_rollout: bool,
     pub arbiter_adv_ema: f64,
     pub arbiter_n: u64,

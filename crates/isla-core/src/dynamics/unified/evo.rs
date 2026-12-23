@@ -12,13 +12,46 @@ use crate::dynamics::unified_nom::{
     pick_by_residual_unified,
 };
 use crate::dynamics::unified_stats::{
-    BlockStat, KahanSum, LinRls, ProjCov, UniUnit, cornish_fisher_t,
+    BlockStat, ExtMembershipCommit, ExtTransitionSource, KahanSum, LinRls, ProjCov,
+    TemplateSeedSource, UniUnit, cornish_fisher_t,
 };
 use crate::dynamics::{SignedSrc, Src};
 
+pub(super) type WarmEntry1D = (u64, Vec<Option<f64>>, Vec<f64>);
+pub(super) type WarmEntryObs = (u64, usize, Vec<Option<f64>>, Vec<f64>);
+
+/// Readout installation payload passed into the single unified external-membership commit path.
+pub(super) enum ExtReadoutInstall {
+    WarmStart {
+        warm_r: Vec<WarmEntry1D>,
+        warm_u: Vec<WarmEntry1D>,
+        warm_obs: Vec<WarmEntryObs>,
+    },
+    PlannedHeads {
+        r_heads: Vec<LinRls>,
+        obs_heads: Vec<Vec<LinRls>>,
+        expected_ext: Vec<u64>,
+    },
+}
+
+/// Explicit parity flags preserving bit-exact `b7bc172` semantics across commit sources so
+/// architectural consolidation is cleanly separated from behavioral ablations.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ExtCommitParityOpts {
+    pub(super) run_sync: bool,
+    pub(super) run_dormant_accounting: bool,
+    /// When `true` (`FreeSlotJoin`), near-zero installed `r_core` weights fall back to `u.w_trial`
+    /// for initial dormant-template seeding; when `false` (`OrgShadow`), installed weights are used.
+    pub(super) allow_w_trial_fallback: bool,
+    /// When `true` (`OrgShadow`), dormant returns that certified skip `on_non_dormant_promotion`.
+    pub(super) skip_non_dormant_if_cert: bool,
+    /// When `true` (`FreeSlotJoin`), prune newly activated members from `dormant` immediately.
+    pub(super) prune_dormant_after: bool,
+}
+
 impl UnifiedDynAgent {
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn sync_active_core_with_old_means(
+    fn sync_active_core_with_old_means(
         &mut self,
         old_ext_means: &[f64],
         old_active_means: &[f64],
@@ -553,6 +586,185 @@ impl UnifiedDynAgent {
         grad_sum.clamp(-2.0, 2.0)
     }
 
+    /// Single compile-time-enforced commit path for ALL external active membership (`ext_active_ids`)
+    /// changes (`FixedSeedInit`, `FreeSlotJoin`, `OrgShadow`, `ConeEviction`). Unifies readout
+    /// sync/installation, dormant return certification, template seeding provenance, and per-step
+    /// audit emission so every external member add/drop is attributed with zero duplicates.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn commit_ext_membership_transition(
+        &mut self,
+        source: ExtTransitionSource,
+        old_ext_ids: &[u64],
+        old_ext_means: &[f64],
+        old_active_means: &[f64],
+        desired_ext: &[u64],
+        had_dormant: bool,
+        pre_promo_meta: &[(u64, bool, Vec<f64>)],
+        readout_install: ExtReadoutInstall,
+        opts: ExtCommitParityOpts,
+    ) {
+        if opts.run_sync {
+            match readout_install {
+                ExtReadoutInstall::WarmStart {
+                    warm_r,
+                    warm_u,
+                    warm_obs,
+                } => {
+                    self.sync_active_core_with_old_means(
+                        old_ext_means,
+                        old_active_means,
+                        desired_ext,
+                        &warm_r,
+                        &warm_u,
+                        &warm_obs,
+                    );
+                }
+                ExtReadoutInstall::PlannedHeads {
+                    r_heads,
+                    obs_heads,
+                    expected_ext,
+                } => {
+                    self.sync_active_core_with_old_means(
+                        old_ext_means,
+                        old_active_means,
+                        desired_ext,
+                        &[],
+                        &[],
+                        &[],
+                    );
+                    if self.model.ext_active_ids == expected_ext {
+                        for (a, nh) in r_heads.into_iter().enumerate() {
+                            self.model.r_core[a] = nh;
+                        }
+                        let act_dim = self.model.cfg.act_dim;
+                        if self.model.cfg.predict_obs && obs_heads.len() == act_dim {
+                            for (a, row) in obs_heads.into_iter().enumerate() {
+                                for (d, nh) in row.into_iter().enumerate() {
+                                    self.model.obs_core[a][d] = nh;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let final_ext = self.model.ext_active_ids.clone();
+        let added: Vec<u64> = final_ext
+            .iter()
+            .copied()
+            .filter(|id| !old_ext_ids.contains(id))
+            .collect();
+        let dropped: Vec<u64> = old_ext_ids
+            .iter()
+            .copied()
+            .filter(|id| !final_ext.contains(id))
+            .collect();
+
+        let d_mode = self.model.cfg.dormant_mode;
+        let dorm_on = d_mode != crate::dynamics::unified_stats::DormantMode::Off;
+        let mut template_seeds = Vec::with_capacity(added.len());
+        let mut certified_dormant_returns = Vec::new();
+
+        if opts.run_dormant_accounting {
+            let mut any_fresh_non_dormant = false;
+            let act_dim = self.model.cfg.act_dim;
+            for &pid in &added {
+                let (was_proven, old_wm) = pre_promo_meta
+                    .iter()
+                    .find(|(id, _, _)| *id == pid)
+                    .map_or_else(
+                        || {
+                            self.model
+                                .units
+                                .iter()
+                                .find(|u| u.id == pid)
+                                .map_or((false, Vec::new()), |u| (u.proven, u.w_mem.clone()))
+                        },
+                        |(_, p, wm)| (*p, wm.clone()),
+                    );
+                let cert = if dorm_on {
+                    self.model
+                        .dormant
+                        .commit_effective_promotion(d_mode, pid, &old_wm)
+                } else {
+                    false
+                };
+                if cert {
+                    certified_dormant_returns.push(pid);
+                }
+                if let Some(ep) = final_ext.iter().position(|&id| id == pid) {
+                    let installed_w: Vec<f64> =
+                        self.model.r_core.iter().map(|h| h.weight(1 + ep)).collect();
+                    if let Some(cu) = self.model.units.iter_mut().find(|u| u.id == pid) {
+                        let has_installed = installed_w.iter().any(|w| w.abs() > 1e-12);
+                        let (seed_w, seed_src) = if has_installed {
+                            (installed_w, TemplateSeedSource::InstalledReadout)
+                        } else if opts.allow_w_trial_fallback {
+                            let has_trial = cu.w_trial.iter().any(|w| w.abs() > 1e-12);
+                            let src = if has_trial {
+                                TemplateSeedSource::TrialFallback
+                            } else if cu.w_mem.len() == act_dim
+                                && cu.w_mem.iter().any(|w| w.abs() > 1e-12)
+                            {
+                                TemplateSeedSource::ExistingConsolidated
+                            } else {
+                                TemplateSeedSource::ZeroUnseeded
+                            };
+                            (cu.w_trial.clone(), src)
+                        } else {
+                            let src = if cu.w_mem.len() == act_dim
+                                && cu.w_mem.iter().any(|w| w.abs() > 1e-12)
+                            {
+                                TemplateSeedSource::ExistingConsolidated
+                            } else {
+                                TemplateSeedSource::ZeroUnseeded
+                            };
+                            (installed_w, src)
+                        };
+                        DormantMemoryState::seed_template_on_activation(cu, &seed_w);
+                        template_seeds.push((pid, seed_src));
+                    }
+                }
+                if !was_proven && (!opts.skip_non_dormant_if_cert || !cert) {
+                    any_fresh_non_dormant = true;
+                }
+            }
+            if dorm_on {
+                if any_fresh_non_dormant {
+                    self.model
+                        .dormant
+                        .on_non_dormant_promotion(d_mode, had_dormant);
+                }
+                if opts.prune_dormant_after {
+                    self.model
+                        .dormant
+                        .prune_active(&self.model.units, &self.model.ext_active_ids);
+                }
+            }
+        }
+
+        if !added.is_empty() || !dropped.is_empty() {
+            match source {
+                ExtTransitionSource::FreeSlotJoin => {
+                    self.model.ext_free_joins_total += added.len() as u64;
+                }
+                ExtTransitionSource::ConeEviction => {
+                    self.model.ext_cone_evicts_total += dropped.len() as u64;
+                }
+                ExtTransitionSource::FixedSeedInit | ExtTransitionSource::OrgShadow(_) => {}
+            }
+            self.model.step_ext_transitions.push(ExtMembershipCommit {
+                step: self.model.step,
+                source,
+                added,
+                dropped,
+                template_seeds,
+                certified_dormant_returns,
+            });
+        }
+    }
+
     #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     pub(super) fn apply_membership_updates(
         &mut self,
@@ -581,6 +793,7 @@ impl UnifiedDynAgent {
             qp
         };
         let mut pre_promo_meta: Vec<(u64, bool, Vec<f64>)> = Vec::new();
+        let mut wr = warm_r;
         if core_dirty {
             for &eid in &desired_ext {
                 if !old_ext_ids.contains(&eid)
@@ -589,7 +802,6 @@ impl UnifiedDynAgent {
                     pre_promo_meta.push((u.id, u.proven, u.w_mem.clone()));
                 }
             }
-            let mut wr = warm_r;
             if dorm_on {
                 for &(id, _, _) in &pre_promo_meta {
                     if let Some(dw) = self.model.dormant.peek_promoted_warm_weights(id) {
@@ -609,65 +821,28 @@ impl UnifiedDynAgent {
                     }
                 }
             }
-            self.sync_active_core_with_old_means(
-                &old_ext_means,
-                &old_active_means,
-                &desired_ext,
-                &wr,
-                &warm_u,
-                &warm_obs,
-            );
         }
-
-        // Interface-independent promotion accounting driven strictly by `ext_active_ids`!
-        let mut any_fresh_non_dormant = false;
-        let final_ext = self.model.ext_active_ids.clone();
-        for (ep, &pid) in final_ext.iter().enumerate() {
-            if old_ext_ids.contains(&pid) {
-                continue;
-            }
-            let (was_proven, old_wm) = pre_promo_meta
-                .iter()
-                .find(|(id, _, _)| *id == pid)
-                .map_or_else(
-                    || {
-                        self.model
-                            .units
-                            .iter()
-                            .find(|u| u.id == pid)
-                            .map_or((false, Vec::new()), |u| (u.proven, u.w_mem.clone()))
-                    },
-                    |(_, p, wm)| (*p, wm.clone()),
-                );
-            if dorm_on {
-                self.model
-                    .dormant
-                    .commit_effective_promotion(d_mode, pid, &old_wm);
-            }
-            let installed_w: Vec<f64> =
-                self.model.r_core.iter().map(|h| h.weight(1 + ep)).collect();
-            if let Some(cu) = self.model.units.iter_mut().find(|u| u.id == pid) {
-                let seed_w = if installed_w.iter().any(|w| w.abs() > 1e-12) {
-                    installed_w
-                } else {
-                    cu.w_trial.clone()
-                };
-                DormantMemoryState::seed_template_on_activation(cu, &seed_w);
-            }
-            if !was_proven {
-                any_fresh_non_dormant = true;
-            }
-        }
-        if dorm_on {
-            if any_fresh_non_dormant {
-                self.model
-                    .dormant
-                    .on_non_dormant_promotion(d_mode, had_dormant);
-            }
-            self.model
-                .dormant
-                .prune_active(&self.model.units, &self.model.ext_active_ids);
-        }
+        self.commit_ext_membership_transition(
+            ExtTransitionSource::FreeSlotJoin,
+            &old_ext_ids,
+            &old_ext_means,
+            &old_active_means,
+            &desired_ext,
+            had_dormant,
+            &pre_promo_meta,
+            ExtReadoutInstall::WarmStart {
+                warm_r: wr,
+                warm_u,
+                warm_obs,
+            },
+            ExtCommitParityOpts {
+                run_sync: core_dirty,
+                run_dormant_accounting: true,
+                allow_w_trial_fallback: true,
+                skip_non_dormant_if_cert: false,
+                prune_dormant_after: true,
+            },
+        );
     }
 
     pub(super) fn ancestor_cone(&self, roots: &[u64]) -> Vec<u64> {
@@ -945,20 +1120,32 @@ impl UnifiedDynAgent {
             self.model.bg_ids = kept_bg;
         }
         if active_removed {
-            let kept_ext: Vec<u64> = self
-                .model
-                .ext_active_ids
+            let old_ext_ids = self.model.ext_active_ids.clone();
+            let kept_ext: Vec<u64> = old_ext_ids
                 .iter()
                 .copied()
                 .filter(|id| !cone.contains(id))
                 .collect();
-            self.sync_active_core_with_old_means(
+            self.commit_ext_membership_transition(
+                ExtTransitionSource::ConeEviction,
+                &old_ext_ids,
                 &old_ext_means,
                 &old_active_means,
                 &kept_ext,
+                false,
                 &[],
-                &[],
-                &[],
+                ExtReadoutInstall::WarmStart {
+                    warm_r: Vec::new(),
+                    warm_u: Vec::new(),
+                    warm_obs: Vec::new(),
+                },
+                ExtCommitParityOpts {
+                    run_sync: true,
+                    run_dormant_accounting: false,
+                    allow_w_trial_fallback: false,
+                    skip_non_dormant_if_cert: false,
+                    prune_dormant_after: false,
+                },
             );
         }
     }

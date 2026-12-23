@@ -511,3 +511,194 @@ fn pinned_origin_shadow_preserves_partial_cov_and_gamma_td_origin() {
     assert_eq!(audit.kind, OrgCommitKind::CapacityDisplacement);
     assert!(audit.action_pert_r[1].2 > audit.action_pert_r[1].1 + 0.4);
 }
+
+#[test]
+fn unified_ext_membership_commit_attributes_all_deltas_with_zero_duplicates() {
+    use crate::dynamics::unified_stats::{ExtMembershipCommit, ExtTransitionSource};
+
+    let check_step = |prev: &[u64], cur: &[u64], commits: &[ExtMembershipCommit]| {
+        let mut sim = prev.to_vec();
+        for c in commits {
+            let mut seen_a = Vec::new();
+            for &id in &c.added {
+                assert!(!seen_a.contains(&id), "duplicate added id {id}");
+                seen_a.push(id);
+                assert!(!sim.contains(&id), "added id {id} already active");
+                sim.push(id);
+            }
+            let mut seen_d = Vec::new();
+            for &id in &c.dropped {
+                assert!(!seen_d.contains(&id), "duplicate dropped id {id}");
+                seen_d.push(id);
+                let pos = sim
+                    .iter()
+                    .position(|&x| x == id)
+                    .expect("dropped id absent");
+                sim.remove(pos);
+            }
+        }
+        sim.sort_unstable();
+        let mut cur_s = cur.to_vec();
+        cur_s.sort_unstable();
+        assert_eq!(sim, cur_s, "unattributed ext_active_ids delta!");
+    };
+
+    // 1. FixedSeedInit + FreeSlotJoin + OrgShadow (Swap & Contraction)
+    let mut cfg = UnifiedDynConfig::new(2, 2, 13909);
+    cfg.substeps = 1;
+    cfg.max_units = 6;
+    cfg.max_active_units = 2;
+    cfg.enable_evolution = false;
+    cfg.enable_gating = false;
+    cfg.enable_org_shadow = true;
+    cfg.dormant_mode = crate::dynamics::unified_stats::DormantMode::MetaLearned;
+    let mut ag = UnifiedDynAgent::new(cfg);
+    let u0 = ag.add_unit(
+        SignedSrc::new(Src::Obs(0), false),
+        SignedSrc::ONE,
+        SignedSrc::ONE,
+        1.0,
+        true,
+    );
+    let ext0: Vec<u64> = ag
+        .units()
+        .into_iter()
+        .filter(|u| u.ext_grounded)
+        .map(|u| u.id)
+        .collect();
+    assert_eq!(ext0, vec![u0]);
+    assert_eq!(ag.stats().step_ext_transitions.len(), 1);
+    assert_eq!(
+        ag.stats().step_ext_transitions[0].source,
+        ExtTransitionSource::FixedSeedInit
+    );
+
+    let _u1 = ag.add_unit(
+        SignedSrc::new(Src::Obs(1), false),
+        SignedSrc::ONE,
+        SignedSrc::ONE,
+        1.0,
+        false,
+    );
+    let mut rng = 0x5152_1399u64;
+    let mut o = [rng_sign(&mut rng), rng_sign(&mut rng)];
+    ag.step_observe(&o, None);
+    let mut prev_ext = ext0;
+    let mut saw_free_join = false;
+    let mut saw_org_drop = false;
+    for t in 0..3_200usize {
+        let a = t & 1;
+        let r = if t < 1_000 {
+            if a == 0 { 0.8 * o[0] } else { 0.8 * o[1] }
+        } else {
+            0.2 * rng_sign(&mut rng)
+        };
+        o = [rng_sign(&mut rng), rng_sign(&mut rng)];
+        ag.step_transition_with_policy(a, Some(&[0.5, 0.5]), r, &o, false, true);
+        let cur_ext: Vec<u64> = ag
+            .units()
+            .into_iter()
+            .filter(|u| u.ext_grounded)
+            .map(|u| u.id)
+            .collect();
+        let st = ag.stats();
+        check_step(&prev_ext, &cur_ext, &st.step_ext_transitions);
+        for c in &st.step_ext_transitions {
+            if c.source == ExtTransitionSource::FreeSlotJoin {
+                saw_free_join = true;
+            }
+            if matches!(
+                c.source,
+                ExtTransitionSource::OrgShadow(
+                    OrgCommitKind::EpistemicContraction | OrgCommitKind::RiskOvercomeContraction
+                )
+            ) {
+                saw_org_drop = true;
+            }
+        }
+        prev_ext = cur_ext;
+        if t == 600 {
+            // Mid-run save/load byte-exact continuation + learn=false model_bytes() identity
+            let b_pre = save_bytes(&ag).expect("save");
+            let m_pre = ag.model_bytes();
+            let mut frozen = load_bytes::<UnifiedDynAgent>(&b_pre).expect("load");
+            frozen.step_transition_with_policy(
+                0,
+                Some(&[0.5, 0.5]),
+                0.1,
+                &[0.5, -0.5],
+                false,
+                false,
+            );
+            assert_eq!(frozen.model_bytes(), m_pre);
+        }
+    }
+    assert!(saw_free_join, "expected FreeSlotJoin commit");
+    assert!(saw_org_drop, "expected OrgShadow contraction commit");
+    assert!(ag.stats().ext_free_joins_total >= 1);
+
+    // 2. ConeEviction attribution when trophic_share == 0.0 starves an active descendant's root
+    let mut ecfg = UnifiedDynConfig::new(2, 2, 9100);
+    ecfg.substeps = 2;
+    ecfg.max_units = 3;
+    ecfg.max_active_units = 2;
+    ecfg.grace_steps = 400;
+    ecfg.mutate_interval = 4;
+    ecfg.enable_gating = false;
+    ecfg.trophic_share = 0.0;
+    let mut eag = UnifiedDynAgent::new(ecfg);
+    let ur = eag.add_unit(
+        SignedSrc::new(Src::Obs(0), false),
+        SignedSrc::ONE,
+        SignedSrc::ONE,
+        1.0,
+        false,
+    );
+    let _uc = eag.add_unit(
+        SignedSrc::new(Src::Unit(ur), false),
+        SignedSrc::new(Src::Obs(1), false),
+        SignedSrc::ONE,
+        1.0,
+        false,
+    );
+    let _ud = eag.add_unit(
+        SignedSrc::new(Src::Obs(1), false),
+        SignedSrc::ONE,
+        SignedSrc::ONE,
+        0.5,
+        false,
+    );
+    let mut er = 9100u64 * 1009 + 1;
+    let mut eo = [rng_sign(&mut er), rng_sign(&mut er)];
+    eag.step_observe(&eo, None);
+    let mut eprev = Vec::new();
+    let mut saw_cone_evict = false;
+    for _ in 0..4_000usize {
+        er ^= er << 13;
+        er ^= er >> 7;
+        er ^= er << 17;
+        let a = (er & 1) as usize;
+        let r = f64::from((a == 1) == (eo[0] * eo[1] > 0.0));
+        eo = [rng_sign(&mut er), rng_sign(&mut er)];
+        eag.step_transition(a, r, &eo, false, true);
+        let ecur: Vec<u64> = eag
+            .units()
+            .into_iter()
+            .filter(|u| u.ext_grounded)
+            .map(|u| u.id)
+            .collect();
+        let st = eag.stats();
+        check_step(&eprev, &ecur, &st.step_ext_transitions);
+        if st
+            .step_ext_transitions
+            .iter()
+            .any(|c| c.source == ExtTransitionSource::ConeEviction)
+        {
+            saw_cone_evict = true;
+            break;
+        }
+        eprev = ecur;
+    }
+    assert!(saw_cone_evict, "expected ConeEviction commit record");
+    assert!(eag.stats().ext_cone_evicts_total >= 1);
+}

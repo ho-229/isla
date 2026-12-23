@@ -29,11 +29,13 @@ use super::unified_stats::{
 };
 pub use super::unified_stats::{
     CompositeCreditSnap, CompositePolicy, CompositeWinner, DormantMetaSnap, DormantMode,
-    HeadPerturbationAudit, OrgCommitAudit, OrgCommitKind, ProbeOverrides, RolloutMode,
-    UnifiedDynConfig, UnifiedDynStats, UnifiedUnitInfo,
+    ExtMembershipCommit, ExtTransitionSource, HeadPerturbationAudit, OrgCommitAudit, OrgCommitKind,
+    ProbeOverrides, RolloutMode, TemplateSeedSource, UnifiedDynConfig, UnifiedDynStats,
+    UnifiedUnitInfo,
 };
 use super::{SignedSrc, Src};
 use dormant::{DormantMemoryState, DormantQueryRef};
+use evo::{ExtCommitParityOpts, ExtReadoutInstall};
 use latent::{ArbiterTicket, CompositeTicket, CompositeUsageHead, TRIAL_RLS_LAMBDA};
 use org_shadow::OrgShadowState;
 pub use rollout::{RolloutStep, RolloutView};
@@ -118,6 +120,12 @@ struct UnifiedModel {
     dormant: DormantMemoryState,
     #[serde(default)]
     org_shadow: OrgShadowState,
+    #[serde(default)]
+    step_ext_transitions: Vec<ExtMembershipCommit>,
+    #[serde(default)]
+    ext_free_joins_total: u64,
+    #[serde(default)]
+    ext_cone_evicts_total: u64,
 }
 
 /// Lightweight fast dynamical runtime state cloned for read-only internal rollouts (`RolloutView`).
@@ -405,6 +413,9 @@ impl UnifiedDynAgent {
                 rng,
                 dormant: DormantMemoryState::default(),
                 org_shadow: OrgShadowState::default(),
+                step_ext_transitions: Vec::new(),
+                ext_free_joins_total: 0,
+                ext_cone_evicts_total: 0,
             },
             rt: DynRuntime {
                 states: Vec::new(),
@@ -501,17 +512,31 @@ impl UnifiedDynAgent {
         self.rt.states.push((id, 0.0));
         self.rt.v_states.push((id, 0.0));
         if active {
-            let mut next_ext = self.model.ext_active_ids.clone();
+            let old_ext_ids = self.model.ext_active_ids.clone();
+            let mut next_ext = old_ext_ids.clone();
             next_ext.push(id);
-            let old_ext_means = self.unit_means_for(&self.model.ext_active_ids);
+            let old_ext_means = self.unit_means_for(&old_ext_ids);
             let old_act_means = self.unit_means_for(&self.model.active_ids);
-            self.sync_active_core_with_old_means(
+            self.commit_ext_membership_transition(
+                ExtTransitionSource::FixedSeedInit,
+                &old_ext_ids,
                 &old_ext_means,
                 &old_act_means,
                 &next_ext,
+                false,
                 &[],
-                &[],
-                &[],
+                ExtReadoutInstall::WarmStart {
+                    warm_r: Vec::new(),
+                    warm_u: Vec::new(),
+                    warm_obs: Vec::new(),
+                },
+                ExtCommitParityOpts {
+                    run_sync: true,
+                    run_dormant_accounting: false,
+                    allow_w_trial_fallback: false,
+                    skip_non_dormant_if_cert: false,
+                    prune_dormant_after: false,
+                },
             );
         }
         id
@@ -768,6 +793,7 @@ impl UnifiedDynAgent {
             self.composite_ticket = None;
             return;
         }
+        self.model.step_ext_transitions.clear();
 
         // Expand monotonic power-of-two observation envelope on tick 0 if initial obs exceeded 1.0
         if self.model.step == 0 && !self.rt.last_obs.is_empty() {

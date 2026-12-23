@@ -850,8 +850,17 @@ pub(super) fn check_coordinate_and_rollout() -> bool {
         let audit_ok = pag.stats().last_org_commit.is_some_and(|c| {
             c.action_pert_r.len() == 2 && c.action_pert_r[1].2 > c.action_pert_r[1].1 + 0.4
         });
-        if pag.stats().swaps_total == sw_pre || !audit_ok {
-            println!("  [FAIL] Stage 13.9 pinned-origin swap or D_old/D_full audit failed!");
+        let ext_ledger_ok = pag.stats().step_ext_transitions.len() == 1
+            && pag.stats().step_ext_transitions[0].source
+                == isla_core::ExtTransitionSource::OrgShadow(
+                    isla_core::OrgCommitKind::CapacityDisplacement,
+                )
+            && pag.stats().step_ext_transitions[0].added.len() == 1
+            && pag.stats().step_ext_transitions[0].dropped.len() == 1;
+        if pag.stats().swaps_total == sw_pre || !audit_ok || !ext_ledger_ok {
+            println!(
+                "  [FAIL] Stage 13.9 pinned-origin swap, D_old/D_full, or unified ext ledger audit failed!"
+            );
             return false;
         }
     }

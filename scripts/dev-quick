@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Fast isolated local dev-test runner (does NOT touch Cargo.toml or formal release builds).
+# Usage:
+#   ./scripts/dev-quick core
+#   ./scripts/dev-quick stage13_9_dev [filter]
+#   ./scripts/dev-quick stage13_9_eng_parity [filter]
+set -euo pipefail
+if [[ ! -f crates/isla-core/Cargo.toml || ! -f crates/isla-lab/Cargo.toml ]]; then
+    echo 'Run from the ISLA repository root.' >&2
+    exit 2
+fi
+suite=${1:-stage13_9_dev}
+if (( $# )); then shift; fi
+if [[ "$suite" == core ]]; then
+    sel=(-p isla-core --lib)
+elif [[ "$suite" =~ ^[a-zA-Z0-9_]+$ && -f "crates/isla-lab/tests/$suite.rs" ]]; then
+    sel=(-p isla-lab --test "$suite")
+else
+    echo 'Expected core or an existing test name in crates/isla-lab/tests.' >&2
+    exit 2
+fi
+export CARGO_TARGET_DIR="${ISLA_DEV_TARGET_DIR:-$PWD/target/isla-dev-fast}"
+export CARGO_PROFILE_RELEASE_LTO=off
+export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+export CARGO_PROFILE_RELEASE_INCREMENTAL=true
+export RUSTFLAGS="-D warnings"
+export ISLA_THREADS="${ISLA_THREADS:-8}"
+exec cargo test --release --offline -j 2 "${sel[@]}" -- --test-threads=1 --nocapture "$@"

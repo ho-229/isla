@@ -734,7 +734,10 @@ impl UnifiedDynAgent {
                 .model
                 .org_shadow
                 .risk_overcome_contractions_total,
+            ext_free_joins_total: self.model.ext_free_joins_total,
+            ext_cone_evicts_total: self.model.ext_cone_evicts_total,
             last_org_commit: self.model.org_shadow.last_commit.clone(),
+            step_ext_transitions: self.model.step_ext_transitions.clone(),
             prefer_latent_rollout: self.model.prefer_latent_rollout(),
             arbiter_adv_ema: self.model.arbiter_adv_ema,
             arbiter_n: self.model.arbiter_n,

@@ -23,8 +23,9 @@ pub use takeover::{
 };
 pub use unified::{
     CompositeCreditSnap, CompositePolicy, CompositeWinner, DormantMetaSnap, DormantMode,
-    HeadPerturbationAudit, OrgCommitAudit, OrgCommitKind, ProbeOverrides, RolloutMode, RolloutStep,
-    RolloutView, UnifiedDynAgent, UnifiedDynConfig, UnifiedDynStats, UnifiedUnitInfo,
+    ExtMembershipCommit, ExtTransitionSource, HeadPerturbationAudit, OrgCommitAudit, OrgCommitKind,
+    ProbeOverrides, RolloutMode, RolloutStep, RolloutView, TemplateSeedSource, UnifiedDynAgent,
+    UnifiedDynConfig, UnifiedDynStats, UnifiedUnitInfo,
 };
 
 /// Anonymous signal source feeding any of a unit's three ports `(j, k, l)`.

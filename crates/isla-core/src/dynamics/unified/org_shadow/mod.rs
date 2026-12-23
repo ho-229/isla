@@ -17,6 +17,7 @@ mod tests;
 
 use serde::{Deserialize, Serialize};
 
+use super::evo::{ExtCommitParityOpts, ExtReadoutInstall};
 use super::{
     ACTIVATE_EVAL_BLOCKS, ACTIVATE_MIN_GAIN, ACTIVATE_T_STAT, CANON_VAR, MIN_JOIN_BLOCKS,
     MIN_JOIN_EFF, MIN_SWAP_BLOCKS, MIN_SWAP_EFF, MIN_X_VAR, UnifiedDynAgent, disagreement_arms,
@@ -24,8 +25,8 @@ use super::{
 };
 use crate::dynamics::unified_nom::{HIST_LEN, HistFrame, lookup_state};
 use crate::dynamics::unified_stats::{
-    BlockStat, HeadPerturbationAudit, IPW_MIN_PROB, LinRls, OrgCommitAudit, OrgCommitKind,
-    TwoArmStat, cornish_fisher_t,
+    BlockStat, ExtTransitionSource, HeadPerturbationAudit, IPW_MIN_PROB, LinRls, OrgCommitAudit,
+    OrgCommitKind, TwoArmStat, cornish_fisher_t,
 };
 
 const SHADOW_MAX_AGE: u64 = 1024;
@@ -1363,8 +1364,6 @@ impl UnifiedDynAgent {
         }
         let act_dim = self.model.cfg.act_dim;
         let obs_dim = self.model.cfg.obs_dim;
-        let d_mode = self.model.cfg.dormant_mode;
-        let dorm_on = d_mode != crate::dynamics::unified_stats::DormantMode::Off;
 
         if let OrgDecisionInner::Commit {
             prop,
@@ -1460,54 +1459,27 @@ impl UnifiedDynAgent {
                     }
                 }
 
-                self.sync_active_core_with_old_means(
+                self.commit_ext_membership_transition(
+                    ExtTransitionSource::OrgShadow(audit.kind),
+                    &old_ext_ids,
                     &old_ext_means,
                     &old_active_means,
                     &prop.cand_ext,
-                    &[],
-                    &[],
-                    &[],
+                    had_dormant,
+                    &pre_meta,
+                    ExtReadoutInstall::PlannedHeads {
+                        r_heads: next_r_heads,
+                        obs_heads: next_obs_heads,
+                        expected_ext: prop.cand_ext.clone(),
+                    },
+                    ExtCommitParityOpts {
+                        run_sync: true,
+                        run_dormant_accounting: true,
+                        allow_w_trial_fallback: false,
+                        skip_non_dormant_if_cert: true,
+                        prune_dormant_after: false,
+                    },
                 );
-                if self.model.ext_active_ids == prop.cand_ext {
-                    for (a, nh) in next_r_heads.into_iter().enumerate() {
-                        self.model.r_core[a] = nh;
-                    }
-                    if self.model.cfg.predict_obs && next_obs_heads.len() == act_dim {
-                        for (a, row) in next_obs_heads.into_iter().enumerate() {
-                            for (d, nh) in row.into_iter().enumerate() {
-                                self.model.obs_core[a][d] = nh;
-                            }
-                        }
-                    }
-                }
-                let mut any_non_dorm_promo = false;
-                for (uid, was_proven, old_wm) in pre_meta {
-                    let mut cert = false;
-                    if dorm_on {
-                        cert = self
-                            .model
-                            .dormant
-                            .commit_effective_promotion(d_mode, uid, &old_wm);
-                    }
-                    if !was_proven && !cert {
-                        any_non_dorm_promo = true;
-                    }
-                    if let Some(ep) = self.model.ext_active_ids.iter().position(|&id| id == uid) {
-                        let installed_w: Vec<f64> =
-                            self.model.r_core.iter().map(|h| h.weight(1 + ep)).collect();
-                        if let Some(cu) = self.model.units.iter_mut().find(|u| u.id == uid) {
-                            crate::dynamics::unified::dormant::DormantMemoryState::seed_template_on_activation(
-                                cu,
-                                &installed_w,
-                            );
-                        }
-                    }
-                }
-                if dorm_on && any_non_dorm_promo {
-                    self.model
-                        .dormant
-                        .on_non_dormant_promotion(d_mode, had_dormant);
-                }
                 if is_swap {
                     self.model.swaps_total += 1;
                 }
