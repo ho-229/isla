@@ -1,7 +1,6 @@
 //! Fixed-origin strictly linear online RLS head (`LinRls`) with covariant column rescaling,
-//! action-local fixed-origin contraction (`contract_preserving_origin`), pinned-origin slope-only
-//! updates (`update_pinned_origin_with_mode_ex`), quadratic deployed perturbation decomposition,
-//! and opt-in prior-capped Kulhavy directional forgetting.
+//! action-local fixed-origin contraction (`contract_preserving_origin`), quadratic deployed
+//! perturbation decomposition, and opt-in prior-capped Kulhavy directional forgetting.
 
 use serde::{Deserialize, Serialize};
 
@@ -205,20 +204,14 @@ impl LinRls {
         }
     }
 
-    /// Pin the origin coordinate (`w[0], h[0], p[0, 0]`) strictly to an incumbent head `inc`,
-    /// decoupling origin-slope cross-covariance (`p[0, k] = p[k, 0] = 0` for `k >= 1`) while
-    /// keeping `P[1..d, 1..d]` strictly symmetric positive definite.
-    pub(super) fn sync_origin_from(&mut self, inc: &Self) {
-        let d = self.dim;
-        if d == 0 || inc.w.is_empty() || inc.p.is_empty() {
-            return;
-        }
-        self.w[0] = inc.w[0];
-        self.h[0] = inc.h[0];
-        self.p[0] = inc.p[0];
-        for k in 1..d {
-            self.p[k] = 0.0;
-            self.p[k * d] = 0.0;
+    /// Preserve intercept inverse-covariance `P[0, 0]` on shadow expansion proposals under the
+    /// exact same `min(1/ridge, 4 * P_old)` scaling rule used for every other kept column `1..d`:
+    /// avoids `1/ridge = 25.0` cold-start jitter while letting `w[0]` adapt jointly to non-zero-
+    /// mean additions (e.g., `p^2 >= 0`).
+    pub(super) fn preserve_intercept_cov_from(&mut self, other: &Self) {
+        if !self.p.is_empty() && !other.p.is_empty() && other.p[0].is_finite() && other.p[0] > 0.0 {
+            let cap = 1.0 / self.ridge.max(1e-6);
+            self.p[0] = cap.min(other.p[0] * 4.0);
         }
     }
 
@@ -874,6 +867,55 @@ impl LinRls {
         self.w[idx]
     }
 
+    #[inline]
+    pub(super) fn sample_count(&self) -> u64 {
+        self.n
+    }
+
+    #[inline]
+    pub(super) fn ridge(&self) -> f64 {
+        self.ridge
+    }
+
+    #[inline]
+    pub(super) fn p_matrix(&self) -> &[f64] {
+        &self.p
+    }
+
+    #[inline]
+    pub(super) fn set_weight(&mut self, idx: usize, val: f64) {
+        if let Some(w) = self.w.get_mut(idx) {
+            *w = val.clamp(-1e6, 1e6);
+        }
+    }
+
+    /// Construct a read-only effective physical-action view from explicit deployed weights `w`,
+    /// effective slope precision matrix `p`, sample count `n`, and action-local second-moment
+    /// matrix `cov` (`cov_n`). Reuses `LinRls`'s exact Schur and quadratic perturbation algebra.
+    pub(super) fn from_effective_action_view(
+        w: Vec<f64>,
+        p: Vec<f64>,
+        n: u64,
+        cov: Vec<f64>,
+        cov_n: u64,
+        ridge: f64,
+    ) -> Self {
+        let dim = w.len();
+        Self {
+            dim,
+            ridge,
+            w,
+            p,
+            h: vec![0.0; dim],
+            col_scale: vec![1.0; dim],
+            beta: -4.5,
+            e2_ema: 0.0,
+            n,
+            cov,
+            cov_n,
+        }
+    }
+
     pub(super) fn update_dir(&mut self, x: &[f64], target: f64, lambda: f64, directional: bool) {
         self.update_with_mode_ex(x, target, lambda, false, directional);
     }
@@ -906,8 +948,23 @@ impl LinRls {
         adaptive: bool,
         directional: bool,
     ) {
+        self.update_weighted_ex(x, target, base_lambda, adaptive, directional, 1.0);
+    }
+
+    /// Information-matched update for weighted regressors `z = u_tilde * phi` (`info_pow = u_tilde^2`):
+    /// scales per-step forgetting `eff_lambda = base_eff.powf(info_pow)` so Kulhavy directional
+    /// forgetting matches actual arrived information (`info_pow == 0` -> exact zero update/forgetting).
+    pub(super) fn update_weighted_ex(
+        &mut self,
+        x: &[f64],
+        target: f64,
+        base_lambda: f64,
+        adaptive: bool,
+        directional: bool,
+        info_pow: f64,
+    ) {
         let d = self.dim;
-        if d == 0 || x.len() != d {
+        if d == 0 || x.len() != d || info_pow <= 1e-18 {
             return;
         }
         let err = target - self.predict(x);
@@ -926,10 +983,15 @@ impl LinRls {
                 0.95 * self.e2_ema + 0.05 * err * err
             };
         }
-        let eff_lambda = if adaptive {
+        let base_eff = if adaptive {
             self.eff_lambda()
         } else {
             base_lambda
+        };
+        let eff_lambda = if (info_pow - 1.0).abs() <= 1e-12 {
+            base_eff
+        } else {
+            base_eff.powf(info_pow).clamp(0.5, 1.0)
         };
 
         let mut x2 = 0.0;
@@ -1079,204 +1141,6 @@ impl LinRls {
                 *v = 0.0;
             }
             for i in 0..d {
-                let cs = self.col_scale.get(i).copied().unwrap_or(1.0);
-                self.p[i * d + i] = (cs * cs) * p_cap_base;
-            }
-        }
-        self.n += 1;
-        self.update_cov(x);
-    }
-
-    /// Pinned-origin slope-only RLS update: holds intercept `(w[0], h[0], p[0, *], p[*, 0])`
-    /// strictly frozen while updating ONLY the non-intercept slope coordinates `1..d` under the
-    /// exact same scalar / prior-capped Kulhavy directional forgetting & local meta-plasticity
-    /// dynamics as `update_with_mode_ex`. Ensures shadow organizations obey the exact same
-    /// fixed-origin constraint from birth -> learning -> validation -> commit!
-    pub(super) fn update_pinned_origin_with_mode_ex(
-        &mut self,
-        x: &[f64],
-        target: f64,
-        base_lambda: f64,
-        adaptive: bool,
-        directional: bool,
-    ) {
-        let d = self.dim;
-        if d == 0 || x.len() != d {
-            return;
-        }
-        let err = target - self.predict(x);
-        if adaptive {
-            let mut x_dot_h = 0.0;
-            for i in 1..d {
-                x_dot_h += x[i] * self.h[i];
-            }
-            if self.n >= 8 && self.e2_ema > 0.0 {
-                let align = (err * x_dot_h / self.e2_ema).clamp(-3.0, 3.0);
-                self.beta = (self.beta + 0.25 * align).clamp(-6.2, -2.5);
-            }
-            self.e2_ema = if self.n == 0 {
-                err * err
-            } else {
-                0.95 * self.e2_ema + 0.05 * err * err
-            };
-        }
-        if d <= 1 {
-            self.n += 1;
-            self.update_cov(x);
-            return;
-        }
-        let eff_lambda = if adaptive {
-            self.eff_lambda()
-        } else {
-            base_lambda
-        };
-
-        let mut x2 = 0.0;
-        let mut px = vec![0.0; d];
-        for i in 1..d {
-            x2 += x[i] * x[i];
-            let row = i * d;
-            let mut sum = 0.0;
-            for j in 1..d {
-                sum += self.p[row + j] * x[j];
-            }
-            px[i] = sum;
-        }
-        let mut xpx = 0.0;
-        for i in 1..d {
-            xpx += x[i] * px[i];
-        }
-
-        if !directional {
-            let denom = eff_lambda + xpx;
-            if denom <= 1e-12 || !denom.is_finite() {
-                self.n += 1;
-                self.update_cov(x);
-                return;
-            }
-            let inv_denom = 1.0 / denom;
-            if adaptive {
-                let mut x_dot_h = 0.0;
-                for i in 1..d {
-                    x_dot_h += x[i] * self.h[i];
-                }
-                let dh_err = err - x_dot_h;
-                for i in 1..d {
-                    self.h[i] = (self.h[i] + px[i] * inv_denom * dh_err).clamp(-1e6, 1e6);
-                }
-            }
-            for i in 1..d {
-                self.w[i] = (self.w[i] + px[i] * inv_denom * err).clamp(-1e6, 1e6);
-            }
-            let inv_lam = 1.0 / eff_lambda;
-            for i in 1..d {
-                let row = i * d;
-                let pxi = px[i] * inv_denom;
-                for j in i..d {
-                    let v = (self.p[row + j] - pxi * px[j]) * inv_lam;
-                    self.p[row + j] = v;
-                    self.p[j * d + i] = v;
-                }
-            }
-            let mut max_diag = 0.0f64;
-            for i in 1..d {
-                max_diag = max_diag.max(self.p[i * d + i]);
-            }
-            if max_diag > RLS_MAX_DIAG {
-                let s = RLS_MAX_DIAG / max_diag;
-                for i in 1..d {
-                    for j in 1..d {
-                        self.p[i * d + j] *= s;
-                    }
-                }
-            }
-            self.n += 1;
-            self.update_cov(x);
-            return;
-        }
-
-        // Prior-capped Kulhavy directional forgetting strictly on the slope subspace `1..d`:
-        if xpx <= 1e-12 || x2 <= 1e-12 || !xpx.is_finite() {
-            self.n += 1;
-            self.update_cov(x);
-            return;
-        }
-        let p_cap_base = 1.0 / self.ridge.max(1e-6);
-        let lam_floor = eff_lambda.clamp(0.5, 1.0);
-        let mut tilde_lam = lam_floor;
-        if xpx < 1.0 - lam_floor {
-            let mut x2_orig = 0.0;
-            for i in 1..d {
-                let cs = self.col_scale.get(i).copied().unwrap_or(1.0);
-                let xo = cs * x[i];
-                x2_orig += xo * xo;
-            }
-            if x2_orig > 1e-18 {
-                let lam_dir = xpx / (p_cap_base * x2_orig) - xpx;
-                if lam_dir > tilde_lam {
-                    tilde_lam = lam_dir;
-                }
-            }
-            for i in 1..d {
-                let px2 = px[i] * px[i];
-                if px2 <= 1e-24 {
-                    continue;
-                }
-                let cs = self.col_scale.get(i).copied().unwrap_or(1.0);
-                let p_cap_i = (cs * cs) * p_cap_base;
-                let diag_i = self.p[i * d + i];
-                if diag_i > p_cap_i {
-                    tilde_lam = 1.0;
-                    break;
-                }
-                let m_i = (p_cap_i - diag_i) / px2;
-                let lam_i = (1.0 - xpx - m_i * xpx * xpx) / (1.0 + m_i * xpx);
-                if lam_i > tilde_lam {
-                    tilde_lam = lam_i;
-                }
-            }
-            tilde_lam = tilde_lam.clamp(lam_floor, 1.0);
-        }
-        let denom = tilde_lam + xpx;
-        if denom <= 1e-12 || !denom.is_finite() {
-            self.n += 1;
-            self.update_cov(x);
-            return;
-        }
-        let inv_denom = 1.0 / denom;
-        if adaptive {
-            let mut x_dot_h = 0.0;
-            for i in 1..d {
-                x_dot_h += x[i] * self.h[i];
-            }
-            let dh_err = err - x_dot_h;
-            for i in 1..d {
-                self.h[i] = (self.h[i] + px[i] * inv_denom * dh_err).clamp(-1e6, 1e6);
-            }
-        }
-        for i in 1..d {
-            self.w[i] = (self.w[i] + px[i] * inv_denom * err).clamp(-1e6, 1e6);
-        }
-        let c_rank1 = (xpx - (1.0 - tilde_lam)) / (xpx * denom);
-        let mut bad = false;
-        for i in 1..d {
-            let row = i * d;
-            let c_pxi = c_rank1 * px[i];
-            for j in i..d {
-                let v = self.p[row + j] - c_pxi * px[j];
-                self.p[row + j] = v;
-                self.p[j * d + i] = v;
-            }
-            let dv = self.p[row + i];
-            if !dv.is_finite() || dv < 0.0 {
-                bad = true;
-            }
-        }
-        if bad {
-            for i in 1..d {
-                for j in 1..d {
-                    self.p[i * d + j] = 0.0;
-                }
                 let cs = self.col_scale.get(i).copied().unwrap_or(1.0);
                 self.p[i * d + i] = (cs * cs) * p_cap_base;
             }

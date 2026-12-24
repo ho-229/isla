@@ -16,6 +16,7 @@ use isla_lab::embodied_l4::{
 use isla_lab::par_map_seeds;
 
 #[test]
+#[ignore = "Superseded by Stage 13.10: asserts legacy `agg.free_slot_adds > 0`, whereas Stage 13.10 unifies all external G_0 admissions through `OrgShadow` (`free_add == 0`); zero-bypass/zero-duplicate L4 audit moved to `stage13_10_dev::dev1310_4`"]
 fn eng139_1_unified_ext_ledger_zero_unattributed_full_l4() {
     // 8 dev seeds x (16,384 train + 5 x 4,096 futures = 36,864 steps/seed = 294,912 steps total)
     const N8: usize = 8;

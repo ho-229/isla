@@ -6,6 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::readout::{RewardReadout, validate_binary_policy};
 use crate::dynamics::unified_nom::lookup_state;
 use crate::dynamics::unified_stats::{DormantMetaSnap, DormantMode, LinRls, UniUnit};
 
@@ -17,7 +18,7 @@ pub(super) struct DormantQueryRef<'a> {
     pub(super) gamma: f64,
     pub(super) units: &'a [UniUnit],
     pub(super) active_ids: &'a [u64],
-    pub(super) r_core: &'a [LinRls],
+    pub(super) r_core: &'a RewardReadout,
     pub(super) u_core: &'a [LinRls],
 }
 
@@ -292,14 +293,31 @@ impl DormantMemoryState {
         phi: &[f64],
         act: usize,
     ) -> f64 {
-        let Some(head) = qref.r_core.get(act) else {
+        if act >= qref.act_dim {
             return 0.0;
-        };
-        let raw = head.predict(phi);
+        }
+        if qref.r_core.uses_symmetric_calibration() && qref.act_dim == 2 {
+            // Black-box action-symmetric calibration over `delta_a(x) = r_a(x) - kappa_a`:
+            // zero knowledge of internal readout coordinates, zero leakage from common delta
+            // into action contrast, and bit-exact fixed origin `r_cal(0, a) == kappa_a`.
+            let k0 = qref.r_core.origin(0);
+            let k1 = qref.r_core.origin(1);
+            let d0 = qref.r_core.predict(phi, 0) - k0;
+            let d1 = qref.r_core.predict(phi, 1) - k1;
+            let ka = if act == 0 { k0 } else { k1 };
+            let u = if act == 1 { 1.0 } else { -1.0 };
+            if qref.active_ids.is_empty() || self.inc_gamma.len() < 2 {
+                return ka + 0.5 * (d1 + d0) + u * 0.5 * (d1 - d0);
+            }
+            let d_common = 0.5 * (d1 + d0);
+            let d_diff = 0.5 * (d1 - d0);
+            return ka + self.inc_gamma[0] * d_common + u * self.inc_gamma[1] * d_diff;
+        }
+        let raw = qref.r_core.predict(phi, act);
         if qref.active_ids.is_empty() || self.inc_gamma.is_empty() {
             return raw;
         }
-        let w0 = head.weight(0);
+        let w0 = qref.r_core.origin(act);
         let g = self.inc_gamma.get(act).copied().unwrap_or(1.0);
         w0 + g * (raw - w0)
     }
@@ -384,18 +402,19 @@ impl DormantMemoryState {
     /// active weight decay before `c: 1 -> 0` never erases the consolidated usage template.
     pub(super) fn update_active_consolidation(
         u: &mut UniUnit,
-        r_core: &[crate::dynamics::unified_stats::LinRls],
+        r_core: &RewardReadout,
         ap: usize,
         g_r_act: f64,
         currently_valid: bool,
     ) {
         u.g_r_fast_ema = 0.80 * u.g_r_fast_ema + 0.20 * g_r_act;
-        if u.w_mem.len() != r_core.len() {
-            u.w_mem = vec![0.0; r_core.len()];
+        let act_dim = r_core.act_dim();
+        if u.w_mem.len() != act_dim {
+            u.w_mem = vec![0.0; act_dim];
         }
         if currently_valid && u.g_r_fast_ema > 0.08 && g_r_act > 0.04 {
-            for (a, head) in r_core.iter().enumerate() {
-                let w_cur = head.weight(1 + ap);
+            for a in 0..act_dim {
+                let w_cur = r_core.action_col_weight(1 + ap, a);
                 u.w_mem[a] = (u.w_mem[a] + 0.10 * (w_cur - u.w_mem[a])).clamp(-1e6, 1e6);
             }
         }
@@ -534,11 +553,12 @@ impl DormantMemoryState {
         cur_step: u64,
         active_ids: &[u64],
         next_active_ids: &[u64],
-        r_core: &[crate::dynamics::unified_stats::LinRls],
+        r_core: &RewardReadout,
         units: &mut [UniUnit],
         phi_before: &[f64],
         x_perp_by_unit: &[f64],
         act: usize,
+        action_probs: Option<&[f64]>,
         reward: f64,
         d_dorm_applied: f64,
         s_r_pre: Option<f64>,
@@ -554,11 +574,54 @@ impl DormantMemoryState {
         let _ = cur_step;
         let (e_inc, min_inc_g) = if disable_inc_cal || active_ids.is_empty() {
             self.reset_incumbent_cal();
-            let r_raw = r_core[act].predict(phi_before);
+            let r_raw = r_core.predict(phi_before, act);
             (
                 reward - r_raw,
                 if active_ids.is_empty() { 0.0 } else { 1.0 },
             )
+        } else if r_core.uses_symmetric_calibration() && act_dim == 2 {
+            if self.inc_gamma.len() != 2 {
+                self.inc_s_ed = vec![0.0; 2];
+                self.inc_s_dd = vec![0.0; 2];
+                self.inc_gamma = vec![1.0; 2];
+            }
+            let k0 = r_core.origin(0);
+            let k1 = r_core.origin(1);
+            let d0 = r_core.predict(phi_before, 0) - k0;
+            let d1 = r_core.predict(phi_before, 1) - k1;
+            let d_common = 0.5 * (d1 + d0);
+            let d_diff = 0.5 * (d1 - d0);
+            let ka = if act == 0 { k0 } else { k1 };
+            let u = if act == 1 { 1.0 } else { -1.0 };
+            let gc_old = self.inc_gamma[0];
+            let gd_old = self.inc_gamma[1];
+            let r_cal_pre = ka + gc_old * d_common + u * gd_old * d_diff;
+            let e_inc = reward - r_cal_pre;
+            let min_inc_g = gd_old;
+
+            let target_inc = reward - d_dorm_applied;
+            let rho_inc = INC_CAL_PRIOR * sr;
+            let ec = target_inc - ka - u * gd_old * d_diff;
+            self.inc_s_ed[0] = INC_CAL_LAMBDA * self.inc_s_ed[0] + d_common * ec;
+            self.inc_s_dd[0] = INC_CAL_LAMBDA * self.inc_s_dd[0] + d_common * d_common;
+            let raw_gc = (rho_inc + self.inc_s_ed[0]) / (rho_inc + self.inc_s_dd[0]).max(1e-18);
+            self.inc_gamma[0] = ((raw_gc - 0.08) / 0.92).clamp(0.0, 1.0);
+
+            if let Some(vp) = validate_binary_policy(act, action_probs)
+                && vp.overlap_w > 1e-12
+                && vp.u_tilde.abs() > 1e-12
+            {
+                let bar_k = 0.5 * (k1 + k0);
+                let del_k = 0.5 * (k1 - k0);
+                let b_cal_pre = bar_k + gc_old * d_common;
+                let xd = vp.u_tilde * d_diff;
+                let ed = (target_inc - u * del_k) - b_cal_pre;
+                self.inc_s_ed[1] = INC_CAL_LAMBDA * self.inc_s_ed[1] + xd * ed;
+                self.inc_s_dd[1] = INC_CAL_LAMBDA * self.inc_s_dd[1] + xd * xd;
+                let raw_gd = (rho_inc + self.inc_s_ed[1]) / (rho_inc + self.inc_s_dd[1]).max(1e-18);
+                self.inc_gamma[1] = ((raw_gd - 0.08) / 0.92).clamp(0.0, 1.0);
+            }
+            (e_inc, min_inc_g)
         } else {
             // 1. Basis-invariant whole-organization scalar reliability `gamma_{S, a}` (ONLY on `act`).
             if self.inc_gamma.len() != act_dim {
@@ -566,8 +629,8 @@ impl DormantMemoryState {
                 self.inc_s_dd = vec![0.0; act_dim];
                 self.inc_gamma = vec![1.0; act_dim];
             }
-            let w0 = r_core[act].weight(0);
-            let delta_s = r_core[act].predict(phi_before) - w0;
+            let w0 = r_core.origin(act);
+            let delta_s = r_core.predict(phi_before, act) - w0;
             let g_old = self.inc_gamma[act];
             let r_cal_pre = w0 + g_old * delta_s;
             let e_inc = reward - r_cal_pre;
@@ -1230,9 +1293,10 @@ mod tests {
     fn dormant_cusum_uses_strictly_pre_update_incumbent_residual_p1() {
         // Direct analytic verification: `e_inc = reward - r_cal_pre` (NOT `r_cal_post`)!
         let mut dm = DormantMemoryState::default();
-        let mut r_core = vec![LinRls::new(2, 0.04), LinRls::new(2, 0.04)];
+        let mut r_heads = vec![LinRls::new(2, 0.04), LinRls::new(2, 0.04)];
         // Install active unit 1 with weight +1.0 on action 0, intercept 0.0 -> `r_cal_pre = 1.0` at `phi = [1.0, 1.0]`
-        r_core[0] = r_core[0].rebuild_preserving(&[], &[], &[1], &[(1, 1.0, &[0.0])]);
+        r_heads[0] = r_heads[0].rebuild_preserving(&[], &[], &[1], &[(1, 1.0, &[0.0])]);
+        let r_core = RewardReadout::PerAction(r_heads);
 
         let mut u_inc = UniUnit::new(
             1,
@@ -1307,6 +1371,7 @@ mod tests {
             &phi,
             &x_dorm_by_unit,
             0,
+            None,
             2.0,
             0.0,
             Some(sr),
@@ -1328,7 +1393,7 @@ mod tests {
             r0.update_dir(&[1.0, 1.0], 0.5, 0.99, false);
             r1.update_dir(&[1.0, 1.0], 0.5, 0.99, false);
         }
-        let r_core = [r0, r1];
+        let r_core = RewardReadout::PerAction(vec![r0, r1]);
         let mut u_inc = UniUnit::new(
             1,
             SignedSrc::ONE,
@@ -1397,6 +1462,7 @@ mod tests {
                 &phi,
                 &[0.5, x_imp],
                 (t as usize) & 1,
+                None,
                 1.0,
                 0.0,
                 Some(0.25),
@@ -1544,7 +1610,7 @@ mod tests {
         assert!(ag.model.dormant.inc_gamma.is_empty());
         let phi = ag.linear_features(&ag.rt.states);
         for a in 0..2 {
-            let raw = ag.model.r_core[a].predict(&phi);
+            let raw = ag.model.r_core.predict(&phi, a);
             let inc_q = ag.query_q_values_without_dormant()[a];
             assert_eq!(raw.to_bits(), inc_q.to_bits());
         }

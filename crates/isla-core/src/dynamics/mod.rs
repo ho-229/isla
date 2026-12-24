@@ -22,10 +22,10 @@ pub use takeover::{
     HandoffMode, PolicyRole, TakeoverConfig, TakeoverController, TakeoverStats, VerifyMode,
 };
 pub use unified::{
-    CompositeCreditSnap, CompositePolicy, CompositeWinner, DormantMetaSnap, DormantMode,
-    ExtMembershipCommit, ExtTransitionSource, HeadPerturbationAudit, OrgCommitAudit, OrgCommitKind,
-    ProbeOverrides, RolloutMode, RolloutStep, RolloutView, TemplateSeedSource, UnifiedDynAgent,
-    UnifiedDynConfig, UnifiedDynStats, UnifiedUnitInfo,
+    ActionEffectMode, CompositeCreditSnap, CompositePolicy, CompositeWinner, DormantMetaSnap,
+    DormantMode, ExtMembershipCommit, ExtTransitionSource, HeadPerturbationAudit, OrgCommitAudit,
+    OrgCommitKind, ProbeOverrides, RolloutMode, RolloutStep, RolloutView, TemplateSeedSource,
+    UnifiedDynAgent, UnifiedDynConfig, UnifiedDynStats, UnifiedUnitInfo,
 };
 
 /// Anonymous signal source feeding any of a unit's three ports `(j, k, l)`.

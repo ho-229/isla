@@ -267,9 +267,7 @@ impl UnifiedDynAgent {
                 {
                     let col = 1 + ep;
                     scaled_ext_cols.push(col);
-                    for r in &mut self.model.r_core {
-                        r.scale_column(col, factor);
-                    }
+                    self.model.r_core.scale_column(col, factor);
                     for u_h in &mut self.model.u_core {
                         u_h.scale_column(col, factor);
                     }
@@ -388,6 +386,7 @@ impl UnifiedDynAgent {
     pub(super) fn update_readouts_and_variances(
         &mut self,
         act: usize,
+        action_probs: Option<&[f64]>,
         reward: f64,
         next_obs: &[f64],
         terminal: bool,
@@ -417,8 +416,10 @@ impl UnifiedDynAgent {
 
         let base_lam = self.model.cfg.readout_lambda.clamp(0.5, 0.9999);
         let dir_f = self.model.cfg.enable_directional_forgetting;
-        self.model.r_core[act].update_with_mode_ex(
+        self.model.r_core.update_live(
             phi_before,
+            act,
+            action_probs,
             reward - d_dorm_act,
             base_lam,
             self.model.cfg.enable_adaptive_rls,
@@ -613,9 +614,7 @@ impl UnifiedDynAgent {
     // --- Experimental causal-intervention helper (readout plasticity swap) ---
 
     pub fn swap_readout_plasticity_from(&mut self, other: &Self) {
-        for (dst, src) in self.model.r_core.iter_mut().zip(other.model.r_core.iter()) {
-            dst.copy_plasticity_from(src);
-        }
+        self.model.r_core.copy_plasticity_from(&other.model.r_core);
     }
 
     /// Experimental causal-intervention helper: transplant learned dormant meta-geometry
@@ -767,7 +766,7 @@ impl UnifiedDynAgent {
             return false;
         }
         let ext_dim = 1 + ext.len();
-        if self.model.r_core.iter().any(|h| h.dim() != ext_dim) {
+        if !self.model.r_core.dims_match(ext_dim) {
             return false;
         }
         if self.model.cfg.predict_obs {

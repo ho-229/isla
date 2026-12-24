@@ -2,6 +2,7 @@
 //! eviction, and `Propose != Validate` structural evolution.
 
 use super::dormant::DormantMemoryState;
+use super::readout::RewardReadout;
 use super::{
     ACTIVATE_EVAL_BLOCKS, ACTIVATE_MIN_GAIN, ACTIVATE_T_STAT, ENERGY_DECAY, INIT_ENERGY, LIN_RIDGE,
     MAINT_COST, MIN_JOIN_BLOCKS, MIN_JOIN_EFF, NOMINATION_CANDIDATES, SURPLUS_DEADZONE,
@@ -28,7 +29,7 @@ pub(super) enum ExtReadoutInstall {
         warm_obs: Vec<WarmEntryObs>,
     },
     PlannedHeads {
-        r_heads: Vec<LinRls>,
+        r_readout: RewardReadout,
         obs_heads: Vec<Vec<LinRls>>,
         expected_ext: Vec<u64>,
     },
@@ -205,26 +206,12 @@ impl UnifiedDynAgent {
                 .collect();
             let has_drop = ext_wo_drop.len() < old_ext.len();
             let zero_wo_means = vec![0.0; ext_wo_drop.len()];
-            for (a, r) in self.model.r_core.iter_mut().enumerate() {
-                let wa: Vec<(u64, f64, &[f64])> = warm_r
-                    .iter()
-                    .filter_map(|(id, ws, qp)| {
-                        ws.get(a)
-                            .copied()
-                            .flatten()
-                            .map(|w| (*id, w, qp.as_slice()))
-                    })
-                    .collect();
-                let base = if has_drop {
-                    r.contract_preserving_origin(&old_ext, &ext_wo_drop)
-                } else {
-                    r.clone()
-                };
-                *r = base.rebuild_preserving(&ext_wo_drop, &zero_wo_means, &new_ext, &wa);
-                for (col, q_new, v_perp) in &new_col_cov_seeds {
-                    r.seed_col_cov_from_proj(*col, q_new, *v_perp);
-                }
-            }
+            self.model.r_core = self.model.r_core.rebuild_preserving_with_drop(
+                &old_ext,
+                &new_ext,
+                warm_r,
+                &new_col_cov_seeds,
+            );
             for (a, u) in self.model.u_core.iter_mut().enumerate() {
                 let wa: Vec<(u64, f64, &[f64])> = warm_u
                     .iter()
@@ -328,9 +315,7 @@ impl UnifiedDynAgent {
                             h.init_new_col_scale(col, sc);
                         }
                     }
-                    for h in &mut self.model.r_core {
-                        h.init_new_col_scale(col, sc);
-                    }
+                    self.model.r_core.init_new_col_scale(col, sc);
                 }
             }
             self.model.ext_active_ids = new_ext;
@@ -535,7 +520,7 @@ impl UnifiedDynAgent {
             let qm: Vec<f64> = if let Some(ep) = ext_pos {
                 (0..act_dim)
                     .map(|a| {
-                        let wr = self.model.r_core[a].weight(1 + ep);
+                        let wr = self.model.r_core.action_col_weight(1 + ep, a);
                         let wu = if use_td {
                             self.model.u_core[a].weight(1 + ep)
                         } else {
@@ -554,7 +539,7 @@ impl UnifiedDynAgent {
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn adaptive_alpha_grad(
-        r_core_act: &LinRls,
+        wr_act: f64,
         obs_core_act: Option<&[LinRls]>,
         l_full_bg_ema: f64,
         ap: usize,
@@ -569,8 +554,7 @@ impl UnifiedDynAgent {
     ) -> f64 {
         let mut grad_sum = 0.0;
         if let Some(sr) = s_r_pre {
-            let wr = r_core_act.weight(1 + ap);
-            grad_sum += err_r_bg * c_before * wr * sens / l_full_bg_ema.max(sr * 1e-6);
+            grad_sum += err_r_bg * c_before * wr_act * sens / l_full_bg_ema.max(sr * 1e-6);
         }
         if let Some(obs_heads) = obs_core_act
             && active_obs_var_cnt > 0
@@ -620,7 +604,7 @@ impl UnifiedDynAgent {
                     );
                 }
                 ExtReadoutInstall::PlannedHeads {
-                    r_heads,
+                    r_readout,
                     obs_heads,
                     expected_ext,
                 } => {
@@ -633,9 +617,7 @@ impl UnifiedDynAgent {
                         &[],
                     );
                     if self.model.ext_active_ids == expected_ext {
-                        for (a, nh) in r_heads.into_iter().enumerate() {
-                            self.model.r_core[a] = nh;
-                        }
+                        self.model.r_core = r_readout;
                         let act_dim = self.model.cfg.act_dim;
                         if self.model.cfg.predict_obs && obs_heads.len() == act_dim {
                             for (a, row) in obs_heads.into_iter().enumerate() {
@@ -694,8 +676,9 @@ impl UnifiedDynAgent {
                     certified_dormant_returns.push(pid);
                 }
                 if let Some(ep) = final_ext.iter().position(|&id| id == pid) {
-                    let installed_w: Vec<f64> =
-                        self.model.r_core.iter().map(|h| h.weight(1 + ep)).collect();
+                    let installed_w: Vec<f64> = (0..act_dim)
+                        .map(|a| self.model.r_core.action_col_weight(1 + ep, a))
+                        .collect();
                     if let Some(cu) = self.model.units.iter_mut().find(|u| u.id == pid) {
                         let has_installed = installed_w.iter().any(|w| w.abs() > 1e-12);
                         let (seed_w, seed_src) = if has_installed {

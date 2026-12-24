@@ -865,6 +865,141 @@ pub(super) fn check_coordinate_and_rollout() -> bool {
         }
     }
 
+    // 1h. Stage 13.10 unified `OrgShadow` admission, orthogonal carryover, & single-owner
+    //     `ActionEffectMode::BdK2OverlapOrigin` invariants (seed 9123):
+    //     (i) `ext_free_joins_total == 0` (all external G_0 joins go through `OrgShadow`);
+    //     (ii) bit-exact action-relabeling symmetry (`0 <-> 1` under 7.5%/92.5% asymmetric policy)
+    //          across free-slot admission + carryover (`max|dQ| == 0.0`, identical membership);
+    //     (iii) zero unexecuted-action origin drift across `BdK2` partial-cov swap, read-only
+    //          RolloutView, `learn = false` invariance, & mid-carryover checkpoint exactness.
+    {
+        let run_relabel = |swap_act: bool| -> Option<(UnifiedDynAgent, Vec<u64>, [f64; 2])> {
+            let mut cfg = UnifiedDynConfig::new(2, 2, 9123);
+            cfg.substeps = 1;
+            cfg.max_units = 4;
+            cfg.max_active_units = 3;
+            cfg.enable_evolution = false;
+            cfg.enable_gating = false;
+            cfg.enable_org_shadow = true;
+            cfg.action_effect_mode = isla_core::ActionEffectMode::BdK2OverlapOrigin;
+            let mut ag = UnifiedDynAgent::new(cfg);
+            let _u0 = ag.add_unit(
+                SignedSrc::new(Src::Obs(0), false),
+                SignedSrc::ONE,
+                SignedSrc::ONE,
+                1.0,
+                false,
+            );
+            let _u1 = ag.add_unit(
+                SignedSrc::new(Src::Obs(1), false),
+                SignedSrc::new(Src::Obs(1), false),
+                SignedSrc::ONE,
+                1.0,
+                false,
+            );
+            let mut er = 9123u64 * 9311 + 19;
+            let mut o0 = sign(&mut er);
+            let mut o1 = 0.5 + 0.4 * sign(&mut er);
+            ag.step_observe(&[o0, o1], None);
+            let mut ckpt_ok = true;
+            for t in 0..2_048usize {
+                let u_draw = f64::from(next_u32(&mut er) & 0xffff) / 65536.0;
+                let phys_a = usize::from(u_draw >= 0.075);
+                let act = if swap_act { 1 - phys_a } else { phys_a };
+                let probs = if swap_act {
+                    [0.925, 0.075]
+                } else {
+                    [0.075, 0.925]
+                };
+                let eff = if phys_a == 1 { 0.45 } else { -0.45 };
+                let r = 0.25 + 0.65 * o0 + 0.50 * (o1 * o1) + eff * o0;
+                let no0 = sign(&mut er);
+                let no1 = 0.5 + 0.4 * sign(&mut er);
+                ag.step_transition_with_policy(act, Some(&probs), r, &[no0, no1], false, true);
+                o0 = no0;
+                o1 = no1;
+                if !swap_act && t == 320 {
+                    let snap = save_bytes(&ag).expect("s1310 snap");
+                    let mb = ag.model_bytes().expect("s1310 mb");
+                    let _ = ag.rollout_plan(&[0, 1, 0]);
+                    if save_bytes(&ag).expect("s1310 post ro") != snap {
+                        ckpt_ok = false;
+                    }
+                    let mut fz = ag.clone();
+                    fz.step_transition_with_policy(act, Some(&probs), r, &[no0, no1], false, false);
+                    if fz.model_bytes().expect("s1310 fz") != mb {
+                        ckpt_ok = false;
+                    }
+                    let mut rel: UnifiedDynAgent = load_bytes(&snap).expect("s1310 rel");
+                    let mut c1 = ag.clone();
+                    let mut er_c = er;
+                    for _ in 0..16usize {
+                        let a_c = (next_u32(&mut er_c) & 1) as usize;
+                        let n0 = sign(&mut er_c);
+                        let n1 = 0.5 + 0.4 * sign(&mut er_c);
+                        c1.step_transition_with_policy(
+                            a_c,
+                            Some(&[0.5, 0.5]),
+                            0.3,
+                            &[n0, n1],
+                            false,
+                            true,
+                        );
+                        rel.step_transition_with_policy(
+                            a_c,
+                            Some(&[0.5, 0.5]),
+                            0.3,
+                            &[n0, n1],
+                            false,
+                            true,
+                        );
+                    }
+                    if save_bytes(&c1).expect("c1") != save_bytes(&rel).expect("rel") {
+                        ckpt_ok = false;
+                    }
+                }
+            }
+            if !ckpt_ok
+                || ag.stats().ext_free_joins_total != 0
+                || ag.conservation_error() >= 1e-12
+                || !ag.active_set_consistent()
+            {
+                return None;
+            }
+            let g0: Vec<u64> = ag
+                .units()
+                .into_iter()
+                .filter(|u| u.ext_grounded)
+                .map(|u| u.id)
+                .collect();
+            let mut probe = ag.clone();
+            probe.step_observe(&[0.7, 0.9], None);
+            let q = [
+                probe.query_reward(usize::from(swap_act)),
+                probe.query_reward(usize::from(!swap_act)),
+            ];
+            Some((ag, g0, q))
+        };
+        let Some((ag_a, g0_a, q_a)) = run_relabel(false) else {
+            println!(
+                "  [FAIL] Stage 13.10 BdK2 unified-admission / checkpoint / zero-FreeSlotJoin failed!"
+            );
+            return false;
+        };
+        let Some((_, g0_b, q_b)) = run_relabel(true) else {
+            println!("  [FAIL] Stage 13.10 BdK2 relabeled run failed!");
+            return false;
+        };
+        let dq = (q_a[0] - q_b[0]).abs().max((q_a[1] - q_b[1]).abs());
+        if g0_a.len() != 2 || g0_a != g0_b || dq > 0.0 || ag_a.stats().org_add_commits < 2 {
+            println!(
+                "  [FAIL] Stage 13.10 BdK2 relabeling symmetry or unified OrgShadow admission failed: g0={g0_a:?} vs {g0_b:?} dq={dq:.3e} expands={}",
+                ag_a.stats().org_add_commits
+            );
+            return false;
+        }
+    }
+
     // 2. Compile-time read-only RolloutView isolation & 16-step inertial rollout accuracy (seed 9091).
     {
         let mut cfg = UnifiedDynConfig::new(2, 2, 9091);

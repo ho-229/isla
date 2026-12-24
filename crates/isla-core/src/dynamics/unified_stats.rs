@@ -227,6 +227,19 @@ pub struct HeadPerturbationAudit {
     pub extra_deploy_penalty: f64,
 }
 
+/// Opt-in reward readout geometry (`RewardReadout` single owner).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ActionEffectMode {
+    /// Original per-action `LinRls` heads (`f3d5687` bit-exact baseline).
+    #[default]
+    Off,
+    /// Single-owner BD orthogonal learning with K1 strictly action-local 1D origin RLS `kappa_a`.
+    BdK1LocalOrigin,
+    /// Single-owner BD orthogonal learning with K2 executed-action overlap-synced origin `kappa_a`
+    /// (falls back to K1 when uncovered/missing/invalid; NEVER touches unexecuted action's `kappa`).
+    BdK2OverlapOrigin,
+}
+
 /// Configuration for the Stage 13.0+ unified 4-pillar dynamical learner.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct UnifiedDynConfig {
@@ -280,6 +293,9 @@ pub struct UnifiedDynConfig {
     /// full-capacity swaps `|S'| == |S|` run unconditionally through the same `OrgProposal` path).
     #[serde(default)]
     pub enable_org_shadow: bool,
+    /// Opt-in reward readout geometry (`Off` preserves `f3d5687` bit-exact baseline).
+    #[serde(default)]
+    pub action_effect_mode: ActionEffectMode,
     pub readout_lambda: f64,
     pub alpha_pool: Vec<f64>,
     #[serde(default)]
@@ -317,6 +333,7 @@ impl UnifiedDynConfig {
             dormant_mode: DormantMode::Off,
             disable_incumbent_calibration: false,
             enable_org_shadow: false,
+            action_effect_mode: ActionEffectMode::Off,
             readout_lambda: 0.9992,
             alpha_pool: vec![1.0, 0.5, 0.25, 0.125],
             probes: ProbeOverrides::default(),

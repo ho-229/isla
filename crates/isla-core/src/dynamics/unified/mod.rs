@@ -18,26 +18,28 @@ mod dormant;
 mod evo;
 mod latent;
 mod org_shadow;
+mod readout;
 mod rollout;
 
 use serde::{Deserialize, Serialize};
 
 use super::unified_nom::{HIST_LEN, HistFrame, eval_signed, lookup_state};
+pub use super::unified_stats::{
+    ActionEffectMode, CompositeCreditSnap, CompositePolicy, CompositeWinner, DormantMetaSnap,
+    DormantMode, ExtMembershipCommit, ExtTransitionSource, HeadPerturbationAudit, OrgCommitAudit,
+    OrgCommitKind, ProbeOverrides, RolloutMode, TemplateSeedSource, UnifiedDynConfig,
+    UnifiedDynStats, UnifiedUnitInfo,
+};
 use super::unified_stats::{
     BLOCK_RHO, CAND_BLOCK_RHO, IPW_MIN_PROB, KahanSum, LIN_RIDGE, LinRls, UniUnit,
     cornish_fisher_t, disagreement_arms, greedy_argmax, pair_positivity, policy_prob,
-};
-pub use super::unified_stats::{
-    CompositeCreditSnap, CompositePolicy, CompositeWinner, DormantMetaSnap, DormantMode,
-    ExtMembershipCommit, ExtTransitionSource, HeadPerturbationAudit, OrgCommitAudit, OrgCommitKind,
-    ProbeOverrides, RolloutMode, TemplateSeedSource, UnifiedDynConfig, UnifiedDynStats,
-    UnifiedUnitInfo,
 };
 use super::{SignedSrc, Src};
 use dormant::{DormantMemoryState, DormantQueryRef};
 use evo::{ExtCommitParityOpts, ExtReadoutInstall};
 use latent::{ArbiterTicket, CompositeTicket, CompositeUsageHead, TRIAL_RLS_LAMBDA};
 use org_shadow::OrgShadowState;
+use readout::RewardReadout;
 pub use rollout::{RolloutStep, RolloutView};
 
 const AUX_LAMBDA: f64 = 0.9985;
@@ -71,7 +73,7 @@ struct UnifiedModel {
     retained_roots: Vec<u64>,
     /// Monotonic power-of-two per-channel sensory envelope (starts at 1.0, doubles only on `learn=true`).
     obs_scale: Vec<f64>,
-    r_core: Vec<LinRls>,
+    r_core: RewardReadout,
     u_core: Vec<LinRls>,
     v_state: LinRls,
     obs_core: Vec<Vec<LinRls>>,
@@ -199,11 +201,11 @@ impl UnifiedModel {
         act: usize,
         allow_dormant: bool,
     ) -> f64 {
-        let Some(head) = self.r_core.get(act) else {
+        if act >= self.r_core.act_dim() {
             return 0.0;
-        };
+        }
         if self.cfg.dormant_mode == DormantMode::Off {
-            head.predict_basis(&self.ext_active_ids, states)
+            self.r_core.predict_basis(&self.ext_active_ids, states, act)
         } else {
             let phi = self.linear_features(states);
             let qref = self.dormant_query_ref();
@@ -240,7 +242,7 @@ impl UnifiedModel {
         let use_td = gamma > 0.0 && self.u_core.len() == self.cfg.act_dim;
         (0..self.cfg.act_dim)
             .map(|a| {
-                let r = self.r_core[a].predict_basis(&self.ext_active_ids, states);
+                let r = self.r_core.predict_basis(&self.ext_active_ids, states, a);
                 if use_td {
                     r + gamma * self.u_core[a].predict_basis(&self.ext_active_ids, states)
                 } else {
@@ -340,6 +342,7 @@ impl UnifiedDynAgent {
         let obs_dim = cfg.obs_dim;
         let use_td = cfg.gamma > 0.0;
         let pred_obs = cfg.predict_obs && obs_dim > 0;
+        let ae_mode = cfg.action_effect_mode;
         let rng = cfg.seed ^ 0x517c_c1b7_2722_0a95;
         Self {
             model: UnifiedModel {
@@ -350,7 +353,7 @@ impl UnifiedDynAgent {
                 bg_ids: Vec::new(),
                 retained_roots: Vec::new(),
                 obs_scale: vec![1.0; obs_dim],
-                r_core: (0..act_dim).map(|_| LinRls::new(1, LIN_RIDGE)).collect(),
+                r_core: RewardReadout::new(act_dim, LIN_RIDGE, ae_mode),
                 u_core: if use_td {
                     (0..act_dim).map(|_| LinRls::new(1, 0.08)).collect()
                 } else {
@@ -597,15 +600,33 @@ impl UnifiedDynAgent {
         let base_lam = self.model.cfg.readout_lambda.clamp(0.5, 0.9999);
         self.model
             .r_core
-            .iter()
-            .map(|r| {
-                if self.model.cfg.enable_adaptive_rls {
-                    r.eff_lambda()
-                } else {
-                    base_lam
-                }
-            })
-            .collect()
+            .effective_lambdas(self.model.cfg.enable_adaptive_rls, base_lam)
+    }
+
+    /// Strictly read-only fixed-origin reward `r_a(0)` for physical action `act`.
+    pub fn reward_origin(&self, act: usize) -> f64 {
+        self.model.r_core.origin(act)
+    }
+
+    /// Strictly read-only raw uncalibrated reward prediction `r_a(x)` (excluding `WholeGamma` and `dormant`).
+    pub fn raw_reward_query(&self, act: usize) -> f64 {
+        self.model
+            .r_core
+            .predict_basis(&self.model.ext_active_ids, &self.rt.states, act)
+    }
+
+    /// Strictly read-only causal-contrast identifiability ledger `(overlap_steps, overlap_eff)`.
+    pub fn causal_contrast_evidence(&self) -> (u64, f64) {
+        let ev = self.model.r_core.causal_evidence();
+        (ev.overlap_steps, ev.overlap_eff)
+    }
+
+    /// Strictly read-only shadow-vs-incumbent origin audit (`None` when no proposal is active;
+    /// `Some((bit_equal, max_abs_diff))` when an expand or contract proposal is active).
+    pub fn shadow_origin_audit(&self) -> Option<(bool, f64)> {
+        self.model
+            .org_shadow
+            .shadow_origin_audit(&self.model.r_core)
     }
 
     pub fn step_observe(&mut self, obs: &[f64], prev_act: Option<usize>) {
@@ -881,7 +902,7 @@ impl UnifiedDynAgent {
         };
 
         let r_preds: Vec<f64> = (0..act_dim)
-            .map(|a| self.model.r_core[a].predict(&phi_before))
+            .map(|a| self.model.r_core.predict(&phi_before, a))
             .collect();
         let u_preds: Vec<f64> = if use_td {
             (0..act_dim)
@@ -1168,7 +1189,7 @@ impl UnifiedDynAgent {
                 obs_ch_g,
             ) = if let Some(ep) = ext_pos {
                 let ap_union = active_pos.unwrap_or(0);
-                let wr = self.model.r_core[act].weight(1 + ep);
+                let wr = self.model.r_core.action_col_weight(1 + ep, act);
                 let wu = if use_td {
                     self.model.u_core[act].weight(1 + ep)
                 } else {
@@ -1417,9 +1438,14 @@ impl UnifiedDynAgent {
                         ACTIVATE_T_STAT,
                         var_prior,
                     );
-                // ALL external active exits go strictly through unified `OrgProposal` (Contract / Swap);
-                // `mod.rs` only handles free-slot additions and latent-only `L` transitions.
-                let ext_join = ext_pos.is_none() && can_ext_join && (pred_passed || act_join);
+                // When `enable_org_shadow` is enabled, ALL external `G_0` admissions (Free-Slot
+                // AddSingle/AddPair AND Full-Cap Swap) and exits (Contraction) go strictly through
+                // ONE unified `OrgShadow` evaluator (`update_live` geometry, zero `FreeSlotJoin`
+                // split!). Legacy `enable_org_shadow = false` retains `FreeSlotJoin`.
+                let ext_join = !self.model.cfg.enable_org_shadow
+                    && ext_pos.is_none()
+                    && can_ext_join
+                    && (pred_passed || act_join);
                 let wants_ext = ext_pos.is_some() || ext_join;
                 let wants_latent = !wants_ext
                     && ((c_before == 0.0 && !core_full && state_promo[idx])
@@ -1469,7 +1495,11 @@ impl UnifiedDynAgent {
             }
 
             if let Some(ep) = ext_pos {
-                let inc_reliable = self.model.dormant.incumbent_gamma_for(act) >= 0.5;
+                let inc_reliable = if self.model.r_core.uses_symmetric_calibration() {
+                    self.model.dormant.incumbent_gamma_for(1) >= 0.5
+                } else {
+                    self.model.dormant.incumbent_gamma_for(act) >= 0.5
+                };
                 let currently_valid = inc_reliable
                     && ((u.stat.blocks() >= 4
                         && u.stat.gain_mean() > ACTIVATE_MIN_GAIN
@@ -1497,8 +1527,9 @@ impl UnifiedDynAgent {
                 && let Some(ep) = ext_pos
             {
                 let v_raw = lookup_state(&v_states_before, u.id);
+                let wr_act = self.model.r_core.action_col_weight(1 + ep, act);
                 let grad = Self::adaptive_alpha_grad(
-                    &self.model.r_core[act],
+                    wr_act,
                     if pred_obs_on {
                         Some(&self.model.obs_core[act])
                     } else {
@@ -1546,6 +1577,7 @@ impl UnifiedDynAgent {
                 &phi_before,
                 &x_dorm_by_unit,
                 act,
+                action_probs,
                 reward,
                 d_dorm_act,
                 s_r_pre,
@@ -1558,6 +1590,7 @@ impl UnifiedDynAgent {
         // (keeping `prop.w[0] == inc.w[0]` bit-exact for ALL actions before verdict & commit!).
         self.update_readouts_and_variances(
             act,
+            action_probs,
             reward,
             next_obs,
             terminal,
@@ -1579,6 +1612,7 @@ impl UnifiedDynAgent {
             cur_step,
             &states_before,
             act,
+            action_probs,
             reward,
             next_obs,
             pred_obs_on,
@@ -1589,9 +1623,15 @@ impl UnifiedDynAgent {
             mastery_silence,
         );
 
-        // Apply free-slot membership sync, then unified whole-organization transitions (Swap / AddPair / Drop).
+        // Apply free-slot membership sync, then unified whole-organization transitions (Swap / Expand / Drop).
         self.apply_membership_updates(core_dirty, desired_ext, warm_r, warm_u, warm_obs);
-        self.apply_org_shadow_decision(cur_step, &mut step_max_c, org_decision, &ext_active_snap);
+        self.apply_org_shadow_decision(
+            cur_step,
+            act,
+            &mut step_max_c,
+            org_decision,
+            &ext_active_snap,
+        );
         self.sync_bg_baseline(&r_valid_bg);
         if pred_obs_on {
             self.maybe_spawn_arbiter_ticket();

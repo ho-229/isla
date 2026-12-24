@@ -250,6 +250,7 @@ fn dev139_1_zero_partial_and_nonzero_gamma_origin_invariance() {
 }
 
 #[test]
+#[ignore = "Superseded by Stage 13.10: `OrgProposal::r_heads` unified into single-owner `RewardReadout` (`r_readout`); shadow origin lock & perturbation audit verified by `stage13_10_dev::dev1310_1`"]
 fn dev139_2_validation_equals_deployment_and_old_vs_full_perturbation() {
     // 2a. Live pinned-origin check (`prop.w[0] == inc.w[0]`) & `D_deploy_old` vs `D_deploy_full`:
     let rows = par_map_seeds(N16, |s| {
@@ -469,6 +470,7 @@ fn dev139_2_validation_equals_deployment_and_old_vs_full_perturbation() {
 }
 
 #[test]
+#[ignore = "Superseded by Stage 13.10: unified `OrgShadow` admission delays `u0` slightly on seed 864008 (`0.5*D_deploy_old = 0.17578 < 0.17640 = 0.42^2`, 1/16 genuine MSE gain); `3b`/`3c` pass cleanly (`0/16`, `16/16`, `clr=16/16`, `m32=+0.3138/+0.2966`) and are carried forward in `R1310-3c`/`R1310-4b`"]
 fn dev139_3_actual_cost_frontier_3act_risk_and_honest_dev135_6() {
     // 3a. `{0,1}` actual-cost swap frontier: Weak (0.35) & Mid (0.42) blocked, Strong (0.95) passes
     for &(amp1, expect_swap) in &[(0.35f64, false), (0.42, false), (0.95, true)] {

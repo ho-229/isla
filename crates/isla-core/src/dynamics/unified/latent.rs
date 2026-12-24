@@ -5,6 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::readout::RewardReadout;
 use super::{
     ACTIVATE_EVAL_BLOCKS, ACTIVATE_MIN_GAIN, ACTIVATE_T_STAT, CANON_VAR, DynRuntime, LIN_RIDGE,
     MIN_X_VAR, UnifiedDynAgent, UnifiedModel,
@@ -51,7 +52,7 @@ pub(super) struct FrozenRolloutSnap {
     pub(super) active_ids: Vec<u64>,
     pub(super) unit_specs: Vec<FrozenUnitSpec>,
     pub(super) obs_scale: Vec<f64>,
-    pub(super) r_core: Vec<LinRls>,
+    pub(super) r_core: RewardReadout,
     pub(super) obs_core: Vec<Vec<LinRls>>,
     pub(super) state_core: Vec<Vec<LinRls>>,
 }
@@ -95,10 +96,7 @@ impl FrozenRolloutSnap {
     }
 
     fn predict_reward(&self, states: &[(u64, f64)], act: usize) -> f64 {
-        let Some(head) = self.r_core.get(act) else {
-            return 0.0;
-        };
-        head.predict_basis(&self.ext_active_ids, states)
+        self.r_core.predict_basis(&self.ext_active_ids, states, act)
     }
 
     fn step_obsfed(&self, rt: &mut DynRuntime, act: usize) -> Option<Vec<f64>> {

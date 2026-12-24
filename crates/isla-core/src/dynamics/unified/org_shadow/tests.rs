@@ -165,8 +165,9 @@ fn org_shadow_next_obs_scale_expand_does_not_leak_into_reward_credit() {
                 .model
                 .org_shadow
                 .expand
-                .as_ref()
-                .is_some_and(|p| p.cand_ext.contains(&u_s) && p.n_act[1] >= SHADOW_WARMUP)
+                .iter()
+                .chain(ag.model.org_shadow.expand_alts.iter())
+                .any(|p| p.cand_ext.contains(&u_s) && p.n_act[1] >= SHADOW_WARMUP)
             {
                 let mut b_small = ag.clone();
                 let mut b_big = ag.clone();
@@ -174,8 +175,22 @@ fn org_shadow_next_obs_scale_expand_does_not_leak_into_reward_credit() {
                 b_big.step_transition_with_policy(1, None, target, &[8.0, zo], false, true);
                 assert_eq!(b_small.model.obs_scale[0], 1.0);
                 assert_eq!(b_big.model.obs_scale[0], 8.0);
-                let ps = b_small.model.org_shadow.expand.as_ref().unwrap();
-                let pb = b_big.model.org_shadow.expand.as_ref().unwrap();
+                let ps = b_small
+                    .model
+                    .org_shadow
+                    .expand
+                    .iter()
+                    .chain(b_small.model.org_shadow.expand_alts.iter())
+                    .find(|p| p.cand_ext.contains(&u_s))
+                    .unwrap();
+                let pb = b_big
+                    .model
+                    .org_shadow
+                    .expand
+                    .iter()
+                    .chain(b_big.model.org_shadow.expand_alts.iter())
+                    .find(|p| p.cand_ext.contains(&u_s))
+                    .unwrap();
                 assert_eq!(
                     ps.util_r_stat.gain_mean().to_bits(),
                     pb.util_r_stat.gain_mean().to_bits()
@@ -185,8 +200,8 @@ fn org_shadow_next_obs_scale_expand_does_not_leak_into_reward_credit() {
                     pb.loo_r_stats[0].gain_mean().to_bits()
                 );
                 let cp_s = pb.cand_ext.iter().position(|&id| id == u_s).unwrap();
-                let ws = ps.r_heads[1].weight(1 + cp_s);
-                let wb = pb.r_heads[1].weight(1 + cp_s);
+                let ws = ps.r_readout.action_col_weight(1 + cp_s, 1);
+                let wb = pb.r_readout.action_col_weight(1 + cp_s, 1);
                 assert!((wb - ws * 8.0).abs() <= 1e-9 * (1.0 + wb.abs()));
                 checked_add = true;
                 break;
@@ -457,11 +472,11 @@ fn pinned_origin_shadow_preserves_partial_cov_and_gamma_td_origin() {
         ag.step_transition_with_policy(1, None, r, &[nx0, nx1], false, true);
         x0 = nx0;
         x1 = nx1;
-        if ag.model.org_shadow.expand.is_some() {
+        if ag.model.org_shadow.expand.is_some() || !ag.model.org_shadow.expand_alts.is_empty() {
             break;
         }
     }
-    assert!(ag.model.org_shadow.expand.is_some());
+    assert!(ag.model.org_shadow.expand.is_some() || !ag.model.org_shadow.expand_alts.is_empty());
     for _ in 0..16usize {
         let r = -0.4 + 0.2 * x0;
         let nx0 = (0.75 + 0.25 * rng_sign(&mut rng)).clamp(-1.0, 1.0);
@@ -483,19 +498,20 @@ fn pinned_origin_shadow_preserves_partial_cov_and_gamma_td_origin() {
         let nx1 = rng_sign(&mut rng);
         ag.step_transition_with_policy(1, None, r, &[nx0, nx1], false, true);
         x1 = nx1;
-        if let Some(prop) = ag.model.org_shadow.expand.as_ref() {
-            for a in 0..2 {
-                assert_eq!(
-                    prop.r_heads[a].weight(0).to_bits(),
-                    ag.model.r_core[a].weight(0).to_bits()
-                );
-                for d in 0..2 {
-                    assert_eq!(
-                        prop.obs_heads[a][d].weight(0).to_bits(),
-                        ag.model.obs_core[a][d].weight(0).to_bits()
-                    );
-                }
-            }
+        for prop in ag
+            .model
+            .org_shadow
+            .expand
+            .iter()
+            .chain(ag.model.org_shadow.expand_alts.iter())
+        {
+            // Unexecuted actions inside an active shadow keep bit-exact origin parity with live;
+            // executed actions adapt freely under deployed `update_live` geometry and commit
+            // strictly to `exec_act` (preserving unexecuted `a0` origin below!).
+            let (beq, md) = prop
+                .r_readout
+                .unexecuted_origin_audit(&ag.model.r_core, &prop.n_act);
+            assert!(beq && md == 0.0);
         }
         let (rn, qn, on) = probe_a0(&ag);
         assert_eq!(rn.to_bits(), r_ref.to_bits());
@@ -604,7 +620,9 @@ fn unified_ext_membership_commit_attributes_all_deltas_with_zero_duplicates() {
         let st = ag.stats();
         check_step(&prev_ext, &cur_ext, &st.step_ext_transitions);
         for c in &st.step_ext_transitions {
-            if c.source == ExtTransitionSource::FreeSlotJoin {
+            if c.source == ExtTransitionSource::FreeSlotJoin
+                || c.source == ExtTransitionSource::OrgShadow(OrgCommitKind::Expansion)
+            {
                 saw_free_join = true;
             }
             if matches!(
@@ -633,9 +651,9 @@ fn unified_ext_membership_commit_attributes_all_deltas_with_zero_duplicates() {
             assert_eq!(frozen.model_bytes(), m_pre);
         }
     }
-    assert!(saw_free_join, "expected FreeSlotJoin commit");
+    assert!(saw_free_join, "expected unified Free-Slot expansion commit");
     assert!(saw_org_drop, "expected OrgShadow contraction commit");
-    assert!(ag.stats().ext_free_joins_total >= 1);
+    assert!(ag.stats().ext_free_joins_total + ag.stats().org_add_commits >= 1);
 
     // 2. ConeEviction attribution when trophic_share == 0.0 starves an active descendant's root
     let mut ecfg = UnifiedDynConfig::new(2, 2, 9100);
@@ -701,4 +719,168 @@ fn unified_ext_membership_commit_attributes_all_deltas_with_zero_duplicates() {
     }
     assert!(saw_cone_evict, "expected ConeEviction commit record");
     assert!(eag.stats().ext_cone_evicts_total >= 1);
+}
+
+#[test]
+fn s9b2_free_slot_twin_clone_rejected_across_carryover() {
+    // Hard contract: two IDENTICAL free-slot twin units (`Obs(0)` and its exact clone) compete
+    // concurrently in `expand` & `expand_alt`. When Twin A commits, carryover MUST discard Twin B
+    // (multiple `R^2 = 1.0 >= MAX_CARRYOVER_R2`), so Twin B NEVER rides in behind Twin A!
+    let mut single_ok = 0usize;
+    let mut twin_leaks = 0usize;
+    for seed in 9600u64..9624 {
+        let mut cfg = UnifiedDynConfig::new(2, 2, seed);
+        cfg.substeps = 1;
+        cfg.max_units = 6;
+        cfg.max_active_units = 4;
+        cfg.enable_evolution = false;
+        cfg.enable_org_shadow = true;
+        cfg.enable_action_value = true;
+        cfg.action_effect_mode =
+            crate::dynamics::unified_stats::ActionEffectMode::BdK2OverlapOrigin;
+        cfg.predict_obs = false;
+        let mut ag = UnifiedDynAgent::new(cfg);
+        let u1 = ag.add_unit(
+            SignedSrc::new(Src::Obs(0), false),
+            SignedSrc::ONE,
+            SignedSrc::ONE,
+            1.0,
+            false,
+        );
+        let u2 = ag.add_unit(
+            SignedSrc::new(Src::Obs(0), false),
+            SignedSrc::ONE,
+            SignedSrc::ONE,
+            1.0,
+            false,
+        );
+        let mut rng = seed * 6364136223846793005 + 1442695040888963407;
+        let mut o = [rng_sign(&mut rng), rng_sign(&mut rng)];
+        ag.step_observe(&o, None);
+        let mut both_ever = false;
+        for _ in 0..1_200usize {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let a = (rng & 1) as usize;
+            let r = if a == 1 { o[0] } else { -o[0] };
+            o = [rng_sign(&mut rng), rng_sign(&mut rng)];
+            ag.step_transition_with_policy(a, Some(&[0.5, 0.5]), r, &o, false, true);
+            let ext = &ag.model.ext_active_ids;
+            if ext.contains(&u1) && ext.contains(&u2) {
+                both_ever = true;
+            }
+        }
+        assert_eq!(ag.stats().ext_free_joins_total, 0);
+        if both_ever {
+            twin_leaks += 1;
+        }
+        if ag.model.ext_active_ids.len() == 1
+            && (ag.model.ext_active_ids[0] == u1 || ag.model.ext_active_ids[0] == u2)
+        {
+            single_ok += 1;
+        }
+    }
+    assert_eq!(
+        twin_leaks, 0,
+        "redundant twin MUST NEVER leak through carryover"
+    );
+    assert_eq!(
+        single_ok, 24,
+        "exactly 1 twin should occupy G_0 across all 24 seeds"
+    );
+}
+
+#[test]
+fn s9b2_orthogonal_carryover_preserves_progress_and_unexecuted_origin() {
+    // Hard contract: two orthogonal units (`Obs(0)` and `Obs(1)`) run concurrently under ONLY
+    // action 1 executed (`action 0` NEVER executed!). When the first commits, the second MUST
+    // carry over onto `S_1` (`min_commit_age > 0`), commit within ~100 steps of the first (far
+    // faster than ~340 steps serial restart), and keep unexecuted action 0's origin BIT-EXACT!
+    let mut carried_and_fast = 0usize;
+    let mut max_origin_drift = 0.0f64;
+    for seed in 9700u64..9724 {
+        let mut cfg = UnifiedDynConfig::new(2, 2, seed);
+        cfg.substeps = 1;
+        cfg.max_units = 6;
+        cfg.max_active_units = 4;
+        cfg.enable_evolution = false;
+        cfg.enable_org_shadow = true;
+        cfg.enable_action_value = false;
+        cfg.action_effect_mode =
+            crate::dynamics::unified_stats::ActionEffectMode::BdK2OverlapOrigin;
+        cfg.predict_obs = false;
+        let mut ag = UnifiedDynAgent::new(cfg);
+        let u0 = ag.add_unit(
+            SignedSrc::new(Src::Obs(0), false),
+            SignedSrc::ONE,
+            SignedSrc::ONE,
+            1.0,
+            false,
+        );
+        let u1 = ag.add_unit(
+            SignedSrc::new(Src::Obs(1), false),
+            SignedSrc::ONE,
+            SignedSrc::ONE,
+            1.0,
+            false,
+        );
+        let mut rng = seed * 6364136223846793005 + 1;
+        let mut o = [rng_sign(&mut rng), rng_sign(&mut rng)];
+        ag.step_observe(&o, None);
+        let a0_origin_init = ag.model.r_core.origin(0);
+        let mut t_first: Option<usize> = None;
+        let mut t_second: Option<usize> = None;
+        let mut saw_carryover = false;
+        for t in 0..900usize {
+            let r = 0.7 * o[0] + 0.7 * o[1];
+            o = [rng_sign(&mut rng), rng_sign(&mut rng)];
+            // Strictly execute ONLY action 1 (`action 0` is NEVER executed!).
+            ag.step_transition(1, r, &o, false, true);
+            let a0_o = ag.model.r_core.origin(0);
+            assert_eq!(
+                a0_o.to_bits(),
+                a0_origin_init.to_bits(),
+                "unexecuted action 0 origin drifted across carryover at step {t}"
+            );
+            if let Some((beq, md)) = ag.model.org_shadow.shadow_origin_audit(&ag.model.r_core) {
+                assert!(beq, "shadow unexecuted origin drifted at step {t}: {md}");
+                max_origin_drift = max_origin_drift.max(md);
+            }
+            if ag
+                .model
+                .org_shadow
+                .expand
+                .as_ref()
+                .is_some_and(|p| p.min_commit_age > 0)
+            {
+                saw_carryover = true;
+            }
+            let n_ext = ag.model.ext_active_ids.len();
+            if n_ext >= 1 && t_first.is_none() {
+                t_first = Some(t);
+            }
+            if n_ext >= 2 && t_second.is_none() {
+                t_second = Some(t);
+            }
+        }
+        assert!(
+            ag.model.ext_active_ids.contains(&u0) && ag.model.ext_active_ids.contains(&u1),
+            "both orthogonal units must enter G_0 on seed {seed}"
+        );
+        let gap = t_second.unwrap().saturating_sub(t_first.unwrap());
+        if gap == 0 || (saw_carryover && gap <= 128) {
+            carried_and_fast += 1;
+        } else {
+            panic!(
+                "seed={seed}: unexpected slow onboarding t1={:?} t2={:?} gap={gap} saw_carry={saw_carryover}",
+                t_first, t_second
+            );
+        }
+    }
+    assert_eq!(max_origin_drift, 0.0);
+    assert_eq!(
+        carried_and_fast, 24,
+        "all 24 seeds should onboard second orthogonal unit via carryover (<=128 steps) or simultaneous pair"
+    );
 }

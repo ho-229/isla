@@ -18,6 +18,7 @@ mod tests;
 use serde::{Deserialize, Serialize};
 
 use super::evo::{ExtCommitParityOpts, ExtReadoutInstall};
+use super::readout::RewardReadout;
 use super::{
     ACTIVATE_EVAL_BLOCKS, ACTIVATE_MIN_GAIN, ACTIVATE_T_STAT, CANON_VAR, MIN_JOIN_BLOCKS,
     MIN_JOIN_EFF, MIN_SWAP_BLOCKS, MIN_SWAP_EFF, MIN_X_VAR, UnifiedDynAgent, disagreement_arms,
@@ -33,6 +34,13 @@ const SHADOW_MAX_AGE: u64 = 1024;
 const SHADOW_COOLDOWN: u64 = 384;
 const SWAP_COOLDOWN: u64 = 96;
 const SHADOW_WARMUP: u64 = 16;
+const MAX_SWAP_SLOTS: usize = 2;
+const MAX_SINGLE_EXPAND_SLOTS: usize = 3;
+/// Minimum fresh post-rebase verification horizon (`2` blocks = `64` steps) on the new `S_1`
+/// before an orthogonally carried-over expansion proposal may commit.
+const REBASE_MIN_VERIFY_STEPS: u64 = 64;
+/// Maximum allowed empirical multiple `R^2(aid | S_1)` for orthogonal proposal carryover.
+const MAX_CARRYOVER_R2: f64 = 0.16;
 pub(self) const SWAP_PERP_VAR_RATIO: f64 = 1e-3;
 /// Per-action excited post-warmup sample scale for directional identification (`2` statistical blocks).
 const ID_STEPS_PER_ACT: f64 = 64.0;
@@ -46,7 +54,7 @@ struct OrgProposal {
     #[serde(default)]
     old_ext: Vec<u64>,
     cand_ext: Vec<u64>,
-    r_heads: Vec<LinRls>,
+    r_readout: RewardReadout,
     obs_heads: Vec<Vec<LinRls>>,
     util_r_stat: BlockStat,
     util_obs_stats: Vec<BlockStat>,
@@ -86,6 +94,8 @@ struct OrgProposal {
     last_id_progress_age: u64,
     #[serde(default)]
     ipw_valid_steps: u64,
+    #[serde(default)]
+    min_commit_age: u64,
     exc_steps: u64,
     age: u64,
 }
@@ -157,9 +167,7 @@ impl OrgProposal {
     fn rescale_unit_column(&mut self, uid: u64, factor: f64) {
         if let Some(cp) = self.cand_ext.iter().position(|&id| id == uid) {
             let col = 1 + cp;
-            for h in &mut self.r_heads {
-                h.scale_column(col, factor);
-            }
+            self.r_readout.scale_column(col, factor);
             for row in &mut self.obs_heads {
                 for h in row {
                     h.scale_column(col, factor);
@@ -186,6 +194,8 @@ impl OrgProposal {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(super) struct OrgShadowState {
     expand: Option<OrgProposal>,
+    #[serde(default)]
+    expand_alts: Vec<OrgProposal>,
     contract: Option<OrgProposal>,
     recent: Vec<(Vec<u64>, Vec<u64>, u64)>,
     drop_cursor: usize,
@@ -204,12 +214,33 @@ pub(super) struct OrgShadowState {
 impl OrgShadowState {
     #[inline]
     pub(super) fn has_active_proposal(&self) -> bool {
-        self.expand.is_some() || self.contract.is_some()
+        self.expand.is_some() || !self.expand_alts.is_empty() || self.contract.is_some()
+    }
+
+    pub(super) fn shadow_origin_audit(&self, live: &RewardReadout) -> Option<(bool, f64)> {
+        let mut any = false;
+        let mut all_bit_eq = true;
+        let mut max_d = 0.0f64;
+        for prop in self
+            .expand
+            .iter()
+            .chain(self.expand_alts.iter())
+            .chain(self.contract.iter())
+        {
+            any = true;
+            let (beq, md) = prop.r_readout.unexecuted_origin_audit(live, &prop.n_act);
+            all_bit_eq &= beq;
+            max_d = max_d.max(md);
+        }
+        any.then_some((all_bit_eq, max_d))
     }
 
     /// Exact linear covariant column rescaling for shadow heads when `obs_scale[d]` expands.
     pub(super) fn rescale_unit_column(&mut self, uid: u64, factor: f64) {
         if let Some(prop) = self.expand.as_mut() {
+            prop.rescale_unit_column(uid, factor);
+        }
+        for prop in &mut self.expand_alts {
             prop.rescale_unit_column(uid, factor);
         }
         if let Some(prop) = self.contract.as_mut() {
@@ -282,45 +313,35 @@ impl UnifiedDynAgent {
         }
     }
 
-    /// Concrete reward head that WILL be deployed for action `a` if `prop` commits right now.
-    /// Shared identically by risk evaluation, exposure evaluation, audit previews, and commit!
-    fn planned_deploy_r_head(&self, prop: &OrgProposal, a: usize, install_r: bool) -> LinRls {
-        if install_r
-            && prop.n_act.get(a).copied().unwrap_or(0) >= prop.warmup()
-            && a < prop.r_heads.len()
-        {
-            return prop.r_heads[a].clone();
-        }
-        let ext_wo_drop: Vec<u64> = self
-            .model
-            .ext_active_ids
-            .iter()
-            .copied()
-            .filter(|id| !prop.dropped.contains(id))
-            .collect();
-        let base = if ext_wo_drop.len() < self.model.ext_active_ids.len() {
-            self.model.r_core[a]
-                .contract_preserving_origin(&self.model.ext_active_ids, &ext_wo_drop)
-        } else {
-            self.model.r_core[a].clone()
-        };
-        if prop.added.is_empty() {
-            base
-        } else {
-            let zero_means = vec![0.0; ext_wo_drop.len()];
-            let mut nh = base.rebuild_preserving(&ext_wo_drop, &zero_means, &prop.cand_ext, &[]);
-            nh.copy_intercept_cov_from(&base);
-            nh
-        }
+    /// Concrete reward readout that WILL be deployed if `prop` commits on step `exec_act`.
+    /// Single source of truth shared identically by risk evaluation, exposure evaluation,
+    /// audit previews, and commit!
+    fn planned_deploy_r_readout(
+        &self,
+        prop: &OrgProposal,
+        install_r: bool,
+        exec_act: Option<usize>,
+    ) -> RewardReadout {
+        self.model.r_core.plan_deploy_proposal(
+            &prop.r_readout,
+            &prop.n_act,
+            prop.warmup(),
+            &self.model.ext_active_ids,
+            &prop.dropped,
+            &prop.cand_ext,
+            install_r,
+            exec_act,
+        )
     }
 
-    /// Concrete observation head that WILL be deployed for `(a, d)` if `prop` commits right now.
+    /// Concrete observation head that WILL be deployed for `(a, d)` if `prop` commits on `exec_act`.
     fn planned_deploy_obs_head(
         &self,
         prop: &OrgProposal,
         a: usize,
         d: usize,
         passed_d: bool,
+        exec_act: Option<usize>,
     ) -> LinRls {
         let obs_n_a = prop.n_act_obs.get(a).copied().unwrap_or(0);
         if passed_d
@@ -328,7 +349,11 @@ impl UnifiedDynAgent {
             && a < prop.obs_heads.len()
             && d < prop.obs_heads[a].len()
         {
-            return prop.obs_heads[a][d].clone();
+            let mut h = prop.obs_heads[a][d].clone();
+            if exec_act != Some(a) {
+                h.set_weight(0, self.model.obs_core[a][d].weight(0));
+            }
+            return h;
         }
         let ext_wo_drop: Vec<u64> = self
             .model
@@ -367,14 +392,18 @@ impl UnifiedDynAgent {
         if ext_wo_drop.len() == self.model.ext_active_ids.len() {
             return Vec::new();
         }
+        let dep_r = self
+            .model
+            .r_core
+            .contract_preserving_origin(&self.model.ext_active_ids, &ext_wo_drop);
         let mut out = Vec::new();
-        for (a, h) in self.model.r_core.iter().enumerate() {
-            let dep = h.contract_preserving_origin(&self.model.ext_active_ids, &ext_wo_drop);
-            let (d_opt, d_dep, _) = h.drop_perturbation_decomp(
+        for a in 0..self.model.r_core.act_dim() {
+            let (d_opt, d_dep, _) = self.model.r_core.action_drop_perturbation_decomp(
+                a,
                 &self.model.ext_active_ids,
                 dropped_ids,
                 &ext_wo_drop,
-                &dep,
+                &dep_r,
                 None,
             );
             out.push(HeadPerturbationAudit {
@@ -413,7 +442,7 @@ impl UnifiedDynAgent {
     fn proposal_struct_valid(&self, prop: &OrgProposal) -> bool {
         let ext = &self.model.ext_active_ids;
         let dropped_in_ext = prop.dropped.iter().filter(|id| ext.contains(id)).count();
-        prop.r_heads.len() == self.model.cfg.act_dim
+        prop.r_readout.act_dim() == self.model.cfg.act_dim
             && (!prop.added.is_empty() || !prop.dropped.is_empty())
             && prop
                 .added
@@ -484,8 +513,9 @@ impl UnifiedDynAgent {
                 prop.g_loc_r_n = vec![0; act_dim];
             }
             update_local_gram(&mut prop.g_loc_r[act], &mut prop.g_loc_r_n[act], &phi_old);
-            let dep_r = self.planned_deploy_r_head(prop, act, true);
-            let (r_credit, r_exc) = self.model.r_core[act].drop_functional_exposure(
+            let dep_r = self.planned_deploy_r_readout(prop, true, Some(act));
+            let (r_credit, r_exc) = self.model.r_core.action_drop_functional_exposure(
+                act,
                 &self.model.ext_active_ids,
                 &prop.dropped,
                 &prop.cand_ext,
@@ -500,7 +530,8 @@ impl UnifiedDynAgent {
             if r_credit > 1e-3
                 && prop.id_r[act] <= ID_STEPS_PER_ACT
                 && s_r_pre.is_some_and(|sr| {
-                    self.model.r_core[act].drop_deployed_risk(
+                    self.model.r_core.action_drop_deployed_risk(
+                        act,
                         &self.model.ext_active_ids,
                         &prop.dropped,
                         &prop.cand_ext,
@@ -523,7 +554,7 @@ impl UnifiedDynAgent {
                     &phi_old,
                 );
                 for (d, exc_d) in obs_drop_exc.iter_mut().enumerate().take(obs_dim) {
-                    let dep_o = self.planned_deploy_obs_head(prop, act, d, true);
+                    let dep_o = self.planned_deploy_obs_head(prop, act, d, true, Some(act));
                     let (o_credit, o_exc) = self.model.obs_core[act][d].drop_functional_exposure(
                         &self.model.ext_active_ids,
                         &prop.dropped,
@@ -595,7 +626,7 @@ impl UnifiedDynAgent {
         let ready_r = excited_r && prop.n_act[act] >= prop.warmup();
         let pen = self.org_eps_dim() * (prop.delta_dim() as f64);
 
-        let r_cand = prop.r_heads[act].predict(&phi_cand);
+        let r_cand = prop.r_readout.predict(&phi_cand, act);
         let e_cand = reward - r_cand;
 
         // Precompute `(cand_pos, x - mu)` for every added unit (anti-free-rider LOO + post-commit stat).
@@ -623,7 +654,7 @@ impl UnifiedDynAgent {
                 (CANON_VAR * (err_r_inc * err_r_inc - e_cand * e_cand) / sr).clamp(-1.0, 1.0);
             prop.util_r_stat.observe(dl_r - pen, ready_r);
             for (k, &(pk, dx)) in added_info.iter().enumerate() {
-                let zk = prop.r_heads[act].weight(1 + pk) * dx;
+                let zk = prop.r_readout.action_col_weight(1 + pk, act) * dx;
                 let e_wo = e_cand + zk;
                 let gl = (CANON_VAR * (e_wo * e_wo - e_cand * e_cand) / sr).clamp(-1.0, 1.0);
                 prop.loo_r_stats[k].observe(gl, ready_r);
@@ -652,7 +683,7 @@ impl UnifiedDynAgent {
         }
         if let Some(ps) = valid_probs {
             let q_cand: Vec<f64> = (0..act_dim)
-                .map(|a| prop.r_heads[a].predict(&phi_cand))
+                .map(|a| prop.r_readout.predict(&phi_cand, a))
                 .collect();
             let pi_cand = greedy_argmax(&q_cand);
             let pair_pos = pair_positivity(pi_cand, pi_full, ps);
@@ -679,6 +710,7 @@ impl UnifiedDynAgent {
     /// `r_unid_raw_mse` is the unclamped raw reward-unit weighted old-basis deployed MSE perturbation
     /// `(1/A) sum_a w_unid[a] * shrink[a] * D_deploy_old[a]`, ensuring exact `r -> c*r` scale-invariant
     /// `act_pass` risk pricing (`sqrt(r_unid_raw_mse)`) without `[0, 1]` clamping distortion!
+    #[allow(clippy::too_many_arguments)]
     fn deployed_drop_risk_and_audit(
         &self,
         prop: &OrgProposal,
@@ -687,6 +719,7 @@ impl UnifiedDynAgent {
         has_obs_heads: bool,
         install_r: bool,
         obs_install: &[bool],
+        exec_act: Option<usize>,
     ) -> DeployedDropEval {
         let act_dim = self.model.cfg.act_dim;
         let obs_dim = self.model.cfg.obs_dim;
@@ -716,10 +749,11 @@ impl UnifiedDynAgent {
         let mut schur_opt_obs = 0.0;
         let mut deployed_pert_old_obs = 0.0;
         let mut deployed_pert_full_obs = 0.0;
+        let dep_r = self.planned_deploy_r_readout(prop, install_r, exec_act);
         for a in 0..act_dim {
-            let dep_r = self.planned_deploy_r_head(prop, a, install_r);
             let (opt_r, dep_old_r, shrink_r) = if has_drop {
-                self.model.r_core[a].drop_perturbation_decomp(
+                self.model.r_core.action_drop_perturbation_decomp(
+                    a,
                     &self.model.ext_active_ids,
                     &prop.dropped,
                     &prop.cand_ext,
@@ -731,7 +765,8 @@ impl UnifiedDynAgent {
             };
             let cov_ur = prop.cov_union_r.get(a).map_or(&[][..], Vec::as_slice);
             let cov_ur_n = prop.cov_union_r_n.get(a).copied().unwrap_or(0);
-            let dep_full_r = self.model.r_core[a].full_function_perturbation(
+            let dep_full_r = self.model.r_core.action_full_function_perturbation(
+                a,
                 &self.model.ext_active_ids,
                 &prop.added,
                 &prop.cand_ext,
@@ -757,7 +792,7 @@ impl UnifiedDynAgent {
                 let cov_uo_n = prop.cov_union_obs_n.get(a).copied().unwrap_or(0);
                 for (d, risk_d) in obs_risk.iter_mut().enumerate().take(obs_dim) {
                     let pass_d = obs_install.get(d).copied().unwrap_or(false);
-                    let dep_o = self.planned_deploy_obs_head(prop, a, d, pass_d);
+                    let dep_o = self.planned_deploy_obs_head(prop, a, d, pass_d, exec_act);
                     let s_res_opt = s_obs_res_hist.get(d).copied().flatten();
                     let (opt_o, dep_old_o, shrink_o) = if has_drop {
                         self.model.obs_core[a][d].drop_perturbation_decomp(
@@ -837,6 +872,7 @@ impl UnifiedDynAgent {
         &self,
         cur_step: u64,
         prop: &OrgProposal,
+        exec_act: usize,
         s_r_pre: Option<f64>,
         s_obs_res_pre: &[Option<f64>],
         var_prior: f64,
@@ -875,6 +911,7 @@ impl UnifiedDynAgent {
             has_obs_heads,
             true,
             &all_obs_on,
+            Some(exec_act),
         );
         let r_risk = base_eval.r_risk;
         let r_unid_raw_mse = base_eval.r_unid_raw_mse;
@@ -893,6 +930,7 @@ impl UnifiedDynAgent {
                 has_obs_heads,
                 install_r,
                 obs_passed,
+                Some(exec_act),
             );
             let max_o_risk = fin.obs_risk.iter().copied().fold(0.0f64, f64::max);
             let kind = if !prop.added.is_empty() && !prop.dropped.is_empty() {
@@ -927,6 +965,8 @@ impl UnifiedDynAgent {
         if delta_d >= 0 {
             // Expansion (`Delta_d > 0`) or Full-Basis Swap (`Delta_d == 0`):
             let is_swap = !prop.dropped.is_empty() && !prop.added.is_empty();
+            let rebased_ready = prop.age >= prop.min_commit_age;
+            let min_loo_blocks: u64 = if prop.min_commit_age > 0 { 2 } else { 0 };
             let victim_prot = is_swap
                 && prop.dropped.iter().any(|id| {
                     self.model
@@ -939,15 +979,16 @@ impl UnifiedDynAgent {
             let loo_r_ok = prop
                 .loo_r_stats
                 .iter()
-                .all(|s| s.gain_mean() > 0.5 * ACTIVATE_MIN_GAIN);
+                .all(|s| s.blocks() >= min_loo_blocks && s.gain_mean() > 0.5 * ACTIVATE_MIN_GAIN);
             let loo_act_ok = prop
                 .loo_r_stats
                 .iter()
-                .all(|s| s.gain_mean() > 0.25 * ACTIVATE_MIN_GAIN);
+                .all(|s| s.blocks() >= min_loo_blocks && s.gain_mean() > 0.25 * ACTIVATE_MIN_GAIN);
 
             let r_crit = cornish_fisher_t(ACTIVATE_T_STAT, prop.util_r_stat.eff_df());
             let (r_adj, r_t_adj) = Self::risk_adjusted(&prop.util_r_stat, r_risk);
-            let r_pass = !victim_prot
+            let r_pass = rebased_ready
+                && !victim_prot
                 && prop.util_r_stat.blocks() >= ACTIVATE_EVAL_BLOCKS
                 && r_adj > min_u
                 && r_t_adj >= r_crit
@@ -967,7 +1008,8 @@ impl UnifiedDynAgent {
             } else {
                 0.0
             };
-            let act_pass = act_val_on
+            let act_pass = rebased_ready
+                && act_val_on
                 && (is_swap || raw_r_mean >= -ACTIVATE_MIN_GAIN)
                 && prop.act_stat.passes_with_prior(
                     min_ab,
@@ -1013,23 +1055,31 @@ impl UnifiedDynAgent {
                 !is_swap || ((r_mean_all - r_risk) + (obs_mean_all - obs_risk_all)) > min_u;
             let r_pass = r_pass && swap_r_lyap_ok;
             let r_risk_for_obs = if is_swap && !(r_pass || act_pass) {
-                self.deployed_drop_risk_and_audit(prop, s_r_pre, s_obs_res_pre, false, false, &[])
-                    .r_risk
+                self.deployed_drop_risk_and_audit(
+                    prop,
+                    s_r_pre,
+                    s_obs_res_pre,
+                    false,
+                    false,
+                    &[],
+                    Some(exec_act),
+                )
+                .r_risk
             } else {
                 r_risk
             };
             let swap_obs_lyap_ok =
                 !is_swap || ((r_mean_all - r_risk_for_obs) + (obs_mean_all - obs_risk_all)) > min_u;
 
-            if has_obs_heads && !victim_prot && swap_obs_lyap_ok {
+            if rebased_ready && has_obs_heads && !victim_prot && swap_obs_lyap_ok {
                 for d in 0..obs_dim {
                     let st = &prop.util_obs_stats[d];
                     let crit = cornish_fisher_t(z_obs_multi, st.eff_df());
                     let (o_adj, o_t_adj) = Self::risk_adjusted(st, obs_risk[d]);
-                    let loo_o_ok = prop
-                        .loo_obs_stats
-                        .iter()
-                        .all(|v| v[d].gain_mean() > 0.5 * ACTIVATE_MIN_GAIN);
+                    let loo_o_ok = prop.loo_obs_stats.iter().all(|v| {
+                        v[d].blocks() >= min_loo_blocks
+                            && v[d].gain_mean() > 0.5 * ACTIVATE_MIN_GAIN
+                    });
                     if st.blocks() >= ACTIVATE_EVAL_BLOCKS
                         && o_adj > min_u
                         && o_t_adj >= crit
@@ -1193,15 +1243,13 @@ impl UnifiedDynAgent {
         b_state_bg: f64,
     ) {
         let pi_full = greedy_argmax(q_full);
-        for is_expand in [true, false] {
-            let slot = if is_expand {
-                self.model.org_shadow.expand.take()
-            } else {
-                self.model.org_shadow.contract.take()
-            };
-            if let Some(mut prop) = slot
-                && self.proposal_struct_valid(&prop)
-            {
+        let mut expands = Vec::new();
+        if let Some(p) = self.model.org_shadow.expand.take() {
+            expands.push(p);
+        }
+        expands.append(&mut self.model.org_shadow.expand_alts);
+        for mut prop in expands {
+            if self.proposal_struct_valid(&prop) {
                 self.eval_proposal_pre_update(
                     &mut prop,
                     states_before,
@@ -1218,12 +1266,33 @@ impl UnifiedDynAgent {
                     valid_probs,
                     b_state_bg,
                 );
-                if is_expand {
+                if self.model.org_shadow.expand.is_none() {
                     self.model.org_shadow.expand = Some(prop);
                 } else {
-                    self.model.org_shadow.contract = Some(prop);
+                    self.model.org_shadow.expand_alts.push(prop);
                 }
             }
+        }
+        if let Some(mut prop) = self.model.org_shadow.contract.take()
+            && self.proposal_struct_valid(&prop)
+        {
+            self.eval_proposal_pre_update(
+                &mut prop,
+                states_before,
+                act,
+                reward,
+                next_obs,
+                pred_obs_on,
+                pi_full,
+                err_r_inc,
+                err_obs_inc,
+                s_r_pre,
+                s_obs_res_pre,
+                s_obs_res_hist,
+                valid_probs,
+                b_state_bg,
+            );
+            self.model.org_shadow.contract = Some(prop);
         }
     }
 
@@ -1235,6 +1304,7 @@ impl UnifiedDynAgent {
         cur_step: u64,
         states_before: &[(u64, f64)],
         act: usize,
+        action_probs: Option<&[f64]>,
         reward: f64,
         next_obs: &[f64],
         pred_obs_on: bool,
@@ -1254,27 +1324,33 @@ impl UnifiedDynAgent {
         let dir_f = self.model.cfg.enable_directional_forgetting;
 
         let mut decision = OrgDecisionInner::None;
-        for is_expand in [true, false] {
-            let Some(mut prop) = (if is_expand {
-                self.model.org_shadow.expand.take()
-            } else {
-                self.model.org_shadow.contract.take()
-            }) else {
-                continue;
-            };
+        let mut slots: Vec<(bool, OrgProposal)> = Vec::new();
+        if let Some(p) = self.model.org_shadow.expand.take() {
+            slots.push((true, p));
+        }
+        for p in self.model.org_shadow.expand_alts.drain(..) {
+            slots.push((true, p));
+        }
+        if let Some(p) = self.model.org_shadow.contract.take() {
+            slots.push((false, p));
+        }
+        for (is_expand, mut prop) in slots {
             let phi_cand = self.model.features_for(&prop.cand_ext, states_before);
-            // Pinned-origin slope-only update: shadow head learns slopes around the exact same
-            // fixed origin it will deploy with, then syncs ONLY the executed action's live origin
-            // from `r_core[act]` (all unexecuted actions stay bit-exact identical to `r_core[a]`).
-            prop.r_heads[act]
-                .update_pinned_origin_with_mode_ex(&phi_cand, reward, base_lam, adapt_rls, dir_f);
-            prop.r_heads[act].sync_origin_from(&self.model.r_core[act]);
+            // Unified trial/deployment shadow update on raw `reward` (strictly matching
+            // `eval_proposal_pre_update` and preserving awake dormant candidates' own signal!):
+            prop.r_readout.update_shadow(
+                &phi_cand,
+                act,
+                action_probs,
+                reward,
+                base_lam,
+                adapt_rls,
+                dir_f,
+            );
             if pred_obs_on && prop.obs_heads.len() == act_dim {
                 for (d, &yo) in next_obs.iter().take(obs_dim).enumerate() {
-                    prop.obs_heads[act][d].update_pinned_origin_with_mode_ex(
-                        &phi_cand, yo, base_lam, adapt_rls, dir_f,
-                    );
-                    prop.obs_heads[act][d].sync_origin_from(&self.model.obs_core[act][d]);
+                    prop.obs_heads[act][d]
+                        .update_with_mode_ex(&phi_cand, yo, base_lam, adapt_rls, dir_f);
                 }
                 if prop.n_act_obs.len() != act_dim {
                     prop.n_act_obs.resize(act_dim, 0);
@@ -1284,9 +1360,21 @@ impl UnifiedDynAgent {
             prop.n_act[act] += 1;
             prop.age += 1;
 
+            let put_back = |st: &mut OrgShadowState, p: OrgProposal| {
+                if is_expand {
+                    if st.expand.is_none() {
+                        st.expand = Some(p);
+                    } else {
+                        st.expand_alts.push(p);
+                    }
+                } else {
+                    st.contract = Some(p);
+                }
+            };
             match self.verdict_proposal(
                 cur_step,
                 &prop,
+                act,
                 s_r_pre,
                 s_obs_res_hist,
                 var_prior,
@@ -1307,13 +1395,7 @@ impl UnifiedDynAgent {
                         audit,
                     };
                 }
-                PropVerdict::Support { .. } => {
-                    if is_expand {
-                        self.model.org_shadow.expand = Some(prop);
-                    } else {
-                        self.model.org_shadow.contract = Some(prop);
-                    }
-                }
+                PropVerdict::Support { .. } => put_back(&mut self.model.org_shadow, prop),
                 PropVerdict::Oppose => {
                     self.model
                         .org_shadow
@@ -1331,7 +1413,8 @@ impl UnifiedDynAgent {
                         && prop.age < 4 * SHADOW_MAX_AGE
                         && prop.last_id_progress_age > 0
                         && prop.age.saturating_sub(prop.last_id_progress_age) < SHADOW_MAX_AGE;
-                    if prop.age >= SHADOW_MAX_AGE && !id_active {
+                    let max_age = SHADOW_MAX_AGE.max(prop.min_commit_age);
+                    if prop.age >= max_age && !id_active {
                         self.model
                             .org_shadow
                             .recent
@@ -1339,10 +1422,8 @@ impl UnifiedDynAgent {
                         if self.model.org_shadow.recent.len() > 24 {
                             self.model.org_shadow.recent.remove(0);
                         }
-                    } else if is_expand {
-                        self.model.org_shadow.expand = Some(prop);
                     } else {
-                        self.model.org_shadow.contract = Some(prop);
+                        put_back(&mut self.model.org_shadow, prop);
                     }
                 }
             }
@@ -1353,12 +1434,14 @@ impl UnifiedDynAgent {
     pub(super) fn apply_org_shadow_decision(
         &mut self,
         cur_step: u64,
+        exec_act: usize,
         step_max_c: &mut f64,
         decision: OrgDecision,
         ext_snap_before: &[u64],
     ) {
         if self.model.ext_active_ids != ext_snap_before {
             self.model.org_shadow.expand = None;
+            self.model.org_shadow.expand_alts.clear();
             self.model.org_shadow.contract = None;
             return;
         }
@@ -1396,9 +1479,8 @@ impl UnifiedDynAgent {
                 // using the EXACT SAME `planned_deploy_*_head` helpers used to price `D(S, S')`!
                 // Unexecuted actions keep `w[0]` BIT-EXACT (`contract_preserving_origin`, ZERO
                 // cross-action `old_means` leakage).
-                let next_r_heads: Vec<LinRls> = (0..act_dim)
-                    .map(|a| self.planned_deploy_r_head(&prop, a, install_r))
-                    .collect();
+                let next_r_readout =
+                    self.planned_deploy_r_readout(&prop, install_r, Some(exec_act));
                 let next_obs_heads: Vec<Vec<LinRls>> =
                     if self.model.cfg.predict_obs && self.model.obs_core.len() == act_dim {
                         (0..act_dim)
@@ -1406,7 +1488,13 @@ impl UnifiedDynAgent {
                                 (0..obs_dim)
                                     .map(|d| {
                                         let passed_d = obs_passed.get(d).copied().unwrap_or(false);
-                                        self.planned_deploy_obs_head(&prop, a, d, passed_d)
+                                        self.planned_deploy_obs_head(
+                                            &prop,
+                                            a,
+                                            d,
+                                            passed_d,
+                                            Some(exec_act),
+                                        )
                                     })
                                     .collect()
                             })
@@ -1468,7 +1556,7 @@ impl UnifiedDynAgent {
                     had_dormant,
                     &pre_meta,
                     ExtReadoutInstall::PlannedHeads {
-                        r_heads: next_r_heads,
+                        r_readout: next_r_readout,
                         obs_heads: next_obs_heads,
                         expected_ext: prop.cand_ext.clone(),
                     },
@@ -1498,19 +1586,90 @@ impl UnifiedDynAgent {
                     }
                 }
                 self.model.org_shadow.last_commit = Some(audit);
-                self.model.org_shadow.expand = None;
+                if prop.dropped.is_empty() && !prop.added.is_empty() {
+                    self.carryover_orthogonal_expand();
+                } else {
+                    self.model.org_shadow.expand = None;
+                    self.model.org_shadow.expand_alts.clear();
+                }
                 self.model.org_shadow.contract = None;
                 return;
             }
         }
 
         if cur_step.is_multiple_of(16) {
-            if self.model.org_shadow.expand.is_none() {
-                self.maybe_spawn_expand_proposal(cur_step);
-            }
+            self.maybe_spawn_expand_proposal(cur_step);
             if self.model.org_shadow.contract.is_none() {
                 self.maybe_spawn_contract_proposal(cur_step);
             }
         }
+    }
+
+    /// Strictly read-only diagnostic snapshot of an active 1-in-1-out `org_shadow.expand` swap:
+    /// returns `(added_id, victim_id, age, delta, term, res_fwl, w_col)` where:
+    /// - `delta[a]   = r_prop(phi_cand, a) - r_inc(phi_live, a)`
+    /// - `term[a]    = w'_u(a) * x_u`
+    /// - `res_fwl[a] = w'_u(a) * (x_u - q_proj_u^T phi_live)` (FWL-orthogonalized increment)
+    /// - `w_col[a]   = w'_u(a)` (candidate column weight in shadow readout).
+    #[allow(clippy::type_complexity)]
+    pub fn read_offer_ext(
+        &self,
+    ) -> Option<(u64, u64, u64, [f64; 2], [f64; 2], [f64; 2], [f64; 2])> {
+        let p = self
+            .model
+            .org_shadow
+            .expand
+            .iter()
+            .chain(self.model.org_shadow.expand_alts.iter())
+            .find(|p| {
+                p.added.len() == 1 && p.dropped.len() == 1 && self.proposal_struct_valid(p)
+            })?;
+        let added_id = p.added[0];
+        let cand = self.model.features_for(&p.cand_ext, &self.rt.states);
+        let live = self.model.linear_features(&self.rt.states);
+        let k = p.cand_ext.iter().position(|id| *id == added_id)? + 1;
+        let w_col = std::array::from_fn(|a| p.r_readout.action_col_weight(k, a));
+        let delta = std::array::from_fn(|a| {
+            p.r_readout.predict(&cand, a) - self.model.r_core.predict(&live, a)
+        });
+        let term = std::array::from_fn(|a| w_col[a] * cand[k]);
+        let (_, x_perp) = self.eval_unit_raw_and_perp(added_id)?;
+        let res_fwl = std::array::from_fn(|a| w_col[a] * x_perp);
+        Some((added_id, p.dropped[0], p.age, delta, term, res_fwl, w_col))
+    }
+
+    /// Strictly read-only `(x_raw, x_perp)` of pool unit `id` against the live incumbent `G_0`
+    /// basis (`x_perp = x_raw - q_proj^T phi_live`, or `x_raw - x_mean` if active / empty `G_0`).
+    pub fn eval_unit_raw_and_perp(&self, id: u64) -> Option<(f64, f64)> {
+        let u = self.model.units.iter().find(|u| u.id == id)?;
+        let x_raw = lookup_state(&self.rt.states, id);
+        let live = self.model.linear_features(&self.rt.states);
+        let in_ext = self.model.ext_active_ids.contains(&id);
+        let x_perp = if in_ext || live.len() <= 1 || u.q_proj.len() != live.len() {
+            x_raw - u.x_mean
+        } else {
+            let mut proj = 0.0;
+            for (&q, &p) in u.q_proj.iter().zip(live.iter()) {
+                proj += q * p;
+            }
+            x_raw - proj
+        };
+        Some((x_raw, x_perp))
+    }
+
+    /// Strictly read-only zero-at-rest collinearity attenuation ratio `Var(x_perp) / Var(x)` in `[0, 1]`.
+    /// Approaches `0` for copies collinear with incumbent `G_0`, and `1` for genuinely orthogonal
+    /// (including sparse) candidates while preserving exact `0` when `x_raw == 0`.
+    pub fn unit_orth_ratio(&self, id: u64) -> f64 {
+        let Some(u) = self.model.units.iter().find(|u| u.id == id) else {
+            return 0.0;
+        };
+        if self.model.ext_active_ids.is_empty() || self.model.ext_active_ids.contains(&id) {
+            return 1.0;
+        }
+        if u.x_var <= 1e-12 || !u.x_var.is_finite() || !u.x_perp_var.is_finite() {
+            return 0.0;
+        }
+        (u.x_perp_var / u.x_var).clamp(0.0, 1.0)
     }
 }
