@@ -1,22 +1,15 @@
-//! ISLA v2 Dynamics core: domain-agnostic online learning over a single bounded gated
-//! bilinear dynamical substrate (`UnifiedDynAgent`), contemporaneous takeover credit
-//! (`TakeoverController`), and compositional credit self-calibration (`CreditCalibrator`).
+//! ISLA v2 Dynamics core (Stage 14.0+): domain-agnostic continuous-time anonymous multi-hop
+//! local predictive-coding assembly pool (`MetaPhasePoolAgent`).
 //!
-//! Historical Stage 1–12.1 symbolic, relational, and early `DynAgent` prototypes are
-//! preserved verbatim on archive branch `archive/v2-symbolic` (`496e244`); ISLA v1 is
-//! preserved verbatim on branch `v1` (`73249d7`).
+//! Frozen read-only historical archives:
+//! - `v1` (`73249d7`): ISLA v1 (`RelGraph`, `isla-embodied`, `isla-bench`).
+//! - `archive/v2-symbolic` (`496e244`): Stage 1–12.1 symbolic/relational/transducer/early-`DynAgent`.
+//! - `archive/v2-stage12` (`16b6d66`): Stage 12.2–12.8 unified dynamics (`verify 7/7`).
+//! - `archive/v2-stage13` (`b3e1b29`): Stage 13.0–13.10 unified 4-pillar `UnifiedDynAgent` (`verify 6/6`).
 
 pub mod dynamics;
 
-pub use dynamics::{
-    ActionEffectMode, CompositeCreditSnap, CompositePolicy, CompositeWinner, CreditCalConfig,
-    CreditCalStats, CreditCalibrator, CreditEstimate, DormantMetaSnap, DormantMode,
-    ExtMembershipCommit, ExtTransitionSource, HandoffMode, HeadPerturbationAudit, MetaPhaseConfig,
-    MetaPhasePoolAgent, MetaPhaseStats, OrgCommitAudit, OrgCommitKind, PeerLesion, PolicyRole,
-    ProbeOverrides, RolloutMode, RolloutStep, RolloutView, SignedSrc, SplitHalfOutcome, Src,
-    TakeoverConfig, TakeoverController, TakeoverStats, TemplateSeedSource, UnifiedDynAgent,
-    UnifiedDynConfig, UnifiedDynStats, UnifiedUnitInfo, VerifyMode,
-};
+pub use dynamics::{MetaPhaseConfig, MetaPhasePoolAgent, MetaPhaseStats, PeerLesion};
 
 use serde::{Deserialize, Serialize};
 

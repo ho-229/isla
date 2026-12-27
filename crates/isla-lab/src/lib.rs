@@ -1,6 +1,4 @@
-//! Shared deterministic concurrency helpers and canonical embodied worlds for `isla-lab`.
-
-pub mod embodied_l4;
+//! Shared deterministic concurrency helpers for `isla-lab`.
 
 /// Deterministic pure-stdlib parallel seed mapper (`std::thread::scope`):
 /// runs `f(0..count)` concurrently across `ISLA_THREADS` (default: available hardware

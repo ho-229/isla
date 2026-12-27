@@ -1,17 +1,9 @@
-//! Unified dynamics confirmatory benchmark suites (`Stage 13.0+`).
+//! Stage 14.0+ confirmatory benchmark suites (`MetaPhasePoolAgent`).
 //!
-//! Historical Stage 12.2–12.8 suites are preserved verbatim on branch `archive/v2-stage12` (`16b6d66`).
+//! Historical Stage 13.0–13.10 suites (`s13_0..s13_10`) are preserved verbatim on read-only
+//! archive branch `archive/v2-stage13` (`b3e1b29`); Stage 12.2–12.8 suites are preserved on
+//! `archive/v2-stage12` (`16b6d66`).
 
-pub mod s13_0;
-pub mod s13_1;
-pub mod s13_10;
-pub mod s13_2;
-pub mod s13_4;
-pub mod s13_5;
-pub mod s13_6;
-pub mod s13_7;
-pub mod s13_8;
-pub mod s13_9;
 pub mod s14_0;
 
 pub(super) use isla_lab::par_map_seeds;
