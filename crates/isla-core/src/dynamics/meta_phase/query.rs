@@ -14,15 +14,22 @@ impl MetaPhasePoolAgent {
         let mut order: Vec<(usize, f64)> = drives.iter().copied().enumerate().collect();
         order.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         let mut act = vec![0.0; k];
-        let mut max_a = 0.0f64;
+        let mut act_sum = 0.0f64;
         for &(m, sc) in order.iter().take(k_active.clamp(1, k)) {
             let am = gate_act(sc, beta);
             if am > 0.0 {
                 act[m] = am;
-                max_a = max_a.max(am);
+                act_sum += am;
             }
         }
-        ((1.0 - max_a).clamp(0.0, 1.0), act)
+        if act_sum > 1.0 {
+            let inv = 1.0 / act_sum;
+            for a in &mut act {
+                *a *= inv;
+            }
+            act_sum = 1.0;
+        }
+        ((1.0 - act_sum).clamp(0.0, 1.0), act)
     }
 
     pub(crate) fn channel_activities(

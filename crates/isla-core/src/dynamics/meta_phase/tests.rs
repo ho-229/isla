@@ -816,3 +816,25 @@ fn stage14_1_spatial_recruitment_no_channel_collapse() {
         );
     }
 }
+
+#[test]
+fn stage14_1_divisive_norm_moe_no_multi_assembly_double_counting() {
+    // Divisive normalization (`sum_m a_m <= 1.0`) must prevent multi-assembly double-counting
+    // when multiple redundant assemblies fire simultaneously on the same channel.
+    let drives = vec![0.50; 8];
+    let (p0, acts) = MetaPhasePoolAgent::acts_from_drives(&drives, 4, super::BASE_BETA);
+    let act_sum: f64 = acts.iter().sum();
+    assert!(
+        (act_sum - 1.0).abs() < 1e-12,
+        "acts_from_drives must divisively normalize sum to 1.0, got {act_sum}"
+    );
+    assert!(p0.abs() < 1e-12, "p0 must be 0.0 when saturated, got {p0}");
+    let origin = 0.24;
+    let pred_each = 0.26;
+    let pred_tot: f64 = acts.iter().map(|&a| a * pred_each).sum();
+    let ens = MetaPhasePoolAgent::deploy_ens_pred(origin, 0.50, pred_tot, act_sum);
+    assert!(
+        (ens - (origin + pred_each)).abs() < 1e-12,
+        "MoE convex mixture must predict origin+pred_each=0.50 without 4x overshoot, got {ens}"
+    );
+}

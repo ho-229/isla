@@ -5,6 +5,7 @@
 //! `archive/v2-stage12` (`16b6d66`).
 
 pub mod s14_0;
+pub mod s14_1;
 
 pub(super) use isla_lab::par_map_seeds;
 

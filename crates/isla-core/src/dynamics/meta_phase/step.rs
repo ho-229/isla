@@ -361,13 +361,25 @@ impl MetaPhasePoolAgent {
             let inv_2v = 0.5 / var_c;
             let inv_2vd = 0.5 / var_d;
             for m in 0..k {
-                // Unified deployed leave-one-out baseline (`RBASE`: validation == deployment).
+                // Divisive-normalization Mixture-of-Experts LOO baseline (`sum a_m <= 1`):
+                // each expert learns full `y - origin` and is scored against the re-normalized
+                // remaining ensemble (zero multi-assembly double-counting).
                 let r_base = pred_dep_tot[c] - acts_pre[c][m] * pred_dep_m[c][m];
-                let pred_with = cs.origin + r_base + pred_m[c][m];
+                let pred_with = cs.origin + pred_m[c][m];
                 ew_ch[c][m] = yc - pred_with;
                 if cs.n >= 8 {
                     let other_act = (act_sum_c - acts_pre[c][m]).clamp(0.0, 1.0);
-                    let pred_base = other_act * (cs.origin + r_base) + (1.0 - other_act) * cs.mean;
+                    let other_w = if other_act > 1e-9 {
+                        (other_act / (1.0 - acts_pre[c][m]).max(1e-9)).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let other_pred = if other_act > 1e-9 {
+                        cs.origin + r_base / other_act
+                    } else {
+                        cs.mean
+                    };
+                    let pred_base = other_w * other_pred + (1.0 - other_w) * cs.mean;
                     let (eb, ew, dp) = (yc - pred_base, ew_ch[c][m], pred_with - pred_base);
                     let (eb2, ew2) = (eb * eb, ew * ew);
                     let rel_ev = (((1.0 - TINY_NULL_BIAS) * eb2 - ew2) * inv_2v).clamp(-4.0, 2.0);
@@ -380,10 +392,10 @@ impl MetaPhasePoolAgent {
                             .clamp(-REST_FLOOR_GAP, 0.50);
                     }
 
-                    // P0-2 + RBASE: action-coordinate competence uses the exact same deployed LOO
-                    // baseline `r_base`.
+                    // P0-2: action-coordinate competence compares expert `m`'s own `V + D`
+                    // against its action-blind baseline `V + mu^T D`.
                     if z_act_norm2 > 1e-12 {
-                        let pred_blind = cs.origin + r_base + pred_blind_m[c][m];
+                        let pred_blind = cs.origin + pred_blind_m[c][m];
                         let dc = d_cen_m[c][m];
                         let pred_with_d = pred_blind + dc;
                         let (eb_d, ew_d) = (yc - pred_blind, yc - pred_with_d);
@@ -457,12 +469,21 @@ impl MetaPhasePoolAgent {
                 let inv_2v = 0.5 / var_d;
                 for m in 0..k {
                     let r_base = spe.pred_tot[d] - spe.acts[d][m] * spe.pred_m[d][m];
-                    let pred_with = cs.origin + r_base + spe.pred_m[d][m];
+                    let pred_with = cs.origin + spe.pred_m[d][m];
                     ew_sp_ch[d][m] = yd - pred_with;
                     if cs.n >= 8 {
                         let other_act = (spe.act_sum[d] - spe.acts[d][m]).clamp(0.0, 1.0);
-                        let pred_base =
-                            other_act * (cs.origin + r_base) + (1.0 - other_act) * cs.mean;
+                        let other_w = if other_act > 1e-9 {
+                            (other_act / (1.0 - spe.acts[d][m]).max(1e-9)).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let other_pred = if other_act > 1e-9 {
+                            cs.origin + r_base / other_act
+                        } else {
+                            cs.mean
+                        };
+                        let pred_base = other_w * other_pred + (1.0 - other_w) * cs.mean;
                         let (eb, ew) = (yd - pred_base, ew_sp_ch[d][m]);
                         let (eb2, ew2) = (eb * eb, ew * ew);
                         let rel_ev =
@@ -910,8 +931,7 @@ impl MetaPhasePoolAgent {
                 } else {
                     f64::INFINITY
                 };
-                let delta_m = (j_target - (pre_j_tot - acts_pre[uc][m] * pre_j_m[m] + pre_j_m[m]))
-                    .clamp(-j_cap, j_cap);
+                let delta_m = (j_target - pre_j_m[m]).clamp(-j_cap, j_cap);
                 let delta_g = delta_j_global.clamp(-j_cap, j_cap);
                 let art = &mut self.rt.asm_rt[m];
                 let trace_scale =
