@@ -11,10 +11,11 @@ pub mod dynamics;
 pub use dynamics::{
     ActionEffectMode, CompositeCreditSnap, CompositePolicy, CompositeWinner, CreditCalConfig,
     CreditCalStats, CreditCalibrator, CreditEstimate, DormantMetaSnap, DormantMode,
-    ExtMembershipCommit, ExtTransitionSource, HandoffMode, HeadPerturbationAudit, OrgCommitAudit,
-    OrgCommitKind, PolicyRole, ProbeOverrides, RolloutMode, RolloutStep, RolloutView, SignedSrc,
-    SplitHalfOutcome, Src, TakeoverConfig, TakeoverController, TakeoverStats, TemplateSeedSource,
-    UnifiedDynAgent, UnifiedDynConfig, UnifiedDynStats, UnifiedUnitInfo, VerifyMode,
+    ExtMembershipCommit, ExtTransitionSource, HandoffMode, HeadPerturbationAudit, MetaPhaseConfig,
+    MetaPhasePoolAgent, MetaPhaseStats, OrgCommitAudit, OrgCommitKind, PeerLesion, PolicyRole,
+    ProbeOverrides, RolloutMode, RolloutStep, RolloutView, SignedSrc, SplitHalfOutcome, Src,
+    TakeoverConfig, TakeoverController, TakeoverStats, TemplateSeedSource, UnifiedDynAgent,
+    UnifiedDynConfig, UnifiedDynStats, UnifiedUnitInfo, VerifyMode,
 };
 
 use serde::{Deserialize, Serialize};

@@ -9,6 +9,7 @@
 use serde::{Deserialize, Serialize};
 
 pub mod credit_cal;
+pub mod meta_phase;
 pub mod takeover;
 pub mod unified;
 mod unified_nom;
@@ -18,6 +19,7 @@ mod unified_stats;
 pub use credit_cal::{
     CreditCalConfig, CreditCalStats, CreditCalibrator, CreditEstimate, SplitHalfOutcome,
 };
+pub use meta_phase::{MetaPhaseConfig, MetaPhasePoolAgent, MetaPhaseStats, PeerLesion};
 pub use takeover::{
     HandoffMode, PolicyRole, TakeoverConfig, TakeoverController, TakeoverStats, VerifyMode,
 };

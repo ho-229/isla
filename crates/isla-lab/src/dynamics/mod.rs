@@ -12,6 +12,7 @@ pub mod s13_6;
 pub mod s13_7;
 pub mod s13_8;
 pub mod s13_9;
+pub mod s14_0;
 
 pub(super) use isla_lab::par_map_seeds;
 
