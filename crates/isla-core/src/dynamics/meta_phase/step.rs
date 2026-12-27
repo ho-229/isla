@@ -299,13 +299,11 @@ impl MetaPhasePoolAgent {
         );
         let (
             mut pred_blind_tot,
-            mut pred_tot,
             mut pred_dep_tot,
             mut pred_blind_ens_ch,
             mut pred_ens_ch,
             mut e_tot_ch,
         ) = (
-            vec![0.0; n_ch],
             vec![0.0; n_ch],
             vec![0.0; n_ch],
             vec![0.0; n_ch],
@@ -349,14 +347,12 @@ impl MetaPhasePoolAgent {
                 pred_blind_m[c][m] = pm_blind;
                 d_cen_m[c][m] = dc;
                 pred_blind_tot[c] += acts_pre[c][m] * pm_blind;
-                pred_tot[c] += acts_pre[c][m] * pm;
                 pred_dep_tot[c] += acts_pre[c][m] * pm_dep;
                 act_sum_c += acts_pre[c][m];
             }
-            let tot_act = act_sum_c.clamp(0.0, 1.0);
             let pred_blind_ens =
-                tot_act * (cs.origin + pred_blind_tot[c]) + (1.0 - tot_act) * cs.mean;
-            let pred_ens = tot_act * (cs.origin + pred_dep_tot[c]) + (1.0 - tot_act) * cs.mean;
+                Self::deploy_ens_pred(cs.origin, cs.mean, pred_blind_tot[c], act_sum_c);
+            let pred_ens = Self::deploy_ens_pred(cs.origin, cs.mean, pred_dep_tot[c], act_sum_c);
             pred_blind_ens_ch[c] = pred_blind_ens;
             pred_ens_ch[c] = pred_ens;
             e_tot_ch[c] = yc - pred_ens;
@@ -365,7 +361,8 @@ impl MetaPhasePoolAgent {
             let inv_2v = 0.5 / var_c;
             let inv_2vd = 0.5 / var_d;
             for m in 0..k {
-                let r_base = pred_tot[c] - acts_pre[c][m] * pred_m[c][m];
+                // Unified deployed leave-one-out baseline (`RBASE`: validation == deployment).
+                let r_base = pred_dep_tot[c] - acts_pre[c][m] * pred_dep_m[c][m];
                 let pred_with = cs.origin + r_base + pred_m[c][m];
                 ew_ch[c][m] = yc - pred_with;
                 if cs.n >= 8 {
@@ -383,13 +380,10 @@ impl MetaPhasePoolAgent {
                             .clamp(-REST_FLOOR_GAP, 0.50);
                     }
 
-                    // P0-2: action-coordinate competence `h_act[c][m][a]` updates ONLY on
-                    // contrast-active coordinates (`z_act[a] != 0`) or executed coordinates under
-                    // deterministic isolation (`isolate_det && u[a] != 0`), preserving withdrawal on
-                    // executed actions while keeping unexecuted actions bit-exact!
+                    // P0-2 + RBASE: action-coordinate competence uses the exact same deployed LOO
+                    // baseline `r_base`.
                     if z_act_norm2 > 1e-12 {
-                        let r_base_blind = pred_blind_tot[c] - acts_pre[c][m] * pred_blind_m[c][m];
-                        let pred_blind = cs.origin + r_base_blind + pred_blind_m[c][m];
+                        let pred_blind = cs.origin + r_base + pred_blind_m[c][m];
                         let dc = d_cen_m[c][m];
                         let pred_with_d = pred_blind + dc;
                         let (eb_d, ew_d) = (yc - pred_blind, yc - pred_with_d);
@@ -630,28 +624,61 @@ impl MetaPhasePoolAgent {
             Vec::new()
         };
         if let Some(ref spe) = sp_eval {
+            let mut claimed_sp = vec![false; k];
+            let is_sp_taken_by_other = |m: usize, d: usize| -> bool {
+                let my_m = self.model.asms[m].sp_mass[d];
+                (0..od).any(|d2| {
+                    d2 != d
+                        && self.model.asms[m].sp_mass[d2] >= 64.0
+                        && (self.model.asms[m].sp_mass[d2] > my_m
+                            || (self.model.asms[m].sp_mass[d2] == my_m && d2 < d))
+                })
+            };
             for d in 0..od {
                 if !next_obs_present[d] || self.model.sp_stats[d].n == 0 {
                     continue;
                 }
                 let rec_drive = spe.p0[d];
-                let has_owner = (0..k).any(|m| self.model.asms[m].sp_mass[d] > 0.0);
-                let has_viable_owner = (0..k)
-                    .any(|m| self.model.asms[m].sp_mass[d] >= 64.0 && spe.drives[d][m] >= -0.15);
+                let has_free_owner = (0..k)
+                    .any(|m| self.model.asms[m].sp_mass[d] > 0.0 && !is_sp_taken_by_other(m, d));
+                let has_viable_owner = (0..k).any(|m| {
+                    self.model.asms[m].sp_mass[d] >= 64.0
+                        && !is_sp_taken_by_other(m, d)
+                        && spe.drives[d][m] >= -0.15
+                });
                 let first_v = if has_viable_owner {
                     None
                 } else {
                     (0..k)
-                        .find(|&m| self.model.asms[m].total_mass() <= 0.0 && !claimed_virgin[m])
-                        .or_else(|| (0..k).find(|&m| self.model.asms[m].total_mass() <= 0.0))
+                        .find(|&m| {
+                            self.model.asms[m].total_mass() <= 0.0
+                                && !claimed_virgin[m]
+                                && !claimed_sp[m]
+                        })
                         .or_else(|| {
-                            if !has_owner {
-                                (0..k).min_by(|&a, &b| {
-                                    self.model.asms[a]
-                                        .total_mass()
-                                        .total_cmp(&self.model.asms[b].total_mass())
-                                        .then_with(|| a.cmp(&b))
-                                })
+                            (0..k)
+                                .find(|&m| self.model.asms[m].total_mass() <= 0.0 && !claimed_sp[m])
+                        })
+                        .or_else(|| {
+                            if !has_free_owner {
+                                (0..k)
+                                    .filter(|&m| !claimed_sp[m] && !is_sp_taken_by_other(m, d))
+                                    .min_by(|&a, &b| {
+                                        let sp_other = |m: usize| -> f64 {
+                                            (0..od)
+                                                .filter(|&d2| d2 != d)
+                                                .map(|d2| self.model.asms[m].sp_mass[d2])
+                                                .sum()
+                                        };
+                                        sp_other(a)
+                                            .total_cmp(&sp_other(b))
+                                            .then_with(|| {
+                                                self.model.asms[a]
+                                                    .total_mass()
+                                                    .total_cmp(&self.model.asms[b].total_mass())
+                                            })
+                                            .then_with(|| a.cmp(&b))
+                                    })
                             } else {
                                 None
                             }
@@ -661,7 +688,9 @@ impl MetaPhasePoolAgent {
                     let best = (0..k)
                         .filter(|&m| {
                             spe.acts[d][m] < 0.5
-                                && (self.model.asms[m].sp_mass[d] > 0.0 || Some(m) == first_v)
+                                && ((self.model.asms[m].sp_mass[d] > 0.0
+                                    && !is_sp_taken_by_other(m, d))
+                                    || Some(m) == first_v)
                         })
                         .max_by(|&a, &b| {
                             let sc = |m: usize| {
@@ -676,6 +705,7 @@ impl MetaPhasePoolAgent {
                         if self.model.asms[m].total_mass() <= 0.0 {
                             claimed_virgin[m] = true;
                         }
+                        claimed_sp[m] = true;
                     }
                     best
                 } else {

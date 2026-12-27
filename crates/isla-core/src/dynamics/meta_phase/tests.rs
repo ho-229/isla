@@ -595,3 +595,224 @@ fn stage14_local_homeostasis_selects_relevant_peer() {
         "composite 3-XOR failed amid 5 distractors: {late_hits}/512"
     );
 }
+
+#[test]
+fn debt_1_rollout_uses_per_action_obs_gate_not_max() {
+    // Reproduces Codex's inertial-control counterexample: close action 0's observation-prediction
+    // gate while keeping action 1's gate open; mutating closed action 0's observation weights MUST
+    // change 3-step rollout score by BIT-EXACT 0.0 (previously leaked 0.541..0.747 via max-gate).
+    let mut cfg = MetaPhaseConfig::new(2, 2, 1411);
+    cfg.num_assemblies = 8;
+    let mut ag = MetaPhasePoolAgent::new(cfg);
+    let mut er = 1411_001u64;
+    let (mut p, mut v) = (0.0f64, 0.0f64);
+    ag.step_observe(&[p, v]);
+    for t in 0..1_200usize {
+        let act = if (next_u64(&mut er) & 1) == 0 { 0 } else { 1 };
+        let u = if act == 1 { 1.0 } else { -1.0 };
+        v = (0.85 * v + 0.15 * u).clamp(-1.0, 1.0);
+        p = (0.88 * p + 0.12 * v + 0.01 * next_sign(&mut er)).clamp(-1.0, 1.0);
+        let r = (1.0 - 2.0 * (p - 0.45).powi(2)).clamp(0.0, 1.0);
+        let _ = t;
+        ag.step_transition_with_policy(act, Some(&[0.5, 0.5]), Some(r), &[p, v], true);
+    }
+    // Close action 0's observation gates (`d in 0..2`) while ensuring action 1's gates stay open.
+    for d in 0..2 {
+        for m in 0..ag.model.asms.len() {
+            ag.rt.h_act[d][m][0] = -0.40;
+            ag.rt.h_act[d][m][1] = 0.50;
+        }
+    }
+    let p_base = ag.query_plan_values(3);
+    let mut ag_mut = ag.clone();
+    for d in 0..2 {
+        for asm in &mut ag_mut.model.asms {
+            for w in &mut asm.rls_d[d][0].w {
+                *w += 3.5;
+            }
+        }
+    }
+    let p_mut = ag_mut.query_plan_values(3);
+    let diff0 = (p_mut[0] - p_base[0]).abs();
+    let diff1 = (p_mut[1] - p_base[1]).abs();
+    assert_eq!(
+        diff0.to_bits(),
+        0.0f64.to_bits(),
+        "Debt 1: closed action 0 obs weights leaked into plan[0]: diff={diff0:.3e}"
+    );
+    assert_eq!(
+        diff1.to_bits(),
+        0.0f64.to_bits(),
+        "Debt 1: closed action 0 obs weights leaked into plan[1]: diff={diff1:.3e}"
+    );
+}
+
+#[test]
+fn debt_2_lesioned_query_shares_full_td_and_rollout_path() {
+    // Reproduces Codex's counterexample: passing `max_lat_passes = Some(N_LAT_PASSES)` on an
+    // inertial TD=ON model MUST match `query_q_values()` and `query_plan_values(3)` BIT-EXACT
+    // across 256 frames (previously omitted TD future value and flipped 3,301/4,096 signs).
+    let mut cfg = MetaPhaseConfig::new(2, 2, 1412);
+    cfg.num_assemblies = 8;
+    let mut ag = MetaPhasePoolAgent::new(cfg);
+    let mut er = 1412_001u64;
+    let (mut p, mut v) = (0.0f64, 0.0f64);
+    ag.step_observe(&[p, v]);
+    for _ in 0..1_200 {
+        let act = (next_u64(&mut er) & 1) as usize;
+        let u = if act == 1 { 1.0 } else { -1.0 };
+        v = (0.85 * v + 0.15 * u).clamp(-1.0, 1.0);
+        p = (0.88 * p + 0.12 * v + 0.01 * next_sign(&mut er)).clamp(-1.0, 1.0);
+        let r = (1.0 - 2.0 * (p - 0.45).powi(2)).clamp(0.0, 1.0);
+        ag.step_transition_with_policy(act, Some(&[0.5, 0.5]), Some(r), &[p, v], true);
+    }
+    let noop_explicit = PeerLesion {
+        cut_spatial_to_spatial: false,
+        cut_all_lateral: false,
+        max_lat_passes: Some(N_LAT_PASSES),
+    };
+    let mut max_q_diff = 0.0f64;
+    let mut max_p_diff = 0.0f64;
+    for _ in 0..256 {
+        let act = (next_u64(&mut er) & 1) as usize;
+        let u = if act == 1 { 1.0 } else { -1.0 };
+        v = (0.85 * v + 0.15 * u).clamp(-1.0, 1.0);
+        p = (0.88 * p + 0.12 * v + 0.01 * next_sign(&mut er)).clamp(-1.0, 1.0);
+        let r = (1.0 - 2.0 * (p - 0.45).powi(2)).clamp(0.0, 1.0);
+        ag.step_transition_with_policy(act, Some(&[0.5, 0.5]), Some(r), &[p, v], false);
+        let q_def = ag.query_q_values();
+        let q_exp = ag.query_q_values_lesioned(noop_explicit);
+        let p_def = ag.query_plan_values(3);
+        let p_exp = ag.query_plan_values_lesioned(3, noop_explicit);
+        for a in 0..2 {
+            max_q_diff = max_q_diff.max((q_def[a] - q_exp[a]).abs());
+            max_p_diff = max_p_diff.max((p_def[a] - p_exp[a]).abs());
+        }
+    }
+    assert_eq!(max_q_diff.to_bits(), 0.0f64.to_bits());
+    assert_eq!(max_p_diff.to_bits(), 0.0f64.to_bits());
+}
+
+#[test]
+fn debt_3_k_active_1_fixed_origin_matches_real_settlement_exact() {
+    // Reproduces Codex's counterexample: under legal `k_active = 1` (where `act_sum < 1.0`),
+    // `query_fixed_origin_abs_pred(0)` MUST equal real deployed origin settlement
+    // `query_deployed_reward_pred(&[1.0, 0.0])` AND BOTH must stay BIT-EXACT `0.0` drift under
+    // deterministic `pi = [0.0, 1.0]` while executed action 1 still withdraws under WN.
+    let mut cfg = MetaPhaseConfig::new(3, 2, 1413);
+    cfg.num_assemblies = 10;
+    cfg.k_active = 1;
+    let mut ag = MetaPhasePoolAgent::new(cfg);
+    let mut er = 1413_001u64;
+    let mut o = [next_sign(&mut er), next_sign(&mut er), next_sign(&mut er)];
+    ag.step_observe(&o);
+    for _ in 0..400 {
+        let a = (next_u64(&mut er) & 1) as usize;
+        let rw = if a == 1 {
+            0.8 * o[0] + 0.4
+        } else {
+            -0.8 * o[1] - 0.3
+        };
+        o = [next_sign(&mut er), next_sign(&mut er), next_sign(&mut er)];
+        ag.step_transition_with_policy(a, Some(&[0.5, 0.5]), Some(rw), &o, true);
+    }
+    let mut orig_pre = ag.clone();
+    orig_pre.reset_episode();
+    let abs0_pre = orig_pre.query_fixed_origin_abs_pred(0);
+    let dep0_pre = orig_pre.query_deployed_reward_pred(&[1.0, 0.0]);
+    assert_eq!(
+        (abs0_pre - dep0_pre).abs().to_bits(),
+        0.0f64.to_bits(),
+        "Debt 3: fixed-origin query diverged from real deployed settlement: {abs0_pre} vs {dep0_pre}"
+    );
+    // Phase 2a: shifted reward on executed action 1 under pi=[0,1] -> bit-exact 0.0 on BOTH
+    // fixed-origin query and real deployed settlement for unexecuted action 0!
+    for _ in 0..256 {
+        let rw = 0.8 * o[0] + 2.5;
+        o = [next_sign(&mut er), next_sign(&mut er), next_sign(&mut er)];
+        ag.step_transition_with_policy(1, Some(&[0.0, 1.0]), Some(rw), &o, true);
+    }
+    let mut orig_mid = ag.clone();
+    orig_mid.reset_episode();
+    assert_eq!(
+        (orig_mid.query_fixed_origin_abs_pred(0) - abs0_pre)
+            .abs()
+            .to_bits(),
+        0.0f64.to_bits(),
+        "Debt 3: k_active=1 shifted reward drifted abs_pred[0]"
+    );
+    assert_eq!(
+        (orig_mid.query_deployed_reward_pred(&[1.0, 0.0]) - dep0_pre)
+            .abs()
+            .to_bits(),
+        0.0f64.to_bits(),
+        "Debt 3: k_active=1 shifted reward drifted deployed settlement[0]"
+    );
+    // Phase 2b: zero-mean WN on executed action 1 -> executed action 1 genuinely withdraws while
+    // unexecuted action 0 stays bit-exact on BOTH fixed-origin query and real deployed settlement!
+    for _ in 0..768 {
+        let wn = 3.0 * next_sign(&mut er);
+        o = [next_sign(&mut er), next_sign(&mut er), next_sign(&mut er)];
+        ag.step_transition_with_policy(1, Some(&[0.0, 1.0]), Some(wn), &o, true);
+    }
+    let mut orig_post = ag.clone();
+    orig_post.reset_episode();
+    let abs0_post = orig_post.query_fixed_origin_abs_pred(0);
+    let dep0_post = orig_post.query_deployed_reward_pred(&[1.0, 0.0]);
+    assert_eq!(
+        (abs0_post - abs0_pre).abs().to_bits(),
+        0.0f64.to_bits(),
+        "Debt 3: k_active=1 fixed-origin abs_pred[0] drifted: {abs0_pre} -> {abs0_post}"
+    );
+    assert_eq!(
+        (dep0_post - dep0_pre).abs().to_bits(),
+        0.0f64.to_bits(),
+        "Debt 3: k_active=1 real deployed settlement[0] drifted: {dep0_pre} -> {dep0_post}"
+    );
+    assert!(
+        ag.query_action_gate(1) < 0.25,
+        "Debt 3: k_active=1 executed action 1 failed to withdraw under WN: {}",
+        ag.query_action_gate(1)
+    );
+}
+
+#[test]
+fn stage14_1_spatial_recruitment_no_channel_collapse() {
+    // Regression test for spatial recruitment collapse when `n_ch + od > num_assemblies`:
+    // with `od = 11, k = 20`, all four correlated spatial channels `d = 7, 8, 9, 10`
+    // (`m1 = -m0`, `m3 = m2`) must recruit distinct non-colliding peer owners rather than
+    // collapsing `d = 8, 9, 10` onto assembly 0 and dropping `d = 9, 10` from `active_peers`.
+    let mut er = 0x51a1_0001u64;
+    let mut ag = MetaPhasePoolAgent::new(MetaPhaseConfig::new(11, 2, 14_101));
+    let sample = |r: &mut u64| -> [f64; 11] {
+        let m0 = next_sign(r);
+        let m2 = next_sign(r);
+        [
+            0.46,
+            0.0,
+            next_sign(r),
+            next_sign(r),
+            next_sign(r),
+            next_sign(r),
+            next_sign(r),
+            m0,
+            -m0,
+            m2,
+            m2,
+        ]
+    };
+    let mut o = sample(&mut er);
+    ag.step_observe(&o);
+    for _ in 0..512 {
+        o = sample(&mut er);
+        ag.step_transition_vec(&[0.0, 0.0], None, None, &o, true);
+    }
+    let peers = MetaPhasePoolAgent::active_peers(&ag.model);
+    let sp_chs: Vec<usize> = peers.iter().filter_map(|p| p.sp_ch).collect();
+    for d in 7..11 {
+        assert!(
+            sp_chs.contains(&d),
+            "spatial channel {d} dropped from active_peers (got sp_chs={sp_chs:?})"
+        );
+    }
+}

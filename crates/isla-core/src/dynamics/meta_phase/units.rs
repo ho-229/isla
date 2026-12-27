@@ -813,9 +813,13 @@ impl ChannelStats {
             }
             if !snapped {
                 let dm_old = y - self.mean;
-                self.mean += eta_m * dm_old;
-                let dm_new = y - self.mean;
-                let sq = (dm_old * dm_new).max(0.0);
+                let sq = if allow_origin_snap {
+                    self.mean += eta_m * dm_old;
+                    let dm_new = y - self.mean;
+                    (dm_old * dm_new).max(0.0)
+                } else {
+                    (dm_old * dm_old).max(0.0)
+                };
                 self.var = (1.0 - eta_v) * self.var + eta_v * sq;
                 self.var_slow = (1.0 - eta_s) * self.var_slow + eta_s * sq;
                 self.mse_v = (1.0 - eta_v) * self.mse_v + eta_v * (ev * ev);
@@ -1151,7 +1155,7 @@ pub(crate) struct FastRollout {
     pub(crate) active_ids: Vec<usize>,
     pub(crate) z_act: Vec<Vec<f64>>,
     pub(crate) act_ch: Vec<Vec<f64>>,
-    pub(crate) act_d_ch: Vec<Vec<f64>>,
+    pub(crate) act_d_ch: Vec<Vec<Vec<f64>>>,
     pub(crate) obs: Vec<f64>,
     pub(crate) norm_obs: Vec<f64>,
 }

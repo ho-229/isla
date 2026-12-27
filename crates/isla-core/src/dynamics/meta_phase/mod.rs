@@ -124,6 +124,16 @@ pub struct PeerLesion {
     pub max_lat_passes: Option<usize>,
 }
 
+impl PeerLesion {
+    /// True iff this lesion leaves the live multi-hop propagation topology completely unchanged.
+    #[inline]
+    pub fn is_noop(&self) -> bool {
+        !self.cut_spatial_to_spatial
+            && !self.cut_all_lateral
+            && self.max_lat_passes.is_none_or(|p| p >= N_LAT_PASSES)
+    }
+}
+
 /// Configuration for `MetaPhasePoolAgent` (only live parameters; zero dead legacy switches).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MetaPhaseConfig {

@@ -455,22 +455,27 @@ impl MetaPhasePoolAgent {
         }
     }
 
-    /// Read-only fixed-origin absolute reward prediction for action `act` at `(obs = 0, z = 0)`:
-    /// returns `origin + sum_m w_m * (rls_v[uc].w[0] + acts_d[uc][m] * rls_d[uc][act].w[0])`,
-    /// where `w_m = acts[uc][m] / act_sum` if any assembly is active, else `ch_stats[uc].origin`.
+    /// Single source of truth for real-deployment ensemble blending shared between `step.rs`
+    /// settlement (`pred_ens`) and read-only fixed-origin / deployed reward queries.
+    #[inline]
+    pub(crate) fn deploy_ens_pred(origin: f64, mean: f64, pred_dep_tot: f64, act_sum: f64) -> f64 {
+        let tot_act = act_sum.clamp(0.0, 1.0);
+        tot_act * (origin + pred_dep_tot) + (1.0 - tot_act) * mean
+    }
+
+    /// Read-only fixed-origin absolute reward prediction for action `act` at `(obs = 0, z = 0)`,
+    /// sharing the exact `deploy_ens_pred` blending equation used during real settlement (`step.rs`).
     pub fn query_fixed_origin_abs_pred(&self, act: usize) -> f64 {
         let (uc, k) = (self.model.cfg.obs_dim, self.model.asms.len());
         let (_, acts, _) = Self::channel_activities(&self.model, &self.rt, uc);
         let acts_d = Self::action_gate_mat(&self.rt, uc);
-        let act_sum: f64 = acts.iter().sum();
         let cs = &self.model.ch_stats[uc];
-        if act_sum <= 1e-6 {
-            return cs.origin;
-        }
-        let mut pred = 0.0;
+        let mut pred_dep_tot = 0.0;
+        let mut act_sum = 0.0;
         for m in 0..k {
-            let wm = acts[m] / act_sum;
-            if wm <= 1e-9 {
+            let am = acts[m];
+            act_sum += am;
+            if am <= 1e-9 {
                 continue;
             }
             let v0 = self.model.asms[m].rls_v[uc].w[0];
@@ -478,9 +483,38 @@ impl MetaPhasePoolAgent {
             let d0 = self.model.asms[m].rls_d[uc]
                 .get(act)
                 .map_or(0.0, |h| h.w[0]);
-            pred += wm * (v0 + ga * d0);
+            pred_dep_tot += am * (v0 + ga * d0);
         }
-        cs.origin + pred
+        Self::deploy_ens_pred(cs.origin, cs.mean, pred_dep_tot, act_sum)
+    }
+
+    /// Read-only live deployed reward prediction for action vector `u` using the exact same
+    /// `deploy_ens_pred` equation executed in `step_transition_masked_dt`.
+    pub fn query_deployed_reward_pred(&self, u: &[f64]) -> f64 {
+        let (uc, k) = (self.model.cfg.obs_dim, self.model.asms.len());
+        let (_, acts, _) = Self::channel_activities(&self.model, &self.rt, uc);
+        let acts_d = Self::action_gate_mat(&self.rt, uc);
+        let cs = &self.model.ch_stats[uc];
+        let mut pred_dep_tot = 0.0;
+        let mut act_sum = 0.0;
+        for m in 0..k {
+            let am = acts[m];
+            act_sum += am;
+            if am <= 1e-9 {
+                continue;
+            }
+            let vm = self.model.asms[m].pred_v(uc, &self.rt.last_norm_obs, &self.rt.asm_rt[m].z);
+            let dm_dep = Self::pred_d_gated_dot(
+                &self.model.asms[m],
+                uc,
+                &self.rt.last_norm_obs,
+                &self.rt.asm_rt[m].z,
+                u,
+                &acts_d[m],
+            );
+            pred_dep_tot += am * (vm + dm_dep);
+        }
+        Self::deploy_ens_pred(cs.origin, cs.mean, pred_dep_tot, act_sum)
     }
 
     /// Read-only action-`act` effective deployment gate (`max_m acts[uc][m] * gate_act(h_act[uc][m][act])`).
@@ -594,6 +628,20 @@ impl MetaPhasePoolAgent {
         depth: usize,
         dt_in: f64,
     ) -> Vec<f64> {
+        self.query_action_values_lesioned_dt(candidates, depth, dt_in, PeerLesion::default())
+    }
+
+    /// Unified read-only valuation & rollout under arbitrary `PeerLesion` (shares the exact same
+    /// per-action gated `eval_r0`, multi-step `FastRollout`, and TD future value path as normal
+    /// inference; `PeerLesion::default()` and functionally identical `Some(N_LAT_PASSES)` are
+    /// bit-exact identical).
+    pub fn query_action_values_lesioned_dt(
+        &self,
+        candidates: &[&[f64]],
+        depth: usize,
+        dt_in: f64,
+        lesion: PeerLesion,
+    ) -> Vec<f64> {
         let dt = clamp_dt(dt_in);
         let (od, ad, k, uc) = (
             self.model.cfg.obs_dim,
@@ -604,10 +652,77 @@ impl MetaPhasePoolAgent {
         if candidates.is_empty() {
             return Vec::new();
         }
-        let (_, acts, _) = Self::all_activities(&self.model, &self.rt);
         let acts_d: Vec<Vec<Vec<f64>>> = (0..self.model.n_ch)
             .map(|c| Self::action_gate_mat(&self.rt, c))
             .collect();
+
+        let z_lesioned_owned: Option<Vec<Vec<f64>>> = if lesion.is_noop() {
+            None
+        } else {
+            let (act_off, lat_off, lat_stride) = (
+                self.model.act_off,
+                self.model.lat_off,
+                self.model.lat_stride,
+            );
+            let obs_end = 1 + od;
+            let peers = if lesion.cut_all_lateral {
+                Vec::new()
+            } else {
+                Self::active_peers(&self.model)
+            };
+            let mut x2_ro = self.rt.sp_bus_x2.clone();
+            let bus = Self::propagate_peers_lesioned(
+                &self.model,
+                &peers,
+                &mut x2_ro,
+                &self.rt.last_obs,
+                &self.rt.last_obs_present,
+                &self.rt.last_norm_obs,
+                &self.rt.last_delayed,
+                &self.rt.last_u,
+                self.rt.last_dt,
+                false,
+                lesion,
+                |ms| Some(self.rt.asm_rt[ms].prev_z.clone()),
+            );
+            let s1 = Self::build_input(
+                &self.model,
+                &self.rt.last_norm_obs,
+                &self.rt.last_delayed,
+                &bus,
+                &self.rt.last_u,
+            );
+            let zs = (0..k)
+                .map(|m| {
+                    self.model.asms[m]
+                        .units
+                        .iter()
+                        .enumerate()
+                        .map(|(j, u)| {
+                            u.step_active(
+                                &s1,
+                                obs_end,
+                                act_off,
+                                lat_off,
+                                lat_stride,
+                                &peers,
+                                Some(m),
+                                self.rt.asm_rt[m].prev_z[j],
+                                self.rt.last_dt,
+                            )
+                        })
+                        .collect()
+                })
+                .collect();
+            Some(zs)
+        };
+        let (_, acts, _) = Self::all_activities(&self.model, &self.rt);
+        let z_of = |m: usize| -> &[f64] {
+            match &z_lesioned_owned {
+                Some(zs) => &zs[m],
+                None => &self.rt.asm_rt[m].z,
+            }
+        };
 
         let eval_r0 = |u: &[f64]| -> f64 {
             (0..k)
@@ -618,7 +733,7 @@ impl MetaPhasePoolAgent {
                             &self.model.asms[m],
                             uc,
                             &self.rt.last_norm_obs,
-                            &self.rt.asm_rt[m].z,
+                            z_of(m),
                             u,
                             &acts_d[uc][m],
                         )
@@ -646,20 +761,12 @@ impl MetaPhasePoolAgent {
         if active_ids.is_empty() {
             return vec![0.0; candidates.len()];
         }
-        let z_act: Vec<Vec<f64>> = active_ids
-            .iter()
-            .map(|&m| self.rt.asm_rt[m].z.clone())
-            .collect();
+        let z_act: Vec<Vec<f64>> = active_ids.iter().map(|&m| z_of(m).to_vec()).collect();
         let act_ch: Vec<Vec<f64>> = (0..self.model.n_ch)
             .map(|c| active_ids.iter().map(|&m| acts[c][m]).collect())
             .collect();
-        let act_d_ch: Vec<Vec<f64>> = (0..self.model.n_ch)
-            .map(|c| {
-                active_ids
-                    .iter()
-                    .map(|&m| acts_d[c][m].iter().copied().fold(0.0f64, f64::max))
-                    .collect()
-            })
+        let act_d_ch: Vec<Vec<Vec<f64>>> = (0..self.model.n_ch)
+            .map(|c| active_ids.iter().map(|&m| acts_d[c][m].clone()).collect())
             .collect();
         let root = FastRollout {
             receptors: self.rt.receptors.clone(),
@@ -681,10 +788,10 @@ impl MetaPhasePoolAgent {
             let mut st = root.clone();
             let mut total = 0.0f64;
             let mut g_pow = gam;
-            self.step_rollout_dt(&mut st, u0, dt);
+            self.step_rollout_dt(&mut st, u0, dt, lesion);
             for _ in 1..d_steps {
                 total += g_pow * self.eval_rollout_v(&st);
-                self.step_rollout_dt(&mut st, &zero_u, dt);
+                self.step_rollout_dt(&mut st, &zero_u, dt, lesion);
                 g_pow *= gam;
             }
             if etd {
@@ -699,84 +806,23 @@ impl MetaPhasePoolAgent {
             .collect()
     }
 
-    /// Strictly read-only frozen causal lesion query: re-computes the current frame's lateral bus
-    /// and assembly `z` under `lesion` without mutating any state byte of `self`.
+    /// Strictly read-only frozen causal lesion query sharing the complete valuation + TD path.
     pub fn query_q_values_lesioned(&self, lesion: PeerLesion) -> Vec<f64> {
-        if lesion == PeerLesion::default() {
-            return self.query_q_values();
-        }
-        let (od, ad, k, uc, act_off, lat_off, lat_stride) = (
-            self.model.cfg.obs_dim,
-            self.model.cfg.act_dim,
-            self.model.asms.len(),
-            self.model.cfg.obs_dim,
-            self.model.act_off,
-            self.model.lat_off,
-            self.model.lat_stride,
-        );
-        let obs_end = 1 + od;
-        let peers = if lesion.cut_all_lateral {
-            Vec::new()
-        } else {
-            Self::active_peers(&self.model)
-        };
-        let mut x2_ro = self.rt.sp_bus_x2.clone();
-        let bus = Self::propagate_peers_lesioned(
-            &self.model,
-            &peers,
-            &mut x2_ro,
-            &self.rt.last_obs,
-            &self.rt.last_obs_present,
-            &self.rt.last_norm_obs,
-            &self.rt.last_delayed,
-            &self.rt.last_u,
-            self.rt.last_dt,
-            false,
-            lesion,
-            |ms| Some(self.rt.asm_rt[ms].prev_z.clone()),
-        );
-        let s1 = Self::build_input(
-            &self.model,
-            &self.rt.last_norm_obs,
-            &self.rt.last_delayed,
-            &bus,
-            &self.rt.last_u,
-        );
-        let (_, acts, _) = Self::channel_activities(&self.model, &self.rt, uc);
-        let acts_d = Self::action_gate_mat(&self.rt, uc);
-        let mut q = vec![0.0; ad];
-        for m in 0..k {
-            let am = acts[m];
-            if am <= 1e-6 {
-                continue;
-            }
-            let z_les: Vec<f64> = self.model.asms[m]
-                .units
-                .iter()
-                .enumerate()
-                .map(|(j, u)| {
-                    u.step_active(
-                        &s1,
-                        obs_end,
-                        act_off,
-                        lat_off,
-                        lat_stride,
-                        &peers,
-                        Some(m),
-                        self.rt.asm_rt[m].prev_z[j],
-                        self.rt.last_dt,
-                    )
-                })
-                .collect();
-            for (a, qa) in q.iter_mut().enumerate() {
-                let g = am * acts_d[m][a];
-                if g > 1e-6 {
-                    *qa +=
-                        g * self.model.asms[m].pred_d_coord(uc, &self.rt.last_norm_obs, &z_les, a);
-                }
-            }
-        }
-        q
+        self.query_plan_values_lesioned(1, lesion)
+    }
+
+    /// Strictly read-only frozen causal lesion multi-step plan query sharing the full rollout path.
+    pub fn query_plan_values_lesioned(&self, horizon: usize, lesion: PeerLesion) -> Vec<f64> {
+        let ad = self.model.cfg.act_dim;
+        let basis: Vec<Vec<f64>> = (0..ad)
+            .map(|a| {
+                let mut v = vec![0.0; ad];
+                v[a] = 1.0;
+                v
+            })
+            .collect();
+        let refs: Vec<&[f64]> = basis.iter().map(|v| v.as_slice()).collect();
+        self.query_action_values_lesioned_dt(&refs, horizon.clamp(1, 3), self.rt.last_dt, lesion)
     }
 
     pub fn query_action_values(&self, candidates: &[&[f64]], depth: usize) -> Vec<f64> {
@@ -1203,10 +1249,11 @@ impl MetaPhasePoolAgent {
         bus
     }
 
-    fn step_rollout_dt(&self, st: &mut FastRollout, u_vec: &[f64], dt_in: f64) {
+    fn step_rollout_dt(&self, st: &mut FastRollout, u_vec: &[f64], dt_in: f64, lesion: PeerLesion) {
         let dt = clamp_dt(dt_in);
-        let (od, act_off, lat_off, lat_stride) = (
+        let (od, ad, act_off, lat_off, lat_stride) = (
             self.model.cfg.obs_dim,
+            self.model.cfg.act_dim,
             self.model.act_off,
             self.model.lat_off,
             self.model.lat_stride,
@@ -1228,16 +1275,15 @@ impl MetaPhasePoolAgent {
                             continue;
                         }
                         v_tot += am * self.model.asms[m].pred_v(d, &st.norm_obs, &st.z_act[idx]);
-                        let gd = am * st.act_d_ch[d][idx];
-                        if gd > 1e-6 {
-                            d_tot += gd
-                                * self.model.asms[m].pred_d_dot(
-                                    d,
-                                    &st.norm_obs,
-                                    &st.z_act[idx],
-                                    u_vec,
-                                );
-                        }
+                        d_tot += am
+                            * Self::pred_d_gated_dot(
+                                &self.model.asms[m],
+                                d,
+                                &st.norm_obs,
+                                &st.z_act[idx],
+                                u_vec,
+                                &st.act_d_ch[d][idx],
+                            );
                     }
                     let p_train = (cs.origin + v_tot + d_tot).clamp(-1.0, 1.0);
                     let p = (st.obs[d] + dt_ratio * (p_train - st.obs[d])).clamp(-1.0, 1.0);
@@ -1246,14 +1292,22 @@ impl MetaPhasePoolAgent {
             })
             .collect();
         let (nobs, delayed) = st.receptors.step_encode_dt(&pred_obs, dt, false);
-        let mut max_act_gate = 0.0f64;
-        for c in 0..self.model.n_ch {
-            for idx in 0..st.active_ids.len() {
-                max_act_gate = max_act_gate.max(st.act_ch[c][idx] * st.act_d_ch[c][idx]);
-            }
-        }
-        let u_eff: Vec<f64> = u_vec.iter().map(|&v| max_act_gate * v).collect();
-        let peers = Self::active_peers(&self.model);
+        let u_eff: Vec<f64> = (0..ad)
+            .map(|a| {
+                let mut mg = 0.0f64;
+                for c in 0..self.model.n_ch {
+                    for idx in 0..st.active_ids.len() {
+                        mg = mg.max(st.act_ch[c][idx] * st.act_d_ch[c][idx][a]);
+                    }
+                }
+                mg * u_vec.get(a).copied().unwrap_or(0.0)
+            })
+            .collect();
+        let peers = if lesion.cut_all_lateral {
+            Vec::new()
+        } else {
+            Self::active_peers(&self.model)
+        };
         let mut x2_ro = self.rt.sp_bus_x2.clone();
         let all_present = vec![true; od];
         let bus = Self::propagate_peers_lesioned(
@@ -1267,7 +1321,7 @@ impl MetaPhasePoolAgent {
             &u_eff,
             dt,
             false,
-            PeerLesion::default(),
+            lesion,
             |ms| {
                 st.active_ids
                     .iter()

@@ -544,21 +544,149 @@ fn check_p0_4_config_and_checkpoint_validation(seed: u64) -> bool {
     true
 }
 
+fn check_stage14_1_shared_equation_debts(seed: u64) -> bool {
+    // Debt 1: closed action 0 obs-prediction gate must block action 0 obs weight leakage into
+    // 3-step rollout even while action 1's obs gate stays open.
+    // Debt 2: `query_q_values_lesioned` / `query_plan_values_lesioned` with explicit default
+    // `max_lat_passes = Some(2)` must match `query_q_values` / `query_plan_values` bit-exact with TD ON.
+    let mut cfg = MetaPhaseConfig::new(2, 2, seed);
+    cfg.num_assemblies = 8;
+    let mut ag = MetaPhasePoolAgent::new(cfg);
+    let mut rng = seed * 6733 + 11;
+    let (mut p, mut v) = (0.0f64, 0.0f64);
+    ag.step_observe(&[p, v]);
+    for _ in 0..800 {
+        let act = (next_u32(&mut rng) & 1) as usize;
+        let u = if act == 1 { 1.0 } else { -1.0 };
+        v = (0.85 * v + 0.15 * u).clamp(-1.0, 1.0);
+        p = (0.88 * p + 0.12 * v + 0.01 * sign(&mut rng)).clamp(-1.0, 1.0);
+        let r = (1.0 - 2.0 * (p - 0.45).powi(2)).clamp(0.0, 1.0);
+        ag.step_transition_with_policy(act, Some(&[0.5, 0.5]), Some(r), &[p, v], true);
+    }
+    let noop_exp = PeerLesion {
+        cut_spatial_to_spatial: false,
+        cut_all_lateral: false,
+        max_lat_passes: Some(2),
+    };
+    for _ in 0..64 {
+        let act = (next_u32(&mut rng) & 1) as usize;
+        let u = if act == 1 { 1.0 } else { -1.0 };
+        v = (0.85 * v + 0.15 * u).clamp(-1.0, 1.0);
+        p = (0.88 * p + 0.12 * v + 0.01 * sign(&mut rng)).clamp(-1.0, 1.0);
+        let r = (1.0 - 2.0 * (p - 0.45).powi(2)).clamp(0.0, 1.0);
+        ag.step_transition_with_policy(act, Some(&[0.5, 0.5]), Some(r), &[p, v], false);
+        if ag.query_q_values() != ag.query_q_values_lesioned(noop_exp)
+            || ag.query_plan_values(3) != ag.query_plan_values_lesioned(3, noop_exp)
+        {
+            println!(
+                "  [FAIL] Stage 14.1 Debt 2 lesioned query diverged from normal TD/rollout path"
+            );
+            return false;
+        }
+    }
+    let mut jv: serde_json::Value = serde_json::from_slice(&ag.to_bytes().unwrap()).unwrap();
+    for d in 0..2 {
+        for row in jv["rt"]["h_act"][d].as_array_mut().unwrap() {
+            let arr = row.as_array_mut().unwrap();
+            arr[0] = serde_json::json!(-0.40);
+            arr[1] = serde_json::json!(0.50);
+        }
+    }
+    let a_closed = MetaPhasePoolAgent::from_bytes(&serde_json::to_vec(&jv).unwrap()).unwrap();
+    let p_before = a_closed.query_plan_values(3);
+    for asm in jv["model"]["asms"].as_array_mut().unwrap() {
+        for d in 0..2 {
+            for w in asm["rls_d"][d][0]["w"].as_array_mut().unwrap() {
+                *w = serde_json::json!(w.as_f64().unwrap() + 3.5);
+            }
+        }
+    }
+    let a_mut = MetaPhasePoolAgent::from_bytes(&serde_json::to_vec(&jv).unwrap()).unwrap();
+    if a_mut.query_plan_values(3) != p_before {
+        println!(
+            "  [FAIL] Stage 14.1 Debt 1 closed action 0 obs weights leaked into 3-step rollout"
+        );
+        return false;
+    }
+
+    // Debt 3: under legal `k_active = 1`, `query_fixed_origin_abs_pred(0)` must match real
+    // deployed settlement `query_deployed_reward_pred(&[1.0, 0.0])` and remain bit-exact under
+    // deterministic `pi = [0.0, 1.0]` while executed action 1 withdraws under WN.
+    let mut cfg1 = MetaPhaseConfig::new(3, 2, seed + 10);
+    cfg1.num_assemblies = 10;
+    cfg1.k_active = 1;
+    let mut a1 = MetaPhasePoolAgent::new(cfg1);
+    let mut r1 = seed * 4999 + 7;
+    let mut o1 = [sign(&mut r1), sign(&mut r1), sign(&mut r1)];
+    a1.step_observe(&o1);
+    for _ in 0..384 {
+        let a = (next_u32(&mut r1) & 1) as usize;
+        let rw = if a == 1 {
+            0.8 * o1[0] + 0.4
+        } else {
+            -0.8 * o1[1] - 0.3
+        };
+        o1 = [sign(&mut r1), sign(&mut r1), sign(&mut r1)];
+        a1.step_transition_with_policy(a, Some(&[0.5, 0.5]), Some(rw), &o1, true);
+    }
+    let mut o_pre = a1.clone();
+    o_pre.reset_episode();
+    let abs0_pre = o_pre.query_fixed_origin_abs_pred(0);
+    let dep0_pre = o_pre.query_deployed_reward_pred(&[1.0, 0.0]);
+    if abs0_pre.to_bits() != dep0_pre.to_bits() {
+        println!("  [FAIL] Stage 14.1 Debt 3 fixed-origin query != real deployed settlement");
+        return false;
+    }
+    for _ in 0..256 {
+        let rw = 0.8 * o1[0] + 2.5;
+        o1 = [sign(&mut r1), sign(&mut r1), sign(&mut r1)];
+        a1.step_transition_with_policy(1, Some(&[0.0, 1.0]), Some(rw), &o1, true);
+    }
+    let mut o_mid = a1.clone();
+    o_mid.reset_episode();
+    if o_mid.query_fixed_origin_abs_pred(0).to_bits() != abs0_pre.to_bits()
+        || o_mid.query_deployed_reward_pred(&[1.0, 0.0]).to_bits() != dep0_pre.to_bits()
+    {
+        println!("  [FAIL] Stage 14.1 Debt 3 k_active=1 shifted reward drifted origin/settlement");
+        return false;
+    }
+    for _ in 0..768 {
+        let wn = 3.0 * sign(&mut r1);
+        o1 = [sign(&mut r1), sign(&mut r1), sign(&mut r1)];
+        a1.step_transition_with_policy(1, Some(&[0.0, 1.0]), Some(wn), &o1, true);
+    }
+    let mut o_post = a1.clone();
+    o_post.reset_episode();
+    if o_post.query_fixed_origin_abs_pred(0).to_bits() != abs0_pre.to_bits()
+        || o_post.query_deployed_reward_pred(&[1.0, 0.0]).to_bits() != dep0_pre.to_bits()
+        || a1.query_action_gate(1) >= 0.25
+    {
+        println!(
+            "  [FAIL] Stage 14.1 Debt 3 k_active=1 origin/settlement drifted or action 1 failed withdrawal (g1={:.3})",
+            a1.query_action_gate(1)
+        );
+        return false;
+    }
+    true
+}
+
 pub(super) fn check_stage14_0_meta_phase() -> bool {
     let ok1 = check_core_invariants_and_3act_perm(9130);
     let ok2 = check_p0_1_same_frame_zero_reflow(&[9131, 9132, 9133, 9134]);
     let ok3 = check_p0_2_det_policy_origin_lock(&[9135, 9136]);
     let ok4 = check_p0_3_missing_elig_terminal(9137);
     let ok5 = check_p0_4_config_and_checkpoint_validation(9138);
-    let all = ok1 && ok2 && ok3 && ok4 && ok5;
+    let ok6 = check_stage14_1_shared_equation_debts(9139);
+    let all = ok1 && ok2 && ok3 && ok4 && ok5 && ok6;
     println!(
-        "  [{}] Stage 14.0 MetaPhasePoolAgent (core+perm={}, p0_1_reflow={}, p0_2_det_origin={}, p0_3_missing_elig_term={}, p0_4_cfg_ckpt={})",
+        "  [{}] Stage 14.0+ MetaPhasePoolAgent (core+perm={}, p0_1_reflow={}, p0_2_det_origin={}, p0_3_missing_elig_term={}, p0_4_cfg_ckpt={}, shared_eq_debts={})",
         if all { "PASS" } else { "FAIL" },
         if ok1 { "ok" } else { "FAIL" },
         if ok2 { "ok" } else { "FAIL" },
         if ok3 { "ok" } else { "FAIL" },
         if ok4 { "ok" } else { "FAIL" },
         if ok5 { "ok" } else { "FAIL" },
+        if ok6 { "ok" } else { "FAIL" },
     );
     all
 }
