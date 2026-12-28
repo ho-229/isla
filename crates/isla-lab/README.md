@@ -19,9 +19,34 @@ RUSTFLAGS="-D warnings" cargo build --release --offline -j 2 -p isla-lab
 
 ---
 
-## Stage 14.1 Confirmatory Status (`docs/SPEC-STAGE14.1.md`, 48 Unseen Seeds `32400..=32447`)
+## Stage 14.1 Confirmatory Status (`docs/SPEC-STAGE14.1.md`, Frozen at `4657d57`, 48 Unseen Seeds `32400..=32447`)
 
-**Status**: FROZEN PRE-REGISTRATION (Commit 1) — unseen confirmatory seeds `32400..=32447` have NOT yet been executed. Results will be recorded verbatim in Commit 2 without post-hoc threshold edits.
+Zero edits to `crates/isla-core/`, `crates/isla-lab/src/`, or `docs/SPEC-STAGE14.1.md` after freeze commit `4657d57`. Stage 14.1 confirmatory summary: **`FAIL (5/6)`**, recorded verbatim without post-hoc threshold edits:
+
+- `R141-1` (Unified Equations, Fixed `P0-3` Terminal, Spatial No-Collapse & Divisive MoE, & Hard Contracts, 48 Unseen Seeds `32400..=32447`): **PASS**
+  - `1a [SharedEqDebts]`: **`ok = 48/48`** (PASS);
+  - `1b [P0-3 FixedTerm]`: **`ok = 48/48`** (PASS);
+  - `1c [SpNoCollapse & MoE]`: **`ok = 48/48`** (PASS);
+  - `1d [P0-1/2/Perm/+100]`: **`p01 = 48/48 (0.000e0)`**, **`p02_lock = 48/48 (0.000e0)`**, **`wd = 48/48`**, **`perm = 48/48 (5.829e-16)`**, **`shift = 99.98% (>=90%: 48/48)`** (PASS).
+- `R141-2` (Conditional Habit Overriding `90/10 B:C` Paired Spatial Ablation & `SP2`, 24 Unseen Seeds `32400..=32423`): **PASS**
+  - `2a [90/10 B:C Full]`: **`B = 100.0%, C = 95.1%, Both = 95.1%, Dir = 98.8%`** | `NoBus Both = 51.6%` | **`Full - NoBus = +43.42pp [+32.36, +54.17] (23/0)`** (PASS);
+  - `2b [SP2 Anomaly]`: **`Norm = 99.3%, Anom = 71.1%, spR2(WN) = 0.0000`** (PASS).
+- `R141-3` (Natural Embodied `ABC-XOR` Funnel + Counterfactual & `ABC-1/2` Regression, 24 Unseen Seeds `32400..=32423`): **FAIL**
+  - `3a [ABC-XOR n=24]`: `Funnel A = 16/24 (>=16 PASS), +B = 16/24 (>=15 PASS), +C = 6/24 (>=6 PASS, 3x Stage 14.0's 2/24)` | `A% = 35.0%, lC = 70.1% (>=68.0% PASS)` | `CF(n=17): B = 93.3% (>=92.0% PASS), C = 69.8%, Both = 65.7% (>=58.0% PASS),` **`Dir = 84.6% < 85.0% (FAIL by -0.4pp)`**;
+  - `3b [ABC-1 Natural]`: **`A = 64.6%, lC = 91.4%, OK = 24/24`** (PASS);
+  - `3c [ABC-2 EqNorm]`: **`A = 50.3%, lC = 85.1%, OK = 17/24`** (PASS).
+- `R141-4` (Multi-Hop Recursive Bootstrapping `MB1` & `MB2` + Frozen `PeerLesion`, 24 Unseen Seeds `32400..=32423`): **PASS**
+  - `4a [MB1 Full]`: **`late = 93.9%`**, `Unrel = 52.5%` | **`Full - Unrel = +41.40pp [+34.81, +47.09] (23/1)`**;
+  - `4a [MB1 FrozenLes]`: **`full = 95.51% | cut_sp2sp = 78.26% | 1pass = 95.51% | cut_all = 50.31%`**;
+  - `4b [MB2 Full]`: **`2k = 100.0%`**, `Unrel = 69.0%` | **`Full - Unrel = +30.95pp [+24.26, +37.53] (24/0)`**;
+  - `4b [MB2 FrozenLes]`: **`full = 99.90% | cut_sp2sp = 99.90% | 1pass = 51.89% | cut_all = 50.18%`**.
+- `R141-5` (Noise Silence `U1`, `U2`, `SP3` + `PureNoise` Disclosure & Frozen `T3` Revisit, 24 Unseen Seeds `32400..=32423`): **PASS**
+  - `5a [U1 AR(1) Drift]`: **`actGate >= 0.5 = 0.03%, dQ_RMS = 0.0095`** (PASS);
+  - `5b [U2 State/3Act]`: **`StateOnly_rms = 0.0012 | 3Act_Hit = 100.00%, max|Q[0]| = 0.000e0`** (PASS);
+  - `5c [SP3 Silence]`: **`StateOnly bad = 0/24, rms = 0.0004`** | `PureNoise (disclosed) bad = 8/24, rms = 0.0137, max|dQ| = 1.795` (PASS);
+  - `5d [T3 Revisit]`: **`FrzA@16 = 78.1%, FrzA@24 = 89.2%, FrzB@24 = 84.2%`** (PASS).
+- `R141-6` (Continuous-Time Zero-Shot Cross-`dt` Transfer `CT2`, 24 Unseen Seeds `32400..=32423`): **PASS**
+  - `6a [CT2 ZeroShot]`: **`dt = 1.0: 0.974, dt = 0.5: 0.932, jitter: 0.980`** (PASS).
 
 ---
 
